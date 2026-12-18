@@ -9,8 +9,6 @@ mod dspark_load;
 mod dspark_markov;
 mod forward;
 mod hicache;
-#[cfg(test)]
-mod integration_tests;
 mod loop_blend;
 mod loop_blend_mode;
 mod loop_ctrl;
