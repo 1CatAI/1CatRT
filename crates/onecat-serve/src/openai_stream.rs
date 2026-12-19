@@ -34,6 +34,8 @@ pub struct ChatSseDriver {
     sent_role: bool,
     saw_tool_call: bool,
     finished: bool,
+    pub(crate) invalid_tool_call: bool,
+    pub(crate) defer_tool_error: bool,
     prompt_tokens: usize,
     cached_tokens: usize,
     completion_tokens: usize,
@@ -62,6 +64,8 @@ impl ChatSseDriver {
             sent_role: false,
             saw_tool_call: false,
             finished: false,
+            invalid_tool_call: false,
+            defer_tool_error: false,
             prompt_tokens,
             cached_tokens: 0,
             completion_tokens: 0,
@@ -193,6 +197,16 @@ impl ChatSseDriver {
             }
             for ev in self.parser.finish_with_stop(fr, matched_stop) {
                 self.emit_parsed_event(ev, &mut frames);
+            }
+            if self.parser.invalid_tool_call(fr, matched_stop) {
+                self.invalid_tool_call = true;
+                let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
+                if self.defer_tool_error {
+                    frames.extend(self.finish_truncated_frames());
+                } else {
+                    frames.extend(self.finish_error(err.err_type, err.message));
+                }
+                return frames;
             }
             self.emit_final_chunk(fr, &mut frames);
             self.finished = true;
@@ -578,7 +592,9 @@ pub(crate) fn stream_chat_sse(
                         st.guard
                             .metrics()
                             .record_tokens(st.prompt_tokens, st.completion_tokens);
-                        if tok.finish_reason.is_some_and(FinishReason::is_error) {
+                        if st.driver.invalid_tool_call
+                            || tok.finish_reason.is_some_and(FinishReason::is_error)
+                        {
                             st.guard.mark_err();
                         } else {
                             st.guard.mark_ok();

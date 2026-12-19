@@ -124,6 +124,11 @@ pub(crate) struct MultiChoiceError {
 }
 
 impl MultiChoiceError {
+    pub(crate) const INVALID_TOOL_CALL: Self = Self {
+        err_type: "invalid_tool_call",
+        message: "model emitted a malformed tool call; no complete call was produced",
+    };
+
     pub(crate) const TIMEOUT: Self = Self {
         err_type: "timeout_error",
         message: "request exceeded configured timeout",
@@ -385,6 +390,7 @@ pub(crate) fn stream_multi_chat_sse(
             ),
         )
         .with_return_token_ids(meta.return_token_ids);
+        driver.defer_tool_error = true;
         tokio::spawn(async move {
             let mut last_tok_t: Option<Instant> = None;
             let mut completion_tokens = 0usize;
@@ -450,6 +456,9 @@ pub(crate) fn stream_multi_chat_sse(
                             }
                         }
                         if is_end {
+                            if driver.invalid_tool_call {
+                                error = Some(MultiChoiceError::INVALID_TOOL_CALL);
+                            }
                             break;
                         }
                     }

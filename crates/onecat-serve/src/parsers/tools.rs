@@ -153,6 +153,10 @@ impl ToolCallStreamParser {
         }
     }
 
+    pub(crate) fn lost_all_calls(&self) -> bool {
+        matches!(&self.inner, ParserInner::Mistral(parser) if parser.lost_all_calls())
+    }
+
     pub(crate) fn has_in_flight_tool_call(&self) -> bool {
         match &self.inner {
             ParserInner::None => false,

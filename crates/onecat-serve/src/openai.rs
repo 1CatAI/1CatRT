@@ -351,6 +351,12 @@ pub async fn chat_completions_handler(
             item.matched_stop.as_deref(),
             tool_schemas.clone(),
         );
+        if parsed.invalid_tool_call {
+            finish_nonstream_metrics(&guard, &span, t_submit, timing, prompt_len, comp_tokens);
+            guard.finish_err();
+            let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
+            return openai_error(StatusCode::INTERNAL_SERVER_ERROR, err.err_type, err.message);
+        }
         if let Some(ref c) = constraint {
             finalize_structured_content(
                 c,
