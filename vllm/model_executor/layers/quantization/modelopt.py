@@ -1308,9 +1308,7 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
 
     @staticmethod
     def _nvfp4_embedding_method() -> "ModelOptNvFp4EmbeddingMethod":
-        model_config = getattr(
-            get_current_vllm_config_or_none(), "model_config", None
-        )
+        model_config = getattr(get_current_vllm_config_or_none(), "model_config", None)
         # The language model ties according to its own (text) config.
         if model_config is not None and getattr(
             model_config.hf_text_config, "tie_word_embeddings", False
@@ -1398,8 +1396,7 @@ class ModelOptNvFp4LinearMethod(_ModelOptNvFp4LinearMethodBase):
         # has no SM70 entry for the default config and would select the slow
         # emulation fallback (or fail) instead.
         self._sm70_turbomind = (
-            sm70_tm.is_exact_sm70_cuda_platform()
-            and sm70_tm.format_enabled("nvfp4")
+            sm70_tm.is_exact_sm70_cuda_platform() and sm70_tm.format_enabled("nvfp4")
         )
         self.kernel = (
             None
@@ -3174,9 +3171,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             if quant_algo == "NVFP4":
                 return ModelOptNvFp4LinearMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
-                if (
-                    sm70_tm.is_exact_sm70_cuda_platform()
-                    and _is_sm70_vision_prefix(prefix)
+                if sm70_tm.is_exact_sm70_cuda_platform() and _is_sm70_vision_prefix(
+                    prefix
                 ):
                     return ModelOptNvFp4DequantLinearMethod(self.w4a16_nvfp4_config)
                 return ModelOptNvFp4W4A16LinearMethod(self.w4a16_nvfp4_config)

@@ -25,7 +25,7 @@ class MuseGlimmerReasoningParser(ReasoningParser):
     vLLM detokenizes generated text with ``skip_special_tokens=True`` by
     default, so the parser sees::
 
-        " to=self<reasoning>assistant to=user<answer>"
+        "to=self<reasoning>assistant to=user<answer>"
 
     The leading ``" to=self"`` is the reasoning channel header (the prompt
     already supplied ``assistant``); ``"assistant to=user"`` starts the
