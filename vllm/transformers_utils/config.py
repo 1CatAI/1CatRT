@@ -126,6 +126,7 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = LazyConfigDict(
     medusa="MedusaConfig",
     midashenglm="MiDashengLMConfig",
     moondream3="Moondream3Config",
+    muse_glimmer="MuseGlimmerConfig",
     eagle="EAGLEConfig",
     speculators="SpeculatorsConfig",
     nemotron="NemotronConfig",
