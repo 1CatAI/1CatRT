@@ -540,8 +540,7 @@ impl VisionBridge {
                 });
             }
         }
-        // Bounded ViT sub-batch path for large multi-image prompts (> 4096 merged tokens):
-        // encodes arbitrarily many images without blowing VisionWorkspace VRAM!
+        // Bound simultaneous scratch allocations to the same budget as a single image.
         if miss_entries.len() > 1 && total_miss_tokens > MAX_VIT_SUBBATCH_MERGED_TOKENS {
             let mut miss_host = vec![0u16; total_miss_tokens.saturating_mul(hidden)];
             let mut miss_offsets: Vec<usize> = Vec::with_capacity(miss_entries.len());

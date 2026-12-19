@@ -228,10 +228,10 @@ mod tests {
 
     #[test]
     fn single_item_must_fit_one_vision_subbatch() {
-        for tokens in [1, 4095, 4096] {
+        for tokens in [1, 1279, 1280] {
             check_vit_item(tokens).unwrap();
         }
-        for tokens in [4097, 33 * 256, 16384] {
+        for tokens in [1281, 4096, 33 * 256, 16384] {
             let err = check_vit_item(tokens).unwrap_err().to_string();
             assert!(err.contains("max_pixels") && err.contains("frames"));
         }
