@@ -15,7 +15,7 @@ use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
-pub const DEFAULT_GRAPH_BUCKETS: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
 
 pub use crate::capacity::{ContextCapacityBounds, VramBudget};
 
@@ -368,12 +368,13 @@ impl SM70ExecutionPlan {
                 config.kv_codec.as_str()
             );
         }
-        if model_cfg.family == ModelFamily::Mistral5
-            && !matches!(
-                config.kv_codec,
-                KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
-            )
-        {
+        if matches!(
+            model_cfg.family,
+            ModelFamily::Mistral5 | ModelFamily::MuseGlimmer
+        ) && !matches!(
+            config.kv_codec,
+            KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+        ) {
             bail!(
                 "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
                 model_cfg.family.as_str(),

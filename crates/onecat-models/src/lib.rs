@@ -8,6 +8,7 @@ pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
 pub mod mistral5;
+pub mod muse_glimmer;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 
@@ -31,6 +32,7 @@ pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
 pub use mistral5::Mistral5Rank;
+pub use muse_glimmer::MuseGlimmerRank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, configure_ple_residency, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
 
@@ -124,6 +126,32 @@ impl StepInput {
     }
 }
 
+/// Per-sequence sampling parameters passed into speculative draft rounds for lossless
+/// Leviathan stochastic drafting (`d_s ~ q_s` with zero output distribution shift).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DraftSamplingSpec {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    pub min_p: f32,
+    pub seed: u64,
+}
+
+/// Sparse Top-K normalized draft distribution `q(v)` returned alongside stochastic draft tokens
+/// for exact Leviathan rejection sampling (`accept w.p. min(1, p(d)/q(d))`, residual
+/// `norm(max(0, p - q))`).
+#[derive(Debug, Clone)]
+pub struct DraftTopKDist {
+    /// Draft token IDs `[num_seqs * k]`.
+    pub draft_tokens: Vec<i32>,
+    /// Candidate token IDs `[num_seqs * k * top_k]` (`-1` for unused slots).
+    pub ids: Vec<i32>,
+    /// Normalized draft probabilities `[num_seqs * k * top_k]` (`sum == 1.0` per row).
+    pub probs: Vec<f32>,
+    /// Number of candidate slots per `(seq, step)` row.
+    pub top_k: usize,
+}
+
 /// Host-side descriptor for one MTP k-step speculative draft + target verify round.
 #[derive(Debug, Clone)]
 pub struct MtpRoundInput {
@@ -151,6 +179,9 @@ pub struct MtpRoundInput {
     /// Optional per-sequence 1D M-RoPE position delta (`rope_pos = base_kv_len + delta + offset`)
     /// for multimodal speculative draft & verify rounds. Empty when all deltas are 0.
     pub rope_pos_deltas: Vec<i32>,
+    /// Optional per-sequence sampling spec (`[num_seqs]`) for lossless stochastic draft proposal `q`.
+    /// Empty for pure-greedy rounds (zero overhead).
+    pub draft_sampling: Vec<DraftSamplingSpec>,
 }
 
 /// Host-side descriptor for post-verify MTP KV & hidden-state sync.
@@ -364,6 +395,15 @@ pub trait ModelRunner: Send {
         if k > 0 { vec![k] } else { Vec::new() }
     }
 
+    /// Optional per-bucket override for Track B (`spec_dynamic == true`) speculative draft widths.
+    /// Defaults to [`Self::spec_capture_widths`]; families whose decode-to-verify crossover drops
+    /// at higher concurrency (e.g. `MuseGlimmer`: `C<=4 -> K=7`, `C=8 -> K=4`, `C>=16 -> K=3/2`)
+    /// can return narrower sorted-descending tiers for larger buckets without model-name checks
+    /// in `onecat-engine`. Track A (`spec_dynamic == false`) always keeps `[mtp_steps()]`.
+    fn spec_capture_widths_for_bucket(&self, _bucket_size: usize) -> Vec<usize> {
+        self.spec_capture_widths()
+    }
+
     /// Selects the active draft width `k` for subsequent `prepare_mtp_*_capture` and
     /// `forward_mtp_*_prepared` calls during multi-tier CUDA Graph warmup.
     fn set_mtp_capture_width(&mut self, _k: usize) {}
@@ -481,6 +521,12 @@ pub trait ModelRunner: Send {
     /// acceptance commit and can be piggybacked onto the next `WorkerCmd::MtpRound`.
     fn mtp_sync_launched_in_round(&self) -> bool {
         false
+    }
+
+    /// Consumes the sparse draft distribution `q` recorded during the immediately preceding
+    /// stochastic `execute_mtp_round` call (if any) for exact Leviathan rejection sampling.
+    fn take_last_draft_dist(&mut self) -> Option<DraftTopKDist> {
+        None
     }
 
     /// Enables or disables optional zero-extra-sync CUDA Event stage timing for speculative rounds.
@@ -699,6 +745,10 @@ pub fn build_model_runner(
         }
         ModelFamily::Mistral5 => {
             let runner = Mistral5Rank::new(sess, arena, model_cfg, plan, rank)?;
+            Ok(Box::new(runner))
+        }
+        ModelFamily::MuseGlimmer => {
+            let runner = MuseGlimmerRank::new(sess, arena, model_cfg, plan, rank)?;
             Ok(Box::new(runner))
         }
     }

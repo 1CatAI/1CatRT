@@ -385,7 +385,17 @@ fn execute_rank_mtp_round(
 
     let k = dispatch.round.mtp_steps as usize;
     let max_k = st.runner.mtp_steps();
-    let k_graph_eligible = (1..=max_k).contains(&k) && st.spec_capture_widths.contains(&k);
+    let k_graph_eligible = (1..=max_k).contains(&k)
+        && dispatch.bucket.map_or_else(
+            || st.spec_capture_widths.contains(&k),
+            |b| {
+                if ctx.plan.spec_dynamic {
+                    st.runner.spec_capture_widths_for_bucket(b).contains(&k)
+                } else {
+                    k == max_k
+                }
+            },
+        );
     if k_graph_eligible
         && let Some(bucket) = dispatch.bucket
         && ctx.plan.enable_cudagraph
@@ -450,6 +460,7 @@ fn execute_rank_mtp_round(
             sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),
         });
     }
+    let draft_dist = st.runner.take_last_draft_dist();
     let (logits, sharded) = (st.runner.logits_ptr(), st.runner.lm_head_is_sharded());
     let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
     let (counts, accepted_tokens, logprobs) = if dispatch.token_masks.is_empty() {
@@ -462,6 +473,7 @@ fn execute_rank_mtp_round(
             sharded,
             &st.sampler_bufs,
             &drafts,
+            draft_dist.as_ref(),
             &dispatch.sampling,
             dispatch.penalty_csr.as_deref(),
             n_seqs,
@@ -480,6 +492,7 @@ fn execute_rank_mtp_round(
             sharded,
             &st.sampler_bufs,
             &drafts,
+            draft_dist.as_ref(),
             &dispatch.sampling,
             dispatch.penalty_csr.as_deref(),
             &dispatch.token_masks,

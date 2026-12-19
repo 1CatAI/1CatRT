@@ -13,7 +13,9 @@ use onecat_sys::{Comm, check, ffi};
 
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
-pub use onecat_sys::ffi::{OnecatCommMoeRouteSumRmsNormDesc, OnecatCommWideResDesc};
+pub use onecat_sys::ffi::{
+    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommSandwichNormDesc, OnecatCommWideResDesc,
+};
 
 // ============================================================================
 // DirectPushMailbox (NVLink 1-stage DirectPush mailbox metadata)
@@ -361,12 +363,33 @@ pub fn all_reduce_1stage_push_rms_norm_fp16_overwrite_res(
 }
 
 #[inline]
+pub fn push_1stage_sandwich_norm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommSandwichNormDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_1stage_push_sandwich_norm_fp16(comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
 pub fn push_1stage_wide_res_rmsnorm_fp16(
     comm: &Comm,
     desc: &OnecatCommWideResDesc,
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
+pub fn prefill_push_rs_wide_res_rmsnorm_ag_fp16(
+    comm: &Comm,
+    desc: &OnecatCommWideResDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(comm.raw(), desc, stream)
+    })?;
     Ok(())
 }
 
