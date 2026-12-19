@@ -670,7 +670,7 @@ fn issue_1925_default_chat_template_kwargs_merges_with_request_precedence() {
         serde_json::from_value(json!({"reasoning_effort": "low"})).unwrap();
     let m2 = merge_chat_template_kwargs(Some(&defs), Some(req_kw), false, false).unwrap();
     assert_eq!(m2["reasoning_effort"], "low");
-    assert_eq!(m2["enable_thinking"], true);
+    assert!(!m2.contains_key("enable_thinking"));
     assert_eq!(m2["custom_flag"], 42);
 
     // 3. Explicit top-level `enable_thinking` / `reasoning_effort` suppress conflicting defaults.

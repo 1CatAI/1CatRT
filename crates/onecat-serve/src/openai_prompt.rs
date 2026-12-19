@@ -94,8 +94,8 @@ pub(crate) fn openai_finish_reason_error(
 }
 
 /// Merges server-wide `--default-chat-template-kwargs` under per-request `chat_template_kwargs`
-/// (request wins). Explicit top-level `enable_thinking` or `reasoning_effort` request parameters
-/// also take precedence over matching keys in the server defaults.
+/// (request wins). Different templates give different reasoning keys priority.
+/// Remove inherited alternatives together before applying the request's own controls.
 pub(crate) fn merge_chat_template_kwargs(
     defaults: Option<&Map<String, Value>>,
     req_kwargs: Option<Map<String, Value>>,
@@ -106,11 +106,23 @@ pub(crate) fn merge_chat_template_kwargs(
         return req_kwargs;
     };
     let mut merged = defs.clone();
-    if has_explicit_enable_thinking {
-        merged.remove("enable_thinking");
-    }
-    if has_explicit_reasoning_effort {
-        merged.remove("reasoning_effort");
+    let controls = [
+        "enable_thinking",
+        "reasoning_effort",
+        "thinking",
+        "thinking_mode",
+    ];
+    if has_explicit_enable_thinking
+        || has_explicit_reasoning_effort
+        || req_kwargs.as_ref().is_some_and(|req| {
+            controls
+                .iter()
+                .any(|key| req.get(*key).is_some_and(|v| !v.is_null()))
+        })
+    {
+        for key in controls {
+            merged.remove(key);
+        }
     }
     if let Some(req) = req_kwargs {
         for (k, v) in req {
