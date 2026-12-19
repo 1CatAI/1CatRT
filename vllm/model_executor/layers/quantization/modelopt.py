@@ -1134,7 +1134,7 @@ def _explicit_nvfp4_emulation_requested() -> bool:
     """True when an explicit NVFP4 software-emulation backend is selected.
 
     Matches compressed-tensors W4A4 NVFP4: emulation is a proven software
-    path, so SM70 may load. Cutlass/FlashInfer are not.
+    path, so pre-Ampere may load. Cutlass/FlashInfer are not.
     """
     if envs.VLLM_USE_NVFP4_CT_EMULATIONS or envs.VLLM_NVFP4_GEMM_BACKEND == "emulation":
         return True
@@ -1148,8 +1148,8 @@ def _explicit_nvfp4_emulation_requested() -> bool:
     )
 
 
-def _is_sm70_vision_prefix(prefix: str) -> bool:
-    """True for vision-tower layers, which run in FP32 on SM70 (see
+def _is_vision_tower_prefix(prefix: str) -> bool:
+    """True for vision-tower layers, which run in FP32 on FP16 workers (see
     MuseGlimmerForCausalLM). Their quantized weights are dequantized on load
     instead of taking the FP16 TurboMind linear path."""
     return (
@@ -1161,7 +1161,7 @@ def _is_sm70_vision_prefix(prefix: str) -> bool:
 
 class _ModelOptNvFp4LinearMethodBase(LinearMethodBase):
     def _try_prepare_weight_only(self, layer: torch.nn.Module) -> bool:
-        """Prepare Volta/Turing weight-only NVFP4 using the checkpoint scale.
+        """Prepare pre-Ampere/Turing weight-only NVFP4 using the checkpoint scale.
 
         ModelOpt stores ``weight_scale_2`` / ``weight_global_scale`` as
         ``amax / (6 * 448)`` (the Marlin multiplier). TurboMind combine is
@@ -1391,16 +1391,14 @@ class ModelOptNvFp4LinearMethod(_ModelOptNvFp4LinearMethodBase):
     def __init__(self, quant_config: ModelOptNvFp4Config) -> None:
         self.quant_config = quant_config
         self.marlin_input_dtype = None
-        # Exact SM70 routes the weights through the TurboMind weight-only
-        # path in process_weights_after_loading; the generic kernel registry
-        # has no SM70 entry for the default config and would select the slow
-        # emulation fallback (or fail) instead.
-        self._sm70_turbomind = (
-            sm70_tm.is_exact_sm70_cuda_platform() and sm70_tm.format_enabled("nvfp4")
-        )
+        # Exact-capability workers route the weights through the TurboMind
+        # weight-only path in process_weights_after_loading; the generic kernel
+        # registry has no entry for the default config and would select the
+        # slow emulation fallback (or fail) instead.
+        self._weight_only_turbomind = sm70_tm.nvfp4_weight_only_enabled()
         self.kernel = (
             None
-            if sm70_tm.is_turing_cuda_platform() or self._sm70_turbomind
+            if sm70_tm.is_turing_cuda_platform() or self._weight_only_turbomind
             else init_nvfp4_linear_kernel()
         )
 
@@ -1477,7 +1475,7 @@ class ModelOptNvFp4LinearMethod(_ModelOptNvFp4LinearMethodBase):
         )
 
         layer.register_parameter("weight_scale", weight_scale)
-        if self.kernel is None and not self._sm70_turbomind:
+        if self.kernel is None and not self._weight_only_turbomind:
             self.kernel = init_nvfp4_linear_kernel(
                 TuringNvFp4LinearLayerConfig(
                     input_dtype=get_current_vllm_config().model_config.dtype,
@@ -1820,14 +1818,14 @@ def _apply_dequant_linear(
 
 
 def _dequant_out_dtype(dequant_dtype: torch.dtype) -> torch.dtype:
-    # The Muse-Glimmer vision stack is cast to FP32 on FP16 SM70 workers to
-    # avoid the FP16 overflow at layer 49; match that compute dtype.
+    # The Muse-Glimmer vision stack is cast to FP32 on FP16 workers to avoid
+    # the FP16 overflow at layer 49; match that compute dtype.
     return torch.float32 if dequant_dtype == torch.float16 else dequant_dtype
 
 
 class ModelOptNvFp4DequantLinearMethod(LinearMethodBase):
-    """SM70 fallback for ModelOpt W4A16_NVFP4 linears outside the FP16
-    TurboMind path (the FP32 vision tower): dequantize to dense on load."""
+    """Fallback for ModelOpt W4A16_NVFP4 linears outside the FP16 TurboMind
+    path (the FP32 vision tower): dequantize to dense on load."""
 
     def __init__(self, quant_config: ModelOptNvFp4Config) -> None:
         self.quant_config = quant_config
@@ -2460,12 +2458,12 @@ class ModelOptMxFp8LinearMethod(LinearMethodBase):
 
 
 class ModelOptMxFp8DequantLinearMethod(LinearMethodBase):
-    """SM70 fallback for ModelOpt MXFP8 linears: dequantize to dense on load.
+    """Fallback for ModelOpt MXFP8 linears: dequantize to dense on load.
 
     MXFP8 stores E4M3 weights [N, K] with one E8M0 (uint8) scale per 32-element
-    block along K. SM70 has no MXFP8 GEMM, so the weight is dequantized once
-    after loading and applied as a dense linear. Used for the FP32 vision tower
-    of Muse-Glimmer (250 MXFP8 layers).
+    block along K. Pre-Ampere devices have no MXFP8 GEMM, so the weight is
+    dequantized once after loading and applied as a dense linear. Used for the
+    FP32 vision tower of Muse-Glimmer (250 MXFP8 layers).
     """
 
     def __init__(self, quant_config: "ModelOptMxFp8Config") -> None:
@@ -3166,18 +3164,17 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             return ModelOptNvFp4Config._nvfp4_embedding_method()
 
         if isinstance(layer, (LinearBase, ParallelLMHead)):
+            exact_platform = sm70_tm.is_exact_platform()
             if quant_algo == "FP8":
                 return ModelOptFp8LinearMethod(self.fp8_config)
             if quant_algo == "NVFP4":
                 return ModelOptNvFp4LinearMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
-                if sm70_tm.is_exact_sm70_cuda_platform() and _is_sm70_vision_prefix(
-                    prefix
-                ):
+                if exact_platform and _is_vision_tower_prefix(prefix):
                     return ModelOptNvFp4DequantLinearMethod(self.w4a16_nvfp4_config)
                 return ModelOptNvFp4W4A16LinearMethod(self.w4a16_nvfp4_config)
             if quant_algo == "MXFP8":
-                if sm70_tm.is_exact_sm70_cuda_platform():
+                if exact_platform:
                     if self.mxfp8_config is None:
                         self.mxfp8_config = ModelOptMxFp8Config(
                             is_checkpoint_mxfp8_serialized=True,

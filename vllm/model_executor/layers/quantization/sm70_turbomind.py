@@ -230,6 +230,16 @@ def is_exact_sm70_cuda_platform() -> bool:
     )
 
 
+def is_exact_platform() -> bool:
+    """Exact Volta platform check for quant-method dispatch."""
+    return is_exact_sm70_cuda_platform()
+
+
+def nvfp4_weight_only_enabled() -> bool:
+    """Exact Volta worker with the TurboMind weight-only NVFP4 route enabled."""
+    return is_exact_platform() and format_enabled("nvfp4")
+
+
 def should_use_mxfp4_moe_turbomind() -> bool:
     """Select the native MXFP4 MoE path only on exact SM70."""
     return is_exact_sm70_cuda_platform() and use_turbomind(
