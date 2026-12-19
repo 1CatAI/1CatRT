@@ -66,9 +66,11 @@ from vllm.model_executor.layers.attention import Attention, MMEncoderAttention
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    LinearBase,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -120,6 +122,37 @@ def _text_config(config):
     (multimodal `MuseGlimmerConfig`) or expose it directly
     (`MuseGlimmerTextConfig`)."""
     return getattr(config, "text_config", config)
+
+
+_QUANTIZED_LINEAR_STORAGE_PARAMS = frozenset(
+    ("weight", "weight_scale", "weight_scale_2", "weight_scale_inv", "input_scale")
+)
+
+
+def _cast_to_fp32_preserving_quantized(module: nn.Module) -> None:
+    """Cast a module to FP32 without touching quantized linear storage.
+
+    Quantized linears (e.g. MXFP8 / NVFP4 vision layers in the ModelOpt
+    checkpoint) keep their packed uint8/fp8 checkpoint tensors until
+    process_weights_after_loading dequantizes them; casting them here would
+    corrupt the storage dtype. Their biases and all unquantized parameters
+    (norms, embeddings, adapter/projection) are cast as usual.
+    """
+    quantized_linears = {
+        m
+        for m in module.modules()
+        if isinstance(m, LinearBase)
+        and not isinstance(getattr(m, "quant_method", None), UnquantizedLinearMethod)
+    }
+    for m in module.modules():
+        for name, param in m.named_parameters(recurse=False):
+            if m in quantized_linears and name in _QUANTIZED_LINEAR_STORAGE_PARAMS:
+                continue
+            if param.is_floating_point():
+                param.data = param.data.to(torch.float32)
+        for _, buf in m.named_buffers(recurse=False):
+            if buf is not None and buf.is_floating_point():
+                buf.data = buf.data.to(torch.float32)
 
 
 def _muse_glimmer_has_vision(config) -> bool:
@@ -1882,10 +1915,10 @@ class MuseGlimmerForCausalLM(
             assert self.vision_adapter is not None
             assert self.vision_projection is not None
             assert self.perception_emb_norm is not None
-            self.vision_encoder.to(torch.float32)
-            self.vision_adapter.to(torch.float32)
-            self.vision_projection.to(torch.float32)
-            self.perception_emb_norm.to(torch.float32)
+            _cast_to_fp32_preserving_quantized(self.vision_encoder)
+            _cast_to_fp32_preserving_quantized(self.vision_adapter)
+            _cast_to_fp32_preserving_quantized(self.vision_projection)
+            _cast_to_fp32_preserving_quantized(self.perception_emb_norm)
 
         self.lm_head = ParallelLMHead(
             text_config.vocab_size,
