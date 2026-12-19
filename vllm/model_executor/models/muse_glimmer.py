@@ -1870,6 +1870,23 @@ class MuseGlimmerForCausalLM(
             self.vision_projection = None
             self.perception_emb_norm = None
 
+        # V100/SM70 runs the checkpoint in FP16. The 50-layer vision tower's
+        # residual stream reaches |x| ~ 5e3 by layer 48 and overflows FP16 at
+        # the last block (layer49 -> inf, ln_post -> NaN; the HF FP16 eager
+        # reference does the same). Keep the vision stack in FP32 when the
+        # language model is FP16; the merged embeddings are cast back to the
+        # text dtype by the multimodal merge. Vision weights are TP-sharded
+        # (mm_encoder_tp_mode="weights"), so this costs ~1 GiB/GPU at TP4.
+        if self.has_vision and vllm_config.model_config.dtype == torch.float16:
+            assert self.vision_encoder is not None
+            assert self.vision_adapter is not None
+            assert self.vision_projection is not None
+            assert self.perception_emb_norm is not None
+            self.vision_encoder.to(torch.float32)
+            self.vision_adapter.to(torch.float32)
+            self.vision_projection.to(torch.float32)
+            self.perception_emb_norm.to(torch.float32)
+
         self.lm_head = ParallelLMHead(
             text_config.vocab_size,
             text_config.hidden_size,
@@ -1973,6 +1990,20 @@ class MuseGlimmerForCausalLM(
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        # DFlash-2 / EAGLE-3 drafters read target hidden states at the
+        # boundaries in dflash_config.target_layer_ids. The generic
+        # SupportsEagle3 default expects a ``language_model.model.layers``
+        # wrapper; MuseGlimmerModel is flat (``self.model.layers``).
+        self.model.aux_hidden_state_layers = layers
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        num_layers = len(self.model.layers)
+        return (2, num_layers // 2, num_layers - 3)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self.get_eagle3_default_aux_hidden_state_layers()
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         logits = self.logits_processor(self.lm_head, hidden_states)
