@@ -266,10 +266,8 @@ async fn main() -> Result<()> {
             prefix_mode,
             spec_gpu_timing,
             scheduler,
-            ple,
         } => {
             let sched_policy = scheduler.into_policy_config()?;
-            onecat_engine::configure_ple_residency(ple.into_policy()?);
             let resolved_max_concurrency =
                 resolve_bench_max_concurrency(concurrency, max_concurrency)?;
             let resolved_max_context =
@@ -420,10 +418,8 @@ async fn main() -> Result<()> {
             pd_prefill,
             pd_min_prompt,
             scheduler,
-            ple,
         } => {
             let sched_policy = scheduler.into_policy_config()?;
-            onecat_engine::configure_ple_residency(ple.into_policy()?);
             let default_chat_template_kwargs = default_chat_template_kwargs
                 .as_deref()
                 .map(cli_args::parse_default_chat_template_kwargs)

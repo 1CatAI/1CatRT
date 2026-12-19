@@ -51,12 +51,11 @@ use onecat_weights::WeightArena;
 use tracing::info;
 
 use self::ple_prefetch::{
-    PlePrefetchYieldGuard, apply_ple_residency_policy, decode_ple_rows_parallel,
-    decode_ple_rows_serial, prefetch_ple_row,
+    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, prefetch_ple_row,
+    start_ple_prefetch_if_cold,
 };
 pub use self::ple_prefetch::{
-    PleWarmupSnapshot, configure_ple_residency, join_ple_prefetch, ple_warmup_status,
-    start_ple_prefetch_for_pack_dir,
+    PleWarmupSnapshot, join_ple_prefetch, ple_warmup_status, start_ple_prefetch_for_pack_dir,
 };
 
 use crate::blocks::{

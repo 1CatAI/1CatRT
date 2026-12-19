@@ -299,10 +299,14 @@ OnecatStatus onecat_device_query(int32_t device_id,
         continue;
       }
       int can_access = 0;
+      int native_atomic = 0;
       cudaError_t perr = cudaDeviceCanAccessPeer(&can_access, device_id, peer);
-      if (perr == cudaSuccess && can_access != 0) {
+      cudaError_t aerr = cudaDeviceGetP2PAttribute(
+          &native_atomic, cudaDevP2PAttrNativeAtomicSupported, device_id, peer);
+      if (perr == cudaSuccess && aerr == cudaSuccess && can_access != 0 &&
+          native_atomic != 0) {
         peers_mask |= (1u << static_cast<uint32_t>(peer));
-      } else if (perr != cudaSuccess) {
+      } else if (perr != cudaSuccess || aerr != cudaSuccess) {
         (void)cudaGetLastError();
       }
     }
