@@ -2919,7 +2919,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         fp8_config: ModelOptFp8Config,
         nvfp4_config: ModelOptNvFp4Config,
         w4a16_nvfp4_config: ModelOptNvFp4Config,
-        mxfp8_config: ModelOptMxFp8Config,
+        mxfp8_config: ModelOptMxFp8Config | None = None,
     ) -> None:
         super().__init__(exclude_modules)
         self.kv_cache_quant_method = kv_cache_quant_method
@@ -3178,6 +3178,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 return ModelOptNvFp4W4A16LinearMethod(self.w4a16_nvfp4_config)
             if quant_algo == "MXFP8":
                 if sm70_tm.is_exact_sm70_cuda_platform():
+                    if self.mxfp8_config is None:
+                        self.mxfp8_config = ModelOptMxFp8Config(
+                            is_checkpoint_mxfp8_serialized=True,
+                            kv_cache_quant_algo=self.kv_cache_quant_method,
+                            exclude_modules=[],
+                        )
                     return ModelOptMxFp8DequantLinearMethod(self.mxfp8_config)
                 raise ValueError(
                     f"Unsupported quant_algo {quant_algo!r} for layer {prefix!r} "
