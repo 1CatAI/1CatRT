@@ -156,6 +156,17 @@ def _get_canvas_with_most_tokens(
 
 IMAGE_TOKEN = "<|patch|>"
 VIDEO_TOKEN = "<|video|>"
+
+
+def _h2d(data: Any, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Host-to-device copy for numpy arrays/lists.
+
+    1Cat's async_tensor_h2d requires a Python list (numpy input cannot be
+    pinned); convert first.
+    """
+    if isinstance(data, np.ndarray):
+        data = data.tolist()
+    return async_tensor_h2d(data, dtype, device)
 _VISION_MAX_PATCHES_PER_CHUNK = 16384
 
 
@@ -1111,8 +1122,8 @@ class MuseGlimmerVisionEncoder(nn.Module):
     ) -> torch.Tensor:
         indices, weights = self._get_pos_emb_layout(grid_height, grid_width)
         return (
-            self.positional_embedding_vlm[async_tensor_h2d(indices, device=device)]
-            * async_tensor_h2d(weights, device=device)[..., None]
+            self.positional_embedding_vlm[_h2d(indices, torch.long, device)]
+            * _h2d(weights, torch.float32, device)[..., None]
         ).sum(0)
 
     def _get_pixel_shuffle_order(self, grid_height: int, grid_width: int) -> np.ndarray:
@@ -1285,17 +1296,17 @@ class MuseGlimmerVisionEncoder(nn.Module):
             hidden_states + torch.cat([pos_embs[grid] for grid in grids])
         )
         rotary_pos_emb_cos, rotary_pos_emb_sin = self._make_2d_rope(
-            async_tensor_h2d(np.concatenate(heights).astype(np.float32), device=device),
-            async_tensor_h2d(np.concatenate(widths).astype(np.float32), device=device),
+            _h2d(np.concatenate(heights).astype(np.float32), torch.float32, device),
+            _h2d(np.concatenate(widths).astype(np.float32), torch.float32, device),
         )
 
         inverse = None
         if has_sparse_layers:
             window_order = np.concatenate(window_orders)
-            permutation = async_tensor_h2d(window_order, device=device)
+            permutation = _h2d(window_order, torch.long, device)
             inverse_order = np.empty_like(window_order)
             inverse_order[window_order] = np.arange(len(window_order))
-            inverse = async_tensor_h2d(inverse_order, device=device)
+            inverse = _h2d(inverse_order, torch.long, device)
             hidden_states = hidden_states[permutation]
             rotary_pos_emb_cos = rotary_pos_emb_cos[permutation]
             rotary_pos_emb_sin = rotary_pos_emb_sin[permutation]
@@ -1350,7 +1361,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
 
         return self._pixel_shuffle_downsample(
             hidden_states,
-            async_tensor_h2d(np.concatenate(shuffle_orders), device=device),
+            _h2d(np.concatenate(shuffle_orders), torch.long, device),
         )
 
     def forward(
