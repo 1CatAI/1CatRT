@@ -551,11 +551,7 @@ pub fn parse_complete_with_finish_stop_and_tools(
         || (parse_reasoning
             && matches!(family.reasoning_style(), ReasoningStyle::ThinkTag { .. })
             && !text.contains("<think>")
-            && text.contains("</think>"))
-        || (parse_reasoning
-            && family.reasoning_style() == ReasoningStyle::MistralThink
-            && !text.contains("[THINK]")
-            && text.contains("[/THINK]"));
+            && text.contains("</think>"));
     let mut parser = OutputStreamParser::with_tool_schemas(
         family,
         effective_implicit,
