@@ -527,3 +527,103 @@ fn malformed_calls_do_not_end_as_an_empty_success() {
         }
     }
 }
+
+#[test]
+fn mistral_text_with_trailing_malformed_frame_keeps_text_without_error() {
+    let schemas = bash_tool_schemas();
+    let answer = "The RPC protocol has get_available_models, set_model, and cycle_model, but no reload command.";
+    let base = format!("[THINK]Checking the RPC surface.[/THINK]\n{answer}");
+    for trail in [
+        "[TOOL_CALLS]bash",
+        "[TOOL_CALLS]bash[CALL_ID]call_1",
+        "[TOOL_CALLS]bash[ARGS]{\"command\":",
+        "[TOOL_CALLS]{bad",
+        "[TOOL_CALLS][{",
+    ] {
+        let raw = format!("{base}{trail}");
+        let parsed = parse_complete_with_finish_stop_and_tools(
+            ParserFamily::Mistral5,
+            &raw,
+            false,
+            true,
+            true,
+            FinishReason::Stop,
+            None,
+            schemas.clone(),
+        );
+        assert!(!parsed.invalid_tool_call, "{trail}");
+        assert!(parsed.tool_calls.is_empty(), "{trail}");
+        assert_eq!(parsed.content, answer, "{trail}");
+        assert_eq!(
+            parsed.reasoning.as_deref(),
+            Some("Checking the RPC surface.")
+        );
+
+        for defer in [false, true] {
+            let mut driver = ChatSseDriver::new(
+                "id".into(),
+                "model".into(),
+                1,
+                false,
+                1,
+                OutputStreamParser::with_tool_schemas(
+                    ParserFamily::Mistral5,
+                    false,
+                    true,
+                    true,
+                    schemas.clone(),
+                ),
+            );
+            driver.defer_tool_error = defer;
+            let mut frames = Vec::new();
+            for c in raw.chars() {
+                frames.extend(driver.push_token(&c.to_string(), None, 1, 1));
+            }
+            frames.extend(driver.push_token_with_stop(
+                "",
+                Some(FinishReason::Stop),
+                None,
+                1,
+                0,
+                2,
+                None,
+                None,
+            ));
+            let chunks: Vec<Value> = frames
+                .iter()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            assert!(!driver.invalid_tool_call, "{trail}");
+            assert!(
+                chunks.iter().all(|x| x["error"].is_null()),
+                "{trail} emitted an error frame"
+            );
+            let reasons: Vec<_> = chunks
+                .iter()
+                .filter_map(|x| x["choices"][0]["finish_reason"].as_str())
+                .collect();
+            assert_eq!(reasons, ["stop"], "{trail}");
+            let streamed: String = chunks
+                .iter()
+                .filter_map(|x| x["choices"][0]["delta"]["content"].as_str())
+                .collect();
+            assert_eq!(streamed, answer, "{trail}");
+        }
+    }
+}
+
+#[test]
+fn mistral_whitespace_only_content_before_malformed_frame_still_errors() {
+    let raw = " \n[TOOL_CALLS]bash[ARGS]{\"command\":";
+    let parsed = parse_complete_with_finish_stop_and_tools(
+        ParserFamily::Mistral5,
+        raw,
+        false,
+        true,
+        true,
+        FinishReason::Stop,
+        None,
+        bash_tool_schemas(),
+    );
+    assert!(parsed.invalid_tool_call);
+}
