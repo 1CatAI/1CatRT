@@ -61,12 +61,12 @@ fn stream_events(
 }
 
 #[test]
-fn mistral_loose_args_recover_exact_session_shape() {
+fn mistral_loose_args_recover_placeholder_noise_shape() {
     let schemas = read_tool_schemas();
-    let reasoning = "I should follow the skill and read DEEPENING.md.";
+    let reasoning = "I should read the guide first.";
     let raw = format!(
         "[THINK]{reasoning}[/THINK]{}",
-        r#"[TOOL_CALLS]read[ARGS]limit placeholder="x" path="/home/leaf/Skills/software-dev/codebase-design/DEEPENING.md"}"#
+        r#"[TOOL_CALLS]read[ARGS]limit placeholder="x" path="/workspace/docs/guide.md"}"#
     );
 
     let parsed = parse_stop(&raw, schemas.clone());
@@ -80,7 +80,7 @@ fn mistral_loose_args_recover_exact_session_shape() {
     assert!(!call.id.contains("placeholder"));
     assert_eq!(
         serde_json::from_str::<Value>(&call.arguments).unwrap(),
-        json!({"path": "/home/leaf/Skills/software-dev/codebase-design/DEEPENING.md"})
+        json!({"path": "/workspace/docs/guide.md"})
     );
 
     let streamed = stream_events(&raw, schemas.clone());
@@ -90,7 +90,7 @@ fn mistral_loose_args_recover_exact_session_shape() {
     assert_eq!(streamed.tool_calls[0].name, "read");
     assert_eq!(
         serde_json::from_str::<Value>(&streamed.tool_calls[0].arguments).unwrap(),
-        json!({"path": "/home/leaf/Skills/software-dev/codebase-design/DEEPENING.md"})
+        json!({"path": "/workspace/docs/guide.md"})
     );
 
     // Same exact frame through the SSE driver: must end with finish_reason tool_calls,
