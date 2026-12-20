@@ -286,7 +286,8 @@ impl MistralToolStreamParser {
                 } else {
                     let is_frame = {
                         let tail = rem[TOOL_CALLS_TAG.len()..].trim();
-                        !tail.is_empty() && self.is_frame_name(tail)
+                        !tail.is_empty()
+                            && (self.is_frame_name(tail) || self.is_malformed_frame_head(tail))
                     };
                     if is_frame {
                         self.saw_frame = true;
@@ -318,7 +319,8 @@ impl MistralToolStreamParser {
                     let tail = rem[TOOL_CALLS_TAG.len()..].trim();
                     tail.starts_with('[')
                         || tail.starts_with('{')
-                        || (!tail.is_empty() && self.is_frame_name(tail))
+                        || (!tail.is_empty()
+                            && (self.is_frame_name(tail) || self.is_malformed_frame_head(tail)))
                 };
                 if is_frame || rem.is_empty() {
                     Vec::new()
@@ -523,15 +525,24 @@ fn is_tag_prefix(s: &str) -> bool {
         || TOOL_CALLS_TAG.starts_with(s)
 }
 
+/// Decide whether `tail` after a declared tool-name prefix is garbled frame material
+/// rather than prose. Accept punctuation-bearing garble (e.g. `.escall_placeholder`,
+/// `read_<id>`) and quote-led schema echoes, but require at least one alphanumeric or
+/// non-ASCII character so prose suffixes like a trailing `read.` stay content.
 fn is_malformed_frame_tail(tail: &str) -> bool {
-    !tail.is_empty()
-        && tail.len() <= 128
-        && tail.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || c == '_'
-                || c == '-'
-                || (c as u32 > 0x7f && !c.is_whitespace() && !c.is_control())
-        })
+    if tail.is_empty() || tail.len() > 128 {
+        return false;
+    }
+    if tail.chars().any(|c| c.is_control() || c == '`') {
+        return false;
+    }
+    let has_word = tail
+        .chars()
+        .any(|c| c.is_alphanumeric() || (c as u32 > 0x7f && !c.is_whitespace()));
+    if !has_word {
+        return false;
+    }
+    tail.starts_with('"') || !tail.chars().any(char::is_whitespace)
 }
 
 fn malformed_tail_call_id(tail: &str) -> Option<&str> {
@@ -552,6 +563,7 @@ fn malformed_tail_call_id(tail: &str) -> Option<&str> {
         let candidate = &trailing[pos..];
         let suffix = &candidate[prefix.len()..];
         if !suffix.is_empty()
+            && !suffix.eq_ignore_ascii_case("placeholder")
             && candidate.len() <= 64
             && suffix
                 .bytes()

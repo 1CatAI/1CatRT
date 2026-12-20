@@ -514,12 +514,84 @@ fn mistral_repro_garbled_call_id_recovers_declared_tool() {
 }
 
 #[test]
+fn mistral_placeholder_heads_recover_all_parallel_calls() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}},
+                "required": ["path"]
+            }
+        }
+    })];
+    let schemas = ToolParamSchemaIndex::from_raw_tools(Some(&tools));
+    let raw = (0..6)
+        .map(|i| format!(r#"[TOOL_CALLS]read.escall_placeholder[ARGS]{{"path":"/workspace/file_{i}.md","limit":240}}"#))
+        .collect::<String>();
+    let parsed = parse_complete_with_finish_stop_and_tools(
+        ParserFamily::Mistral5,
+        &raw,
+        false,
+        true,
+        true,
+        FinishReason::Stop,
+        None,
+        schemas.clone(),
+    );
+    assert!(!parsed.invalid_tool_call);
+    assert_eq!(parsed.content, "");
+    assert_eq!(parsed.tool_calls.len(), 6);
+    let ids: std::collections::BTreeSet<_> =
+        parsed.tool_calls.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids.len(),
+        6,
+        "placeholder id must not repeat across parallel calls"
+    );
+    for (i, call) in parsed.tool_calls.iter().enumerate() {
+        assert_eq!(call.name, "read");
+        assert!(
+            !call.id.contains("placeholder"),
+            "unexpected id {}",
+            call.id
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&call.arguments).unwrap(),
+            json!({"path": format!("/workspace/file_{i}.md"), "limit": 240})
+        );
+    }
+
+    let mut parser =
+        OutputStreamParser::with_tool_schemas(ParserFamily::Mistral5, false, true, true, schemas);
+    let mut events = Vec::new();
+    for ch in raw.chars() {
+        events.extend(parser.push(&ch.to_string()));
+    }
+    events.extend(parser.finish());
+    assert!(!parser.invalid_tool_call(FinishReason::Stop, None));
+    let streamed = crate::parsers::collect_parsed_events(ParserFamily::Mistral5, events);
+    assert_eq!(streamed.content, "");
+    assert_eq!(streamed.tool_calls.len(), 6);
+    let streamed_ids: std::collections::BTreeSet<_> =
+        streamed.tool_calls.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(streamed_ids.len(), 6);
+    for (a, b) in streamed.tool_calls.iter().zip(&parsed.tool_calls) {
+        assert_eq!(a.id.starts_with("call_"), true);
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.arguments, b.arguments);
+    }
+}
+
+#[test]
 fn mistral_prose_with_declared_tool_name_stays_content() {
     let schemas = bash_tool_schemas();
     for raw in [
         "Docs: the marker [TOOL_CALLS]bash is only prose here.",
         "Use `[TOOL_CALLS]bash` when describing the wire format.",
         "A literal [TOOL_CALLS]read mention stays text.",
+        "Trailing syntax marker [TOOL_CALLS]read.",
     ] {
         let parsed = parse_complete_with_finish_stop_and_tools(
             ParserFamily::Mistral5,
