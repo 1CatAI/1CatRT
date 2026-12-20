@@ -207,6 +207,11 @@ impl ToolParamSchemaIndex {
         self.tool_names.contains(tool_name)
     }
 
+    pub(crate) fn declared_param_names(&self, tool_name: &str) -> Option<Vec<String>> {
+        let entry = self.tools.get(tool_name)?;
+        Some(entry.flat_hints.keys().cloned().collect())
+    }
+
     /// Looks up the declared [`ParamTypeHint`] for `(tool_name, param_name)` with zero allocations.
     pub fn param_hint(&self, tool_name: &str, param_name: &str) -> ParamTypeHint {
         self.tools

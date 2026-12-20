@@ -11,6 +11,9 @@ use super::reasoning::partial_tag_overlap;
 use super::tool_schema::ToolParamSchemaIndex;
 use super::tools::{ToolDelta, make_tool_call_id};
 
+#[path = "mistral_args_recovery.rs"]
+mod args_recovery;
+
 const TOOL_CALLS_TAG: &str = "[TOOL_CALLS]";
 const CALL_ID_TAG: &str = "[CALL_ID]";
 const ARGS_TAG: &str = "[ARGS]";
@@ -223,16 +226,25 @@ impl MistralToolStreamParser {
                             let raw_args = self.buf[..end_idx].to_string();
                             self.buf.drain(..end_idx);
                             self.state = State::Outside;
-                            if serde_json::from_str::<Value>(&raw_args).is_ok() {
-                                self.emit_call(name, call_id, raw_args, &mut out);
+                            let args = if serde_json::from_str::<Value>(&raw_args).is_ok() {
+                                Some(raw_args)
+                            } else {
+                                self.salvage_args(&name, &raw_args)
+                            };
+                            if let Some(args) = args {
+                                self.emit_call(name, call_id, args, &mut out);
                             }
                         } else {
                             self.state = State::InArgs { name, call_id };
                             break;
                         }
                     } else if let Some(pos) = self.buf.find(TOOL_CALLS_TAG) {
+                        let payload = self.buf[..pos].to_string();
                         self.buf.drain(..pos + TOOL_CALLS_TAG.len());
                         self.state = State::Detecting;
+                        if let Some(args) = self.salvage_args(&name, &payload) {
+                            self.emit_call(name, call_id, args, &mut out);
+                        }
                     } else {
                         self.state = State::InArgs { name, call_id };
                         break;
@@ -298,7 +310,11 @@ impl MistralToolStreamParser {
                 }
             }
             // Complete objects have already been emitted by push().
-            State::InArgs { .. } => {}
+            State::InArgs { name, call_id } => {
+                if let Some(args) = self.salvage_args(&name, rem.trim()) {
+                    self.emit_call(name, call_id, args, &mut out);
+                }
+            }
             State::InJsonArray => {
                 self.emit_legacy_json_array(rem.trim(), &mut out);
             }
@@ -374,6 +390,16 @@ impl MistralToolStreamParser {
                 }
             }
         }
+    }
+
+    fn salvage_args(&self, name: &str, payload: &str) -> Option<String> {
+        if payload.contains(ARGS_TAG)
+            || payload.contains(CALL_ID_TAG)
+            || payload.contains(TOOL_CALLS_TAG)
+        {
+            return None;
+        }
+        args_recovery::recover_args(name, payload, self.schemas.as_deref())
     }
 
     fn is_frame_name(&self, name: &str) -> bool {
@@ -505,7 +531,7 @@ impl MistralToolStreamParser {
         let index = self.next_index;
         self.next_index += 1;
         let id = call_id
-            .filter(|s| !s.is_empty())
+            .filter(|s| acceptable_call_id(s))
             .unwrap_or_else(make_tool_call_id);
         out.push(ToolDelta::Start { index, id, name });
         out.push(ToolDelta::ArgsDelta {
@@ -534,6 +560,15 @@ impl MistralToolStreamParser {
             self.emit_call(name, call_id, args, out);
         }
     }
+}
+
+fn acceptable_call_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.to_ascii_lowercase().contains("placeholder")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn is_tag_prefix(s: &str) -> bool {
@@ -728,3 +763,7 @@ mod tests;
 #[cfg(test)]
 #[path = "mistral_tools_parity_tests.rs"]
 mod parity_tests;
+
+#[cfg(test)]
+#[path = "mistral_malformed_args_tests.rs"]
+mod malformed_args_tests;
