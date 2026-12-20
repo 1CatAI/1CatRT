@@ -272,6 +272,10 @@ fn test_mistral_reasoning_stray_close_duplicate_open_and_reopen() {
         ("Done.[/THINK] more", "", "Done. more"),
         ("[/THINK]This is the rest", "", "This is the rest"),
         ("Before[THINK]r[/THINK]After", "r", "BeforeAfter"),
+        // Existing 1CatRT convention trims up to two newlines immediately after
+        // the closing thinking marker; leading content is preserved verbatim.
+        ("Before\n[THINK]r[/THINK]\nAfter", "r", "Before\nAfter"),
+        ("[/THINK]\n\nAnswer", "", "Answer"),
         (
             "[THINK]one[/THINK]mid[THINK]two[/THINK]end",
             "onetwo",
