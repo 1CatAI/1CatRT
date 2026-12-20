@@ -695,3 +695,7 @@ pub(crate) fn has_mistral_closed_call(active: &str) -> bool {
 #[cfg(test)]
 #[path = "mistral_tools_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "mistral_tools_parity_tests.rs"]
+mod parity_tests;
