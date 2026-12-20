@@ -17,6 +17,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import (
+    FreeKVCacheBlockQueue,
+    get_block_hash,
+    get_group_id,
+)
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -33,8 +38,10 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     get_offload_block_hash,
+    get_offload_group_idx,
     make_offload_key,
 )
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
@@ -121,6 +128,9 @@ class SchedulerOffloadConfig(NamedTuple):
     num_kv_cache_groups: int
     # See OffloadingSpec.demote_superseded_states.
     demote_superseded_states: bool = True
+    # See OffloadingSpec.write_policy / write_back_window_blocks.
+    write_policy: str = "write_through"
+    write_back_window_blocks: int | None = None
 
     @classmethod
     def from_spec(cls, spec: OffloadingSpec) -> "SchedulerOffloadConfig":
@@ -193,6 +203,28 @@ class SchedulerOffloadConfig(NamedTuple):
                     "--prefix-cache-retention-interval none."
                 )
 
+        write_policy = getattr(spec, "write_policy", "write_through")
+        write_back_window_blocks = getattr(spec, "write_back_window_blocks", None)
+        if write_policy == "write_back" and write_back_window_blocks is None:
+            scheduler_config = getattr(spec.vllm_config, "scheduler_config", None)
+            max_num_batched_tokens = getattr(
+                scheduler_config, "max_num_batched_tokens", None
+            )
+            cacheable_block_sizes = [
+                gpu_block_size
+                for gpu_block_size in spec.gpu_block_size
+                if gpu_block_size > 0
+            ]
+            if max_num_batched_tokens and cacheable_block_sizes:
+                write_back_window_blocks = max(
+                    1,
+                    cdiv(
+                        int(max_num_batched_tokens),
+                        min(cacheable_block_sizes),
+                    )
+                    + 1,
+                )
+
         return cls(
             num_workers=spec.vllm_config.parallel_config.world_size,
             kv_group_configs=tuple(
@@ -226,6 +258,8 @@ class SchedulerOffloadConfig(NamedTuple):
             offload_prompt_only=spec.offload_prompt_only,
             num_kv_cache_groups=len(spec.kv_cache_config.kv_cache_groups),
             demote_superseded_states=getattr(spec, "demote_superseded_states", True),
+            write_policy=write_policy,
+            write_back_window_blocks=write_back_window_blocks,
         )
 
 
@@ -394,6 +428,16 @@ class OffloadingConnectorScheduler:
         # protected by their ref_cnt) and for sliding window blocks (which can
         # be freed before a request finishes).
         self._block_id_to_pending_jobs: dict[int, set[int]] = {}
+
+        # Bound GPU block pool (OffloadingConnector.bind_gpu_block_pool).
+        # The write_back policy scans its free queue for cached blocks that
+        # are about to be evicted.
+        self._gpu_block_pool: Any = None
+        self._write_back_req_context = ReqContext(req_id="__write_back__")
+        self._write_back_warned = False
+
+    def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
+        self._gpu_block_pool = gpu_block_pool
 
     def _generate_job_id(self) -> int:
         job_id = self._job_counter
@@ -1196,6 +1240,122 @@ class OffloadingConnectorScheduler:
 
         return store_jobs
 
+    def _build_write_back_store_jobs(self) -> dict[int, TransferJob]:
+        """Build store jobs for cached GPU blocks near eviction (write_back).
+
+        The write_back policy defers eager stores in ``prepare_store``. This
+        scan walks the head of the GPU free queue (the least-recently-used
+        cached blocks the allocator evicts first) and asks the manager to
+        store keys it previously recorded as pending. Milestone 1 supports
+        unpartitioned free queues and KV groups whose GPU block size equals
+        the hash block size (hash_block_size_factor == 1).
+        """
+        if getattr(self.config, "write_policy", "write_through") != "write_back":
+            return {}
+        gpu_pool = getattr(self, "_gpu_block_pool", None)
+        if gpu_pool is None:
+            return {}
+        free_queue = gpu_pool.free_block_queue
+        if not isinstance(free_queue, FreeKVCacheBlockQueue):
+            if not getattr(self, "_write_back_warned", False):
+                logger.warning(
+                    "write_back: partitioned GPU block pool is not supported "
+                    "in milestone 1; skipping GPU eviction scan."
+                )
+                self._write_back_warned = True
+            return {}
+        window = getattr(self.config, "write_back_window_blocks", None) or 64
+        node = free_queue.fake_free_list_head.next_free_block
+        tail = free_queue.fake_free_list_tail
+        per_group: dict[int, list[tuple[OffloadKey, int]]] = {}
+        scanned = 0
+        while node is not None and node is not tail and scanned < window:
+            scanned += 1
+            block = node
+            node = block.next_free_block
+            block_hash = block.block_hash
+            if block_hash is None or block.is_null:
+                continue
+            group_id = get_group_id(block_hash)
+            group_config = self._group_config_by_idx.get(group_id)
+            if group_config is None:
+                continue
+            if group_config.hash_block_size_factor != 1:
+                if not getattr(self, "_write_back_warned", False):
+                    logger.warning(
+                        "write_back: group %d has hash_block_size_factor=%d; "
+                        "only factor 1 is supported in milestone 1, skipping.",
+                        group_id,
+                        group_config.hash_block_size_factor,
+                    )
+                    self._write_back_warned = True
+                continue
+            key = make_offload_key(get_block_hash(block_hash), group_id)
+            per_group.setdefault(group_id, []).append((key, block.block_id))
+
+        if not per_group:
+            return {}
+        keys: list[OffloadKey] = []
+        gpu_block_id_by_key: dict[OffloadKey, int] = {}
+        for group_id in sorted(per_group):
+            for key, block_id in per_group[group_id]:
+                keys.append(key)
+                gpu_block_id_by_key[key] = block_id
+
+        req_context = getattr(self, "_write_back_req_context", None)
+        if req_context is None:
+            req_context = ReqContext(req_id="__write_back__")
+            self._write_back_req_context = req_context
+        store_output = self.manager.prepare_write_back(keys, req_context)
+        if store_output is None or not store_output.keys_to_store:
+            return {}
+        keys_to_store = store_output.keys_to_store
+        assert isinstance(store_output.store_spec, CPULoadStoreSpec)
+        cpu_block_id_by_key = {
+            key: int(block_id)
+            for key, block_id in zip(keys_to_store, store_output.store_spec.block_ids)
+        }
+        # GPULoadStoreSpec expects blocks grouped by KV cache group index.
+        ordered = sorted(
+            ((get_offload_group_idx(key), key) for key in keys_to_store),
+            key=lambda item: item[0],
+        )
+        keys_to_store = [key for _, key in ordered]
+        num_groups = self.config.num_kv_cache_groups
+        group_sizes = [0] * num_groups
+        block_indices = [0] * num_groups
+        src_block_ids: list[int] = []
+        dst_block_ids: list[int] = []
+        for group_id, key in ordered:
+            group_sizes[group_id] += 1
+            src_block_ids.append(gpu_block_id_by_key[key])
+            dst_block_ids.append(cpu_block_id_by_key[key])
+
+        job_id = self._generate_job_id()
+        req_id = req_context.req_id
+        self._jobs[job_id] = TransferJobStatus(
+            req_id=req_id,
+            pending_count=self.config.num_workers,
+            keys=set(keys_to_store),
+            is_store=True,
+            sliding_window_block_ids=src_block_ids,
+        )
+        # Fence GPU block reuse while the D2H copy is in flight.
+        for block_id in src_block_ids:
+            self._block_id_to_pending_jobs.setdefault(block_id, set()).add(job_id)
+        src_spec = GPULoadStoreSpec(
+            src_block_ids,
+            group_sizes=group_sizes,
+            block_indices=block_indices,
+        )
+        dst_spec = CPULoadStoreSpec(dst_block_ids)
+        return {
+            job_id: TransferJob(
+                req_id=req_id,
+                transfer_spec=(src_spec, dst_spec),
+            )
+        }
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
@@ -1222,9 +1382,12 @@ class OffloadingConnectorScheduler:
 
         boundary_store_jobs = self._build_boundary_state_store_jobs(scheduler_output)
         normal_store_jobs = self._build_store_jobs(scheduler_output)
+        write_back_store_jobs = self._build_write_back_store_jobs()
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
-            store_jobs=boundary_store_jobs | normal_store_jobs,
+            store_jobs=(
+                boundary_store_jobs | normal_store_jobs | write_back_store_jobs
+            ),
             jobs_to_flush=self._current_batch_jobs_to_flush,
         )
         self._current_batch_load_jobs = {}
@@ -1258,11 +1421,17 @@ class OffloadingConnectorScheduler:
                 continue
             assert job_status.pending_count == 0
 
-            req_status = self._req_status[job_status.req_id]
+            req_status = self._req_status.get(job_status.req_id)
+            req_context = (
+                req_status.req_context
+                if req_status is not None
+                else self._write_back_req_context
+            )
             if job_status.is_store:
-                self.manager.complete_store(job_status.keys, req_status.req_context)
+                self.manager.complete_store(job_status.keys, req_context)
             else:
-                self.manager.complete_load(job_status.keys, req_status.req_context)
+                assert req_status is not None
+                self.manager.complete_load(job_status.keys, req_context)
                 if self._blocks_being_loaded:
                     self._blocks_being_loaded.difference_update(job_status.keys)
             if self._block_id_to_pending_jobs:
@@ -1271,15 +1440,16 @@ class OffloadingConnectorScheduler:
                 self._remove_pending_job(job_id, job_status.sliding_window_block_ids)
                 # Non-sliding-window blocks are only tracked after
                 # request_finished, so only clean up for finished requests.
-                if req_status.req.is_finished():
+                if req_status is not None and req_status.req.is_finished():
                     self._remove_pending_job(
                         job_id, job_status.non_sliding_window_block_ids
                     )
 
             del self._jobs[job_id]
-            req_status.transfer_jobs.remove(job_id)
-            if not req_status.transfer_jobs and req_status.req.is_finished():
-                del self._req_status[job_status.req_id]
+            if req_status is not None:
+                req_status.transfer_jobs.remove(job_id)
+                if not req_status.transfer_jobs and req_status.req.is_finished():
+                    del self._req_status[job_status.req_id]
 
     def request_finished(
         self,

@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, NewType
+from typing import TYPE_CHECKING, Any, ClassVar, NewType
 
 import numpy as np
 import torch
@@ -27,6 +27,37 @@ if TYPE_CHECKING:
 OffloadKey = NewType("OffloadKey", bytes)
 
 logger = init_logger(__name__)
+
+# Host-cache write policies, inspired by SGLang HiCache.
+# - write_through: store newly computed blocks as soon as they are prepared
+#   (the historical 1Cat/vLLM behaviour).
+# - write_through_selective: store a block only after its lookup hit counter
+#   reaches ``hit_threshold``.
+# - write_back: defer eager stores and write blocks only when they are
+#   evicted from GPU memory (or explicitly demoted).
+WRITE_POLICY_WRITE_THROUGH = "write_through"
+WRITE_POLICY_WRITE_THROUGH_SELECTIVE = "write_through_selective"
+WRITE_POLICY_WRITE_BACK = "write_back"
+VALID_WRITE_POLICIES = (
+    WRITE_POLICY_WRITE_THROUGH,
+    WRITE_POLICY_WRITE_THROUGH_SELECTIVE,
+    WRITE_POLICY_WRITE_BACK,
+)
+DEFAULT_HIT_THRESHOLD = 2
+
+
+def _parse_config_bool(value: Any, key: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off"):
+            return False
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ValueError(f"{key} must be a boolean, got {value!r}")
 
 
 def make_offload_key(block_hash: bytes, group_idx: int) -> OffloadKey:
@@ -237,6 +268,34 @@ class OffloadingManager(ABC):
         """
         return
 
+    def prepare_write_back(
+        self,
+        keys: Collection[OffloadKey] | None,
+        req_context: ReqContext,
+    ) -> PrepareStoreOutput | None:
+        """
+        Prepare blocks that are being evicted from GPU memory for storage.
+
+        Managers with a write-back policy defer eager ``prepare_store`` calls
+        and implement this method to allocate host slots for evicted blocks.
+        ``keys=None`` asks the manager to take blocks marked ready by
+        ``demote()``.
+
+        The default implementation preserves the historical behaviour where
+        every store is write-through and simply delegates to
+        ``prepare_store()``.
+
+        Args:
+            keys: keys of evicted blocks, or None to use demoted keys.
+            req_context: per-request context (e.g. kv_transfer_params).
+
+        Returns:
+            A PrepareStoreOutput, or None if the blocks cannot be stored.
+        """
+        if keys is None:
+            return None
+        return self.prepare_store(keys, req_context)
+
     @abstractmethod
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         """
@@ -380,6 +439,30 @@ class CanonicalKVCaches:
 class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
+    # Keys accepted in kv_connector_extra_config by this spec. Subclasses
+    # extend this set with their own options; out-of-tree specs can extend
+    # it as well. Mirrors upstream vLLM's unknown-key rejection so typos in
+    # write-policy / HiCache options fail fast instead of being ignored.
+    extra_config_keys: ClassVar[frozenset[str]] = frozenset(
+        {
+            "block_size",
+            "demote_superseded_states",
+            "hit_threshold",
+            "layerwise_prefetch",
+            "offload_prompt_only",
+            "spec_module_path",
+            "spec_name",
+            "store_threshold",
+            "write_back_window_blocks",
+            "write_policy",
+        }
+    )
+
+    @classmethod
+    def get_extra_config_keys(cls, extra_config: dict[str, Any]) -> frozenset[str]:
+        """Return the extra_config keys accepted by this spec."""
+        return cls.extra_config_keys
+
     def __init__(self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"):
         logger.warning(
             "Initializing OffloadingSpec. This API is experimental and "
@@ -405,6 +488,66 @@ class OffloadingSpec(ABC):
         self.demote_superseded_states: bool = bool(
             self.extra_config.get("demote_superseded_states", True)
         )
+
+        # Host-cache write policy (SGLang HiCache style).
+        self.write_policy: str = str(
+            self.extra_config.get("write_policy", WRITE_POLICY_WRITE_THROUGH)
+        )
+        if self.write_policy not in VALID_WRITE_POLICIES:
+            raise ValueError(
+                f"Unknown write_policy {self.write_policy!r}. "
+                f"Supported: {list(VALID_WRITE_POLICIES)}"
+            )
+
+        raw_hit_threshold = self.extra_config.get("hit_threshold")
+        if (
+            raw_hit_threshold is None
+            and self.write_policy == WRITE_POLICY_WRITE_THROUGH_SELECTIVE
+        ):
+            # Backwards compatibility: ``store_threshold >= 2`` already acted
+            # as a selective write policy keyed on lookup counts.
+            legacy_threshold = int(self.extra_config.get("store_threshold", 0))
+            raw_hit_threshold = (
+                max(DEFAULT_HIT_THRESHOLD, legacy_threshold)
+                if legacy_threshold >= 2
+                else DEFAULT_HIT_THRESHOLD
+            )
+        if raw_hit_threshold is None:
+            raw_hit_threshold = DEFAULT_HIT_THRESHOLD
+        try:
+            self.hit_threshold = int(raw_hit_threshold)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"hit_threshold must be an integer, got {raw_hit_threshold!r}"
+            ) from exc
+        if self.hit_threshold < 1:
+            raise ValueError(f"hit_threshold must be >= 1, got {self.hit_threshold}")
+
+        self.layerwise_prefetch: bool = _parse_config_bool(
+            self.extra_config.get("layerwise_prefetch", False),
+            "layerwise_prefetch",
+        )
+        if self.layerwise_prefetch:
+            raise ValueError(
+                "layerwise_prefetch is reserved for CP23 milestone 2 and is "
+                "not implemented yet; remove it or set it to false."
+            )
+
+        raw_write_back_window = self.extra_config.get("write_back_window_blocks")
+        self.write_back_window_blocks: int | None = None
+        if raw_write_back_window is not None:
+            try:
+                self.write_back_window_blocks = int(raw_write_back_window)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "write_back_window_blocks must be an integer, got "
+                    f"{raw_write_back_window!r}"
+                ) from exc
+            if self.write_back_window_blocks < 1:
+                raise ValueError(
+                    "write_back_window_blocks must be >= 1, got "
+                    f"{self.write_back_window_blocks}"
+                )
 
         parallel_config = vllm_config.parallel_config
         # gpu block size per group
@@ -455,6 +598,26 @@ class OffloadingSpec(ABC):
 
             assert offloaded_block_size_int % gpu_block_size == 0
             self.block_size_factor = offloaded_block_size_int // gpu_block_size
+
+        if self.write_policy == WRITE_POLICY_WRITE_BACK and self.block_size_factor != 1:
+            raise ValueError(
+                "write_back requires offloaded block_size to equal the GPU "
+                "block size (block_size_factor == 1); eviction keys are "
+                "mapped from individual GPU block hashes."
+            )
+
+        get_keys = getattr(type(self), "get_extra_config_keys", None)
+        allowed_keys = (
+            get_keys(self.extra_config)
+            if callable(get_keys)
+            else OffloadingSpec.extra_config_keys
+        )
+        unexpected_keys = set(self.extra_config) - allowed_keys
+        if unexpected_keys:
+            raise ValueError(
+                f"{type(self).__name__}: unexpected kv_connector_extra_config "
+                f"keys: {', '.join(sorted(unexpected_keys))}"
+            )
 
     @abstractmethod
     def get_manager(self) -> OffloadingManager:

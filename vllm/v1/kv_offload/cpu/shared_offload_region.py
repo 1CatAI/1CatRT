@@ -1,27 +1,102 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
+import errno
 import mmap
 import os
 import time
 
+import numpy as np
 import torch
 
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+# MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
+_MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
+_MADV_DONTDUMP = getattr(mmap, "MADV_DONTDUMP", 16)
+_MADV_DONTFORK = getattr(mmap, "MADV_DONTFORK", 10)
+_SHM_PATH = "/dev/shm"
+
 
 def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0) -> None:
     """Spin-wait until the file reaches expected_size (creator truncated it)."""
     deadline = time.monotonic() + timeout
     while True:
-        if os.fstat(fd).st_size >= expected_size:
+        st = os.fstat(fd)
+        if st.st_size >= expected_size:
             return
+        if st.st_nlink == 0:
+            raise RuntimeError(
+                "Shared offload region creator failed during initialization."
+            )
         if time.monotonic() > deadline:
             raise TimeoutError(
                 f"Timed out waiting for mmap file to reach {expected_size} bytes"
             )
         time.sleep(0.005)
+
+
+def _madvise_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> None:
+    """Pre-fault a range with MADV_POPULATE_WRITE, explaining EFAULT."""
+    try:
+        mmap_obj.madvise(_MADV_POPULATE_WRITE, offset, length)
+    except OSError as e:
+        # A full tmpfs makes MADV_POPULATE_WRITE fail with EFAULT ("Bad
+        # address"), which does not point at the cause. Keep the error as an
+        # OSError so callers' handlers still apply; EINVAL selects the
+        # per-page fallback in _get_populate_write_fn.
+        if e.errno != errno.EFAULT:
+            raise
+        space = ""
+        with contextlib.suppress(OSError):
+            if os.path.isdir(_SHM_PATH):
+                usage = os.statvfs(_SHM_PATH)
+                free_gib = usage.f_bavail * usage.f_frsize / (1 << 30)
+                total_gib = usage.f_blocks * usage.f_frsize / (1 << 30)
+                space = f" (now {free_gib:.2f} GiB free of {total_gib:.2f} GiB)"
+        raise OSError(
+            errno.EFAULT,
+            "Pre-faulting the mapping failed with EFAULT, most likely because "
+            f"the memory backing it ran out. If it is in {_SHM_PATH}{space}, "
+            f"note that {_SHM_PATH} is shared by every process that uses it, "
+            "including other data-parallel engines; increase its capacity or "
+            "reduce the host buffer size",
+        ) from e
+
+
+def _fallback_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> None:
+    """Touch one byte per page with read-modify-write for older kernels."""
+    arr = np.frombuffer(mmap_obj, dtype=np.uint8)
+    arr[offset : offset + length : mmap.PAGESIZE] |= 0
+
+
+def _get_populate_write_fn(mmap_obj: mmap.mmap):
+    """Select the pre-faulting method once for this mmap."""
+    try:
+        _madvise_populate_write(mmap_obj, 0, mmap.PAGESIZE)
+    except OSError as e:
+        if e.errno != errno.EINVAL:
+            raise
+        logger.warning(
+            "MADV_POPULATE_WRITE is not supported; falling back to per-page "
+            "writes for mmap pre-population. Startup may be slower."
+        )
+        return _fallback_populate_write
+    return _madvise_populate_write
+
+
+def _apply_mmap_advice(mmap_obj: mmap.mmap, total_size_bytes: int) -> None:
+    """Keep the large KV mapping out of core dumps and child forks."""
+    for advice, name in (
+        (_MADV_DONTDUMP, "MADV_DONTDUMP"),
+        (_MADV_DONTFORK, "MADV_DONTFORK"),
+    ):
+        try:
+            mmap_obj.madvise(advice, 0, total_size_bytes)
+        except (AttributeError, OSError):
+            logger.debug("Could not apply %s to shared offload region", name)
 
 
 class SharedOffloadRegion:
@@ -82,9 +157,9 @@ class SharedOffloadRegion:
             flags=mmap.MAP_SHARED,
             prot=mmap.PROT_READ | mmap.PROT_WRITE,
         )
+        _apply_mmap_advice(self.mmap_obj, self.total_size_bytes)
+        populate_write = _get_populate_write_fn(self.mmap_obj)
 
-        # MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
-        _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
         if rank is not None:
             # Populate only this worker's pages (one slot per block row).
             worker_offset = rank * cpu_page_size
@@ -95,9 +170,7 @@ class SharedOffloadRegion:
                 aligned_offset = (raw_offset // page_size) * page_size
                 end = raw_offset + cpu_page_size
                 aligned_length = end - aligned_offset
-                self.mmap_obj.madvise(
-                    _MADV_POPULATE_WRITE, aligned_offset, aligned_length
-                )
+                populate_write(self.mmap_obj, aligned_offset, aligned_length)
             logger.debug(
                 "MADV_POPULATE_WRITE loop: %d blocks in %.3f s",
                 num_blocks,
@@ -106,7 +179,7 @@ class SharedOffloadRegion:
         else:
             # No rank — populate the entire shared region in one call.
             _t0 = time.perf_counter()
-            self.mmap_obj.madvise(_MADV_POPULATE_WRITE, 0, self.total_size_bytes)
+            populate_write(self.mmap_obj, 0, self.total_size_bytes)
             logger.debug(
                 "MADV_POPULATE_WRITE entire region: %.3f s", time.perf_counter() - _t0
             )

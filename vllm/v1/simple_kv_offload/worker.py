@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker-side handler for SimpleCPUOffloadConnector."""
 
+import contextlib
 from typing import TYPE_CHECKING
 
 import torch
@@ -10,7 +11,7 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.simple_kv_offload.copy_backend import DmaCopyBackend
-from vllm.v1.simple_kv_offload.cuda_mem_ops import pin_tensor
+from vllm.v1.simple_kv_offload.cuda_mem_ops import pin_tensor, unpin_tensor
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
@@ -37,6 +38,7 @@ class SimpleCPUOffloadWorker:
 
         self.gpu_kv_caches: dict[str, torch.Tensor] | None = None
         self.cpu_kv_caches: dict[str, torch.Tensor] | None = None
+        self._pinned_host_ranges: list[torch.Tensor] = []
         self.device: torch.device | None = None
         self.num_cpu_blocks: int = 0
 
@@ -162,9 +164,20 @@ class SimpleCPUOffloadWorker:
             # Allocate non-pinned first, then pin via cudaHostRegister to
             # bypass PyTorch's CUDACachingHostAllocator which rounds up to
             # the next power of 2 (e.g. 100 GB -> 128 GB).
-            tensor = torch.zeros(cpu_shape, dtype=gpu_tensor.dtype, device="cpu")
+            # CPU blocks are loaded only after a completed GPU-to-CPU store,
+            # so skip zero-filling the host pool (upstream vLLM #64345).
+            tensor = torch.empty(cpu_shape, dtype=gpu_tensor.dtype, device="cpu")
             if pin_memory:
-                pin_tensor(tensor)
+                try:
+                    pin_tensor(tensor)
+                except Exception:
+                    for pinned in reversed(self._pinned_host_ranges):
+                        with contextlib.suppress(RuntimeError):
+                            unpin_tensor(pinned)
+                    self._pinned_host_ranges.clear()
+                    self.cpu_kv_caches.clear()
+                    raise
+                self._pinned_host_ranges.append(tensor)
             self.cpu_kv_caches[name] = tensor
 
         # Use lowest priority so KV cache I/O yields to compute streams.
@@ -180,6 +193,25 @@ class SimpleCPUOffloadWorker:
             self.load_stream,
             self.store_stream,
         )
+
+    def shutdown(self) -> None:
+        """Stop the copy thread and unregister the pinned CPU caches.
+
+        An in-process engine frees the host mapping without exiting, so a
+        later registration can land on the same addresses. Never raises: it
+        runs on the worker teardown path.
+        """
+        if self._backend is not None:
+            self._backend.shutdown()
+        with contextlib.suppress(Exception):
+            self._flush_and_sync_all()
+        for tensor in reversed(self._pinned_host_ranges):
+            try:
+                unpin_tensor(tensor)
+            except RuntimeError as e:
+                logger.warning("Failed to unpin a CPU KV cache range: %s", e)
+        self._pinned_host_ranges = []
+        self.cpu_kv_caches = None
 
     def bind_connector_metadata(self, metadata: SimpleCPUOffloadMetadata) -> None:
         self._connector_metadata = metadata

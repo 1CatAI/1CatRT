@@ -66,10 +66,17 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     memory and must transfer data through the primary tier.
     """
 
+    extra_config_keys = CPUOffloadingSpec.extra_config_keys | {"secondary_tiers"}
+
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig):
         super().__init__(vllm_config, kv_cache_config)
         # Redeclare for mypy: parent sets this but `--follow-imports skip` hides it
         self._manager: OffloadingManager | None = None
+        if self.write_policy != "write_through":
+            raise ValueError(
+                "TieringOffloadingSpec only supports write_policy='write_through' "
+                f"in CP23 milestone 1 (got {self.write_policy!r})."
+            )
 
         # Parse secondary tier configurations
         self.secondary_tier_configs = self.extra_config.get("secondary_tiers", [])

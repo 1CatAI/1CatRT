@@ -5,6 +5,10 @@ from collections.abc import Collection, Iterable, Mapping
 from typing import Literal
 
 from vllm.v1.kv_offload.base import (
+    DEFAULT_HIT_THRESHOLD,
+    VALID_WRITE_POLICIES,
+    WRITE_POLICY_WRITE_BACK,
+    WRITE_POLICY_WRITE_THROUGH_SELECTIVE,
     LoadStoreSpec,
     OffloadingEvent,
     OffloadingManager,
@@ -43,6 +47,8 @@ class CPUOffloadingManager(OffloadingManager):
         enable_events: bool = False,
         store_threshold: int = 1,
         max_tracker_size: int = 64_000,
+        write_policy: str = "write_through",
+        hit_threshold: int = DEFAULT_HIT_THRESHOLD,
     ):
         self.medium: str = CPULoadStoreSpec.medium()
         self._num_blocks: int = num_blocks
@@ -55,14 +61,40 @@ class CPUOffloadingManager(OffloadingManager):
                 f"Unknown cache policy: {cache_policy!r}. "
                 f"Supported: {list(_CACHE_POLICIES)}"
             )
+        if write_policy not in VALID_WRITE_POLICIES:
+            raise ValueError(
+                f"Unknown write policy: {write_policy!r}. "
+                f"Supported: {list(VALID_WRITE_POLICIES)}"
+            )
+        if hit_threshold < 1:
+            raise ValueError(f"hit_threshold must be >= 1, got {hit_threshold}")
         self._policy: CachePolicy = policy_cls(cache_capacity=num_blocks)
         self.store_threshold: int = store_threshold
         self.max_tracker_size: int = max_tracker_size
+        self.write_policy: str = write_policy
+        self.hit_threshold: int = hit_threshold
 
-        # Number of block references. It is ordered so can evict the LRU entry in O(1).
-        self.counts: OrderedDict[OffloadKey, int] | None = (
-            OrderedDict() if store_threshold >= 2 else None
-        )
+        # Per-key lookup hit counters, bounded to max_tracker_size entries in
+        # LRU order. Tracked for every write policy so counters are observable
+        # and usable by write_through_selective.
+        self.counts: OrderedDict[OffloadKey, int] = OrderedDict()
+
+        # write_back: keys that were computed on GPU (observed by
+        # prepare_store) but are not yet stored in the host tier.
+        self._pending_write_back: OrderedDict[OffloadKey, None] = OrderedDict()
+        # write_back: pending keys explicitly demoted / evicted from GPU.
+        self._write_back_ready: OrderedDict[OffloadKey, None] = OrderedDict()
+
+        # Effective selective-store threshold. ``store_threshold >= 2`` keeps
+        # the historical opt-in filter when write_policy is write_through.
+        if write_policy == WRITE_POLICY_WRITE_BACK:
+            self._effective_threshold: int | None = None
+        elif write_policy == WRITE_POLICY_WRITE_THROUGH_SELECTIVE:
+            self._effective_threshold = hit_threshold
+        elif store_threshold >= 2:
+            self._effective_threshold = store_threshold
+        else:
+            self._effective_threshold = None
 
     # --- block pool ---
 
@@ -95,20 +127,34 @@ class CPUOffloadingManager(OffloadingManager):
     ) -> CPULoadStoreSpec:
         return CPULoadStoreSpec([block.block_id for block in blocks])
 
+    # --- hit counters ---
+
+    def _record_hit(self, key: OffloadKey) -> None:
+        counts = self.counts
+        if key in counts:
+            counts.move_to_end(key)
+            counts[key] += 1
+        else:
+            if len(counts) >= self.max_tracker_size:
+                counts.popitem(last=False)
+            counts[key] = 1
+
+    def get_hit_count(self, key: OffloadKey) -> int:
+        """Return the number of lookup() calls recorded for ``key``."""
+        return self.counts.get(key, 0)
+
+    @property
+    def hit_counts(self) -> Mapping[OffloadKey, int]:
+        """Read-only view of per-key lookup hit counters."""
+        return self.counts
+
     # --- OffloadingManager interface ---
 
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         return RequestOffloadingContext()
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
-        if self.counts is not None:
-            if key in self.counts:
-                self.counts.move_to_end(key)
-                self.counts[key] += 1
-            else:
-                if len(self.counts) >= self.max_tracker_size:
-                    self.counts.popitem(last=False)
-                self.counts[key] = 1
+        self._record_hit(key)
         block = self._policy.get(key)
         if block is None:
             return False
@@ -135,6 +181,10 @@ class CPUOffloadingManager(OffloadingManager):
 
     def demote(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
         self._policy.demote(keys)
+        if self.write_policy == WRITE_POLICY_WRITE_BACK:
+            for key in keys:
+                if key in self._pending_write_back:
+                    self._write_back_ready[key] = None
 
     def complete_load(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -145,16 +195,11 @@ class CPUOffloadingManager(OffloadingManager):
             assert block.ref_cnt > 0, f"Block {key!r} ref_cnt is already 0"
             block.ref_cnt -= 1
 
-    def prepare_store(
+    def _allocate_store(
         self,
-        keys: Collection[OffloadKey],
-        req_context: ReqContext,
+        keys_to_store: list[OffloadKey],
+        protected: set[OffloadKey],
     ) -> PrepareStoreOutput | None:
-        if self.counts is not None:
-            keys = [k for k in keys if self.counts.get(k, 0) >= self.store_threshold]
-        # filter out blocks that are already stored
-        keys_to_store = [k for k in keys if self._policy.get(k) is None]
-
         if not keys_to_store:
             return PrepareStoreOutput(
                 keys_to_store=[],
@@ -168,7 +213,6 @@ class CPUOffloadingManager(OffloadingManager):
         if num_blocks_to_evict > 0:
             # Blocks from the original input are excluded from eviction candidates:
             # a block that was already stored must remain in the cache after this call.
-            protected = set(keys)
             evicted = self._policy.evict(num_blocks_to_evict, protected)
             if evicted is None:
                 return None
@@ -201,6 +245,71 @@ class CPUOffloadingManager(OffloadingManager):
             store_spec=store_spec,
             evicted_keys=to_evict,
         )
+
+    def _record_write_back_pending(self, keys: Collection[OffloadKey]) -> None:
+        for key in keys:
+            if self._policy.get(key) is not None:
+                continue
+            if key in self._pending_write_back:
+                self._pending_write_back.move_to_end(key)
+                continue
+            if len(self._pending_write_back) >= self.max_tracker_size:
+                oldest, _ = self._pending_write_back.popitem(last=False)
+                self._write_back_ready.pop(oldest, None)
+            self._pending_write_back[key] = None
+
+    def prepare_store(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+    ) -> PrepareStoreOutput | None:
+        if self.write_policy == WRITE_POLICY_WRITE_BACK:
+            # write_back defers storage until GPU eviction/demotion; remember
+            # which newly computed keys exist so eviction can store them.
+            self._record_write_back_pending(keys)
+            return PrepareStoreOutput(
+                keys_to_store=[],
+                store_spec=self._get_load_store_spec([], []),
+                evicted_keys=[],
+            )
+
+        candidate_keys = list(keys)
+        if self._effective_threshold is not None:
+            candidate_keys = [
+                k
+                for k in candidate_keys
+                if self.counts.get(k, 0) >= self._effective_threshold
+            ]
+        # filter out blocks that are already stored
+        keys_to_store = [k for k in candidate_keys if self._policy.get(k) is None]
+        return self._allocate_store(keys_to_store, protected=set(candidate_keys))
+
+    def prepare_write_back(
+        self,
+        keys: Collection[OffloadKey] | None,
+        req_context: ReqContext,
+    ) -> PrepareStoreOutput | None:
+        if self.write_policy != WRITE_POLICY_WRITE_BACK:
+            return self.prepare_store(keys, req_context) if keys is not None else None
+
+        if keys is None:
+            # Store every pending key that was explicitly demoted.
+            candidate_keys = list(self._write_back_ready)
+        else:
+            # Eviction scan path: only keys previously observed as newly
+            # computed (pending) or marked ready by demote() are eligible.
+            candidate_keys = [
+                k
+                for k in keys
+                if k in self._pending_write_back or k in self._write_back_ready
+            ]
+        keys_to_store = [k for k in candidate_keys if self._policy.get(k) is None]
+        output = self._allocate_store(keys_to_store, protected=set(candidate_keys))
+        if output is not None:
+            for key in output.keys_to_store:
+                self._pending_write_back.pop(key, None)
+                self._write_back_ready.pop(key, None)
+        return output
 
     def complete_store(
         self,
@@ -242,6 +351,9 @@ class CPUOffloadingManager(OffloadingManager):
 
         self._free_list.clear()
         self._num_allocated_blocks = 0
+        self.counts.clear()
+        self._pending_write_back.clear()
+        self._write_back_ready.clear()
 
     def take_events(self) -> Iterable[OffloadingEvent]:
         if self.events is not None:
@@ -289,6 +401,11 @@ class GroupedCPUOffloadingManager(OffloadingManager):
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
         return self.managers[get_offload_group_idx(key)].lookup(key, req_context)
 
+    def get_hit_count(self, key: OffloadKey) -> int:
+        manager = self.managers[get_offload_group_idx(key)]
+        get_hit_count = getattr(manager, "get_hit_count", None)
+        return int(get_hit_count(key)) if get_hit_count is not None else 0
+
     def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
         for group_idx, group_keys in self._partition(keys).items():
             self.managers[group_idx].touch(group_keys, req_context)
@@ -331,6 +448,41 @@ class GroupedCPUOffloadingManager(OffloadingManager):
             )
             evicted_keys.extend(output.evicted_keys)
         stored = [key for key in keys if key in block_ids]
+        return PrepareStoreOutput(
+            keys_to_store=stored,
+            store_spec=CPULoadStoreSpec([block_ids[key] for key in stored]),
+            evicted_keys=evicted_keys,
+        )
+
+    def prepare_write_back(
+        self,
+        keys: Collection[OffloadKey] | None,
+        req_context: ReqContext,
+    ) -> PrepareStoreOutput | None:
+        block_ids: dict[OffloadKey, int] = {}
+        evicted_keys: list[OffloadKey] = []
+        if keys is None:
+            partitions: list[tuple[int, Collection[OffloadKey] | None]] = [
+                (group_idx, None) for group_idx in self.managers
+            ]
+        else:
+            partitions = list(self._partition(keys).items())
+        for group_idx, group_keys in partitions:
+            output = self.managers[group_idx].prepare_write_back(
+                group_keys, req_context
+            )
+            if output is None:
+                self.complete_store(list(block_ids), req_context, success=False)
+                return None
+            assert isinstance(output.store_spec, CPULoadStoreSpec)
+            block_ids.update(
+                zip(output.keys_to_store, map(int, output.store_spec.block_ids))
+            )
+            evicted_keys.extend(output.evicted_keys)
+        if keys is None:
+            stored = list(block_ids)
+        else:
+            stored = [key for key in keys if key in block_ids]
         return PrepareStoreOutput(
             keys_to_store=stored,
             store_spec=CPULoadStoreSpec([block_ids[key] for key in stored]),

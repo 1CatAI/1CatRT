@@ -64,6 +64,13 @@ def mamba_state_slots(
 
 
 class CPUOffloadingSpec(OffloadingSpec):
+    extra_config_keys = OffloadingSpec.extra_config_keys | {
+        "cpu_bytes_to_use",
+        "eviction_policy",
+        "mamba_state_slots_reference_tokens",
+        "max_tracker_size",
+    }
+
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig):
         super().__init__(vllm_config, kv_cache_config)
 
@@ -238,6 +245,8 @@ class CPUOffloadingSpec(OffloadingSpec):
                     enable_events=enable_events,
                     store_threshold=store_threshold,
                     max_tracker_size=max_tracker_size,
+                    write_policy=self.write_policy,
+                    hit_threshold=self.hit_threshold,
                 )
 
             self._manager = (

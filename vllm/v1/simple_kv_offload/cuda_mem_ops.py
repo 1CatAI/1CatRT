@@ -26,6 +26,13 @@ def pin_tensor(tensor: torch.Tensor) -> None:
         raise RuntimeError(f"cudaHostRegister failed: {err}")
 
 
+def unpin_tensor(tensor: torch.Tensor) -> None:
+    """Unregister a CPU tensor previously pinned with :func:`pin_tensor`."""
+    err = torch.cuda.cudart().cudaHostUnregister(tensor.data_ptr())
+    if err.value != 0:
+        raise RuntimeError(f"cudaHostUnregister failed: {err}")
+
+
 class _CUmemLocation(ctypes.Structure):
     _fields_ = [("type", ctypes.c_uint), ("id", ctypes.c_int)]
 
