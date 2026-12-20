@@ -55,7 +55,11 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA, SupportsVmmSafeTransf
 
     @property
     def prefer_cross_layer_blocks(self) -> bool:
-        return True
+        # CP23 milestone 3: layer-wise prefetch needs per-layer canonical
+        # data refs so a layer wait only covers that layer's chunk. The
+        # cross-layer uniform layout interleaves all layers inside one block
+        # page, forcing every layer wait to cover every chunk.
+        return not getattr(self, "_layerwise_prefetch", False)
 
     def __init__(
         self,
@@ -66,6 +70,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA, SupportsVmmSafeTransf
         super().__init__(vllm_config, role, kv_cache_config)
 
         spec = OffloadingSpecFactory.create_spec(vllm_config, kv_cache_config)
+        self._layerwise_prefetch = bool(getattr(spec, "layerwise_prefetch", False))
 
         self.connector_scheduler: OffloadingConnectorScheduler | None = None
         self.connector_worker: OffloadingConnectorWorker | None = None
@@ -73,6 +78,17 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA, SupportsVmmSafeTransf
             self.connector_scheduler = OffloadingConnectorScheduler(spec)
         elif role == KVConnectorRole.WORKER:
             self.connector_worker = OffloadingConnectorWorker(spec)
+
+    def supports_layerwise_load_overlap(self) -> bool:
+        """Whether async loads may be admitted before whole-job completion."""
+        if self.connector_scheduler is None:
+            return self._layerwise_prefetch
+        return bool(self.connector_scheduler.config.layerwise_prefetch)
+
+    def has_pending_kv_load(self, request_id: str) -> bool:
+        if self.connector_scheduler is None:
+            return False
+        return self.connector_scheduler.has_pending_kv_load(request_id)
 
     def shutdown(self) -> None:
         if self.connector_worker is not None:
@@ -196,6 +212,24 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA, SupportsVmmSafeTransf
     def bind_gpu_block_pool(self, gpu_block_pool) -> None:
         if self.connector_scheduler is not None:
             self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
+
+    def bind_kv_cache_manager(self, kv_cache_manager) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
+
+    @classmethod
+    def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
+        # Layer-wise wait_for_layer_load()/save_kv_layer() hooks are Python
+        # side effects that must not be captured into a full CUDA graph.
+        from vllm.v1.kv_offload.base import _parse_config_bool
+
+        try:
+            return _parse_config_bool(
+                extra_config.get("layerwise_prefetch", False),
+                "layerwise_prefetch",
+            )
+        except ValueError:
+            return False
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         if self.connector_worker is None:

@@ -65,6 +65,21 @@ class TransferJobStatus:
     # Store src block IDs that may be freed before the request finishes.
     # Registered in _block_id_to_pending_jobs at store creation time.
     sliding_window_block_ids: list[int] | None = None
+    # --- CP23 milestone 3: per-chunk/per-layer load-back release ---
+    # Keys already released by completed chunks (or preemption flush).
+    released_keys: set[OffloadKey] = field(default_factory=set)
+    # Ordered load keys per KV group; set only when block_size_factor == 1 and
+    # the chunk block offsets map 1:1 to keys.
+    load_group_keys: dict[int, list[OffloadKey]] | None = None
+    load_start_block_idx: dict[int, int] = field(default_factory=dict)
+    load_offloaded_block_size: dict[int, int] = field(default_factory=dict)
+    load_base_tokens: int = 0
+    load_target_tokens: int = 0
+    load_early_admitted: bool = False
+    load_aborted: bool = False
+    load_chunks_seen: set[int] = field(default_factory=set)
+    load_pending_refs: dict[tuple[int, int], int] = field(default_factory=dict)
+    load_ready_tokens: int = 0
 
 
 class GroupOffloadConfig(NamedTuple):
@@ -436,6 +451,11 @@ class OffloadingConnectorScheduler:
         # The write_back policy scans its free queue for cached blocks that
         # are about to be evicted.
         self._gpu_block_pool: Any = None
+        # Bound KVCacheManager (OffloadingConnector.bind_kv_cache_manager).
+        # Used to publish prefix-cache blocks as load chunks complete.
+        self._kv_cache_manager: Any = None
+        # Per (job_id, chunk_idx) worker completion counts for chunked loads.
+        self._chunk_worker_counts: dict[tuple[int, int], int] = {}
         self._write_back_req_context = ReqContext(req_id="__write_back__")
         self._write_back_warned = False
 
@@ -444,6 +464,9 @@ class OffloadingConnectorScheduler:
         set_lookup = getattr(self.manager, "set_gpu_presence_lookup", None)
         if callable(set_lookup):
             set_lookup(self._gpu_presence_lookup)
+
+    def bind_kv_cache_manager(self, kv_cache_manager: Any) -> None:
+        self._kv_cache_manager = kv_cache_manager
 
     def _gpu_presence_lookup(self, key: OffloadKey) -> bool:
         """Live GPU-tier presence check against the bound GPU block pool."""
@@ -847,6 +870,9 @@ class OffloadingConnectorScheduler:
         # per group
         group_sizes: list[int] = [0] * self.config.num_kv_cache_groups
         block_indices: list[int] = [0] * self.config.num_kv_cache_groups
+        load_group_keys: dict[int, list[OffloadKey]] = {}
+        load_start_block_idx: dict[int, int] = {}
+        load_offloaded_block_size: dict[int, int] = {}
         for group_config in self.config.kv_group_configs:
             group_state = req_status.group_states[group_config.group_idx]
             group_blocks = blocks.blocks[group_config.group_idx]
@@ -886,7 +912,11 @@ class OffloadingConnectorScheduler:
                 start_block_idx = (
                     num_locally_computed_gpu_blocks // self.config.block_size_factor
                 )
-                keys_to_load.extend(offload_keys[start_block_idx:num_blocks])
+                group_load_keys = list(offload_keys[start_block_idx:num_blocks])
+                keys_to_load.extend(group_load_keys)
+                load_group_keys[group_config.group_idx] = group_load_keys
+                load_start_block_idx[group_config.group_idx] = start_block_idx
+                load_offloaded_block_size[group_config.group_idx] = offloaded_block_size
 
             dst_block_ids.extend(
                 block.block_id
@@ -924,6 +954,16 @@ class OffloadingConnectorScheduler:
             req_id=request.request_id,
             transfer_spec=(src_spec, dst_spec),
         )
+        # Chunk block offsets are in GPU-block units; per-chunk key release is
+        # exact only when one GPU block is one offloaded block.
+        can_track_chunks = (
+            self.config.block_size_factor == 1
+            and self.config.layerwise_prefetch
+            and all(
+                len(keys) == group_sizes[group_idx]
+                for group_idx, keys in load_group_keys.items()
+            )
+        )
         # a load can only be issued when no other jobs are pending.
         assert not req_status.transfer_jobs
         req_status.transfer_jobs.add(load_job_id)
@@ -932,6 +972,12 @@ class OffloadingConnectorScheduler:
             pending_count=self.config.num_workers,
             keys=set(keys_to_load),
             is_store=False,
+            load_group_keys=load_group_keys if can_track_chunks else None,
+            load_start_block_idx=load_start_block_idx,
+            load_offloaded_block_size=load_offloaded_block_size,
+            load_base_tokens=num_locally_computed_tokens,
+            load_target_tokens=num_cached_tokens,
+            load_early_admitted=bool(self.config.layerwise_prefetch),
         )
 
         if self._blocks_being_loaded is not None:
@@ -1420,8 +1466,13 @@ class OffloadingConnectorScheduler:
             self._drop_pending_boundary_offloads(req_status, "preempted")
             if not req_status.transfer_jobs:
                 continue
-            any_jid = next(iter(req_status.transfer_jobs))
-            assert self._jobs[any_jid].is_store
+            for job_id in req_status.transfer_jobs:
+                job_status = self._jobs.get(job_id)
+                if job_status is not None and not job_status.is_store:
+                    # An early-admitted load still writes into the preempted
+                    # request's freed blocks; flush it before the step zeroes
+                    # or reuses any of those blocks.
+                    job_status.load_aborted = True
             self._current_batch_jobs_to_flush.update(req_status.transfer_jobs)
 
         # If all tracked requests are finished, flush all pending jobs
@@ -1447,6 +1498,120 @@ class OffloadingConnectorScheduler:
         self._current_batch_jobs_to_flush = set()
         return meta
 
+    def _cache_ready_blocks(
+        self,
+        job_status: TransferJobStatus,
+        req_status: RequestOffloadState | None,
+        ready_tokens: int,
+    ) -> None:
+        """Publish prefix-cache blocks up to ``ready_tokens`` for a load job."""
+        if req_status is None or job_status.load_aborted:
+            return
+        ready_tokens = min(ready_tokens, job_status.load_target_tokens)
+        if ready_tokens <= job_status.load_ready_tokens:
+            return
+        kv_cache_manager = getattr(self, "_kv_cache_manager", None)
+        cache_blocks = getattr(kv_cache_manager, "cache_blocks", None)
+        if not callable(cache_blocks):
+            return
+        job_status.load_ready_tokens = ready_tokens
+        cache_blocks(req_status.req, ready_tokens)
+
+    def _maybe_cache_ready_prefix(
+        self,
+        job_status: TransferJobStatus,
+        req_status: RequestOffloadState | None,
+    ) -> None:
+        """Cache the longest contiguous loaded prefix across KV groups."""
+        if req_status is None or job_status.load_group_keys is None:
+            return
+        ready_tokens = job_status.load_target_tokens
+        for group_idx, group_keys in job_status.load_group_keys.items():
+            if not group_keys:
+                continue
+            ready_blocks = 0
+            for key in group_keys:
+                if key not in job_status.released_keys:
+                    break
+                ready_blocks += 1
+            block_size = job_status.load_offloaded_block_size.get(group_idx, 0)
+            if block_size <= 0:
+                continue
+            start_block_idx = job_status.load_start_block_idx.get(group_idx, 0)
+            group_tokens = (start_block_idx + ready_blocks) * block_size
+            ready_tokens = min(ready_tokens, group_tokens)
+        self._cache_ready_blocks(job_status, req_status, ready_tokens)
+
+    def _on_load_chunk_complete(
+        self,
+        job_status: TransferJobStatus,
+        descriptor: tuple[int, int, int, int, int],
+    ) -> None:
+        """Release load keys whose KV data is complete after one chunk."""
+        group_idx, _ref_idx, block_start, block_end, group_ref_count = descriptor
+        if job_status.load_group_keys is None:
+            return
+        group_keys = job_status.load_group_keys.get(group_idx)
+        if not group_keys:
+            return
+        if block_start < 0 or block_end > len(group_keys):
+            # Descriptor does not map 1:1 onto scheduler load keys (e.g.
+            # block_size_factor > 1); fall back to whole-job release.
+            job_status.load_group_keys = None
+            return
+        req_status = self._req_status.get(job_status.req_id)
+        req_context = (
+            req_status.req_context
+            if req_status is not None
+            else self._write_back_req_context
+        )
+        released_any = False
+        for block_idx in range(block_start, block_end):
+            pending_key = (group_idx, block_idx)
+            pending = job_status.load_pending_refs.get(pending_key)
+            if pending is None:
+                pending = max(1, group_ref_count)
+            pending -= 1
+            job_status.load_pending_refs[pending_key] = pending
+            if pending > 0:
+                continue
+            offload_key = group_keys[block_idx]
+            if offload_key in job_status.released_keys:
+                continue
+            job_status.released_keys.add(offload_key)
+            released_any = True
+            self.manager.complete_load([offload_key], req_context)
+            if self._blocks_being_loaded:
+                self._blocks_being_loaded.discard(offload_key)
+        if released_any:
+            self._maybe_cache_ready_prefix(job_status, req_status)
+
+    def _process_completed_chunks(self, meta: OffloadingWorkerMetadata) -> None:
+        """Aggregate chunk completions across workers and process ready chunks."""
+        if not meta.completed_chunks:
+            return
+        counts = getattr(self, "_chunk_worker_counts", None)
+        if counts is None:
+            counts = {}
+            self._chunk_worker_counts = counts
+        for key, count in meta.completed_chunks.items():
+            job_id, chunk_idx = key
+            if job_id < self._stale_job_threshold:
+                continue
+            job_status = self._jobs.get(job_id)
+            if job_status is None or job_status.is_store:
+                continue
+            if chunk_idx in job_status.load_chunks_seen:
+                continue
+            total = counts.get(key, 0) + count
+            counts[key] = total
+            if total < self.config.num_workers:
+                continue
+            job_status.load_chunks_seen.add(chunk_idx)
+            descriptor = meta.chunk_descriptors.get(key)
+            if descriptor is not None:
+                self._on_load_chunk_complete(job_status, descriptor)
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """
         Update KVConnector state from worker-side connectors output.
@@ -1459,6 +1624,7 @@ class OffloadingConnectorScheduler:
         if not isinstance(meta, OffloadingWorkerMetadata):
             assert meta is None
             meta = OffloadingWorkerMetadata()
+        self._process_completed_chunks(meta)
         for job_id, count in meta.completed_jobs.items():
             assert count > 0
             if job_id < self._stale_job_threshold:
@@ -1484,9 +1650,18 @@ class OffloadingConnectorScheduler:
                 self.manager.complete_store(job_status.keys, req_context)
             else:
                 assert req_status is not None
-                self.manager.complete_load(job_status.keys, req_context)
-                if self._blocks_being_loaded:
-                    self._blocks_being_loaded.difference_update(job_status.keys)
+                remaining_keys = job_status.keys - job_status.released_keys
+                if remaining_keys:
+                    self.manager.complete_load(remaining_keys, req_context)
+                    job_status.released_keys.update(remaining_keys)
+                    if self._blocks_being_loaded:
+                        self._blocks_being_loaded.difference_update(remaining_keys)
+                if job_status.load_early_admitted:
+                    # Whole job done: publish all loaded prefix blocks even if
+                    # chunk metadata was not observed.
+                    self._cache_ready_blocks(
+                        job_status, req_status, job_status.load_target_tokens
+                    )
             if self._block_id_to_pending_jobs:
                 # Sliding window blocks are tracked from store creation
                 # and must be cleaned up unconditionally.
@@ -1503,6 +1678,16 @@ class OffloadingConnectorScheduler:
                 req_status.transfer_jobs.remove(job_id)
                 if not req_status.transfer_jobs and req_status.req.is_finished():
                     del self._req_status[job_status.req_id]
+
+    def has_pending_kv_load(self, request_id: str) -> bool:
+        req_status = self._req_status.get(request_id)
+        if req_status is None:
+            return False
+        for job_id in req_status.transfer_jobs:
+            job = self._jobs.get(job_id)
+            if job is not None and not job.is_store and not job.load_aborted:
+                return True
+        return False
 
     def request_finished(
         self,
@@ -1541,6 +1726,11 @@ class OffloadingConnectorScheduler:
         # Register them so future block reuse triggers a flush.
         for job_id in req_status.transfer_jobs:
             job_status = self._jobs[job_id]
+            if not job_status.is_store:
+                # CP23 M3: a load job admitted early may still be writing into
+                # this request's GPU blocks. Keep the blocks alive until the
+                # load completes (finished_recving frees them) or is flushed.
+                return True, None
             for bid in job_status.non_sliding_window_block_ids or ():
                 self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
         return False, None
@@ -1606,6 +1796,7 @@ class OffloadingConnectorScheduler:
         # Discard jobs and save job_counter to be able to discard worker responses
         self._stale_job_threshold = self._job_counter
         self._jobs.clear()
+        self._chunk_worker_counts.clear()
         self._block_id_to_pending_jobs.clear()
 
         # Note: _current_batch_jobs_to_flush is intentionally NOT cleared.

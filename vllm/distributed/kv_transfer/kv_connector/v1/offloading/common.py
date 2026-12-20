@@ -48,18 +48,45 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
     """
 
     completed_jobs: dict[int, int] = field(default_factory=dict)
+    # Chunked load-back progress (CP23 milestone 3): per (job_id, chunk_idx)
+    # number of workers that reported this chunk complete, plus the chunk's
+    # descriptor (group_idx, ref_idx, block_start, block_end, group_ref_count).
+    completed_chunks: dict[tuple[int, int], int] = field(default_factory=dict)
+    chunk_descriptors: dict[tuple[int, int], tuple[int, int, int, int, int]] = field(
+        default_factory=dict
+    )
 
     def mark_completed(self, job_id: int) -> None:
         """Record a transfer job completion from this worker."""
         self.completed_jobs[job_id] = 1
 
+    def mark_chunk_completed(
+        self,
+        job_id: int,
+        chunk_idx: int,
+        descriptor: tuple[int, int, int, int, int],
+    ) -> None:
+        """Record one completed load-back chunk from this worker."""
+        key = (job_id, chunk_idx)
+        self.completed_chunks[key] = self.completed_chunks.get(key, 0) + 1
+        self.chunk_descriptors[key] = descriptor
+
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
     ) -> "KVConnectorWorkerMetadata":
         assert isinstance(other, OffloadingWorkerMetadata)
-
         merged = dict(self.completed_jobs)
         for job_id, v in other.completed_jobs.items():
             merged[job_id] = merged.get(job_id, 0) + v
 
-        return OffloadingWorkerMetadata(completed_jobs=merged)
+        merged_chunks = dict(self.completed_chunks)
+        for key, v in other.completed_chunks.items():
+            merged_chunks[key] = merged_chunks.get(key, 0) + v
+        merged_descriptors = dict(self.chunk_descriptors)
+        merged_descriptors.update(other.chunk_descriptors)
+
+        return OffloadingWorkerMetadata(
+            completed_jobs=merged,
+            completed_chunks=merged_chunks,
+            chunk_descriptors=merged_descriptors,
+        )

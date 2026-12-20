@@ -23,6 +23,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.worker.worker import (
     OffloadingHandler,
+    TransferChunkResult,
     TransferResult,
     TransferSpec,
 )
@@ -47,6 +48,11 @@ class Transfer:
     chunk_events: list[torch.Event] = field(default_factory=list)
     # Canonical (group_idx, ref_idx) keys covered by each chunk.
     chunk_ref_keys: list[frozenset[tuple[int, int]]] = field(default_factory=list)
+    # Per-chunk descriptor: (group_idx, ref_idx, block_start, block_end,
+    # group_ref_count) for scheduler-side per-chunk release.
+    chunk_infos: list[tuple[int, int, int, int, int]] = field(default_factory=list)
+    # Chunk indices already reported through get_finished_chunks().
+    reported_chunks: set[int] = field(default_factory=set)
 
 
 def compute_sub_block_ptrs(
@@ -140,7 +146,9 @@ class CopyPlan:
 
     Ops are ordered by (group, canonical data ref, block); `op_ref_ids` maps
     each op to a flat canonical ref id whose `(group_idx, ref_idx)` key is in
-    `ref_keys`. This lets the handler split a job into per-layer chunks.
+    `ref_keys`. `op_group_ids` and `op_block_offsets` map each op back to its
+    KV group and block offset inside that group so completed chunks can be
+    attributed to scheduler-side load keys.
     """
 
     src_ptrs: np.ndarray
@@ -149,6 +157,13 @@ class CopyPlan:
     num_bytes: int
     op_ref_ids: np.ndarray
     ref_keys: list[tuple[int, int]]
+    op_group_ids: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.int32)
+    )
+    op_block_offsets: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.int32)
+    )
+    group_ref_counts: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -158,6 +173,11 @@ class PrefetchChunk:
     start: int
     end: int
     ref_keys: frozenset[tuple[int, int]]
+    group_idx: int = -1
+    ref_idx: int = -1
+    block_start: int = 0
+    block_end: int = 0
+    group_ref_count: int = 0
 
 
 def build_copy_plan(
@@ -192,6 +212,11 @@ def build_copy_plan(
     all_dst = np.empty(num_copy_ops, dtype=np.int64)
     all_sizes = np.empty(num_copy_ops, dtype=np.int64)
     all_ref_ids = np.empty(num_copy_ops, dtype=np.int32)
+    all_group_ids = np.empty(num_copy_ops, dtype=np.int32)
+    all_block_offsets = np.empty(num_copy_ops, dtype=np.int32)
+    group_ref_counts = [
+        len(group_data_refs) for group_data_refs in kv_cache_groups_data_refs
+    ]
 
     src_offset = 0
     dst_offset = 0
@@ -243,6 +268,8 @@ def build_copy_plan(
 
             all_sizes[op_idx:end_idx] = data_ref.page_size_bytes
             all_ref_ids[op_idx:end_idx] = ref_offsets[group_idx] + ref_idx
+            all_group_ids[op_idx:end_idx] = group_idx
+            all_block_offsets[op_idx:end_idx] = np.arange(group_size, dtype=np.int32)
             num_transfer_bytes += group_size * data_ref.page_size_bytes
             op_idx = end_idx
 
@@ -260,6 +287,36 @@ def build_copy_plan(
         num_bytes=num_transfer_bytes,
         op_ref_ids=all_ref_ids,
         ref_keys=ref_keys,
+        op_group_ids=all_group_ids,
+        op_block_offsets=all_block_offsets,
+        group_ref_counts=group_ref_counts,
+    )
+
+
+def _chunk_for_range(
+    plan: CopyPlan, start: int, end: int, ref_key: tuple[int, int]
+) -> PrefetchChunk:
+    group_idx, ref_idx = ref_key
+    if len(plan.op_block_offsets) == len(plan.sizes):
+        block_start = int(plan.op_block_offsets[start])
+        block_end = int(plan.op_block_offsets[end - 1]) + 1
+    else:
+        block_start = 0
+        block_end = end - start
+    group_ref_count = (
+        plan.group_ref_counts[group_idx]
+        if 0 <= group_idx < len(plan.group_ref_counts)
+        else 1
+    )
+    return PrefetchChunk(
+        start=start,
+        end=end,
+        ref_keys=frozenset({ref_key}),
+        group_idx=group_idx,
+        ref_idx=ref_idx,
+        block_start=block_start,
+        block_end=block_end,
+        group_ref_count=group_ref_count,
     )
 
 
@@ -284,15 +341,15 @@ def build_prefetch_chunks(
     for i in range(1, n + 1):
         if i == n or plan.op_ref_ids[i] != plan.op_ref_ids[start]:
             ref_key = plan.ref_keys[int(plan.op_ref_ids[start])]
-            chunks.append(PrefetchChunk(start, i, frozenset({ref_key})))
+            chunks.append(_chunk_for_range(plan, start, i, ref_key))
             start = i
 
     if len(chunks) == 1 and n > 1:
-        ref_keys = chunks[0].ref_keys
+        ref_key = plan.ref_keys[int(plan.op_ref_ids[0])]
         num_chunks = min(max(1, max_chunks), n)
         bounds = np.linspace(0, n, num_chunks + 1, dtype=np.int64)
         return [
-            PrefetchChunk(int(bounds[i]), int(bounds[i + 1]), ref_keys)
+            _chunk_for_range(plan, int(bounds[i]), int(bounds[i + 1]), ref_key)
             for i in range(num_chunks)
             if bounds[i] < bounds[i + 1]
         ]
@@ -377,6 +434,8 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
         self._stream_pool: list[torch.cuda.Stream] = []
         # list of CUDA events available for re-use
         self._event_pool: list[torch.Event] = []
+        # completed chunk descriptors not yet drained by get_finished_chunks()
+        self._pending_chunk_results: list[TransferChunkResult] = []
 
     def transfer_async(self, job_id: int, transfer_spec: TransferSpec) -> bool:
         src_spec, dst_spec = transfer_spec
@@ -465,6 +524,7 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
         is_src_access_order_any = not self.gpu_to_cpu
         chunk_events: list[torch.Event] = []
         chunk_ref_keys: list[frozenset[tuple[int, int]]] = []
+        chunk_infos: list[tuple[int, int, int, int, int]] = []
         prefetch_chunks = build_prefetch_chunks(plan) if self.layerwise_prefetch else []
         with torch.cuda.stream(stream):
             start_event.record(stream)
@@ -488,6 +548,15 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
                         chunk_event.record(stream)
                         chunk_events.append(chunk_event)
                         chunk_ref_keys.append(chunk.ref_keys)
+                        chunk_infos.append(
+                            (
+                                chunk.group_idx,
+                                chunk.ref_idx,
+                                chunk.block_start,
+                                chunk.block_end,
+                                chunk.group_ref_count,
+                            )
+                        )
                 else:
                     ops.swap_blocks_batch(
                         batch_src,
@@ -507,16 +576,77 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
                 num_bytes=num_transfer_bytes,
                 chunk_events=chunk_events,
                 chunk_ref_keys=chunk_ref_keys,
+                chunk_infos=chunk_infos,
             )
         )
 
         # success
         return True
 
+    def get_finished_chunks(self) -> list[TransferChunkResult]:
+        """Return newly completed chunk descriptors.
+
+        A chunk is reported once, when its CUDA event first reports complete.
+        Chunks of transfers that finish in the same call as get_finished() are
+        queued here before the transfer is popped so no completion is lost.
+        """
+        results = getattr(self, "_pending_chunk_results", [])
+        self._pending_chunk_results = []
+        for transfer in self._transfers:
+            for chunk_idx, event in enumerate(transfer.chunk_events):
+                if chunk_idx in transfer.reported_chunks:
+                    continue
+                if not event.query():
+                    continue
+                transfer.reported_chunks.add(chunk_idx)
+                info = (
+                    transfer.chunk_infos[chunk_idx]
+                    if chunk_idx < len(transfer.chunk_infos)
+                    else (-1, -1, 0, 0, 1)
+                )
+                group_idx, ref_idx, block_start, block_end, group_ref_count = info
+                results.append(
+                    TransferChunkResult(
+                        job_id=transfer.job_id,
+                        chunk_idx=chunk_idx,
+                        group_idx=group_idx,
+                        ref_idx=ref_idx,
+                        block_start=block_start,
+                        block_end=block_end,
+                        group_ref_count=group_ref_count,
+                    )
+                )
+        return results
+
     def get_finished(self) -> list[TransferResult]:
         results: list[TransferResult] = []
         while self._transfers and self._transfers[0].end_event.query():
             transfer = self._transfers.popleft()
+            # The end event is recorded after all chunk events; report any
+            # chunks that were not drained before the transfer is popped.
+            for chunk_idx, event in enumerate(transfer.chunk_events):
+                if chunk_idx in transfer.reported_chunks:
+                    continue
+                transfer.reported_chunks.add(chunk_idx)
+                info = (
+                    transfer.chunk_infos[chunk_idx]
+                    if chunk_idx < len(transfer.chunk_infos)
+                    else (-1, -1, 0, 0, 1)
+                )
+                group_idx, ref_idx, block_start, block_end, group_ref_count = info
+                if not hasattr(self, "_pending_chunk_results"):
+                    self._pending_chunk_results = []
+                self._pending_chunk_results.append(
+                    TransferChunkResult(
+                        job_id=transfer.job_id,
+                        chunk_idx=chunk_idx,
+                        group_idx=group_idx,
+                        ref_idx=ref_idx,
+                        block_start=block_start,
+                        block_end=block_end,
+                        group_ref_count=group_ref_count,
+                    )
+                )
             transfer_time = (
                 transfer.start_event.elapsed_time(transfer.end_event) * 1e-3
             )  # elapsed_time is in milliseconds
@@ -602,6 +732,7 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
         self._transfer_events.clear()
         self._stream_pool.clear()
         self._event_pool.clear()
+        self._pending_chunk_results.clear()
         self.src_tensors.clear()
         self.dst_tensors.clear()
         if self._mmap_region is not None:

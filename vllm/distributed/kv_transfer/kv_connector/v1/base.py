@@ -465,6 +465,29 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def bind_kv_cache_manager(self, kv_cache_manager) -> None:
+        """Bind the scheduler's KVCacheManager to the connector.
+
+        Connectors that publish prefix-cache blocks incrementally (e.g. while
+        layer-wise load-back chunks complete) use this to call cache_blocks().
+        """
+        return
+
+    def supports_layerwise_load_overlap(self) -> bool:
+        """Whether this connector can overlap compute with an in-flight load.
+
+        When True, the scheduler may admit a request with an async external
+        KV load in the same step the load is submitted instead of parking it
+        in WAITING_FOR_REMOTE_KVS until the whole job completes. The connector
+        must then synchronize per-layer reads (wait_for_layer_load) and release
+        loaded blocks as chunks complete.
+        """
+        return False
+
+    def has_pending_kv_load(self, request_id: str) -> bool:
+        """Whether ``request_id`` still has an in-flight external KV load."""
+        return False
+
     @abstractmethod
     def get_num_new_matched_tokens(
         self,

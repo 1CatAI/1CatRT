@@ -328,6 +328,11 @@ class Scheduler(SchedulerInterface):
         # kv_cache_manager is constructed so block_pool is available.
         if self.connector is not None:
             self.connector.bind_gpu_block_pool(self.kv_cache_manager.block_pool)
+            bind_kv_cache_manager = getattr(
+                self.connector, "bind_kv_cache_manager", None
+            )
+            if bind_kv_cache_manager is not None:
+                bind_kv_cache_manager(self.kv_cache_manager)
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         # VLLM_V41_PP_MICRO: PP micro-batches. With two or more decoding
@@ -1588,6 +1593,8 @@ class Scheduler(SchedulerInterface):
 
                 num_external_computed_tokens = 0
                 load_kv_async = False
+                early_admit_layerwise = False
+                alloc_external_computed_tokens = 0
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
 
                 # Get already-cached tokens.
@@ -1649,6 +1656,31 @@ class Scheduler(SchedulerInterface):
                     )
                     assert num_computed_tokens <= request.num_tokens
 
+                    # CP23 milestone 3: a layer-wise prefetch connector can
+                    # overlap compute with its own in-flight load-back, so do
+                    # not park the request in WAITING_FOR_REMOTE_KVS.
+                    early_admit_layerwise = (
+                        load_kv_async
+                        and self.connector is not None
+                        and getattr(
+                            self.connector,
+                            "supports_layerwise_load_overlap",
+                            lambda: False,
+                        )()
+                    )
+                    alloc_external_computed_tokens = num_external_computed_tokens
+                    if (
+                        early_admit_layerwise
+                        and num_computed_tokens == request.num_tokens
+                    ):
+                        # Recompute the last prompt token (mirrors
+                        # _update_waiting_for_remote_kv) while still loading
+                        # every matched block.
+                        num_computed_tokens -= 1
+                        alloc_external_computed_tokens = max(
+                            0, num_external_computed_tokens - 1
+                        )
+
                     # Track first scheduled prefill, not post-preemption repeat prefills
                     if request.prefill_stats is not None:
                         assert num_computed_tokens <= request.num_prompt_tokens
@@ -1663,12 +1695,13 @@ class Scheduler(SchedulerInterface):
                     new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
                     num_new_local_computed_tokens = 0
                     num_computed_tokens = request.num_computed_tokens
+                    alloc_external_computed_tokens = num_external_computed_tokens
 
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
                 new_encoder_compute_budget = encoder_compute_budget
 
-                if load_kv_async:
+                if load_kv_async and not early_admit_layerwise:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
@@ -1772,7 +1805,7 @@ class Scheduler(SchedulerInterface):
                         num_new_computed_tokens=num_new_local_computed_tokens,
                         new_computed_blocks=new_computed_blocks,
                         num_lookahead_tokens=effective_lookahead_tokens,
-                        num_external_computed_tokens=num_external_computed_tokens,
+                        num_external_computed_tokens=alloc_external_computed_tokens,
                         delay_cache_blocks=load_kv_async,
                         num_encoder_tokens=num_encoder_tokens,
                         full_sequence_must_fit=self.scheduler_reserve_full_isl,
@@ -1813,7 +1846,7 @@ class Scheduler(SchedulerInterface):
                         )
 
                 request = request_queue.pop_request()
-                if load_kv_async:
+                if load_kv_async and not early_admit_layerwise:
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
@@ -2778,6 +2811,7 @@ class Scheduler(SchedulerInterface):
                 self.use_lookahead_block_hashes
                 and stopped
                 and status_before_stop == RequestStatus.RUNNING
+                and not self._has_pending_kv_load(request.request_id)
             ):
                 # The last sampled token is the lookahead token of the block
                 # before it, which no later allocation will publish.
@@ -3608,6 +3642,16 @@ class Scheduler(SchedulerInterface):
 
     def get_kv_connector(self) -> KVConnectorBase_V1 | None:
         return self.connector
+
+    def _has_pending_kv_load(self, request_id: str) -> bool:
+        """Whether the connector still has an in-flight load for a request."""
+        if self.connector is None:
+            return False
+        return bool(
+            getattr(self.connector, "has_pending_kv_load", lambda _req_id: False)(
+                request_id
+            )
+        )
 
     def _connector_finished(
         self, request: Request

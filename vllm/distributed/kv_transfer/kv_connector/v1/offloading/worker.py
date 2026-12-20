@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+import time
 from collections import defaultdict
 from dataclasses import replace
 
@@ -35,6 +37,9 @@ from vllm.v1.kv_offload.worker.worker import (
 )
 
 logger = init_logger(__name__)
+
+# Opt-in diagnostic trace for layer-wise load overlap (off by default).
+_TRACE_LAYERWISE = os.environ.get("VLLM_CP23_LAYERWISE_TRACE") == "1"
 
 
 class OffloadingConnectorWorker:
@@ -297,16 +302,22 @@ class OffloadingConnectorWorker:
             self._load_jobs[job_id] = entry.req_id
             success = self.worker.transfer_async(job_id, entry.transfer_spec)
             assert success
+            if _TRACE_LAYERWISE:
+                logger.info(
+                    "CP23_M3_TRACE load_submit job=%s req=%s t=%.6f",
+                    job_id,
+                    entry.req_id,
+                    time.monotonic(),
+                )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         """Wait for in-flight load-back chunks covering ``layer_name``.
 
         Only active when `layerwise_prefetch` is enabled and only waits on
         load jobs whose request is scheduled for compute in the current step.
-        With the current whole-job async admission (requests stay in
-        WAITING_FOR_REMOTE_KVS until their load completes), this is a no-op;
-        it becomes meaningful if the scheduler admits a request while its
-        layer-chunked load is still in flight.
+        Under CP23 M3 early admission, the request's own prefill/decode runs
+        while its layer-chunked load is still in flight, so each attention
+        layer waits on only its own chunk event(s) on the compute stream.
         """
         if not getattr(self.spec, "layerwise_prefetch", False):
             return
@@ -325,7 +336,22 @@ class OffloadingConnectorWorker:
         if wait_for_layer is None:
             return
         stream = torch.cuda.current_stream() if torch.cuda.is_available() else None
-        wait_for_layer(layer_refs, stream=stream, job_ids=active_job_ids)
+        layer_ready = getattr(handler, "layer_ready", None)
+        ready = (
+            layer_ready(layer_refs, job_ids=active_job_ids)
+            if layer_ready is not None
+            else None
+        )
+        waited = wait_for_layer(layer_refs, stream=stream, job_ids=active_job_ids)
+        if _TRACE_LAYERWISE and waited:
+            logger.info(
+                "CP23_M3_TRACE layer_wait layer=%s jobs=%s ready=%s waited=%d t=%.6f",
+                layer_name,
+                sorted(active_job_ids),
+                ready,
+                waited,
+                time.monotonic(),
+            )
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for job_id, entry in metadata.store_jobs.items():
@@ -333,6 +359,20 @@ class OffloadingConnectorWorker:
             # engine step, so that offloading starts AFTER transfers related
             # to token sampling, thereby avoiding delays to token generation.
             self._unsubmitted_store_jobs.append((job_id, entry.transfer_spec))
+
+    def _drain_completed_chunks(self) -> None:
+        for chunk in self.worker.get_finished_chunks():
+            self._connector_worker_meta.mark_chunk_completed(
+                chunk.job_id,
+                chunk.chunk_idx,
+                (
+                    chunk.group_idx,
+                    chunk.ref_idx,
+                    chunk.block_start,
+                    chunk.block_end,
+                    chunk.group_ref_count,
+                ),
+            )
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         """
@@ -344,6 +384,9 @@ class OffloadingConnectorWorker:
             finished_recving so the base scheduler can resume requests
             blocked on remote KV (and free aborted-during-load reqs).
         """
+        # Drain chunk progress before whole-job completion pops transfers, and
+        # again afterwards in case a finished transfer queued its last chunks.
+        self._drain_completed_chunks()
         finished_recving: set[str] = set()
         for transfer_result in self.worker.get_finished():
             # we currently do not support job failures
@@ -364,12 +407,23 @@ class OffloadingConnectorWorker:
             req_id = self._load_jobs.pop(job_id, None)
             if req_id is not None:
                 finished_recving.add(req_id)
+                if _TRACE_LAYERWISE:
+                    logger.info(
+                        "CP23_M3_TRACE load_finished job=%s req=%s t=%.6f",
+                        job_id,
+                        req_id,
+                        time.monotonic(),
+                    )
+        self._drain_completed_chunks()
 
         return set(), finished_recving
 
     def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
-        """Return completed transfer job IDs since the last call."""
-        if not self._connector_worker_meta.completed_jobs:
+        """Return completed transfer job/chunk IDs since the last call."""
+        if (
+            not self._connector_worker_meta.completed_jobs
+            and not self._connector_worker_meta.completed_chunks
+        ):
             return None
         meta = self._connector_worker_meta
         self._connector_worker_meta = OffloadingWorkerMetadata()

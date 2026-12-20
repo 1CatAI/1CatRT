@@ -23,6 +23,26 @@ class TransferResult:
     transfer_type: TransferType | None = None
 
 
+@dataclass
+class TransferChunkResult:
+    """Completion of one async chunk of a chunked load-back job.
+
+    Describes the canonical data ref (``group_idx``, ``ref_idx``) and the
+    range of load-job block offsets ``[block_start, block_end)`` copied by
+    this chunk. ``group_ref_count`` is the number of canonical data refs in
+    the KV group (i.e. how many chunks cover every block before its KV data is
+    complete across all layers).
+    """
+
+    job_id: int
+    chunk_idx: int
+    group_idx: int
+    ref_idx: int
+    block_start: int
+    block_end: int
+    group_ref_count: int
+
+
 class OffloadingHandler(ABC):
     """
     OffloadingHandler class for managing asynchronous KV data transfers
@@ -68,6 +88,13 @@ class OffloadingHandler(ABC):
         Args:
             job_ids: The set of job IDs to wait for.
         """
+
+    def get_finished_chunks(self) -> list[TransferChunkResult]:
+        """Return newly completed chunks of chunked transfers.
+
+        Handlers that do not split transfers into chunks return an empty list.
+        """
+        return []
 
     def shutdown(self) -> None:
         """Shutdown the handler and release any resources."""
@@ -159,6 +186,13 @@ class OffloadingWorker:
         finished = []
         for handler in self.handlers:
             finished.extend(handler.get_finished())
+        return finished
+
+    def get_finished_chunks(self) -> list[TransferChunkResult]:
+        """Collect newly completed chunks from all handlers."""
+        finished = []
+        for handler in self.handlers:
+            finished.extend(handler.get_finished_chunks())
         return finished
 
     def wait(self, job_ids: set[int]) -> None:

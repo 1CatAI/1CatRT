@@ -150,6 +150,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 return True
         return False
 
+    def supports_layerwise_load_overlap(self) -> bool:
+        return any(
+            getattr(c, "supports_layerwise_load_overlap", lambda: False)()
+            for c in self._connectors
+        )
+
+    def has_pending_kv_load(self, request_id: str) -> bool:
+        return any(
+            getattr(c, "has_pending_kv_load", lambda _req_id: False)(request_id)
+            for c in self._connectors
+        )
+
     @classmethod
     def all_children_support_hma(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Return True only if every configured child connector supports HMA."""
@@ -249,6 +261,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         for c in self._connectors:
             c.bind_gpu_block_pool(gpu_block_pool)
+
+    def bind_kv_cache_manager(self, kv_cache_manager) -> None:
+        for c in self._connectors:
+            bind = getattr(c, "bind_kv_cache_manager", None)
+            if bind is not None:
+                bind(kv_cache_manager)
 
     # We must override the base class method here because we need to bind
     # the metadata to each connector in the order of the connectors in the
