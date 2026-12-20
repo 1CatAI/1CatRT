@@ -358,14 +358,16 @@ impl MistralToolStreamParser {
         match earliest {
             Some((pos, _)) => {
                 let head = trimmed[..pos].trim();
-                if self.is_frame_name(head) || self.is_malformed_frame_head(head) {
+                if self.is_frame_name(head) || self.is_malformed_frame_head_before_tag(head) {
                     PendingDecision::Frame
                 } else {
                     PendingDecision::Prose
                 }
             }
             None => {
-                if Self::candidate_may_be_frame_name(trimmed) {
+                if Self::candidate_may_be_frame_name(trimmed)
+                    || self.is_malformed_frame_head_pending(trimmed)
+                {
                     PendingDecision::Wait
                 } else {
                     PendingDecision::Prose
@@ -405,6 +407,21 @@ impl MistralToolStreamParser {
             .is_some_and(|(_, tail)| !tail.is_empty() && is_malformed_frame_tail(tail))
     }
 
+    /// Before `[ARGS]`/`[CALL_ID]` arrives (or while streaming a head), allow a
+    /// whitespace-separated single garbled token after a declared tool name
+    /// (e.g. `read εποχcall_placeholder[ARGS]{...}`) as a pending frame head.
+    fn is_malformed_frame_head_pending(&self, head: &str) -> bool {
+        let Some(schemas) = &self.schemas else {
+            return false;
+        };
+        Self::declared_tool_prefix(schemas, head)
+            .is_some_and(|(_, tail)| !tail.is_empty() && is_malformed_frame_tail_before_tag(tail))
+    }
+
+    fn is_malformed_frame_head_before_tag(&self, head: &str) -> bool {
+        self.is_malformed_frame_head_pending(head)
+    }
+
     /// Some Tekken outputs garble the name/call-id boundary before `[ARGS]`
     /// (e.g. `[TOOL_CALLS]bash<garbage>call_<id>[ARGS]{...}`). Recover the declared
     /// tool name and trailing call id instead of leaking the frame as prose.
@@ -416,7 +433,7 @@ impl MistralToolStreamParser {
         if let Some(schemas) = &self.schemas
             && let Some((name, tail)) = Self::declared_tool_prefix(schemas, head)
             && !tail.is_empty()
-            && is_malformed_frame_tail(tail)
+            && is_malformed_frame_tail_before_tag(tail)
         {
             return (
                 name.to_string(),
@@ -526,24 +543,35 @@ fn is_tag_prefix(s: &str) -> bool {
         || TOOL_CALLS_TAG.starts_with(s)
 }
 
-/// Decide whether `tail` after a declared tool-name prefix is garbled frame material
-/// rather than prose. Accept punctuation-bearing garble (e.g. `.escall_placeholder`,
-/// `read_<id>`) and quote-led schema echoes, but require at least one alphanumeric or
-/// non-ASCII character so prose suffixes like a trailing `read.` stay content.
-fn is_malformed_frame_tail(tail: &str) -> bool {
+fn malformed_tail_chars(tail: &str) -> bool {
     if tail.is_empty() || tail.len() > 128 {
         return false;
     }
     if tail.chars().any(|c| c.is_control() || c == '`') {
         return false;
     }
-    let has_word = tail
-        .chars()
-        .any(|c| c.is_alphanumeric() || (c as u32 > 0x7f && !c.is_whitespace()));
-    if !has_word {
+    tail.chars()
+        .any(|c| c.is_alphanumeric() || (c as u32 > 0x7f && !c.is_whitespace()))
+}
+
+/// Tail classification when no tag terminator is present (marker-pending at finish):
+/// require punctuation-bearing garble or a quote-led schema echo without whitespace.
+fn is_malformed_frame_tail(tail: &str) -> bool {
+    malformed_tail_chars(tail) && (tail.starts_with('"') || !tail.chars().any(char::is_whitespace))
+}
+
+/// Tail classification before `[ARGS]`/`[CALL_ID]`: also allow one whitespace-separated
+/// garbled token after the declared tool name (e.g. `read εποχcall_placeholder`), while
+/// rejecting multi-word prose like `bash is only prose here.`.
+fn is_malformed_frame_tail_before_tag(tail: &str) -> bool {
+    if !malformed_tail_chars(tail) {
         return false;
     }
-    tail.starts_with('"') || !tail.chars().any(char::is_whitespace)
+    if tail.starts_with('"') {
+        return true;
+    }
+    let mut words = tail.split_whitespace();
+    words.next().is_some() && words.next().is_none()
 }
 
 fn malformed_tail_call_id(tail: &str) -> Option<&str> {
