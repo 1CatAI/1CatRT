@@ -578,7 +578,7 @@ fn mistral_placeholder_heads_recover_all_parallel_calls() {
         streamed.tool_calls.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(streamed_ids.len(), 6);
     for (a, b) in streamed.tool_calls.iter().zip(&parsed.tool_calls) {
-        assert_eq!(a.id.starts_with("call_"), true);
+        assert!(a.id.starts_with("call_"));
         assert_eq!(a.name, b.name);
         assert_eq!(a.arguments, b.arguments);
     }
