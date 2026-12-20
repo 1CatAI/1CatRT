@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // Regression tests for malformed Mistral v15 argument payloads and placeholder ids.
 
 use std::sync::Arc;

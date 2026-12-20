@@ -13,10 +13,13 @@ use super::tools::{ToolDelta, make_tool_call_id};
 
 #[path = "mistral_args_recovery.rs"]
 mod args_recovery;
+#[path = "mistral_head_recovery.rs"]
+mod head_recovery;
+use head_recovery::*;
 
-const TOOL_CALLS_TAG: &str = "[TOOL_CALLS]";
-const CALL_ID_TAG: &str = "[CALL_ID]";
-const ARGS_TAG: &str = "[ARGS]";
+pub(super) const TOOL_CALLS_TAG: &str = "[TOOL_CALLS]";
+pub(super) const CALL_ID_TAG: &str = "[CALL_ID]";
+pub(super) const ARGS_TAG: &str = "[ARGS]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
@@ -152,6 +155,14 @@ impl MistralToolStreamParser {
                         .into_iter()
                         .filter_map(|tag| self.buf.find(tag).map(|pos| (pos, tag)))
                         .min_by_key(|&(pos, _)| pos);
+                    let inline = inline_frame_delimiter_byte(&self.buf)
+                        .filter(|&(pos, _)| earliest.is_none_or(|(tag_pos, _)| pos < tag_pos));
+                    if let Some((pos, _)) = inline {
+                        let raw_head = self.buf[..pos].trim().to_string();
+                        let (name, call_id) = self.resolve_frame_head(&raw_head);
+                        self.state = State::InArgs { name, call_id };
+                        continue;
+                    }
                     match earliest {
                         Some((pos, CALL_ID_TAG)) => {
                             let raw_head = self.buf[..pos].trim().to_string();
@@ -180,6 +191,14 @@ impl MistralToolStreamParser {
                         .into_iter()
                         .filter_map(|tag| self.buf.find(tag).map(|pos| (pos, tag)))
                         .min_by_key(|&(pos, _)| pos);
+                    let inline = inline_frame_delimiter_byte(&self.buf)
+                        .filter(|&(pos, _)| earliest.is_none_or(|(tag_pos, _)| pos < tag_pos));
+                    if let Some((pos, _)) = inline {
+                        let raw_id = self.buf[..pos].trim().to_string();
+                        let call_id = (!raw_id.is_empty()).then_some(raw_id);
+                        self.state = State::InArgs { name, call_id };
+                        continue;
+                    }
                     match earliest {
                         Some((pos, ARGS_TAG)) => {
                             let raw_id = self.buf[..pos].trim().to_string();
@@ -232,6 +251,20 @@ impl MistralToolStreamParser {
                                 self.salvage_args(&name, &raw_args)
                             };
                             if let Some(args) = args {
+                                self.emit_call(name, call_id, args, &mut out);
+                            }
+                        } else {
+                            self.state = State::InArgs { name, call_id };
+                            break;
+                        }
+                    } else if self.buf.starts_with('(') {
+                        if let Some(end_idx) = find_balanced_json_end(&self.buf, b'(', b')') {
+                            let raw = self.buf[1..end_idx - 1].trim().to_string();
+                            self.buf.drain(..end_idx);
+                            self.state = State::Outside;
+                            if let Ok(Value::Object(_)) = serde_json::from_str::<Value>(&raw) {
+                                self.emit_call(name, call_id, raw, &mut out);
+                            } else if let Some(args) = self.salvage_args(&name, &raw) {
                                 self.emit_call(name, call_id, args, &mut out);
                             }
                         } else {
@@ -371,6 +404,24 @@ impl MistralToolStreamParser {
             .into_iter()
             .filter_map(|tag| trimmed.find(tag).map(|pos| (pos, tag)))
             .min_by_key(|&(pos, _)| pos);
+        if let Some((delim_pos, delim)) = inline_frame_delimiter_byte(trimmed)
+            && earliest.is_none_or(|(tag_pos, _)| delim_pos < tag_pos)
+        {
+            let head = trimmed[..delim_pos].trim();
+            if !self.is_frame_name(head) && !self.is_malformed_frame_head_before_tag(head) {
+                return PendingDecision::Prose;
+            }
+            if delim == '(' {
+                let inner = trimmed[delim_pos + 1..].trim_start();
+                if inner.is_empty() {
+                    return PendingDecision::Wait;
+                }
+                if !inner.starts_with('{') {
+                    return PendingDecision::Prose;
+                }
+            }
+            return PendingDecision::Frame;
+        }
         match earliest {
             Some((pos, _)) => {
                 let head = trimmed[..pos].trim();
@@ -562,136 +613,6 @@ impl MistralToolStreamParser {
     }
 }
 
-fn acceptable_call_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && !id.to_ascii_lowercase().contains("placeholder")
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-fn is_tag_prefix(s: &str) -> bool {
-    s.is_empty()
-        || CALL_ID_TAG.starts_with(s)
-        || ARGS_TAG.starts_with(s)
-        || TOOL_CALLS_TAG.starts_with(s)
-}
-
-fn malformed_tail_chars(tail: &str) -> bool {
-    if tail.is_empty() || tail.len() > 128 {
-        return false;
-    }
-    if tail.chars().any(|c| c.is_control() || c == '`') {
-        return false;
-    }
-    tail.chars()
-        .any(|c| c.is_alphanumeric() || (c as u32 > 0x7f && !c.is_whitespace()))
-}
-
-/// Tail classification when no tag terminator is present (marker-pending at finish):
-/// require punctuation-bearing garble or a quote-led schema echo without whitespace.
-fn is_malformed_frame_tail(tail: &str) -> bool {
-    malformed_tail_chars(tail) && (tail.starts_with('"') || !tail.chars().any(char::is_whitespace))
-}
-
-/// Tail classification before `[ARGS]`/`[CALL_ID]`: also allow one whitespace-separated
-/// garbled token after the declared tool name (e.g. `read εποχcall_placeholder`), while
-/// rejecting multi-word prose like `bash is only prose here.`.
-fn is_malformed_frame_tail_before_tag(tail: &str) -> bool {
-    if !malformed_tail_chars(tail) {
-        return false;
-    }
-    if tail.starts_with('"') {
-        return true;
-    }
-    let mut words = tail.split_whitespace();
-    words.next().is_some() && words.next().is_none()
-}
-
-fn malformed_tail_call_id(tail: &str) -> Option<&str> {
-    let mut start = tail.len();
-    for (idx, c) in tail.char_indices().rev() {
-        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-            start = idx;
-        } else {
-            break;
-        }
-    }
-    let trailing = &tail[start..];
-    let mut best: Option<&str> = None;
-    for prefix in ["call_", "icall_"] {
-        let Some(pos) = trailing.rfind(prefix) else {
-            continue;
-        };
-        let candidate = &trailing[pos..];
-        let suffix = &candidate[prefix.len()..];
-        if !suffix.is_empty()
-            && !suffix.eq_ignore_ascii_case("placeholder")
-            && candidate.len() <= 64
-            && suffix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            && best.is_none_or(|prev| candidate.len() > prev.len())
-        {
-            best = Some(candidate);
-        }
-    }
-    best
-}
-
-// Some Tekken outputs substitute [ARGS] for [CALL_ID]. Only accept the
-// recognizable ID form immediately followed by [ARGS] and an object. Never
-// search inside an argument string or turn a missing object into an empty call.
-fn mislabeled_call_id(buf: &str) -> Option<(&str, &str)> {
-    if !buf.starts_with("call_") && !buf.starts_with("icall_") {
-        return None;
-    }
-    let (id, rest) = buf.split_once(ARGS_TAG)?;
-    let suffix = id
-        .strip_prefix("call_")
-        .or_else(|| id.strip_prefix("icall_"))?;
-    let args = rest.trim_start();
-    (!suffix.is_empty()
-        && id.len() <= 64
-        && suffix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        && args.starts_with('{'))
-    .then_some((id, args))
-}
-
-fn parse_legacy_call_item(item: &Value) -> Option<(String, Option<String>, String)> {
-    let obj = item.as_object()?;
-    let name = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let call_id = obj
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let args = match obj.get("arguments") {
-        None | Some(Value::Null) => "{}".to_string(),
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                "{}".to_string()
-            } else if serde_json::from_str::<Value>(trimmed).is_ok() {
-                trimmed.to_string()
-            } else {
-                serde_json::to_string(s).unwrap_or_else(|_| "{}".to_string())
-            }
-        }
-        Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
-    };
-    Some((name, call_id, args))
-}
-
 /// Scans a JSON object (`{`/`}`) or array (`[`/`]`) respecting JSON string escapes, returning
 /// the exclusive byte offset immediately after the matching closing delimiter.
 pub(crate) fn find_balanced_json_end(s: &str, open: u8, close: u8) -> Option<usize> {
@@ -742,7 +663,22 @@ pub(crate) fn has_mistral_closed_call(active: &str) -> bool {
         return find_balanced_json_end(trimmed, b'{', b'}').is_some();
     }
     let Some(args_pos) = rest.find(ARGS_TAG) else {
-        return false;
+        let Some((delim_pos, delim)) = inline_frame_delimiter_byte(rest) else {
+            return false;
+        };
+        let head = rest[..delim_pos].trim();
+        if head.is_empty() || head.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let tail = &rest[delim_pos..];
+        return if delim == '{' {
+            find_balanced_json_end(tail, b'{', b'}').is_some()
+        } else {
+            let inner = tail[1..].trim_start();
+            inner.starts_with('{')
+                && find_balanced_json_end(tail, b'(', b')').is_some()
+                && find_balanced_json_end(inner, b'{', b'}').is_some()
+        };
     };
     let args_rest = rest[args_pos + ARGS_TAG.len()..].trim_start();
     let args_rest = if rest[..args_pos].contains(CALL_ID_TAG) {

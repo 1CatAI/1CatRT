@@ -795,7 +795,6 @@ fn collect_type_flags(schema: &Value, root: &Value, depth: usize) -> TypeFlags {
 #[cfg(test)]
 #[path = "tool_schema_tests.rs"]
 mod tests;
-
 #[cfg(test)]
 #[path = "tool_schema_union_tests.rs"]
 mod union_tests;

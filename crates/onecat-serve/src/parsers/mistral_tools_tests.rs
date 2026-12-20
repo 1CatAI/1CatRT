@@ -783,7 +783,6 @@ fn mistral_text_with_trailing_malformed_frame_keeps_text_without_error() {
         }
     }
 }
-
 #[test]
 fn mistral_whitespace_only_content_before_malformed_frame_still_errors() {
     let raw = " \n[TOOL_CALLS]bash[ARGS]{\"command\":";

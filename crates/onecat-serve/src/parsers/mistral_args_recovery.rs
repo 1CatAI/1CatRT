@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // Schema-aware salvage of loose key/value parameters from malformed Mistral v15 frames.
 //
 // Mistral occasionally emits a valid `[TOOL_CALLS]name[ARGS]` prefix followed by
