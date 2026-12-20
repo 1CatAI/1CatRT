@@ -47,6 +47,11 @@ class OffloadingConnectorWorker:
         self.kv_connector_stats = OffloadingConnectorStats()
         # job_id -> req_id for in-flight loads.
         self._load_jobs: dict[int, ReqId] = {}
+        # layer_name -> canonical (group_idx, ref_idx) keys covering the layer.
+        # Populated by register_kv_caches / register_cross_layers_kv_cache.
+        self._layer_ref_map: dict[str, set[tuple[int, int]]] = {}
+        # Requests scheduled for compute in the current step (from metadata).
+        self._scheduled_req_ids: set[str] = set()
         self._unsubmitted_store_jobs: list[tuple[int, TransferSpec]] = []
         self._connector_worker_meta = OffloadingWorkerMetadata()
 
@@ -139,6 +144,8 @@ class OffloadingConnectorWorker:
 
         block_tensors: list[CanonicalKVCacheTensor] = []
         block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
+        # Packed non-first members share the first member's physical page.
+        packed_alias: dict[str, str] = {}
         for kv_cache_tensor in self.spec.kv_cache_config.kv_cache_tensors:
             # Filter to layers that were actually processed above.
             # _get_kv_cache_config_deepseek_v4 emits KVCacheTensor entries for
@@ -163,6 +170,9 @@ class OffloadingConnectorWorker:
 
             # pick the first layer to represent the group
             first_layer_name = tensor_layer_names[0]
+            for layer_name in tensor_layer_names:
+                if packed.get(layer_name, (0, 1))[0] > 0:
+                    packed_alias[layer_name] = first_layer_name
             for tensor in tensors_per_block[first_layer_name]:
                 block_tensors.append(
                     CanonicalKVCacheTensor(
@@ -189,6 +199,23 @@ class OffloadingConnectorWorker:
             for layer_name in kv_cache_group.layer_names:
                 group_refs += block_data_refs[layer_name]
             group_data_refs.append(group_refs)
+
+        # Map each layer name to the canonical (group_idx, ref_idx) keys that
+        # hold its KV data, for per-layer load-back waits (layerwise_prefetch).
+        layer_ref_map: dict[str, set[tuple[int, int]]] = defaultdict(set)
+        for group_idx, kv_cache_group in enumerate(
+            self.spec.kv_cache_config.kv_cache_groups
+        ):
+            ref_idx = 0
+            for layer_name in kv_cache_group.layer_names:
+                refs = block_data_refs.get(layer_name)
+                if not refs and layer_name in packed_alias:
+                    # Packed members share the first member's physical page.
+                    refs = block_data_refs.get(packed_alias[layer_name], [])
+                for _ in refs or ():
+                    layer_ref_map[layer_name].add((group_idx, ref_idx))
+                    ref_idx += 1
+        self._layer_ref_map = dict(layer_ref_map)
 
         canonical_kv_caches = CanonicalKVCaches(
             tensors=block_tensors,
@@ -241,6 +268,12 @@ class OffloadingConnectorWorker:
         canonical_kv_caches = CanonicalKVCaches(
             tensors=[kv_cache_tensor], group_data_refs=[[kv_cache_data_ref]]
         )
+        # Cross-layer uniform layout: every layer shares the single canonical
+        # ref (0, 0); per-layer chunking is not possible (HND interleaves
+        # layers within each block), so waits cover the whole ref.
+        self._layer_ref_map = {
+            layer_name: {(0, 0)} for layer_name in kv_cache_groups[0].layer_names
+        }
 
         self._register_handlers(canonical_kv_caches)
 
@@ -254,6 +287,7 @@ class OffloadingConnectorWorker:
             self.worker.wait(kv_connector_metadata.jobs_to_flush)
 
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
+        self._scheduled_req_ids = set(getattr(metadata, "scheduled_req_ids", ()) or ())
         for job_id, transfer_spec in self._unsubmitted_store_jobs:
             success = self.worker.transfer_async(job_id, transfer_spec)
             assert success
@@ -263,6 +297,35 @@ class OffloadingConnectorWorker:
             self._load_jobs[job_id] = entry.req_id
             success = self.worker.transfer_async(job_id, entry.transfer_spec)
             assert success
+
+    def wait_for_layer_load(self, layer_name: str) -> None:
+        """Wait for in-flight load-back chunks covering ``layer_name``.
+
+        Only active when `layerwise_prefetch` is enabled and only waits on
+        load jobs whose request is scheduled for compute in the current step.
+        With the current whole-job async admission (requests stay in
+        WAITING_FOR_REMOTE_KVS until their load completes), this is a no-op;
+        it becomes meaningful if the scheduler admits a request while its
+        layer-chunked load is still in flight.
+        """
+        if not getattr(self.spec, "layerwise_prefetch", False):
+            return
+        layer_refs = self._layer_ref_map.get(layer_name)
+        if not layer_refs or not self._scheduled_req_ids:
+            return
+        active_job_ids = {
+            job_id
+            for job_id, req_id in self._load_jobs.items()
+            if req_id in self._scheduled_req_ids
+        }
+        if not active_job_ids:
+            return
+        handler = self.worker.transfer_type_to_handler.get(("CPU", "GPU"))
+        wait_for_layer = getattr(handler, "wait_for_layer", None)
+        if wait_for_layer is None:
+            return
+        stream = torch.cuda.current_stream() if torch.cuda.is_available() else None
+        wait_for_layer(layer_refs, stream=stream, job_ids=active_job_ids)
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for job_id, entry in metadata.store_jobs.items():
@@ -327,5 +390,7 @@ class OffloadingConnectorWorker:
     def shutdown(self) -> None:
         self._unsubmitted_store_jobs.clear()
         self._load_jobs.clear()
+        self._layer_ref_map.clear()
+        self._scheduled_req_ids.clear()
         self._connector_worker_meta = OffloadingWorkerMetadata()
         self.worker.shutdown()

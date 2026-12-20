@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import OrderedDict
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass
 from typing import Literal
 
 from vllm.v1.kv_offload.base import (
     DEFAULT_HIT_THRESHOLD,
+    TIER_BIT_CPU,
+    TIER_BIT_GPU,
     VALID_WRITE_POLICIES,
     WRITE_POLICY_WRITE_BACK,
     WRITE_POLICY_WRITE_THROUGH_SELECTIVE,
@@ -28,6 +31,70 @@ _CACHE_POLICIES: dict[str, type[CachePolicy]] = {
     "lru": LRUCachePolicy,
     "arc": ARCCachePolicy,
 }
+
+
+@dataclass
+class TierPresenceEntry:
+    """Per-key tier presence bitmap and per-tier hit counters."""
+
+    tiers: int = 0
+    gpu_hits: int = 0
+    cpu_hits: int = 0
+
+
+class TierPresenceIndex:
+    """Minimal HiRadixTree-style per-key tier presence index.
+
+    Tracks a per-key tier bitmask (``TIER_BIT_GPU`` / ``TIER_BIT_CPU``) and
+    per-tier hit counts in an LRU-bounded ``OrderedDict``. The manager keeps
+    CPU presence authoritative from the cache policy and may override GPU
+    presence with a live GPU block-pool lookup.
+    """
+
+    def __init__(self, max_entries: int = 64_000):
+        self.max_entries: int = max(1, int(max_entries))
+        self._entries: OrderedDict[OffloadKey, TierPresenceEntry] = OrderedDict()
+
+    def _get_or_create(self, key: OffloadKey) -> TierPresenceEntry:
+        entry = self._entries.get(key)
+        if entry is None:
+            if len(self._entries) >= self.max_entries:
+                self._entries.popitem(last=False)
+            entry = TierPresenceEntry()
+            self._entries[key] = entry
+        else:
+            self._entries.move_to_end(key)
+        return entry
+
+    def peek(self, key: OffloadKey) -> TierPresenceEntry | None:
+        return self._entries.get(key)
+
+    def set_tier(self, key: OffloadKey, bit: int, present: bool = True) -> None:
+        entry = self._get_or_create(key)
+        if present:
+            entry.tiers |= bit
+        else:
+            entry.tiers &= ~bit
+
+    def record_hit(self, key: OffloadKey, bit: int, hits: int = 1) -> None:
+        entry = self._get_or_create(key)
+        entry.tiers |= bit
+        if bit == TIER_BIT_GPU:
+            entry.gpu_hits += hits
+        elif bit == TIER_BIT_CPU:
+            entry.cpu_hits += hits
+
+    def keys(self):
+        return self._entries.keys()
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def __len__(self) -> int:
+        return len(self._entries)
 
 
 class CPUOffloadingManager(OffloadingManager):
@@ -78,6 +145,16 @@ class CPUOffloadingManager(OffloadingManager):
         # LRU order. Tracked for every write policy so counters are observable
         # and usable by write_through_selective.
         self.counts: OrderedDict[OffloadKey, int] = OrderedDict()
+
+        # Minimal per-tier presence index (CP23 milestone 2): per-key
+        # GPU/CPU bitmask + per-tier hit counters. CPU presence is derived
+        # live from the policy; GPU presence can be overridden by a bound
+        # lookup (scheduler binds the GPU block pool).
+        self._presence = TierPresenceIndex(max_tracker_size)
+        self._gpu_presence_lookup: Callable[[OffloadKey], bool] | None = None
+        self.cpu_lookup_hits: int = 0
+        self.cpu_lookup_misses: int = 0
+        self.gpu_hits: int = 0
 
         # write_back: keys that were computed on GPU (observed by
         # prepare_store) but are not yet stored in the host tier.
@@ -148,6 +225,77 @@ class CPUOffloadingManager(OffloadingManager):
         """Read-only view of per-key lookup hit counters."""
         return self.counts
 
+    # --- per-tier presence ---
+
+    def tier_presence(self, key: OffloadKey) -> int:
+        """Return the tier bitmask (GPU/CPU) currently holding ``key``."""
+        entry = self._presence.peek(key)
+        tiers = entry.tiers if entry is not None else 0
+        block = self._policy.get(key)
+        if block is not None and block.is_ready:
+            tiers |= TIER_BIT_CPU
+        else:
+            tiers &= ~TIER_BIT_CPU
+        if self._gpu_presence_lookup is not None:
+            if self._gpu_presence_lookup(key):
+                tiers |= TIER_BIT_GPU
+            else:
+                tiers &= ~TIER_BIT_GPU
+        return tiers
+
+    def get_tier_hits(self, key: OffloadKey) -> tuple[int, int]:
+        """Return per-tier hit counts ``(gpu_hits, cpu_hits)`` for ``key``."""
+        entry = self._presence.peek(key)
+        if entry is None:
+            return (0, 0)
+        return (entry.gpu_hits, entry.cpu_hits)
+
+    def record_gpu_hits(self, keys: Collection[OffloadKey], hits: int = 1) -> None:
+        """Record GPU-tier hits for keys served by the GPU prefix cache."""
+        if hits <= 0:
+            return
+        keys = list(keys)
+        for key in keys:
+            self._presence.record_hit(key, TIER_BIT_GPU, hits)
+        self.gpu_hits += hits * len(keys)
+
+    def mark_gpu_present(self, keys: Collection[OffloadKey]) -> None:
+        for key in keys:
+            self._presence.set_tier(key, TIER_BIT_GPU, True)
+
+    def mark_gpu_absent(self, keys: Collection[OffloadKey]) -> None:
+        for key in keys:
+            self._presence.set_tier(key, TIER_BIT_GPU, False)
+
+    def set_gpu_presence_lookup(
+        self, lookup: Callable[[OffloadKey], bool] | None
+    ) -> None:
+        self._gpu_presence_lookup = lookup
+
+    def presence_stats(self) -> dict[str, int]:
+        cpu_present = 0
+        gpu_present = 0
+        both = 0
+        for key in self._presence:
+            bits = self.tier_presence(key)
+            if bits & TIER_BIT_CPU:
+                cpu_present += 1
+            if bits & TIER_BIT_GPU:
+                gpu_present += 1
+            if bits == (TIER_BIT_CPU | TIER_BIT_GPU):
+                both += 1
+        return {
+            "tracked_keys": len(self._presence),
+            "cpu_present": cpu_present,
+            "gpu_present": gpu_present,
+            "both_tiers": both,
+            "cpu_only": cpu_present - both,
+            "gpu_only": gpu_present - both,
+            "cpu_lookup_hits": self.cpu_lookup_hits,
+            "cpu_lookup_misses": self.cpu_lookup_misses,
+            "gpu_hits": self.gpu_hits,
+        }
+
     # --- OffloadingManager interface ---
 
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
@@ -157,9 +305,13 @@ class CPUOffloadingManager(OffloadingManager):
         self._record_hit(key)
         block = self._policy.get(key)
         if block is None:
+            self.cpu_lookup_misses += 1
             return False
         if not block.is_ready:
+            self.cpu_lookup_misses += 1
             return None  # write in-flight; caller should retry
+        self.cpu_lookup_hits += 1
+        self._presence.record_hit(key, TIER_BIT_CPU)
         return True
 
     def prepare_load(
@@ -174,6 +326,7 @@ class CPUOffloadingManager(OffloadingManager):
             assert block.is_ready, f"Block {key!r} is not ready for reading"
             block.ref_cnt += 1
             blocks.append(block)
+            self._presence.set_tier(key, TIER_BIT_CPU, True)
         return self._get_load_store_spec(keys, blocks)
 
     def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
@@ -194,6 +347,8 @@ class CPUOffloadingManager(OffloadingManager):
             assert block is not None, f"Block {key!r} not found"
             assert block.ref_cnt > 0, f"Block {key!r} ref_cnt is already 0"
             block.ref_cnt -= 1
+            # Loaded blocks now live in the GPU tier.
+            self._presence.set_tier(key, TIER_BIT_GPU, True)
 
     def _allocate_store(
         self,
@@ -218,6 +373,7 @@ class CPUOffloadingManager(OffloadingManager):
                 return None
             for key, block in evicted:
                 self._free_block(block)
+                self._presence.set_tier(key, TIER_BIT_CPU, False)
                 to_evict.append(key)
 
         if to_evict and self.events is not None:
@@ -263,6 +419,10 @@ class CPUOffloadingManager(OffloadingManager):
         keys: Collection[OffloadKey],
         req_context: ReqContext,
     ) -> PrepareStoreOutput | None:
+        keys = list(keys)
+        # Keys passed to prepare_store are computed blocks currently on GPU.
+        for key in keys:
+            self._presence.set_tier(key, TIER_BIT_GPU, True)
         if self.write_policy == WRITE_POLICY_WRITE_BACK:
             # write_back defers storage until GPU eviction/demotion; remember
             # which newly computed keys exist so eviction can store them.
@@ -325,12 +485,14 @@ class CPUOffloadingManager(OffloadingManager):
                 if block is not None and not block.is_ready:
                     block.ref_cnt = 0
                     stored_keys.append(key)
+                    self._presence.set_tier(key, TIER_BIT_CPU, True)
         else:
             for key in keys:
                 block = self._policy.get(key)
                 if block is not None and not block.is_ready:
                     self._policy.remove(key)
                     self._free_block(block)
+                    self._presence.set_tier(key, TIER_BIT_CPU, False)
 
         if stored_keys and self.events is not None:
             self.events.append(
@@ -354,6 +516,10 @@ class CPUOffloadingManager(OffloadingManager):
         self.counts.clear()
         self._pending_write_back.clear()
         self._write_back_ready.clear()
+        self._presence.clear()
+        self.cpu_lookup_hits = 0
+        self.cpu_lookup_misses = 0
+        self.gpu_hits = 0
 
     def take_events(self) -> Iterable[OffloadingEvent]:
         if self.events is not None:
@@ -405,6 +571,43 @@ class GroupedCPUOffloadingManager(OffloadingManager):
         manager = self.managers[get_offload_group_idx(key)]
         get_hit_count = getattr(manager, "get_hit_count", None)
         return int(get_hit_count(key)) if get_hit_count is not None else 0
+
+    # --- per-tier presence ---
+
+    def tier_presence(self, key: OffloadKey) -> int:
+        manager = self.managers[get_offload_group_idx(key)]
+        getter = getattr(manager, "tier_presence", None)
+        return int(getter(key)) if getter is not None else 0
+
+    def get_tier_hits(self, key: OffloadKey) -> tuple[int, int]:
+        manager = self.managers[get_offload_group_idx(key)]
+        getter = getattr(manager, "get_tier_hits", None)
+        return getter(key) if getter is not None else (0, 0)
+
+    def record_gpu_hits(self, keys: Collection[OffloadKey], hits: int = 1) -> None:
+        for group_idx, group_keys in self._partition(keys).items():
+            self.managers[group_idx].record_gpu_hits(group_keys, hits)
+
+    def mark_gpu_present(self, keys: Collection[OffloadKey]) -> None:
+        for group_idx, group_keys in self._partition(keys).items():
+            self.managers[group_idx].mark_gpu_present(group_keys)
+
+    def mark_gpu_absent(self, keys: Collection[OffloadKey]) -> None:
+        for group_idx, group_keys in self._partition(keys).items():
+            self.managers[group_idx].mark_gpu_absent(group_keys)
+
+    def set_gpu_presence_lookup(
+        self, lookup: Callable[[OffloadKey], bool] | None
+    ) -> None:
+        for manager in self.managers.values():
+            manager.set_gpu_presence_lookup(lookup)
+
+    def presence_stats(self) -> dict[str, int]:
+        totals: dict[str, int] = {}
+        for manager in self.managers.values():
+            for name, value in manager.presence_stats().items():
+                totals[name] = totals.get(name, 0) + int(value)
+        return totals
 
     def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
         for group_idx, group_keys in self._partition(keys).items():

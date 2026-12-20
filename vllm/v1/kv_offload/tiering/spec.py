@@ -291,6 +291,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 group_page_sizes=self.cpu_group_page_sizes,
                 group_mmap_regions=self._create_group_regions(rank),
                 group_num_blocks=self.cpu_group_num_blocks,
+                layerwise_prefetch=self.layerwise_prefetch,
             )
         worker_mmap = SharedOffloadRegion(
             instance_id=self.vllm_config.instance_id,
@@ -307,4 +308,5 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             block_size_factor=self.block_size_factor,
             num_cpu_blocks=self.num_blocks,
             mmap_region=worker_mmap,
+            layerwise_prefetch=self.layerwise_prefetch,
         )

@@ -5,7 +5,7 @@ Core abstractions for KV cache offloading in vLLM v1.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, NewType
@@ -44,6 +44,11 @@ VALID_WRITE_POLICIES = (
     WRITE_POLICY_WRITE_BACK,
 )
 DEFAULT_HIT_THRESHOLD = 2
+
+# Per-tier KV presence bits used by the HiRadixTree-style per-key tier
+# bitmap (`OffloadingManager.tier_presence` / `prefix_presence`).
+TIER_BIT_GPU = 1
+TIER_BIT_CPU = 2
 
 
 def _parse_config_bool(value: Any, key: str) -> bool:
@@ -203,6 +208,51 @@ class OffloadingManager(ABC):
             req_context: per-request context (e.g. kv_transfer_params).
         """
         return
+
+    # --- per-tier presence (minimal HiRadixTree-style index) ---
+    # Tiers are represented as a bitmask of TIER_BIT_GPU / TIER_BIT_CPU.
+
+    def tier_presence(self, key: OffloadKey) -> int:
+        """Return the tier bitmask (GPU/CPU) currently holding ``key``."""
+        return 0
+
+    def prefix_presence(self, keys: Collection[OffloadKey]) -> int:
+        """Return the tier bitmask holding every key of a prefix chain.
+
+        An empty prefix is present in every tier.
+        """
+        mask = TIER_BIT_GPU | TIER_BIT_CPU
+        for key in keys:
+            mask &= self.tier_presence(key)
+            if mask == 0:
+                break
+        return mask
+
+    def get_tier_hits(self, key: OffloadKey) -> tuple[int, int]:
+        """Return per-tier hit counts ``(gpu_hits, cpu_hits)`` for ``key``."""
+        return (0, 0)
+
+    def record_gpu_hits(self, keys: Collection[OffloadKey], hits: int = 1) -> None:
+        """Record GPU-tier hits (keys served by the GPU prefix cache)."""
+        return
+
+    def mark_gpu_present(self, keys: Collection[OffloadKey]) -> None:
+        """Mark keys as present in the GPU tier."""
+        return
+
+    def mark_gpu_absent(self, keys: Collection[OffloadKey]) -> None:
+        """Mark keys as absent from the GPU tier."""
+        return
+
+    def set_gpu_presence_lookup(
+        self, lookup: Callable[[OffloadKey], bool] | None
+    ) -> None:
+        """Bind a live GPU-presence oracle (e.g. the GPU block pool)."""
+        return
+
+    def presence_stats(self) -> dict[str, int]:
+        """Return presence / hit counters for metrics."""
+        return {}
 
     def demote(self, keys: Collection[OffloadKey], req_context: ReqContext):
         """
@@ -523,15 +573,17 @@ class OffloadingSpec(ABC):
         if self.hit_threshold < 1:
             raise ValueError(f"hit_threshold must be >= 1, got {self.hit_threshold}")
 
+        # CP23 milestone 2: split CPU->GPU load-back into per-layer/per-chunk
+        # async transfers with per-chunk CUDA events (see
+        # SingleDirectionOffloadingHandler and
+        # OffloadingConnectorWorker.wait_for_layer_load). The scheduler still
+        # admits async loads on whole-job completion, so this currently gives
+        # chunked submission + per-layer readiness rather than same-request
+        # compute overlap; see the CP23 design doc.
         self.layerwise_prefetch: bool = _parse_config_bool(
             self.extra_config.get("layerwise_prefetch", False),
             "layerwise_prefetch",
         )
-        if self.layerwise_prefetch:
-            raise ValueError(
-                "layerwise_prefetch is reserved for CP23 milestone 2 and is "
-                "not implemented yet; remove it or set it to false."
-            )
 
         raw_write_back_window = self.extra_config.get("write_back_window_blocks")
         self.write_back_window_blocks: int | None = None

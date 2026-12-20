@@ -30,6 +30,11 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
     load_jobs: dict[int, TransferJob]
     store_jobs: dict[int, TransferJob]
     jobs_to_flush: set[int] | None = None
+    # Requests scheduled to run compute in this step. The worker uses this to
+    # scope per-layer load waits (`wait_for_layer_load`) to loads whose request
+    # is actually being computed; requests with an async load in flight stay in
+    # WAITING_FOR_REMOTE_KVS and are not scheduled until the job completes.
+    scheduled_req_ids: set[str] = field(default_factory=set)
 
 
 @dataclass

@@ -378,6 +378,29 @@ class TieringOffloadingManager(OffloadingManager):
         """Demote in the CPU tier; secondary tiers keep their own policy."""
         self.primary_tier.demote(keys, req_context)
 
+    # Per-tier presence: the CPU primary tier owns the host bitmap; secondary
+    # tiers are not tracked in this minimal milestone-2 index.
+    def tier_presence(self, key: OffloadKey) -> int:
+        return self.primary_tier.tier_presence(key)
+
+    def get_tier_hits(self, key: OffloadKey) -> tuple[int, int]:
+        return self.primary_tier.get_tier_hits(key)
+
+    def record_gpu_hits(self, keys: Collection[OffloadKey], hits: int = 1) -> None:
+        self.primary_tier.record_gpu_hits(keys, hits)
+
+    def mark_gpu_present(self, keys: Collection[OffloadKey]) -> None:
+        self.primary_tier.mark_gpu_present(keys)
+
+    def mark_gpu_absent(self, keys: Collection[OffloadKey]) -> None:
+        self.primary_tier.mark_gpu_absent(keys)
+
+    def set_gpu_presence_lookup(self, lookup) -> None:
+        self.primary_tier.set_gpu_presence_lookup(lookup)
+
+    def presence_stats(self) -> dict[str, int]:
+        return self.primary_tier.presence_stats()
+
     def complete_load(self, keys: Collection[OffloadKey], req_context: ReqContext):
         """
         Mark blocks as done loading from primary tier to GPU.

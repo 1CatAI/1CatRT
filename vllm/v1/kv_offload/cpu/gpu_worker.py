@@ -3,7 +3,8 @@
 import fcntl
 import time
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
@@ -28,6 +29,11 @@ from vllm.v1.kv_offload.worker.worker import (
 
 logger = init_logger(__name__)
 
+# Target number of chunks when a CPU->GPU load job's copy plan has a single
+# canonical ref (e.g. the cross-layer uniform KV layout) and `layerwise_prefetch`
+# is enabled. Per-layer copy plans use one chunk per layer instead.
+DEFAULT_PREFETCH_CHUNKS = 4
+
 
 @dataclass
 class Transfer:
@@ -36,6 +42,11 @@ class Transfer:
     start_event: torch.Event
     end_event: torch.Event
     num_bytes: int
+    # Per-chunk completion events recorded on `stream` in submission order
+    # (only populated when `layerwise_prefetch` chunking is active).
+    chunk_events: list[torch.Event] = field(default_factory=list)
+    # Canonical (group_idx, ref_idx) keys covered by each chunk.
+    chunk_ref_keys: list[frozenset[tuple[int, int]]] = field(default_factory=list)
 
 
 def compute_sub_block_ptrs(
@@ -123,6 +134,171 @@ def pin_mmap_region(region: SharedOffloadRegion) -> None:
         region.is_pinned = True
 
 
+@dataclass
+class CopyPlan:
+    """Flat copy-op plan for one transfer job.
+
+    Ops are ordered by (group, canonical data ref, block); `op_ref_ids` maps
+    each op to a flat canonical ref id whose `(group_idx, ref_idx)` key is in
+    `ref_keys`. This lets the handler split a job into per-layer chunks.
+    """
+
+    src_ptrs: np.ndarray
+    dst_ptrs: np.ndarray
+    sizes: np.ndarray
+    num_bytes: int
+    op_ref_ids: np.ndarray
+    ref_keys: list[tuple[int, int]]
+
+
+@dataclass(frozen=True)
+class PrefetchChunk:
+    """Contiguous slice of a CopyPlan submitted as one async batch."""
+
+    start: int
+    end: int
+    ref_keys: frozenset[tuple[int, int]]
+
+
+def build_copy_plan(
+    *,
+    src_blocks: np.ndarray,
+    dst_blocks: np.ndarray,
+    group_sizes: Sequence[int],
+    block_indices: Sequence[int],
+    src_block_size_factor: int,
+    dst_block_size_factor: int,
+    src_tensors: Sequence[torch.Tensor],
+    dst_tensors: Sequence[torch.Tensor],
+    kv_cache_groups_data_refs: Sequence[Sequence[CanonicalKVCacheRef]],
+) -> CopyPlan:
+    """Compute pointer/size arrays and per-op canonical ref ids for a job."""
+    num_src_blocks = len(src_blocks)
+    num_dst_blocks = len(dst_blocks)
+    assert len(group_sizes) == len(kv_cache_groups_data_refs)
+    assert len(block_indices) == len(kv_cache_groups_data_refs)
+
+    ref_offsets: list[int] = []
+    ref_keys: list[tuple[int, int]] = []
+    for group_idx, group_data_refs in enumerate(kv_cache_groups_data_refs):
+        ref_offsets.append(len(ref_keys))
+        ref_keys.extend((group_idx, r) for r in range(len(group_data_refs)))
+
+    num_copy_ops = 0
+    for group_size, group_data_refs in zip(group_sizes, kv_cache_groups_data_refs):
+        num_copy_ops += group_size * len(group_data_refs)
+
+    all_src = np.empty(num_copy_ops, dtype=np.int64)
+    all_dst = np.empty(num_copy_ops, dtype=np.int64)
+    all_sizes = np.empty(num_copy_ops, dtype=np.int64)
+    all_ref_ids = np.empty(num_copy_ops, dtype=np.int32)
+
+    src_offset = 0
+    dst_offset = 0
+    op_idx = 0
+    # count total number of bytes copied
+    num_transfer_bytes = 0
+    for group_idx, (
+        group_size,
+        block_idx,
+        group_data_refs,
+    ) in enumerate(zip(group_sizes, block_indices, kv_cache_groups_data_refs)):
+        if group_size == 0:
+            continue
+
+        src_logical_blocks_to_skip = block_idx % src_block_size_factor
+        dst_logical_blocks_to_skip = block_idx % dst_block_size_factor
+        src_logical_blocks_count = group_size + src_logical_blocks_to_skip
+        dst_logical_blocks_count = group_size + dst_logical_blocks_to_skip
+
+        dst_blocks_count = cdiv(dst_logical_blocks_count, dst_block_size_factor)
+        dst_end_offset = dst_offset + dst_blocks_count
+        assert dst_end_offset <= num_dst_blocks
+
+        src_blocks_count = cdiv(src_logical_blocks_count, src_block_size_factor)
+        src_end_offset = src_offset + src_blocks_count
+        assert src_end_offset <= num_src_blocks
+
+        group_src = src_blocks[src_offset:src_end_offset]
+        group_dst = dst_blocks[dst_offset:dst_end_offset]
+
+        for ref_idx, data_ref in enumerate(group_data_refs):
+            t_idx = data_ref.tensor_idx
+            end_idx = op_idx + group_size
+
+            compute_sub_block_ptrs(
+                group_src,
+                src_block_size_factor,
+                all_src[op_idx:end_idx],
+                src_tensors[t_idx],
+                skip_count=src_logical_blocks_to_skip,
+            )
+            compute_sub_block_ptrs(
+                group_dst,
+                dst_block_size_factor,
+                all_dst[op_idx:end_idx],
+                dst_tensors[t_idx],
+                skip_count=dst_logical_blocks_to_skip,
+            )
+
+            all_sizes[op_idx:end_idx] = data_ref.page_size_bytes
+            all_ref_ids[op_idx:end_idx] = ref_offsets[group_idx] + ref_idx
+            num_transfer_bytes += group_size * data_ref.page_size_bytes
+            op_idx = end_idx
+
+        src_offset = src_end_offset
+        dst_offset = dst_end_offset
+
+    assert src_offset == num_src_blocks
+    assert dst_offset == num_dst_blocks
+    assert op_idx == num_copy_ops
+
+    return CopyPlan(
+        src_ptrs=all_src,
+        dst_ptrs=all_dst,
+        sizes=all_sizes,
+        num_bytes=num_transfer_bytes,
+        op_ref_ids=all_ref_ids,
+        ref_keys=ref_keys,
+    )
+
+
+def build_prefetch_chunks(
+    plan: CopyPlan,
+    max_chunks: int = DEFAULT_PREFETCH_CHUNKS,
+) -> list[PrefetchChunk]:
+    """Split a copy plan into per-layer chunks (or block-range chunks).
+
+    Ops for a canonical data ref (one layer, or a packed group of layers) are
+    contiguous in the plan, so each ref becomes one chunk. When the plan has
+    only a single ref (e.g. the cross-layer uniform KV layout) and more than
+    one op, the plan is split into up to `max_chunks` contiguous block-range
+    chunks that all carry that ref key.
+    """
+    n = len(plan.sizes)
+    if n == 0:
+        return []
+
+    chunks: list[PrefetchChunk] = []
+    start = 0
+    for i in range(1, n + 1):
+        if i == n or plan.op_ref_ids[i] != plan.op_ref_ids[start]:
+            ref_key = plan.ref_keys[int(plan.op_ref_ids[start])]
+            chunks.append(PrefetchChunk(start, i, frozenset({ref_key})))
+            start = i
+
+    if len(chunks) == 1 and n > 1:
+        ref_keys = chunks[0].ref_keys
+        num_chunks = min(max(1, max_chunks), n)
+        bounds = np.linspace(0, n, num_chunks + 1, dtype=np.int64)
+        return [
+            PrefetchChunk(int(bounds[i]), int(bounds[i + 1]), ref_keys)
+            for i in range(num_chunks)
+            if bounds[i] < bounds[i + 1]
+        ]
+    return chunks
+
+
 class SingleDirectionOffloadingHandler(OffloadingHandler):
     """
     SingleDirectionOffloadingHandler handles transfers for a single direction,
@@ -141,6 +317,7 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
         gpu_to_cpu: bool,
         mmap_region: SharedOffloadRegion | None = None,
         group_mmap_regions: dict[int, SharedOffloadRegion] | None = None,
+        layerwise_prefetch: bool = False,
     ):
         """
         Initialize a SingleDirectionOffloadingHandler.
@@ -153,6 +330,8 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
                 Order should match gpu_tensors.
             kv_cache_groups_data_refs: list of CanonicalKVCacheRef per group.
             gpu_to_cpu: if True, transfer from GPU to CPU; otherwise CPU to GPU.
+            layerwise_prefetch: if True, split CPU->GPU load-back copy ops into
+                per-layer (or block-range) chunks with per-chunk CUDA events.
         """
         assert len(gpu_tensors) == len(cpu_tensors)
         assert len(gpu_tensors) > 0
@@ -184,6 +363,9 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
         self.dst_block_size_factor = block_size_factor if self.gpu_to_cpu else 1
 
         self.transfer_type = ("GPU", "CPU") if self.gpu_to_cpu else ("CPU", "GPU")
+        # CP23 milestone 2: chunked CPU->GPU load-back (per-layer/per-chunk
+        # events). Stores (GPU->CPU) always stay a single batch.
+        self.layerwise_prefetch: bool = bool(layerwise_prefetch) and not gpu_to_cpu
         # mmap_region to clean up on shutdown (gpu_to_cpu handler owns it)
         self._mmap_region = mmap_region
         self._group_mmap_regions = dict(group_mmap_regions or {})
@@ -205,9 +387,6 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
         dst_blocks = dst_spec.block_ids
         assert src_blocks.ndim == 1
         assert dst_blocks.ndim == 1
-
-        num_src_blocks = len(src_blocks)
-        num_dst_blocks = len(dst_blocks)
 
         # There are 2 types of transfers:
         # 1. GPU -> CPU
@@ -238,80 +417,22 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
         block_indices = gpu_spec.block_indices
         assert len(block_indices) == len(self.kv_cache_groups_data_refs)
 
-        num_copy_ops = 0
-        for group_size, group_data_refs in zip(
-            group_sizes, self.kv_cache_groups_data_refs
-        ):
-            num_copy_ops += group_size * len(group_data_refs)
-
-        all_src = np.empty(num_copy_ops, dtype=np.int64)
-        all_dst = np.empty(num_copy_ops, dtype=np.int64)
-        all_sizes = np.empty(num_copy_ops, dtype=np.int64)
-
-        src_offset = 0
-        dst_offset = 0
-        op_idx = 0
-        # count total number of bytes copied
-        num_transfer_bytes = 0
-        for group_size, block_idx, group_data_refs in zip(
-            group_sizes, block_indices, self.kv_cache_groups_data_refs
-        ):
-            if group_size == 0:
-                continue
-
-            src_logical_blocks_to_skip = block_idx % self.src_block_size_factor
-            dst_logical_blocks_to_skip = block_idx % self.dst_block_size_factor
-            src_logical_blocks_count = group_size + src_logical_blocks_to_skip
-            dst_logical_blocks_count = group_size + dst_logical_blocks_to_skip
-
-            dst_blocks_count = cdiv(
-                dst_logical_blocks_count, self.dst_block_size_factor
-            )
-            dst_end_offset = dst_offset + dst_blocks_count
-            assert dst_end_offset <= num_dst_blocks
-
-            src_blocks_count = cdiv(
-                src_logical_blocks_count, self.src_block_size_factor
-            )
-            src_end_offset = src_offset + src_blocks_count
-            assert src_end_offset <= num_src_blocks
-
-            group_src = src_blocks[src_offset:src_end_offset]
-            group_dst = dst_blocks[dst_offset:dst_end_offset]
-
-            for data_ref in group_data_refs:
-                t_idx = data_ref.tensor_idx
-                end_idx = op_idx + group_size
-
-                compute_sub_block_ptrs(
-                    group_src,
-                    self.src_block_size_factor,
-                    all_src[op_idx:end_idx],
-                    self.src_tensors[t_idx],
-                    skip_count=src_logical_blocks_to_skip,
-                )
-                compute_sub_block_ptrs(
-                    group_dst,
-                    self.dst_block_size_factor,
-                    all_dst[op_idx:end_idx],
-                    self.dst_tensors[t_idx],
-                    skip_count=dst_logical_blocks_to_skip,
-                )
-
-                all_sizes[op_idx:end_idx] = data_ref.page_size_bytes
-                num_transfer_bytes += group_size * data_ref.page_size_bytes
-                op_idx = end_idx
-
-            src_offset = src_end_offset
-            dst_offset = dst_end_offset
-
-        assert src_offset == num_src_blocks
-        assert dst_offset == num_dst_blocks
-        assert op_idx == num_copy_ops
-
-        batch_src = torch.from_numpy(all_src)
-        batch_dst = torch.from_numpy(all_dst)
-        batch_sizes = torch.from_numpy(all_sizes)
+        plan = build_copy_plan(
+            src_blocks=src_blocks,
+            dst_blocks=dst_blocks,
+            group_sizes=group_sizes,
+            block_indices=block_indices,
+            src_block_size_factor=self.src_block_size_factor,
+            dst_block_size_factor=self.dst_block_size_factor,
+            src_tensors=self.src_tensors,
+            dst_tensors=self.dst_tensors,
+            kv_cache_groups_data_refs=self.kv_cache_groups_data_refs,
+        )
+        num_copy_ops = len(plan.sizes)
+        num_transfer_bytes = plan.num_bytes
+        batch_src = torch.from_numpy(plan.src_ptrs)
+        batch_dst = torch.from_numpy(plan.dst_ptrs)
+        batch_sizes = torch.from_numpy(plan.sizes)
 
         stream = self._stream_pool.pop() if self._stream_pool else torch.cuda.Stream()
         start_event = (
@@ -342,15 +463,38 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
         # writing; we must keep STREAM ordering so source reads are gated
         # by the transfer stream's wait_stream(compute) barrier.
         is_src_access_order_any = not self.gpu_to_cpu
+        chunk_events: list[torch.Event] = []
+        chunk_ref_keys: list[frozenset[tuple[int, int]]] = []
+        prefetch_chunks = build_prefetch_chunks(plan) if self.layerwise_prefetch else []
         with torch.cuda.stream(stream):
             start_event.record(stream)
             if num_copy_ops > 0:
-                ops.swap_blocks_batch(
-                    batch_src,
-                    batch_dst,
-                    batch_sizes,
-                    is_src_access_order_any=is_src_access_order_any,
-                )
+                if prefetch_chunks:
+                    # Chunked CPU->GPU load-back: each chunk is its own
+                    # swap_blocks_batch (cuMemcpyBatchAsync / cudaMemcpyAsync)
+                    # with a completion event so layers become ready in order.
+                    for chunk in prefetch_chunks:
+                        ops.swap_blocks_batch(
+                            batch_src[chunk.start : chunk.end],
+                            batch_dst[chunk.start : chunk.end],
+                            batch_sizes[chunk.start : chunk.end],
+                            is_src_access_order_any=is_src_access_order_any,
+                        )
+                        chunk_event = (
+                            self._event_pool.pop()
+                            if self._event_pool
+                            else torch.Event(enable_timing=True)
+                        )
+                        chunk_event.record(stream)
+                        chunk_events.append(chunk_event)
+                        chunk_ref_keys.append(chunk.ref_keys)
+                else:
+                    ops.swap_blocks_batch(
+                        batch_src,
+                        batch_dst,
+                        batch_sizes,
+                        is_src_access_order_any=is_src_access_order_any,
+                    )
             end_event.record(stream)
 
         self._transfer_events[job_id] = end_event
@@ -361,6 +505,8 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
                 start_event=start_event,
                 end_event=end_event,
                 num_bytes=num_transfer_bytes,
+                chunk_events=chunk_events,
+                chunk_ref_keys=chunk_ref_keys,
             )
         )
 
@@ -386,6 +532,7 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
             self._stream_pool.append(transfer.stream)
             self._event_pool.append(transfer.end_event)
             self._event_pool.append(transfer.start_event)
+            self._event_pool.extend(transfer.chunk_events)
             del self._transfer_events[transfer.job_id]
         return results
 
@@ -394,6 +541,59 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
             event = self._transfer_events.get(job_id)
             if event is not None:
                 event.synchronize()
+
+    def wait_for_layer(
+        self,
+        layer_refs: Collection[tuple[int, int]],
+        stream: torch.cuda.Stream | None = None,
+        job_ids: Collection[int] | None = None,
+    ) -> int:
+        """Wait for in-flight chunk events covering the given layer refs.
+
+        Args:
+            layer_refs: canonical ``(group_idx, ref_idx)`` keys of the layer.
+            stream: if given, make this stream wait on each matching event
+                (non-blocking host-side); otherwise synchronize host-side.
+            job_ids: if given, only consider transfers with these job IDs.
+
+        Returns:
+            Number of chunk events waited on.
+        """
+        wanted = set(layer_refs)
+        if not wanted:
+            return 0
+        allowed_jobs = None if job_ids is None else set(job_ids)
+        waited = 0
+        for transfer in self._transfers:
+            if allowed_jobs is not None and transfer.job_id not in allowed_jobs:
+                continue
+            for refs, event in zip(transfer.chunk_ref_keys, transfer.chunk_events):
+                if not (refs & wanted):
+                    continue
+                if stream is not None:
+                    stream.wait_event(event)
+                else:
+                    event.synchronize()
+                waited += 1
+        return waited
+
+    def layer_ready(
+        self,
+        layer_refs: Collection[tuple[int, int]],
+        job_ids: Collection[int] | None = None,
+    ) -> bool:
+        """Return True when no in-flight chunk covering ``layer_refs`` is pending."""
+        wanted = set(layer_refs)
+        if not wanted:
+            return True
+        allowed_jobs = None if job_ids is None else set(job_ids)
+        for transfer in self._transfers:
+            if allowed_jobs is not None and transfer.job_id not in allowed_jobs:
+                continue
+            for refs, event in zip(transfer.chunk_ref_keys, transfer.chunk_events):
+                if refs & wanted and not event.query():
+                    return False
+        return True
 
     def shutdown(self) -> None:
         while self._transfers:
@@ -461,6 +661,7 @@ class CpuGpuOffloadingHandlers:
         group_page_sizes: dict[int, int] | None = None,
         group_mmap_regions: dict[int, SharedOffloadRegion] | None = None,
         group_num_blocks: dict[int, int] | None = None,
+        layerwise_prefetch: bool = False,
     ):
         gpu_tensors: list[torch.Tensor] = []
         cpu_tensors: list[torch.Tensor] = []
@@ -553,6 +754,7 @@ class CpuGpuOffloadingHandlers:
                 block_size_factor=block_size_factor,
                 kv_cache_groups_data_refs=kv_caches.group_data_refs,
                 gpu_to_cpu=False,
+                layerwise_prefetch=layerwise_prefetch,
             )
         except Exception:
             # No transfers can have been submitted before construction returns.

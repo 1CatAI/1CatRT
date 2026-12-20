@@ -295,8 +295,8 @@ def test_spec_config_validation():
         _make_spec({"write_policy": "invalid"})
     with pytest.raises(ValueError, match="hit_threshold"):
         _make_spec({"hit_threshold": 0})
-    with pytest.raises(ValueError, match="layerwise_prefetch"):
-        _make_spec({"layerwise_prefetch": True})
+    assert _make_spec({"layerwise_prefetch": True}).layerwise_prefetch is True
+    assert _make_spec({"layerwise_prefetch": "on"}).layerwise_prefetch is True
     with pytest.raises(ValueError, match="write_back_window_blocks"):
         _make_spec({"write_back_window_blocks": 0})
     with pytest.raises(ValueError, match="layerwise_prefetch"):

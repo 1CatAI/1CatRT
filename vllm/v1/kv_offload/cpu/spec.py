@@ -272,6 +272,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             group_num_blocks=(
                 self.cpu_group_num_blocks if self.partition_by_group else None
             ),
+            layerwise_prefetch=self.layerwise_prefetch,
         )
 
     def get_handlers(

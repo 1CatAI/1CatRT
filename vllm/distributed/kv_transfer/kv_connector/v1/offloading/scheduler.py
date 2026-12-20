@@ -131,6 +131,8 @@ class SchedulerOffloadConfig(NamedTuple):
     # See OffloadingSpec.write_policy / write_back_window_blocks.
     write_policy: str = "write_through"
     write_back_window_blocks: int | None = None
+    # See OffloadingSpec.layerwise_prefetch.
+    layerwise_prefetch: bool = False
 
     @classmethod
     def from_spec(cls, spec: OffloadingSpec) -> "SchedulerOffloadConfig":
@@ -260,6 +262,7 @@ class SchedulerOffloadConfig(NamedTuple):
             demote_superseded_states=getattr(spec, "demote_superseded_states", True),
             write_policy=write_policy,
             write_back_window_blocks=write_back_window_blocks,
+            layerwise_prefetch=getattr(spec, "layerwise_prefetch", False),
         )
 
 
@@ -438,6 +441,53 @@ class OffloadingConnectorScheduler:
 
     def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
         self._gpu_block_pool = gpu_block_pool
+        set_lookup = getattr(self.manager, "set_gpu_presence_lookup", None)
+        if callable(set_lookup):
+            set_lookup(self._gpu_presence_lookup)
+
+    def _gpu_presence_lookup(self, key: OffloadKey) -> bool:
+        """Live GPU-tier presence check against the bound GPU block pool."""
+        pool = getattr(self, "_gpu_block_pool", None)
+        if pool is None:
+            return False
+        get_cached_block = getattr(pool, "get_cached_block", None)
+        if get_cached_block is None:
+            return False
+        return (
+            get_cached_block(get_offload_block_hash(key), [get_offload_group_idx(key)])
+            is not None
+        )
+
+    def _record_gpu_presence(
+        self, req_status: RequestOffloadState, num_gpu_tokens: int
+    ) -> None:
+        """Record GPU-tier presence/hits for blocks already in the GPU cache."""
+        keys: list[OffloadKey] = []
+        for group_config in self.config.kv_group_configs:
+            group_state = req_status.group_states[group_config.group_idx]
+            num_blocks = min(
+                len(group_state.offload_keys),
+                num_gpu_tokens // group_config.offloaded_block_size,
+            )
+            if num_blocks > 0:
+                keys.extend(group_state.offload_keys[:num_blocks])
+        if keys:
+            self.manager.record_gpu_hits(keys)
+
+    def presence_stats(self) -> dict[str, int]:
+        """Return per-tier presence / hit counters from the manager."""
+        stats = getattr(self.manager, "presence_stats", None)
+        return dict(stats()) if callable(stats) else {}
+
+    def tier_presence(self, key: OffloadKey) -> int:
+        """Return the tier bitmask (GPU/CPU) holding ``key``."""
+        getter = getattr(self.manager, "tier_presence", None)
+        return int(getter(key)) if callable(getter) else 0
+
+    def prefix_presence(self, keys: Iterable[OffloadKey]) -> int:
+        """Return the tier bitmask holding every key of a prefix chain."""
+        getter = getattr(self.manager, "prefix_presence", None)
+        return int(getter(keys)) if callable(getter) else 0
 
     def _generate_job_id(self) -> int:
         job_id = self._job_counter
@@ -753,6 +803,8 @@ class OffloadingConnectorScheduler:
             num_hit_tokens = self._lookup(req_status)
         served_tokens = num_computed_tokens + (num_hit_tokens or 0)
         req_status.update_num_hit_blocks(served_tokens)
+        # Blocks in the local (GPU) prefix cache are GPU-tier presence hits.
+        self._record_gpu_presence(req_status, num_computed_tokens)
 
         # Marconi-style junction discovered in the external tier: the full
         # attention prefix reaches further than the sparse groups can serve.
@@ -1389,6 +1441,7 @@ class OffloadingConnectorScheduler:
                 boundary_store_jobs | normal_store_jobs | write_back_store_jobs
             ),
             jobs_to_flush=self._current_batch_jobs_to_flush,
+            scheduled_req_ids=set(scheduler_output.num_scheduled_tokens),
         )
         self._current_batch_load_jobs = {}
         self._current_batch_jobs_to_flush = set()
