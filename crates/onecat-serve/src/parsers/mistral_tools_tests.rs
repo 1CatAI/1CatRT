@@ -439,6 +439,105 @@ fn mistral_reasoning_implicit_close_and_disabled_strip_orphan_close() {
 }
 
 #[test]
+fn mistral_repro_garbled_call_id_recovers_declared_tool() {
+    let tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }
+        }),
+    ];
+    let schemas = ToolParamSchemaIndex::from_raw_tools(Some(&tools));
+    let raw = concat!(
+        "[TOOL_CALLS]bashน้าที่call_example_0001[ARGS]",
+        r#"{"command": "wc -l docs/rpc-commands.md; rg -n '^## |^### |get_available_models|set_model|cycle_model|reload|model' docs/rpc-commands.md | head -140", "timeout": 30}"#,
+        r#"[TOOL_CALLS]read":["path"] type="string" type="string""}"#,
+    );
+
+    let parsed = parse_complete_with_finish_stop_and_tools(
+        ParserFamily::Mistral5,
+        raw,
+        false,
+        true,
+        true,
+        FinishReason::Stop,
+        None,
+        schemas.clone(),
+    );
+    assert!(!parsed.invalid_tool_call);
+    assert_eq!(parsed.content, "");
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].id, "call_example_0001");
+    assert_eq!(parsed.tool_calls[0].name, "bash");
+    assert_eq!(
+        serde_json::from_str::<Value>(&parsed.tool_calls[0].arguments).unwrap(),
+        json!({
+            "command": "wc -l docs/rpc-commands.md; rg -n '^## |^### |get_available_models|set_model|cycle_model|reload|model' docs/rpc-commands.md | head -140",
+            "timeout": 30
+        })
+    );
+
+    let mut parser =
+        OutputStreamParser::with_tool_schemas(ParserFamily::Mistral5, false, true, true, schemas);
+    let mut events = Vec::new();
+    for ch in raw.chars() {
+        events.extend(parser.push(&ch.to_string()));
+    }
+    events.extend(parser.finish());
+    assert!(!parser.invalid_tool_call(FinishReason::Stop, None));
+    let streamed = crate::parsers::collect_parsed_events(ParserFamily::Mistral5, events);
+    assert_eq!(streamed.content, "");
+    assert_eq!(streamed.tool_calls.len(), 1);
+    assert_eq!(streamed.tool_calls[0].id, "call_example_0001");
+    assert_eq!(streamed.tool_calls[0].name, "bash");
+    assert_eq!(
+        streamed.tool_calls[0].arguments,
+        parsed.tool_calls[0].arguments
+    );
+}
+
+#[test]
+fn mistral_prose_with_declared_tool_name_stays_content() {
+    let schemas = bash_tool_schemas();
+    for raw in [
+        "Docs: the marker [TOOL_CALLS]bash is only prose here.",
+        "Use `[TOOL_CALLS]bash` when describing the wire format.",
+        "A literal [TOOL_CALLS]read mention stays text.",
+    ] {
+        let parsed = parse_complete_with_finish_stop_and_tools(
+            ParserFamily::Mistral5,
+            raw,
+            false,
+            true,
+            true,
+            FinishReason::Stop,
+            None,
+            schemas.clone(),
+        );
+        assert!(!parsed.invalid_tool_call, "{raw}");
+        assert!(parsed.tool_calls.is_empty(), "{raw}");
+        assert_eq!(parsed.content, raw);
+    }
+}
+
+#[test]
 fn malformed_calls_do_not_end_as_an_empty_success() {
     let family = ParserFamily::Mistral5;
     let partial = "[TOOL_CALLS]edit[ARGS]{\"body\":";
