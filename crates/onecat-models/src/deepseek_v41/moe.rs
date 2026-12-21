@@ -181,7 +181,8 @@ impl DeepseekV41Rank {
             collapse_pre_fp32: collapse_pre.as_typed_ptr::<f32>(),
             collapse_norm_w_fp16: collapse_norm_w.as_ptr(),
             collapse_out_fp16: self.d_block_out_fp16.as_mut_ptr(),
-            collapse_cbuf_fp32: ptr::null_mut(),
+            collapse_cbuf_fp32: DeviceMutPtr::from_buf(&self.d_moe_out_fp32)
+                .as_typed_mut_ptr::<f32>(),
             collapse_inv_rms_fp32: ptr::null_mut(),
             next_fn_weight_fp16: ptr::null(),
             next_scale_fp32: ptr::null(),
