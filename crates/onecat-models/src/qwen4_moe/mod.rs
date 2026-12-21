@@ -35,6 +35,7 @@ mod qsa;
 mod qsa_prefill;
 mod runner;
 mod shared;
+mod tiered_kv;
 mod types;
 mod weights;
 
@@ -61,7 +62,8 @@ pub use self::ple_prefetch::{
 
 use crate::blocks::{
     DcpAttentionState, LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig,
-    UnifiedLmHead, VisionBridge, resolve_max_batch, verify_replay_dims_eligible,
+    TieredKvLaneScratch, UnifiedLmHead, VisionBridge, resolve_max_batch,
+    verify_replay_dims_eligible,
 };
 
 use self::buffers::{alloc_kv_and_gdn_caches, detect_moe_prepack_workspace_bytes};
@@ -81,6 +83,7 @@ use self::weights::{resolve_embed_and_lm_head, resolve_hc_weights, resolve_targe
 pub struct Qwen4MoeRank {
     shared: Arc<Qwen4Shared>,
     scratch: Qwen4Scratch,
+    pub(super) tiered_scratch: Option<TieredKvLaneScratch>,
     pub(super) accel: AccelerationProfile,
 
     pub(super) dcp: Option<DcpAttentionState>,
@@ -113,6 +116,7 @@ impl Qwen4MoeRank {
         Qwen4ExecView {
             shared: &self.shared,
             scratch: &self.scratch,
+            tiered_scratch: self.tiered_scratch.as_ref(),
             dcp: self.dcp.as_ref(),
             d_block_table: &self.step_io.d_block_table,
             max_step_tokens: self.step_io.max_step_tokens,
@@ -355,7 +359,22 @@ impl Qwen4MoeRank {
             stream,
         )?;
         let kv_arena = caches.kv_arena;
+        let tiered_kv = caches.tiered_kv;
+        let total_virtual_blocks = caches.total_virtual_blocks;
         let gdn_pool = caches.gdn_pool;
+        let tiered_scratch = if tiered_kv.is_some() {
+            Some(TieredKvLaneScratch::alloc(
+                sess,
+                0,
+                kv_arena.num_layers(),
+                max_step_tokens,
+                max_batch.max(spec_max_batch),
+                max_blocks_per_seq_cap,
+                stream,
+            )?)
+        } else {
+            None
+        };
         let dcp = if plan.dcp_size > 1 {
             Some(DcpAttentionState::alloc(
                 sess,
@@ -397,7 +416,7 @@ impl Qwen4MoeRank {
                 block_size,
                 plan.kv_codec,
                 max_pos,
-                kv_arena.total_blocks,
+                total_virtual_blocks + 1,
                 caches.df_ring,
                 max_step_tokens,
                 max_batch,
@@ -427,7 +446,7 @@ impl Qwen4MoeRank {
                 head_dim,
                 block_size,
                 plan.kv_codec,
-                kv_arena.total_blocks,
+                total_virtual_blocks + 1,
                 qsa_page_size_idx,
                 qsa_indexer_dim,
                 caches.qsa_ring_slot_bytes,
@@ -575,7 +594,8 @@ impl Qwen4MoeRank {
             has_vision = vision.has_vision(),
             num_experts,
             top_k,
-            usable_kv_blocks = kv_arena.usable_blocks,
+            usable_kv_blocks = total_virtual_blocks,
+            l1_hot_kv_blocks = kv_arena.usable_blocks,
             phys_kv_blocks = kv_arena.phys_total_blocks,
             dcp_size = plan.dcp_size,
             usable_gdn_slots = gdn_pool.usable_slots,
@@ -685,6 +705,7 @@ impl Qwen4MoeRank {
             layers,
             cos_sin_cache,
             kv_arena,
+            tiered_kv,
             gdn_pool,
             k_idx_caches: caches.k_idx_caches,
             qsa_raw_k_rings: caches.qsa_raw_k_rings,
@@ -696,6 +717,7 @@ impl Qwen4MoeRank {
         Ok(Self {
             shared,
             scratch,
+            tiered_scratch,
             accel,
             dcp,
             step_io,
