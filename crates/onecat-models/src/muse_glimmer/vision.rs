@@ -122,7 +122,8 @@ impl MuseGlimmerVisionState {
         if max_merged > 0 {
             self.ensure_pos(sess, max_merged)?;
             self.ensure_embeds(sess, max_merged * th)?;
-            self.ws.ensure_for_dims(sess, &self.tower, max_rows, max_merged, max_windows)?;
+            self.ws
+                .ensure_for_dims(sess, &self.tower, max_rows, max_merged, max_windows)?;
         }
         Ok(())
     }
