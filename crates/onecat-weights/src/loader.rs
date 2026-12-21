@@ -746,7 +746,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ev(ample, 40 * GIB, 10 * GIB, 20 * GIB), 0);
-
         // Non-PLE pack never triggers PLE eviction.
         let host62 = HostMemSnapshot {
             mem_total_bytes: 62 * GIB,
@@ -754,7 +753,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ev(host62, 40 * GIB, 10 * GIB, 0), 0);
-
         // Flash-Next on 62 GiB host (84 GiB .1cw + 51 GiB PLE): evicts 100% of .1cw so
         // 51 GiB PLE stays resident with zero decode page faults, while 256 GiB host retains 100%.
         let evict_fn = ev(host62, 84 * GIB, 21 * GIB, 51 * GIB);
