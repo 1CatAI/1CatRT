@@ -10,6 +10,7 @@ mod pd_reserve;
 mod prefix_policy;
 pub mod prefix_state;
 pub mod ssm_pool;
+pub mod state_tier;
 pub mod unified_radix;
 
 /// Backwards-compatible module path alias for [`unified_radix`].
@@ -28,6 +29,9 @@ pub use prefix_state::{
     SparseCheckpointPolicy,
 };
 pub use ssm_pool::GdnStatePool;
+pub use state_tier::{
+    L2StateCache, L2StateEntry, L2StateMetrics, StateL2DemoteOp, StateL2PromoteOp,
+};
 pub use unified_radix::{
     EvictedBlocks, NodeId, PrefixKey, PrefixToken, RadixCache, RadixMatch, UnifiedRadixCache,
     UnitEvictionStats, lora_adapter_hash, mix_image_patch_hash, root_prefix_seed,

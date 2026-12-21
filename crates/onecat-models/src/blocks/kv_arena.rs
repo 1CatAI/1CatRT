@@ -22,6 +22,9 @@ pub use pack::KvPageFirstPacker;
 #[macro_export]
 macro_rules! delegate_kv_arena_hicache {
     ($($field:ident).+) => {
+        $crate::delegate_kv_arena_hicache!($($field).+; extra_init = |_this, _sess, _stream| Ok(()));
+    };
+    ($($field:ident).+; extra_init = |$this:ident, $sess:ident, $stream:ident| $extra:expr) => {
         #[inline]
         fn kv_host_bytes_per_block(&self) -> usize {
             self.$($field).+.host_bytes_per_block()
@@ -31,7 +34,11 @@ macro_rules! delegate_kv_arena_hicache {
             sess: &onecat_ops::Session,
             stream: onecat_ops::OnecatStream,
         ) -> anyhow::Result<()> {
-            self.$($field).+.init_page_first_packer(sess, stream)
+            self.$($field).+.init_page_first_packer(sess, stream)?;
+            let $this = &*self;
+            let $sess = sess;
+            let $stream = stream;
+            $extra
         }
         fn evict_kv_block_to_host_async(
             &self,

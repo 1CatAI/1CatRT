@@ -4,6 +4,7 @@
 // and Full MTP k=1..4 Speculative Decoding.
 
 mod host_kv_slab;
+mod host_state_slab;
 mod lane_boot;
 mod lane_worker;
 mod lora;
@@ -330,6 +331,7 @@ impl OnecatEngine {
             .map(|r| r.gdn_host_bytes_per_slot)
             .min()
             .unwrap_or(0);
+        let l2_state_slots = reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0);
         let _supports_embeddings = reports.iter().all(|r| r.supports_embeddings);
         let has_vision_tower = reports.iter().all(|r| r.has_vision_tower);
 
@@ -404,6 +406,7 @@ impl OnecatEngine {
                 kv_host_bytes_per_block,
                 gdn_host_bytes_per_slot,
             )
+            .with_l2_state_cache(l2_state_slots)
             .with_mtp_prefix_next(model_cfg.family.uses_shifted_mtp_prefix(Some(&plan.accel)))
             .with_captured_spec_ks(captured_spec_ks);
 

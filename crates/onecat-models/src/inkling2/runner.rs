@@ -585,7 +585,16 @@ impl ModelRunner for Inkling2Rank {
         self.execute_ngram_sync_impl(sync)
     }
 
-    crate::delegate_kv_arena_hicache!(kv_arena);
+    crate::delegate_kv_arena_hicache!(kv_arena; extra_init = |this, sess, stream| {
+        if let Some(ref swa) = this.swa_ring {
+            let extra = this
+                .dspark
+                .as_ref()
+                .and_then(|ds| ds.prefix_swa_kv_arena.as_ref());
+            swa.init_host_packer(sess, extra, stream)?;
+        }
+        Ok(())
+    });
 
     #[inline]
     fn gdn_host_bytes_per_slot(&self) -> usize {

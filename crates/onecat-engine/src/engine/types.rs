@@ -8,7 +8,10 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, HybridCacheTierMetrics, UnitEvictionStats};
+use onecat_kv::{
+    HiCacheEvictOp, HiCachePrefetchOp, HybridCacheTierMetrics, L2StateMetrics, StateL2DemoteOp,
+    StateL2PromoteOp, UnitEvictionStats,
+};
 use onecat_models::blocks::{PoolingStrategy, step_io};
 use onecat_models::{
     ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepCancelGate, StepInput,
@@ -79,6 +82,7 @@ pub struct EngineStats {
     pub prefix_cache_hits: u64,
     pub prefix_cache_lookups: u64,
     pub prefix_state_tiers: Option<HybridCacheTierMetrics>,
+    pub prefix_state_l2: L2StateMetrics,
     pub prefix_unit_eviction: UnitEvictionStats,
     pub hicache_l2_blocks: usize,
     /// Per-rank L2 budget in use, including the amortized state charge.
@@ -121,6 +125,8 @@ pub(super) struct StepDispatch {
     pub(super) tail_saves: Vec<(i32, i32, i32)>,
     pub(super) hicache_evict_ops: Vec<HiCacheEvictOp>,
     pub(super) hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
+    pub(super) state_l2_demote_ops: Vec<StateL2DemoteOp>,
+    pub(super) state_l2_promote_ops: Vec<StateL2PromoteOp>,
     pub(super) dirty_kv_generations: Vec<(i32, u64)>,
     pub(super) kv_overflow_active: bool,
     pub(super) ngram_prefix_seeds: Vec<(i32, Vec<i32>)>,
@@ -143,6 +149,8 @@ pub(super) struct MtpRoundDispatch {
     pub(super) tail_saves: Vec<(i32, i32, i32)>,
     pub(super) hicache_evict_ops: Vec<HiCacheEvictOp>,
     pub(super) hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
+    pub(super) state_l2_demote_ops: Vec<StateL2DemoteOp>,
+    pub(super) state_l2_promote_ops: Vec<StateL2PromoteOp>,
     pub(super) dirty_kv_generations: Vec<(i32, u64)>,
     pub(super) kv_overflow_active: bool,
     pub(super) use_restricted_stream: bool,
@@ -423,6 +431,7 @@ pub(super) struct RankInitReport {
     pub(super) kv_host_bytes_per_block: usize,
     pub(super) gdn_host_bytes_per_slot: usize,
     pub(super) prefix_hicache_bytes_per_rank: usize,
+    pub(super) l2_state_slots: usize,
     pub(super) supports_embeddings: bool,
     pub(super) has_vision_tower: bool,
 }
@@ -664,6 +673,7 @@ pub(super) fn update_stats(
     st.prefix_cache_hits = scheduler.prefix_cache_hits();
     st.prefix_cache_lookups = scheduler.prefix_cache_lookups();
     st.prefix_state_tiers = scheduler.hybrid_cache_tier_metrics();
+    st.prefix_state_l2 = scheduler.l2_state_metrics();
     st.prefix_unit_eviction = scheduler.unit_eviction_stats();
     let hm = scheduler.hicache_metrics();
     st.hicache_l2_blocks = hm.l2_blocks_stored;

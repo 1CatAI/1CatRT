@@ -15,6 +15,10 @@ use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::scheduler_config::SchedulerPolicyConfig;
+use crate::state_pool_budget::{
+    PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
+    resolve_l2_state_pool_budget,
+};
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
@@ -62,6 +66,8 @@ pub struct SM70ExecutionPlan {
     pub prefill_lane: PrefillLanePlan,
     #[serde(default)]
     pub host_kv: HostKvPlan,
+    #[serde(default)]
+    pub prefix_state: PrefixStateBudget,
     #[serde(default)]
     pub scheduler: SchedulerPolicyConfig,
 }
@@ -560,6 +566,55 @@ impl SM70ExecutionPlan {
             vram.kv_cache_bytes,
             vram.num_kv_blocks,
         );
+        let mtp_kv_layers_est = if mtp_steps > 0 {
+            pack_probe
+                .and_then(|p| p.df_kv_geom.map(|(layers, _, _)| layers as u64))
+                .unwrap_or_else(|| model_cfg.mtp_num_hidden_layers.max(1) as u64)
+        } else {
+            0
+        };
+        let (state_kind, gpu_slot_bytes, host_slot_bytes) =
+            estimate_prefix_state_slot_bytes(model_cfg, &effective, kv_codec, mtp_kv_layers_est);
+        let has_ple_mmap = matches!(
+            model_cfg.family,
+            ModelFamily::Qwen4Moe | ModelFamily::Gemma4
+        );
+        let safe_host_ram = probe_safe_host_ram_bytes(vram.estimated_weights_bytes, has_ple_mmap);
+        let explicit_state_host_bytes = if host_kv.prefix_hicache_bytes_per_rank > 0 {
+            host_kv.prefix_hicache_bytes_per_rank
+        } else if config.hicache_cpu_gb > 0.0
+            && model_cfg.family.supports_l2_state_offload()
+            && !model_cfg.family.supports_l2_hicache()
+        {
+            ((f64::from(config.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
+                / (config.tp_size.max(1) as f64)) as u64
+        } else {
+            0
+        };
+        let (l2_host_slots, l2_host_bytes_per_rank, l2_auto_enabled) = resolve_l2_state_pool_budget(
+            state_kind,
+            model_cfg.family.supports_l2_state_offload(),
+            model_cfg.family.supports_l2_hicache(),
+            config.enable_prefix_cache,
+            host_slot_bytes,
+            config.tp_size,
+            explicit_state_host_bytes,
+            scheduler.auto_l2_state_pool,
+            safe_host_ram,
+        );
+        let prefix_state = PrefixStateBudget {
+            kind: state_kind,
+            gpu_bytes_per_slot: gpu_slot_bytes,
+            host_bytes_per_slot: host_slot_bytes,
+            l1_gpu_slots: if state_kind.has_prefix_state() && config.enable_prefix_cache {
+                budget.prefix_gdn_slots_est
+            } else {
+                0
+            },
+            l2_host_slots,
+            l2_host_bytes_per_rank,
+            l2_auto_enabled,
+        };
         if !host_kv.active_sparse_enabled() || effective.max_context > host_kv.total_capacity_tokens
         {
             vram.validate_requested_max_context(&effective, model_cfg, dcp_size)?;
@@ -633,6 +688,7 @@ impl SM70ExecutionPlan {
             accel,
             prefill_lane,
             host_kv,
+            prefix_state,
             scheduler,
         })
     }

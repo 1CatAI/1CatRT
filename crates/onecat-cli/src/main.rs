@@ -190,7 +190,8 @@ async fn main() -> Result<()> {
             json,
             scheduler,
         } => {
-            let sched_policy = scheduler.into_policy_config()?;
+            let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
+            let hicache_gb = hicache_gb.unwrap_or(0.0).max(0.0);
             let resolved_tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
             let overlays = PackOverlayArgs {
                 dflash2_dir,
@@ -270,7 +271,8 @@ async fn main() -> Result<()> {
             spec_gpu_timing,
             scheduler,
         } => {
-            let sched_policy = scheduler.into_policy_config()?;
+            let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
+            let hicache_gb = hicache_gb.unwrap_or(0.0).max(0.0);
             let resolved_max_concurrency =
                 resolve_bench_max_concurrency(concurrency, max_concurrency)?;
             let resolved_max_context =
@@ -422,7 +424,8 @@ async fn main() -> Result<()> {
             pd_min_prompt,
             scheduler,
         } => {
-            let sched_policy = scheduler.into_policy_config()?;
+            let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
+            let hicache_gb = hicache_gb.unwrap_or(0.0).max(0.0);
             let default_chat_template_kwargs = default_chat_template_kwargs
                 .as_deref()
                 .map(cli_args::parse_default_chat_template_kwargs)

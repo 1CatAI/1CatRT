@@ -290,12 +290,19 @@ impl CapturedGraphTracker {
                     self.vision_scratch_armed = false;
                     return true;
                 }
-                if !s.input.lora_adapter_ids.is_empty() || !s.hicache_evict_ops.is_empty() {
+                if !s.input.lora_adapter_ids.is_empty()
+                    || !s.hicache_evict_ops.is_empty()
+                    || !s.state_l2_demote_ops.is_empty()
+                    || !s.state_l2_promote_ops.is_empty()
+                {
                     return true;
                 }
             }
             ScheduledWork::MtpRound(m) => {
-                if !m.hicache_evict_ops.is_empty() {
+                if !m.hicache_evict_ops.is_empty()
+                    || !m.state_l2_demote_ops.is_empty()
+                    || !m.state_l2_promote_ops.is_empty()
+                {
                     return true;
                 }
             }

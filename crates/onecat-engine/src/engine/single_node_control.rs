@@ -40,7 +40,9 @@ pub(super) fn requeue_unexecuted_step_ops(
     let had_ops = !step.released_gdn_slots.is_empty()
         || !step.tail_saves.is_empty()
         || !step.hicache_evict_ops.is_empty()
-        || !step.hicache_prefetch_ops.is_empty();
+        || !step.hicache_prefetch_ops.is_empty()
+        || !step.state_l2_demote_ops.is_empty()
+        || !step.state_l2_promote_ops.is_empty();
     if !step.tail_saves.is_empty() {
         scheduler.requeue_tail_saves(&step.tail_saves);
         step.tail_saves.clear();
@@ -53,6 +55,11 @@ pub(super) fn requeue_unexecuted_step_ops(
         scheduler.requeue_hicache_ops(&step.hicache_evict_ops, &step.hicache_prefetch_ops);
         step.hicache_evict_ops.clear();
         step.hicache_prefetch_ops.clear();
+    }
+    if !step.state_l2_demote_ops.is_empty() || !step.state_l2_promote_ops.is_empty() {
+        scheduler.requeue_state_l2_ops(&step.state_l2_demote_ops, &step.state_l2_promote_ops);
+        step.state_l2_demote_ops.clear();
+        step.state_l2_promote_ops.clear();
     }
     had_ops
 }
@@ -397,6 +404,7 @@ pub(super) fn apply_wake_reports(
         .unwrap_or_else(|| {
             super::host_kv_slab::hicache_per_rank_bytes(sched_cfg.hicache_cpu_gb, sched_cfg.tp_size)
         });
+    let l2_state_slots = reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0);
     *scheduler = sched_cfg
         .build_tiered(
             kv_blocks,
@@ -410,6 +418,7 @@ pub(super) fn apply_wake_reports(
             kv_host_bpb,
             gdn_host_bps,
         )
+        .with_l2_state_cache(l2_state_slots)
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
         .with_mtp_prefix_next(
             sched_cfg

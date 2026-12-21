@@ -565,10 +565,16 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                                             &mtp.hicache_evict_ops,
                                             &mtp.hicache_prefetch_ops,
                                         );
+                                        scheduler.requeue_state_l2_ops(
+                                            &mtp.state_l2_demote_ops,
+                                            &mtp.state_l2_promote_ops,
+                                        );
                                         mtp.released_gdn_slots.clear();
                                         mtp.tail_saves.clear();
                                         mtp.hicache_evict_ops.clear();
                                         mtp.hicache_prefetch_ops.clear();
+                                        mtp.state_l2_demote_ops.clear();
+                                        mtp.state_l2_promote_ops.clear();
                                     }
                                     None => {}
                                 }

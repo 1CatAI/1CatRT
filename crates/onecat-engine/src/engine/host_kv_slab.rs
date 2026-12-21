@@ -226,6 +226,7 @@ pub(super) struct RankHiCacheHost {
     kv_block_bytes: usize,
     max_slots: usize,
     gdn_slot_bytes: usize,
+    max_gdn_host_bufs: usize,
     replica_group_size: usize,
     is_replica_leader: bool,
     slot_hashes: HashMap<usize, u64>,
@@ -295,11 +296,15 @@ impl RankHiCacheHost {
             gdn_slot_kb = format_args!("{:.1}", gdn_slot_bytes as f64 / 1024.0),
             "allocated unified L2 pinned CPU host HiCache slab (batched page_first DMA)"
         );
+        let max_gdn_host_bufs = (per_rank_bytes / 2)
+            .checked_div(gdn_slot_bytes)
+            .map_or(0, |n| n.max(16));
         Ok(Some(Self {
             kv_slab,
             kv_block_bytes,
             max_slots,
             gdn_slot_bytes,
+            max_gdn_host_bufs,
             replica_group_size,
             is_replica_leader,
             slot_hashes: HashMap::new(),
@@ -358,6 +363,8 @@ impl RankHiCacheHost {
             let prev_hash = self.slot_hashes.get(&op.l2_slot_id).copied();
             if let Some(gdn_slot) = op.gdn_snapshot_slot
                 && self.gdn_slot_bytes > 0
+                && (self.gdn_bufs.contains_key(&op.l2_slot_id)
+                    || self.gdn_bufs.len() < self.max_gdn_host_bufs)
             {
                 let buf = match self.gdn_bufs.entry(op.l2_slot_id) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),

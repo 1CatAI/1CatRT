@@ -19,6 +19,7 @@ use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
 use super::host_kv_slab::{RankHiCacheHost, SharedHostKvRegistry};
+use super::host_state_slab::HostStateSlab;
 use super::sampler::SamplerBuffers;
 use super::types::{OverlapRankState, RankInitReport};
 
@@ -49,6 +50,7 @@ pub(super) struct ActiveRankState {
     pub(super) graph_cache: GraphCache,
     pub(super) overlap: OverlapRankState,
     pub(super) hicache_host: Option<RankHiCacheHost>,
+    pub(super) state_slab: Option<HostStateSlab>,
     pub(super) sampler_bufs: SamplerBuffers,
     pub(super) runner: Box<dyn ModelRunner>,
     pub(super) captured_decode_buckets: HashSet<usize>,
@@ -382,6 +384,14 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             Some(ctx.shared_host_kv.as_ref()),
             stream,
         )?;
+        let state_slab = HostStateSlab::alloc(
+            &ctx.sess,
+            ctx.rank,
+            &ctx.plan,
+            has_recurrent_prefix_state,
+            runner.as_mut(),
+            stream,
+        )?;
         let sampler_bufs = SamplerBuffers::alloc(
             &ctx.sess,
             ctx.rank,
@@ -397,6 +407,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             graph_cache,
             overlap,
             hicache_host,
+            state_slab,
             sampler_bufs,
             max_batch,
         ))
@@ -417,8 +428,16 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         };
     }
 
-    let (timings, mut runner, graph_cache, overlap, hicache_host, sampler_bufs, max_batch) =
-        init_res?;
+    let (
+        timings,
+        mut runner,
+        graph_cache,
+        overlap,
+        hicache_host,
+        state_slab,
+        sampler_bufs,
+        max_batch,
+    ) = init_res?;
     let stream = ctx.sess.compute_stream();
     // Eagerly initialize rank-lockstep P2P collective pools (e.g. Qwen4 HcPeerPool) at boot/wake
     // before any concurrent Mini-PD Prefill Lane starts, eliminating runtime cudaMalloc/cudaMemset.
@@ -577,6 +596,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             &ctx.plan,
             ctx.world_size,
         ),
+        l2_state_slots: state_slab.as_ref().map_or(0, HostStateSlab::max_slots),
         supports_embeddings: runner.supports_embeddings(),
         has_vision_tower: runner.has_vision_tower(),
     };
@@ -584,6 +604,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         graph_cache,
         overlap,
         hicache_host,
+        state_slab,
         sampler_bufs,
         runner,
         captured_decode_buckets,

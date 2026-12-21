@@ -28,7 +28,8 @@ use super::types::{
 #[path = "rank_worker_aux.rs"]
 mod rank_worker_aux;
 use rank_worker_aux::{
-    execute_hicache_lockstep, prepare_step_lockstep, resolve_decode_graph_key,
+    execute_hicache_lockstep, execute_state_l2_demotes_lockstep,
+    execute_state_l2_promotes_lockstep, prepare_step_lockstep, resolve_decode_graph_key,
     resolve_mtp_graph_bucket, run_mtp_prefill_sync, sync_tiered_kv_lockstep,
 };
 
@@ -378,6 +379,7 @@ fn execute_rank_mtp_round(
             stream,
         )?;
     }
+    execute_state_l2_demotes_lockstep(ctx, st, &dispatch.state_l2_demote_ops, stream)?;
     if !dispatch.tail_saves.is_empty() {
         st.runner.save_state_tails(&dispatch.tail_saves, stream)?;
     }
@@ -398,6 +400,7 @@ fn execute_rank_mtp_round(
         &dispatch.hicache_prefetch_ops,
         stream,
     )?;
+    execute_state_l2_promotes_lockstep(ctx, st, &dispatch.state_l2_promote_ops, stream)?;
     let k = dispatch.round.mtp_steps as usize;
     let max_k = st.runner.mtp_steps();
     let effective_bucket = resolve_mtp_graph_bucket(ctx, st, dispatch.bucket, k, max_k, stream)?;
@@ -499,6 +502,7 @@ fn execute_rank_step(
     if st.overlap.in_flight_slot.is_some() {
         st.overlap.drain_streams(stream)?;
     }
+    execute_state_l2_demotes_lockstep(ctx, st, &step.state_l2_demote_ops, stream)?;
     if !step.tail_saves.is_empty() {
         st.runner.save_state_tails(&step.tail_saves, stream)?;
     }
@@ -519,6 +523,7 @@ fn execute_rank_step(
         &step.hicache_prefetch_ops,
         stream,
     )?;
+    execute_state_l2_promotes_lockstep(ctx, st, &step.state_l2_promote_ops, stream)?;
     if !step.restore_gdn_copies.is_empty() {
         st.runner
             .restore_gdn_states(&step.restore_gdn_copies, stream)?;

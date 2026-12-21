@@ -4,7 +4,7 @@ use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
-use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp};
+use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, StateL2DemoteOp, StateL2PromoteOp};
 use onecat_models::blocks::TIERED_OVERFLOW_GRAPH_BIT;
 use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, StepInput, spec_graph_key,
@@ -205,6 +205,48 @@ pub(super) fn resolve_mtp_graph_bucket(
                 .graph_cache
                 .has(spec_graph_key(MTP_SYNC_GRAPH_BASE, b, k, max_k) | key_bit)
     }))
+}
+
+pub(super) fn execute_state_l2_demotes_lockstep(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    demote_ops: &[StateL2DemoteOp],
+    stream: OnecatStream,
+) -> Result<()> {
+    if demote_ops.is_empty() {
+        return Ok(());
+    }
+    let Some(ref mut slab) = st.state_slab else {
+        return Ok(());
+    };
+    let runner = st.runner.as_ref();
+    if slab.needs_materialization(demote_ops) {
+        run_lockstep_cuda_alloc(
+            ctx.world_size,
+            &ctx.graph_barrier,
+            &ctx.lockstep_failed_gen,
+            &mut st.lockstep_gen,
+            || slab.execute_demotes(runner, demote_ops, stream),
+        )
+    } else {
+        slab.execute_demotes(runner, demote_ops, stream)
+    }
+}
+
+pub(super) fn execute_state_l2_promotes_lockstep(
+    _ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    promote_ops: &[StateL2PromoteOp],
+    stream: OnecatStream,
+) -> Result<()> {
+    if promote_ops.is_empty() {
+        return Ok(());
+    }
+    let Some(ref mut slab) = st.state_slab else {
+        return Ok(());
+    };
+    let runner = st.runner.as_ref();
+    slab.execute_promotes(runner, promote_ops, stream)
 }
 
 pub(super) fn execute_hicache_lockstep(
