@@ -251,6 +251,10 @@ OnecatStatus onecat_qsa_sparse_decode_gated(
     OnecatSession sess, const OnecatQsaSparseAttnDesc* desc, const void* q_gate,
     int32_t min_sparse_kv_len, OnecatStream stream);
 
+OnecatStatus onecat_qsa_sparse_prefill_union_d256(
+    OnecatSession sess, const OnecatQsaSparseAttnDesc* desc, const void* q_gate,
+    OnecatStream stream);
+
 OnecatStatus onecat_qsa_sparse_prefill_union_d256_fp16(
     OnecatSession sess, const OnecatQsaSparseAttnDesc* desc, const void* q_gate,
     OnecatStream stream);

@@ -92,8 +92,9 @@ impl Qwen4PrefillLaneRunner {
         stream: OnecatStream,
     ) -> Result<Self> {
         let max_chunk_tokens = max_chunk_tokens.max(1);
-        // Pad allocated scratch capacity to a multiple of 4 so TP4 SP-HC (`4 * ceil(T/4) <= cap`)
-        // stays eligible for every chunk size while `max_chunk_tokens()` reports the exact cap.
+        // Pad allocated scratch capacity to a multiple of 4 so TP2/TP4 SP-HC
+        // (`tp * ceil(T/tp) <= cap`) stays eligible for every chunk size while
+        // `max_chunk_tokens()` reports the exact cap.
         let alloc_tokens = max_chunk_tokens.next_multiple_of(4);
         let max_lane_seqs = 4usize;
 
@@ -268,6 +269,7 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
         stream: OnecatStream,
     ) -> Result<()> {
         let sh = &self.shared;
+        // HcPeerPool is TP=4 NVLink-only; TP=2 SP-HC uses `lane_comm` P2P collectives directly.
         if sh.use_hc
             && sh.tp_size == 4
             && matches!(sh.hidden_size, 2048 | 2560)
@@ -433,8 +435,9 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
 
         // 5. Execute all target layers (PLE + mHC + GDN + QSA + MoE) on private lane scratch & comm.
         //    Pass `p2p_ll = None` so Prefill Lane NEVER invokes the 64-CTA 1-hop decode kernel on
-        //    its restricted SM partition (Layers 1..39 use barrier-free 3-link NVLink `hc_peer`,
-        //    and Layer 0 / tiny tail chunks use `hc_mix_fast` + `all_reduce <= 32 CTAs`).
+        //    its restricted SM partition (Layers 1..39 use barrier-free 3-link NVLink `hc_peer` on
+        //    TP=4 or `lane_comm` P2P AllReduce + local mHC + AllGather SP-HC on TP=2, while Layer 0
+        //    and tiny tail chunks `< 128` use `hc_mix_fast` + `all_reduce`).
         let _ = self.exec_view().forward_target_layers_range_with_ptrs(
             sess,
             comm,
@@ -562,5 +565,42 @@ mod tests {
         let tp1_4096 = compute_qwen4_lane_workspace_bytes(4096, 2048, 8, 512, Some((16, 32)));
         assert!(tp1_4096 > 176 * mib);
         assert!(tp1_4096 <= MAX_QWEN4_LANE_WS_BYTES);
+    }
+
+    #[test]
+    fn lane_alloc_tokens_padding_satisfies_tp4_sp_hc_bounds() {
+        use super::super::sp_hc::sp_hc_dims_eligible;
+        for max_chunk_tokens in [2048usize, 2049, 4096] {
+            let alloc_tokens = max_chunk_tokens.next_multiple_of(4);
+            let h_bytes = alloc_tokens * 2048 * 2;
+            let hyper_bytes = alloc_tokens * 8192 * 2;
+            for nt in [128i32, 2048, max_chunk_tokens as i32] {
+                if nt as usize > max_chunk_tokens {
+                    continue;
+                }
+                assert!(sp_hc_dims_eligible(
+                    4,
+                    2048,
+                    4,
+                    256,
+                    8192,
+                    true,
+                    nt,
+                    alloc_tokens,
+                    (h_bytes, hyper_bytes, hyper_bytes),
+                ));
+                assert!(!sp_hc_dims_eligible(
+                    2,
+                    2048,
+                    4,
+                    256,
+                    8192,
+                    true,
+                    nt,
+                    alloc_tokens,
+                    (h_bytes, hyper_bytes, hyper_bytes),
+                ));
+            }
+        }
     }
 }

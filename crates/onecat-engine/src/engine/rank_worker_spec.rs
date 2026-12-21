@@ -139,11 +139,28 @@ pub(super) fn capture_mtp_suffix_verify_sync(
     Ok(true)
 }
 
-/// Boot-time Stage 2 pass: captures the verify+sync graphs of the widest suffix round
-/// (k = SPEC_VERIFY_K_CEIL) on the eager buckets, Track B only (Track A stays pure fixed-K)
-/// and only for spec engines that accept host-proposed drafts. Returns the captured wide
-/// widths; a tier that fails capture is simply absent from `captured_spec_ks`, so those
-/// buckets fall back to the model widths (and to eager execution) exactly as before.
+/// Boot-time wide suffix verification tiers beyond the model drafter's `max_k`, ordered
+/// widest-first: `SPEC_VERIFY_K_CEIL` (15) for long verbatim copies plus intermediate `11`
+/// so 11..=14-token suffix matches verify in one wide round instead of dropping to `k = 7`.
+const WIDE_SUFFIX_TIERS: [usize; 2] = [SPEC_VERIFY_K_CEIL, 11];
+
+/// Resolves the descending wide-suffix verification widths strictly above `max_k`
+/// and within `1..=SPEC_VERIFY_K_CEIL` (deduped).
+pub(super) fn resolve_wide_suffix_tiers(max_k: usize) -> Vec<usize> {
+    let mut tiers: Vec<usize> = WIDE_SUFFIX_TIERS
+        .into_iter()
+        .filter(|&k| k > max_k && (1..=SPEC_VERIFY_K_CEIL).contains(&k))
+        .collect();
+    tiers.sort_unstable_by(|a, b| b.cmp(a));
+    tiers.dedup();
+    tiers
+}
+
+/// Boot-time Stage 2 pass: captures the verify+sync graphs of `WIDE_SUFFIX_TIERS`
+/// (`[SPEC_VERIFY_K_CEIL, 11]`) on the eager buckets, Track B only (Track A stays pure
+/// fixed-K) and only for spec engines that accept host-proposed drafts. Returns the captured
+/// wide widths; a tier that fails capture is simply absent from `captured_spec_ks`, so those
+/// buckets fall back to the narrower captured widths (and to eager execution) exactly as before.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn capture_wide_suffix_tiers(
     ctx: &RankCtx,
@@ -166,36 +183,44 @@ pub(super) fn capture_wide_suffix_tiers(
         && runner.accepts_external_drafts()
         && SPEC_VERIFY_K_CEIL >= 1
     {
-        let wide_k = SPEC_VERIFY_K_CEIL;
         let eager_suffix =
             GraphBucketPolicy::priority_eager_with_lazy(mtp_max_b).select_eager_buckets(all_mtp);
-        for &bucket in eager_suffix
-            .iter()
-            .filter(|&&b| wide_tier_fits_verify_budget(b, wide_k, mtp_max_b, max_k))
-        {
-            let ok = capture_mtp_suffix_verify_sync(
-                ctx,
-                runner,
-                graph_cache,
-                bucket,
-                wide_k,
-                max_k,
-                stream,
-            )?;
-            if ok {
-                captured_mtp_tiers.insert((bucket, wide_k));
-                if let Some(entry) = captured_spec_ks.iter_mut().find(|(b, _)| *b == bucket)
-                    && !entry.1.contains(&wide_k)
+        for wide_k in resolve_wide_suffix_tiers(max_k) {
+            for &bucket in eager_suffix
+                .iter()
+                .filter(|&&b| wide_tier_fits_verify_budget(b, wide_k, mtp_max_b, max_k))
+            {
+                if captured_mtp_tiers.contains(&(bucket, wide_k))
+                    || failed_mtp_tiers.contains(&(bucket, wide_k))
                 {
-                    entry.1.push(wide_k);
-                    entry.1.sort_unstable_by(|a, b| b.cmp(a));
+                    continue;
                 }
-            } else {
-                failed_mtp_tiers.insert((bucket, wide_k));
+                let ok = capture_mtp_suffix_verify_sync(
+                    ctx,
+                    runner,
+                    graph_cache,
+                    bucket,
+                    wide_k,
+                    max_k,
+                    stream,
+                )?;
+                if ok {
+                    captured_mtp_tiers.insert((bucket, wide_k));
+                    if let Some(entry) = captured_spec_ks.iter_mut().find(|(b, _)| *b == bucket)
+                        && !entry.1.contains(&wide_k)
+                    {
+                        entry.1.push(wide_k);
+                        entry.1.sort_unstable_by(|a, b| b.cmp(a));
+                    }
+                } else {
+                    failed_mtp_tiers.insert((bucket, wide_k));
+                }
             }
-        }
-        if captured_mtp_tiers.iter().any(|&(_, k)| k == wide_k) {
-            suffix_capture_ks.push(wide_k);
+            if captured_mtp_tiers.iter().any(|&(_, k)| k == wide_k)
+                && !suffix_capture_ks.contains(&wide_k)
+            {
+                suffix_capture_ks.push(wide_k);
+            }
         }
     }
     Ok(suffix_capture_ks)
@@ -283,7 +308,7 @@ pub(super) fn ensure_spec_graphs(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_spec_capture_widths;
+    use super::{resolve_spec_capture_widths, resolve_wide_suffix_tiers};
 
     #[test]
     fn wide_tiers_stay_within_the_drafter_verify_token_budget() {
@@ -291,7 +316,22 @@ mod tests {
         // DFlash2-7 at batch limit 4 verifies at most 4 * 8 = 32 tokens per round.
         assert!(fits(1, 15, 4, 7) && fits(2, 15, 4, 7));
         assert!(!fits(4, 15, 4, 7));
+        // Intermediate k = 11 (12 tokens/seq) fits B=1 (12) and B=2 (24), rejects B=3 (36 > 32).
+        assert!(fits(1, 11, 4, 7) && fits(2, 11, 4, 7));
+        assert!(!fits(3, 11, 4, 7) && !fits(4, 11, 4, 7));
+        // Larger spec batch limit (32 -> budget 256) fits all eager buckets [1, 2, 3, 4].
+        for b in [1, 2, 3, 4] {
+            assert!(fits(b, 15, 32, 7) && fits(b, 11, 32, 7));
+        }
         assert!(fits(4, 7, 4, 7));
+    }
+
+    #[test]
+    fn resolve_wide_suffix_tiers_includes_15_and_11_strictly_above_drafter_depth() {
+        assert_eq!(resolve_wide_suffix_tiers(7), vec![15, 11]);
+        assert_eq!(resolve_wide_suffix_tiers(4), vec![15, 11]);
+        assert_eq!(resolve_wide_suffix_tiers(11), vec![15]);
+        assert!(resolve_wide_suffix_tiers(15).is_empty());
     }
 
     #[test]

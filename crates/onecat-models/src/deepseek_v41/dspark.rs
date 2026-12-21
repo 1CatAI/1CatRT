@@ -384,7 +384,7 @@ impl DeepseekV41Rank {
         // TP4 top-1 exchange (replaces 20 kernel launches + 5x 2-RTT AllGathers!).
         let p2p_ll = self.lm_head.p2p_ll_handle();
         let steps_i32 = steps as i32;
-        if self.tp_size == 1 || p2p_ll.is_some() {
+        if self.tp_size == 1 || (self.tp_size == 4 && p2p_ll.is_some()) {
             let p2p_raw = if self.tp_size > 1 {
                 p2p_ll.map_or(ptr::null_mut(), P2pLlHandle::raw)
             } else {

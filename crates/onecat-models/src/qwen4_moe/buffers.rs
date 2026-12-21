@@ -16,6 +16,10 @@ use crate::blocks::{
 use super::Qwen4MoeRank;
 use super::types::{MoeExpertFormat, MoeOrDenseMlp, Qwen4Layer};
 
+/// Scratch VRAM reserved for lazy-allocated `VisionWorkspace` (up to `5120` GELU ViT patches =
+/// ~207 MiB) when multimodal `visual.*` weights are present in the `.1cw` arena.
+const VISION_WORKSPACE_RESERVE_BYTES: usize = 224 * 1024 * 1024;
+
 /// Computes the exact minimum workspace bytes required for in-place load-time MoE weight
 /// prepacking (NVFP4 QPN2 and/or FP8 block-128 QPN8) so `d_workspace` is sized BEFORE KV
 /// budgeting and completely decoupled from `prefill_chunk`.
@@ -330,20 +334,28 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
         0
     };
     let df_aux_pack_bytes = if a.has_dflash2 { 384 * 1024 * 1024 } else { 0 };
-    let spec_multitier_graph_headroom = if a.spec_steps > 1 {
-        48 * 1024 * 1024
+    let spacious_dflash2_graphs = a.has_dflash2
+        && a.spec_steps > 1
+        && a.usable_vram_bytes.saturating_sub(a.arena_bytes) >= 12 * 1024 * 1024 * 1024;
+    let runtime_graph_headroom = if spacious_dflash2_graphs {
+        // Multi-tier DFlash2 + wide-suffix (`k<=15`, `[15, 11]`) CUDA Graph pool growth (~510 MiB).
+        512 * 1024 * 1024
     } else {
-        0
-    };
-    let runtime_graph_headroom = if a.has_dflash2 {
-        if a.max_batch <= 4 {
-            288 * 1024 * 1024
+        let spec_multitier_graph_headroom = if a.spec_steps > 1 {
+            48 * 1024 * 1024
         } else {
-            384 * 1024 * 1024
-        }
-    } else {
-        256 * 1024 * 1024
-    } + spec_multitier_graph_headroom;
+            0
+        };
+        (if a.has_dflash2 {
+            if a.max_batch <= 4 {
+                288 * 1024 * 1024
+            } else {
+                384 * 1024 * 1024
+            }
+        } else {
+            256 * 1024 * 1024
+        }) + spec_multitier_graph_headroom
+    };
     let runtime_and_scratch_bytes = workspace_bytes
         + act_bytes
         + logits_bytes
@@ -482,12 +494,18 @@ pub(super) fn alloc_kv_and_gdn_caches(
         max_step_tokens,
         plan.prefill_lane.enabled,
     );
+    let vision_workspace_reserve_bytes = if onecat_vision::has_vision_weights(arena) {
+        VISION_WORKSPACE_RESERVE_BYTES
+    } else {
+        0
+    };
     let prefill_lane_reserve_bytes = if plan.prefill_lane.enabled {
         plan.prefill_lane.estimated_vram_reserve_bytes
     } else {
         0
     }
-    .saturating_add(foreign_engram_reserve_bytes);
+    .saturating_add(foreign_engram_reserve_bytes)
+    .saturating_add(vision_workspace_reserve_bytes);
     let mut budget = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
         usable_vram_bytes: plan.vram.usable_vram_bytes as usize,
         arena_bytes: arena.manifest.arena_bytes as usize,

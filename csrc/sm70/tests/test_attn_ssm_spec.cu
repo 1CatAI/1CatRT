@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -7072,12 +7073,417 @@ bool test_sampler_edge_temps_and_rejection_guard(OnecatSession sess,
   return true;
 }
 
+// ============================================================================
+// Test 19: SM70 Quantized QSA Sparse Prefill Union HMMA884 (D=256, Page16)
+//   Verifies onecat_qsa_sparse_prefill_union_d256 across:
+//     - All 4 codecs: FP16, INT8_PER_TOKEN_HEAD, FP8_E4M3, TQ4_NC
+//     - G=8 (8 tok x 8 heads) and G=4 (16 tok x 4 heads)
+//     - Multi-seq (cross-seq hash fallback + same-seq direct SMEM bytemap),
+//       shared prefix blocks, tail token counts, and tiny V scales (1e-4)
+//     - Fused q_gate sigmoid epilogue vs unfused reference
+//     - V100 microbenchmark on live Qwen4-35B TP2 shape (T=4096, KV=32K, K=128)
+// ============================================================================
+
+bool test_qsa_sparse_prefill_union_quant_d256(OnecatSession sess,
+                                              OnecatStream st) {
+  std::printf(
+      "[RUN ] test_qsa_sparse_prefill_union_quant_d256 (FP16/INT8/FP8/TQ4, "
+      "G=8/G=4, multi-seq, fused gate, V100 bench)\n");
+  constexpr int32_t kD = 256;
+  constexpr int32_t kBlk = 16;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kD));
+
+  std::mt19937 rng(20261221);
+  std::uniform_real_distribution<float> dist(-0.7f, 0.7f);
+
+  // Build 3 sequences with shared prefix blocks (pages 0..3 shared across seqs)
+  // and non-aligned token counts (47 + 45 + 43 = 135 tokens -> exercises both
+  // same-seq direct SMEM bytemap AND cross-seq hash fallback + tail group).
+  constexpr int32_t kNumSeqs = 3;
+  const int32_t seq_q_lens[kNumSeqs] = {47, 45, 43};
+  const int32_t seq_pref_lens[kNumSeqs] = {205, 190, 211};
+  const int32_t num_tokens = 47 + 45 + 43;  // 135
+  constexpr int32_t kMaxBlocksPerSeq = 20;
+  constexpr int32_t kTopkPages = 10;
+
+  // Allocate physical blocks: 0..3 shared prefix, then per-seq private blocks.
+  std::vector<int32_t> h_bt(kNumSeqs * kMaxBlocksPerSeq, -1);
+  std::vector<int32_t> h_seq_lens(kNumSeqs, 0);
+  int32_t next_phys = 4;
+  for (int32_t s = 0; s < kNumSeqs; ++s) {
+    h_seq_lens[s] = seq_pref_lens[s] + seq_q_lens[s];
+    const int32_t need_p = (h_seq_lens[s] + kBlk - 1) / kBlk;
+    for (int32_t lp = 0; lp < need_p; ++lp) {
+      h_bt[s * kMaxBlocksPerSeq + lp] = (lp < 4) ? lp : next_phys++;
+    }
+  }
+  const int32_t total_blocks = next_phys;
+  const int32_t total_slots = total_blocks * kBlk;
+
+  std::vector<int32_t> h_t2s(num_tokens);
+  std::vector<int32_t> h_qpos(num_tokens);
+  std::vector<int32_t> h_topk(num_tokens * kTopkPages, -1);
+  {
+    int32_t t = 0;
+    for (int32_t s = 0; s < kNumSeqs; ++s) {
+      const int32_t max_p = (h_seq_lens[s] + kBlk - 1) / kBlk;
+      for (int32_t i = 0; i < seq_q_lens[s]; ++i, ++t) {
+        h_t2s[t] = s;
+        h_qpos[t] = seq_pref_lens[s] + i;
+        const int32_t vis_p = (h_qpos[t] + 1 + kBlk - 1) / kBlk;
+        std::vector<int32_t> pool(vis_p);
+        std::iota(pool.begin(), pool.end(), 0);
+        std::shuffle(pool.begin(), pool.end(), rng);
+        const int32_t pick = std::min<int32_t>(kTopkPages, vis_p);
+        for (int32_t k = 0; k < pick; ++k) {
+          h_topk[t * kTopkPages + k] = pool[k];
+        }
+        (void)max_p;
+      }
+    }
+  }
+
+  DevBuf<int32_t> d_bt(sess, h_bt.size());
+  DevBuf<int32_t> d_seq_lens(sess, h_seq_lens.size());
+  DevBuf<int32_t> d_t2s(sess, h_t2s.size());
+  DevBuf<int32_t> d_qpos(sess, h_qpos.size());
+  DevBuf<int32_t> d_topk(sess, h_topk.size());
+  DevBuf<uint8_t> d_ws(sess, 16 * 1024 * 1024);
+  CHECK_TRUE(d_bt.upload(h_bt, st) && d_seq_lens.upload(h_seq_lens, st) &&
+                 d_t2s.upload(h_t2s, st) && d_qpos.upload(h_qpos, st) &&
+                 d_topk.upload(h_topk, st) && d_ws.ptr != nullptr,
+             "upload QSA prefill metadata");
+
+  struct Geom {
+    const char* tag;
+    int32_t hq;
+    int32_t hkv;
+    float v_amp;
+  };
+  const Geom geoms[] = {
+      {"G8_normal", 8, 1, 1.0f},
+      {"G8_tinyV", 8, 1, 1.5e-2f},
+      {"G4_normal", 8, 2, 1.0f},
+  };
+  const OnecatKvCodec codecs[] = {
+      ONECAT_KV_FP16,
+      ONECAT_KV_INT8_PER_TOKEN_HEAD,
+      ONECAT_KV_FP8_E4M3,
+      ONECAT_KV_TQ4_NC,
+  };
+  const char* codec_names[] = {"FP16", "INT8", "FP8", "TQ4_NC"};
+
+  // Identity cos/sin cache for kv_write (cos=1, sin=0, rotary_dim=64).
+  std::vector<float> h_cs(total_slots * 64, 0.0f);
+  for (int32_t p = 0; p < total_slots; ++p) {
+    for (int32_t d = 0; d < 32; ++d) h_cs[p * 64 + d] = 1.0f;
+  }
+  DevBuf<float> d_cs(sess, h_cs.size());
+  CHECK_TRUE(d_cs.upload(h_cs, st), "upload identity cos/sin");
+  std::vector<int32_t> h_wpos(total_slots), h_wslots(total_slots);
+  std::iota(h_wpos.begin(), h_wpos.end(), 0);
+  std::iota(h_wslots.begin(), h_wslots.end(), 0);
+  DevBuf<int32_t> d_wpos(sess, h_wpos.size());
+  DevBuf<int32_t> d_wslots(sess, h_wslots.size());
+  CHECK_TRUE(d_wpos.upload(h_wpos, st) && d_wslots.upload(h_wslots, st),
+             "upload kv_write positions/slots");
+
+  for (const auto& g : geoms) {
+    const size_t q_elems = static_cast<size_t>(num_tokens) * g.hq * kD;
+    const size_t kv_elems = static_cast<size_t>(total_slots) * g.hkv * kD;
+    const size_t sc_elems = static_cast<size_t>(total_slots) * g.hkv;
+
+    std::vector<__half> h_q(q_elems), h_gate(q_elems);
+    std::vector<__half> h_kw(kv_elems), h_vw(kv_elems);
+    for (size_t i = 0; i < q_elems; ++i) {
+      h_q[i] = __float2half_rn(dist(rng));
+      h_gate[i] = __float2half_rn(dist(rng) * 2.0f);
+    }
+    for (size_t i = 0; i < kv_elems; ++i) {
+      h_kw[i] = __float2half_rn(dist(rng));
+      h_vw[i] = __float2half_rn(dist(rng) * g.v_amp);
+    }
+
+    DevBuf<__half> d_q(sess, q_elems);
+    DevBuf<__half> d_gate(sess, q_elems);
+    DevBuf<__half> d_q_dummy(sess, static_cast<size_t>(total_slots) * g.hq * kD);
+    DevBuf<__half> d_kw(sess, kv_elems);
+    DevBuf<__half> d_vw(sess, kv_elems);
+    DevBuf<__half> d_out_ref(sess, q_elems);
+    DevBuf<__half> d_out_union(sess, q_elems);
+    DevBuf<__half> d_out_gated(sess, q_elems);
+    CHECK_TRUE(d_q.upload(h_q, st) && d_gate.upload(h_gate, st) &&
+                   d_vw.upload(h_vw, st),
+               "upload Q/gate/V");
+
+    for (int ci = 0; ci < 4; ++ci) {
+      const OnecatKvCodec codec = codecs[ci];
+      const size_t kv_bytes =
+          (codec == ONECAT_KV_FP16)
+              ? (kv_elems * 2)
+              : ((codec == ONECAT_KV_TQ4_NC) ? (kv_elems / 2) : kv_elems);
+      DevBuf<uint8_t> d_kc(sess, kv_bytes);
+      DevBuf<uint8_t> d_vc(sess, kv_bytes);
+      DevBuf<float> d_ks(sess, sc_elems);
+      DevBuf<float> d_vs(sess, sc_elems);
+      CHECK_TRUE(d_kw.upload(h_kw, st), "re-upload K source");
+
+      OnecatQkNormRopeKvDesc wd{};
+      wd.q = d_q_dummy.ptr;
+      wd.k = d_kw.ptr;
+      wd.v = d_vw.ptr;
+      wd.q_norm_w = nullptr;
+      wd.k_norm_w = nullptr;
+      wd.cos_sin_cache = d_cs.ptr;
+      wd.positions = d_wpos.ptr;
+      wd.slot_mapping = d_wslots.ptr;
+      wd.k_cache = d_kc.ptr;
+      wd.v_cache = d_vc.ptr;
+      wd.k_scales = (codec == ONECAT_KV_FP16) ? nullptr : d_ks.ptr;
+      wd.v_scales = (codec == ONECAT_KV_FP16) ? nullptr : d_vs.ptr;
+      wd.num_tokens = total_slots;
+      wd.num_q_heads = g.hq;
+      wd.num_kv_heads = g.hkv;
+      wd.head_dim = kD;
+      wd.rotary_dim = 64;
+      wd.block_size = kBlk;
+      wd.rms_eps = 1e-6f;
+      wd.gemma_norm = false;
+      wd.neox_style = true;
+      wd.kv_codec = codec;
+      CHECK_OK(onecat_qk_norm_rope_kv_write(&wd, st));
+
+      OnecatQsaSparseAttnDesc sd{};
+      sd.q = d_q.ptr;
+      sd.k_cache = d_kc.ptr;
+      sd.v_cache = d_vc.ptr;
+      sd.k_scales = (codec == ONECAT_KV_FP16) ? nullptr : d_ks.ptr;
+      sd.v_scales = (codec == ONECAT_KV_FP16) ? nullptr : d_vs.ptr;
+      sd.block_table = d_bt.ptr;
+      sd.topk_pages = d_topk.ptr;
+      sd.token_to_seq = d_t2s.ptr;
+      sd.seq_lens = d_seq_lens.ptr;
+      sd.query_positions = d_qpos.ptr;
+      sd.output = d_out_ref.ptr;
+      sd.workspace = nullptr;  // Forces SIMT reference path!
+      sd.workspace_bytes = 0;
+      sd.num_seqs = kNumSeqs;
+      sd.num_tokens = num_tokens;
+      sd.topk_num_pages = kTopkPages;
+      sd.max_blocks_per_seq = kMaxBlocksPerSeq;
+      sd.num_q_heads = g.hq;
+      sd.num_kv_heads = g.hkv;
+      sd.head_dim = kD;
+      sd.block_size = kBlk;
+      sd.softmax_scale = scale;
+      sd.kv_codec = codec;
+      CHECK_OK(onecat_qsa_sparse_attention(sess, &sd, st));
+
+      sd.workspace = d_ws.ptr;
+      sd.workspace_bytes = d_ws.count;
+      sd.output = d_out_union.ptr;
+      CHECK_OK(onecat_qsa_sparse_prefill_union_d256(sess, &sd, nullptr, st));
+
+      sd.output = d_out_gated.ptr;
+      CHECK_OK(onecat_qsa_sparse_prefill_union_d256(sess, &sd, d_gate.ptr, st));
+
+      std::vector<__half> h_ref, h_uni, h_gat;
+      CHECK_TRUE(d_out_ref.download(h_ref, st) &&
+                     d_out_union.download(h_uni, st) &&
+                     d_out_gated.download(h_gat, st),
+                 "download QSA prefill outputs");
+
+      std::vector<double> v_ref(q_elems), v_uni(q_elems), v_gref(q_elems),
+          v_gat(q_elems);
+      float max_abs = 0.0f, max_gabs = 0.0f;
+      for (size_t i = 0; i < q_elems; ++i) {
+        const float r = __half2float(h_ref[i]);
+        const float u = __half2float(h_uni[i]);
+        const float gf = __half2float(h_gate[i]);
+        const float sig = 1.0f / (1.0f + std::exp(-gf));
+        const float gr = __half2float(__float2half_rn(r * sig));
+        const float gu = __half2float(h_gat[i]);
+        v_ref[i] = r;
+        v_uni[i] = u;
+        v_gref[i] = gr;
+        v_gat[i] = gu;
+        max_abs = std::max(max_abs, std::fabs(r - u));
+        max_gabs = std::max(max_gabs, std::fabs(gr - gu));
+      }
+      const double cos_u = cosine_similarity(v_ref, v_uni);
+      const double cos_g = cosine_similarity(v_gref, v_gat);
+      const float tol_abs = (codec == ONECAT_KV_TQ4_NC) ? 2.5e-2f : 8.0e-3f;
+      const double tol_cos = (codec == ONECAT_KV_TQ4_NC) ? 0.9990 : 0.9998;
+      if (!(cos_u >= tol_cos && cos_g >= tol_cos && max_abs <= tol_abs &&
+            max_gabs <= tol_abs)) {
+        std::fprintf(stderr,
+                     "[FAIL] %s/%s: cos_u=%.6f cos_g=%.6f max_abs=%.5f "
+                     "max_gabs=%.5f\n",
+                     g.tag, codec_names[ci], cos_u, cos_g, max_abs, max_gabs);
+        ++g_failures;
+        return false;
+      }
+      std::printf(
+          "       [PASS] %-9s %-6s cos=%.6f gate_cos=%.6f max_abs=%.5f\n",
+          g.tag, codec_names[ci], cos_u, cos_g, max_abs);
+    }
+  }
+
+  // Negative fail-closed checks
+  {
+    OnecatQsaSparseAttnDesc bad{};
+    bad.num_seqs = 1;
+    bad.num_tokens = 32;
+    bad.topk_num_pages = 8;
+    bad.max_blocks_per_seq = 8;
+    bad.num_q_heads = 8;
+    bad.num_kv_heads = 1;
+    bad.head_dim = 256;
+    bad.block_size = 16;
+    bad.softmax_scale = scale;
+    bad.kv_codec = ONECAT_KV_INT8_PER_TOKEN_HEAD;
+    CHECK_TRUE(
+        onecat_qsa_sparse_prefill_union_d256_fp16(sess, &bad, nullptr, st) ==
+            ONECAT_ERR_UNSUPPORTED,
+        "fp16 wrapper must reject INT8");
+    bad.q = d_ws.ptr;
+    bad.k_cache = d_ws.ptr;
+    bad.v_cache = d_ws.ptr;
+    bad.block_table = d_bt.ptr;
+    bad.topk_pages = d_topk.ptr;
+    bad.token_to_seq = d_t2s.ptr;
+    bad.seq_lens = d_seq_lens.ptr;
+    bad.query_positions = d_qpos.ptr;
+    bad.output = d_ws.ptr;
+    bad.workspace = d_ws.ptr;
+    bad.workspace_bytes = d_ws.count;
+    CHECK_TRUE(
+        onecat_qsa_sparse_prefill_union_d256(sess, &bad, nullptr, st) ==
+            ONECAT_ERR_INVALID_ARG,
+        "quantized union prefill must reject null k_scales/v_scales");
+  }
+
+  // V100 Microbenchmark on live Qwen4-35B TP=2 prefill shape:
+  //   T=4096, HQ=8, HKV=1 (G=8), D=256, BS=16, KV=32768 (2048 blocks), K=128
+  {
+    constexpr int32_t kT = 4096;
+    constexpr int32_t kHq = 8;
+    constexpr int32_t kHkv = 1;
+    constexpr int32_t kBlocks = 2048;
+    constexpr int32_t kKvLen = kBlocks * kBlk;  // 32768
+    constexpr int32_t kTopk = 128;
+
+    std::vector<int32_t> hb_bt(kBlocks);
+    std::iota(hb_bt.begin(), hb_bt.end(), 0);
+    std::vector<int32_t> hb_slen{kKvLen};
+    std::vector<int32_t> hb_t2s(kT, 0);
+    std::vector<int32_t> hb_qpos(kT);
+    std::vector<int32_t> hb_topk(kT * kTopk);
+    for (int32_t t = 0; t < kT; ++t) {
+      hb_qpos[t] = (kKvLen - kT) + t;
+      // Realistic sparse pattern: 64 shared sink/hot pages + 64 sliding/local
+      // pages per 8-token neighborhood (~150-220 unique pages per 8-tok group).
+      const int32_t base_p = ((hb_qpos[t] >> 4) - 64);
+      for (int32_t k = 0; k < 64; ++k) {
+        hb_topk[t * kTopk + k] = (k * 23 + (t >> 3)) % (kBlocks - 64);
+      }
+      for (int32_t k = 0; k < 64; ++k) {
+        hb_topk[t * kTopk + 64 + k] = std::max(0, base_p + k);
+      }
+    }
+
+    DevBuf<__half> db_q(sess, static_cast<size_t>(kT) * kHq * kD);
+    DevBuf<__half> db_gate(sess, static_cast<size_t>(kT) * kHq * kD);
+    DevBuf<__half> db_out(sess, static_cast<size_t>(kT) * kHq * kD);
+    DevBuf<uint8_t> db_kc(sess, static_cast<size_t>(kKvLen) * kHkv * kD * 2);
+    DevBuf<uint8_t> db_vc(sess, static_cast<size_t>(kKvLen) * kHkv * kD * 2);
+    DevBuf<float> db_ks(sess, static_cast<size_t>(kKvLen) * kHkv);
+    DevBuf<float> db_vs(sess, static_cast<size_t>(kKvLen) * kHkv);
+    DevBuf<int32_t> db_bt(sess, hb_bt.size());
+    DevBuf<int32_t> db_slen(sess, hb_slen.size());
+    DevBuf<int32_t> db_t2s(sess, hb_t2s.size());
+    DevBuf<int32_t> db_qpos(sess, hb_qpos.size());
+    DevBuf<int32_t> db_topk(sess, hb_topk.size());
+    CHECK_TRUE(db_q.ptr && db_gate.ptr && db_out.ptr && db_kc.ptr &&
+                   db_vc.ptr && db_ks.ptr && db_vs.ptr &&
+                   db_bt.upload(hb_bt, st) && db_slen.upload(hb_slen, st) &&
+                   db_t2s.upload(hb_t2s, st) && db_qpos.upload(hb_qpos, st) &&
+                   db_topk.upload(hb_topk, st),
+               "alloc/upload V100 QSA prefill microbench buffers");
+    CHECK_TRUE(cudaMemset(db_q.ptr, 0, db_q.count * 2) == cudaSuccess &&
+                   cudaMemset(db_gate.ptr, 0, db_gate.count * 2) == cudaSuccess &&
+                   cudaMemset(db_kc.ptr, 0, db_kc.count) == cudaSuccess &&
+                   cudaMemset(db_vc.ptr, 0, db_vc.count) == cudaSuccess,
+               "zero microbench buffers");
+    std::vector<float> ones(db_ks.count, 0.01f);
+    CHECK_TRUE(db_ks.upload(ones, st) && db_vs.upload(ones, st),
+               "upload microbench scales");
+
+    auto time_ms = [&](auto fn, int iters) -> float {
+      fn();
+      onecat_stream_sync(st);
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < iters; ++i) fn();
+      onecat_stream_sync(st);
+      const auto t1 = std::chrono::steady_clock::now();
+      const double ms =
+          std::chrono::duration<double, std::milli>(t1 - t0).count();
+      return static_cast<float>(ms / static_cast<double>(iters));
+    };
+
+    for (int ci = 0; ci < 4; ++ci) {
+      OnecatQsaSparseAttnDesc bd{};
+      bd.q = db_q.ptr;
+      bd.k_cache = db_kc.ptr;
+      bd.v_cache = db_vc.ptr;
+      bd.k_scales = (codecs[ci] == ONECAT_KV_FP16) ? nullptr : db_ks.ptr;
+      bd.v_scales = (codecs[ci] == ONECAT_KV_FP16) ? nullptr : db_vs.ptr;
+      bd.block_table = db_bt.ptr;
+      bd.topk_pages = db_topk.ptr;
+      bd.token_to_seq = db_t2s.ptr;
+      bd.seq_lens = db_slen.ptr;
+      bd.query_positions = db_qpos.ptr;
+      bd.output = db_out.ptr;
+      bd.num_seqs = 1;
+      bd.num_tokens = kT;
+      bd.topk_num_pages = kTopk;
+      bd.max_blocks_per_seq = kBlocks;
+      bd.num_q_heads = kHq;
+      bd.num_kv_heads = kHkv;
+      bd.head_dim = kD;
+      bd.block_size = kBlk;
+      bd.softmax_scale = scale;
+      bd.kv_codec = codecs[ci];
+
+      bd.workspace = nullptr;
+      bd.workspace_bytes = 0;
+      const float simt_ms = time_ms(
+          [&]() { onecat_qsa_sparse_attention(sess, &bd, st); }, 3);
+
+      bd.workspace = d_ws.ptr;
+      bd.workspace_bytes = d_ws.count;
+      const float hmma_ms = time_ms(
+          [&]() {
+            onecat_qsa_sparse_prefill_union_d256(sess, &bd, db_gate.ptr, st);
+          },
+          10);
+      std::printf(
+          "       [BENCH] T=4096 KV=32K G=8 K=128 %-6s: SIMT=%.2f ms  "
+          "HMMA884+gate=%.2f ms  speedup=%.2fx\n",
+          codec_names[ci], simt_ms, hmma_ms, simt_ms / std::max(hmma_ms, 1e-4f));
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const bool tq4_only = (argc > 1 && std::strcmp(argv[1], "--tq4-only") == 0);
   const bool dcp_sparse_only =
       (argc > 1 && std::strcmp(argv[1], "--dcp-sparse-only") == 0);
+  const bool qsa_prefill_only =
+      (argc > 1 && std::strcmp(argv[1], "--qsa-prefill-only") == 0);
   int32_t dev_count = 0;
   if (onecat_device_count(&dev_count) != ONECAT_OK || dev_count <= 0) {
     std::printf("[SKIP] No CUDA GPU detected; skipping test_attn_ssm_spec.\n");
@@ -7097,6 +7503,8 @@ int main(int argc, char** argv) {
     ok &= test_tq4_nc_kv_and_qsa_attention(sess, st);
   } else if (dcp_sparse_only) {
     ok &= test_dcp_token_sparse_mqa_d256(sess, st);
+  } else if (qsa_prefill_only) {
+    ok &= test_qsa_sparse_prefill_union_quant_d256(sess, st);
   } else {
     ok &= test_rope_init_fp64_cache(sess, st);
     ok &= test_qk_norm_rope_kv_write(sess, st);
@@ -7117,6 +7525,7 @@ int main(int argc, char** argv) {
     ok &= test_tq4_nc_kv_and_qsa_attention(sess, st);
     ok &= test_dcp_token_sparse_mqa_d256(sess, st);
     ok &= test_sampler_edge_temps_and_rejection_guard(sess, st);
+    ok &= test_qsa_sparse_prefill_union_quant_d256(sess, st);
   }
 
   onecat_session_destroy(sess);

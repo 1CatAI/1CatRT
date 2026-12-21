@@ -28,6 +28,11 @@ pub use crate::tower_types::{
     VisionTowerWeights, VisionWorkspace,
 };
 
+/// Maximum ViT patches encoded per GPU pass when chunking multi-image batches (`5120` patches =
+/// `1280` merged tokens = one max-res Qwen3.5/Qwen4 image, keeping GELU scratch <= ~207 MiB
+/// inside the `224 MiB` vision workspace reserve). Single images exceeding this run intact.
+pub const MAX_VISION_PATCHES_PER_PASS: usize = 5120;
+
 /// Pure-SM70 Vision Tower executor (zero raw FFI).
 pub struct VisionTower {
     config: VisionTowerConfig,
@@ -134,6 +139,14 @@ impl VisionTower {
         self.weights.pos_embed.is_some()
     }
 
+    #[inline]
+    pub fn uses_swiglu_mlp(&self) -> bool {
+        self.weights
+            .blocks
+            .iter()
+            .any(|b| matches!(b.mlp, VisionMlpWeights::SwiGlu { .. }))
+    }
+
     /// Packs pre-resized (or raw) step images paired with their expected merged token counts.
     pub fn prepare_step_batch(&self, images: &[(&RgbImage, usize)]) -> Result<PreparedVisionBatch> {
         prepare_step_vision_batch(images, &self.config.preprocess_config())
@@ -169,6 +182,8 @@ impl VisionTower {
 
     /// Runs the full Vision Tower on a prepared multi-image batch and returns a `DevicePtr`
     /// to projected FP16 embeddings `[total_merged_tokens, text_hidden_size]`.
+    /// Multi-image batches exceeding `MAX_VISION_PATCHES_PER_PASS` are automatically chunked
+    /// cleanly at image boundaries while writing contiguous outputs into `ws.d_vision_embeds`.
     pub fn encode_prepared(
         &self,
         sess: &Session,
@@ -186,34 +201,106 @@ impl VisionTower {
                 self.config.patch_dim()
             );
         }
-        ws.ensure_capacity(sess, &self.config, batch.total_patches, batch.num_images)?;
+        if batch.cu_seqlens.len() != batch.num_images + 1
+            || batch.grid_hw.len() != batch.num_images * 2
+        {
+            bail!(
+                "malformed PreparedVisionBatch: num_images={}, cu_seqlens={}, grid_hw={}",
+                batch.num_images,
+                batch.cu_seqlens.len(),
+                batch.grid_hw.len()
+            );
+        }
+        let chunks = plan_vision_pass_chunks(&batch.cu_seqlens, MAX_VISION_PATCHES_PER_PASS)?;
+        let (mut max_chunk_patches, mut max_chunk_images) = (0usize, 0usize);
+        for &(img_start, img_end) in &chunks {
+            let p = (batch.cu_seqlens[img_end] - batch.cu_seqlens[img_start]) as usize;
+            max_chunk_patches = max_chunk_patches.max(p);
+            max_chunk_images = max_chunk_images.max(img_end - img_start);
+        }
+        ws.ensure_capacity(
+            sess,
+            &self.config,
+            max_chunk_patches,
+            max_chunk_images,
+            self.uses_swiglu_mlp(),
+        )?;
+        ws.ensure_vision_embeds_capacity(
+            sess,
+            batch.total_merged_tokens,
+            self.config.text_hidden_size,
+        )?;
+        let m2 = (self.config.merge_size * self.config.merge_size).max(1);
+        for &(img_start, img_end) in &chunks {
+            let patch_start = batch.cu_seqlens[img_start] as usize;
+            let patch_end = batch.cu_seqlens[img_end] as usize;
+            if !patch_start.is_multiple_of(m2) || !patch_end.is_multiple_of(m2) {
+                bail!(
+                    "vision chunk patches [{patch_start}..{patch_end}) not divisible by merge_size^2 ({m2})"
+                );
+            }
+            let dst_embeds = ws
+                .vision_embeds_mut_ptr()
+                .elem_add::<u16>((patch_start / m2) * self.config.text_hidden_size);
+            self.encode_image_range(sess, ws, batch, img_start, img_end, dst_embeds, stream)?;
+        }
+        Ok(ws.vision_embeds_ptr())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_image_range(
+        &self,
+        sess: &Session,
+        ws: &VisionWorkspace,
+        batch: &PreparedVisionBatch,
+        img_start: usize,
+        img_end: usize,
+        dst_embeds: DeviceMutPtr,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let patch_start = batch.cu_seqlens[img_start] as usize;
+        let patch_end = batch.cu_seqlens[img_end] as usize;
+        let sub_patches = patch_end - patch_start;
+        let sub_images = img_end - img_start;
+        let m2 = (self.config.merge_size * self.config.merge_size).max(1);
+        let sub_merged = sub_patches / m2;
+        let half_dim = self.config.head_dim / 2;
+
+        let sub_cu_owned: Vec<i32>;
+        let sub_cu: &[i32] = if img_start == 0 && img_end == batch.num_images {
+            &batch.cu_seqlens
+        } else {
+            let base = batch.cu_seqlens[img_start];
+            sub_cu_owned = batch.cu_seqlens[img_start..=img_end]
+                .iter()
+                .map(|&v| v - base)
+                .collect();
+            &sub_cu_owned
+        };
+        let sub_grid_hw = &batch.grid_hw[img_start * 2..img_end * 2];
 
         // 1. Async H2D upload of packed RGB pixels, varlen boundaries, grids, 2D RoPE, and pos_embed.
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf(&ws.d_rgb_u8),
-            &batch.packed_rgb_u8,
+            &batch.packed_rgb_u8[patch_start * batch.patch_dim..patch_end * batch.patch_dim],
             stream,
         )?;
-        ops_mem::memcpy_h2d_slice_async(
-            DeviceMutPtr::from_buf(&ws.d_cu_seqlens),
-            &batch.cu_seqlens,
-            stream,
-        )?;
+        ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&ws.d_cu_seqlens), sub_cu, stream)?;
         if !batch.merge_grouped {
             ops_mem::memcpy_h2d_slice_async(
                 DeviceMutPtr::from_buf(&ws.d_grid_hw),
-                &batch.grid_hw,
+                sub_grid_hw,
                 stream,
             )?;
         }
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf(&ws.d_rope_cos),
-            &batch.rope_cos,
+            &batch.rope_cos[patch_start * half_dim..patch_end * half_dim],
             stream,
         )?;
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf(&ws.d_rope_sin),
-            &batch.rope_sin,
+            &batch.rope_sin[patch_start * half_dim..patch_end * half_dim],
             stream,
         )?;
 
@@ -221,7 +308,7 @@ impl VisionTower {
         if let Some(ref pe) = self.weights.pos_embed {
             let pos_f16 = interpolate_pos_embed_fp16(
                 pe,
-                &batch.grid_hw,
+                sub_grid_hw,
                 self.config.merge_size,
                 batch.merge_grouped,
             )?;
@@ -233,9 +320,9 @@ impl VisionTower {
             pos_embed_pending = true;
         }
 
-        let total_patches = i32::try_from(batch.total_patches).context("total_patches > i32")?;
-        let num_images = i32::try_from(batch.num_images).context("num_images > i32")?;
-        let total_merged = i32::try_from(batch.total_merged_tokens).context("merged > i32")?;
+        let total_patches = i32::try_from(sub_patches).context("total_patches > i32")?;
+        let num_images = i32::try_from(sub_images).context("num_images > i32")?;
+        let total_merged = i32::try_from(sub_merged).context("merged > i32")?;
         let hidden = self.config.hidden_size as i32;
         let num_heads = self.config.num_heads as i32;
         let head_dim = self.config.head_dim as i32;
@@ -270,7 +357,7 @@ impl VisionTower {
 
         // 3. N x Vision Transformer encoder blocks.
         //    Block 0 fuses `d_hidden = patch_embed + pos_embed` directly into `norm1`!
-        let mlp_numel = (batch.total_patches * self.config.intermediate_size) as i64;
+        let mlp_numel = (sub_patches * self.config.intermediate_size) as i64;
         let inter_i32 = self.config.intermediate_size as i32;
         for blk in &self.weights.blocks {
             let (res_in, res_out) = if pos_embed_pending {
@@ -490,7 +577,7 @@ impl VisionTower {
             0.0,
             stream,
         )?;
-        let proj_numel = (batch.total_merged_tokens * self.config.projector_hidden_size) as i64;
+        let proj_numel = (sub_merged * self.config.projector_hidden_size) as i64;
         ops_vision::gelu_fp16(
             DevicePtr::from_buf(&ws.d_proj_mid),
             DeviceMutPtr::from_buf(&ws.d_proj_mid),
@@ -500,12 +587,12 @@ impl VisionTower {
         self.weights.projector_fc2.forward(
             sess,
             DevicePtr::from_buf(&ws.d_proj_mid),
-            DeviceMutPtr::from_buf(&ws.d_vision_embeds),
+            dst_embeds,
             total_merged,
             0.0,
             stream,
         )?;
-        Ok(ws.vision_embeds_ptr())
+        Ok(())
     }
 
     /// Preprocesses raw RGB images on host and encodes them on GPU in one call.
@@ -542,11 +629,7 @@ impl VisionTower {
             return Ok(0);
         }
         let vis_embeds = self.encode_prepared(sess, ws, batch, stream)?;
-        ops_mem::memcpy_h2d_slice_async(
-            DeviceMutPtr::from_buf(&ws.d_vision_positions),
-            target.vision_positions,
-            stream,
-        )?;
+        ws.upload_vision_positions(sess, target.vision_positions, stream)?;
         ops_vision::scatter_embed_fp16(
             vis_embeds,
             DevicePtr::from_buf(&ws.d_vision_positions),
@@ -590,53 +673,22 @@ fn apply_vision_norm(
             stream,
         );
     }
-    if let (Some(res_in), Some(res_out)) = (residual_in, residual_out) {
+    let rms_in = if let Some(res_in) = residual_in {
+        let sum_dst = residual_out.unwrap_or(output);
         ops_norm::add_fp16(
             res_in,
             input,
-            res_out,
+            sum_dst,
             (num_tokens as i64) * (hidden_size as i64),
             stream,
         )?;
-        return ops_norm::rms_norm_fp16(
-            &OnecatRmsNormDesc {
-                input: res_out.as_const().as_ptr(),
-                weight: norm.gamma.as_ptr(),
-                output: output.as_mut_ptr(),
-                num_tokens,
-                hidden_size,
-                eps,
-                gemma_style: false,
-                ..Default::default()
-            },
-            stream,
-        );
-    }
-    if let Some(res_in) = residual_in {
-        ops_norm::add_fp16(
-            res_in,
-            input,
-            output,
-            (num_tokens as i64) * (hidden_size as i64),
-            stream,
-        )?;
-        return ops_norm::rms_norm_fp16(
-            &OnecatRmsNormDesc {
-                input: output.as_const().as_ptr(),
-                weight: norm.gamma.as_ptr(),
-                output: output.as_mut_ptr(),
-                num_tokens,
-                hidden_size,
-                eps,
-                gemma_style: false,
-                ..Default::default()
-            },
-            stream,
-        );
-    }
+        sum_dst.as_const()
+    } else {
+        input
+    };
     ops_norm::rms_norm_fp16(
         &OnecatRmsNormDesc {
-            input: input.as_ptr(),
+            input: rms_in.as_ptr(),
             weight: norm.gamma.as_ptr(),
             output: output.as_mut_ptr(),
             num_tokens,
@@ -647,6 +699,40 @@ fn apply_vision_norm(
         },
         stream,
     )
+}
+
+/// Partitions multi-image `cu_seqlens` into contiguous `(img_start, img_end)` chunks whose
+/// patch count stays `<= max_patches_per_pass` whenever individual images fit, without ever
+/// splitting a single image (preserving full-image 2D RoPE and varlen SDPA attention).
+fn plan_vision_pass_chunks(
+    cu_seqlens: &[i32],
+    max_patches_per_pass: usize,
+) -> Result<Vec<(usize, usize)>> {
+    if cu_seqlens.len() < 2 || cu_seqlens[0] != 0 {
+        bail!("invalid vision cu_seqlens (len={})", cu_seqlens.len());
+    }
+    let cap = max_patches_per_pass.max(1);
+    let num_images = cu_seqlens.len() - 1;
+    let mut chunks = Vec::new();
+    let (mut start, mut acc) = (0usize, 0usize);
+    for i in 0..num_images {
+        if cu_seqlens[i + 1] < cu_seqlens[i] {
+            bail!(
+                "non-monotonic vision cu_seqlens at image {i}: {} > {}",
+                cu_seqlens[i],
+                cu_seqlens[i + 1]
+            );
+        }
+        let n = (cu_seqlens[i + 1] - cu_seqlens[i]) as usize;
+        if acc > 0 && acc.saturating_add(n) > cap {
+            chunks.push((start, i));
+            start = i;
+            acc = 0;
+        }
+        acc = acc.saturating_add(n);
+    }
+    chunks.push((start, num_images));
+    Ok(chunks)
 }
 
 /// Destination text embedding buffer and token positions for `VisionTower::encode_and_scatter`.
@@ -685,11 +771,27 @@ mod tests {
         };
         cfg.validate().unwrap();
         assert_eq!((cfg.patch_dim(), cfg.merged_dim()), (1536, 4608));
-        let est = VisionWorkspace::estimated_vram_bytes(&cfg, 2304, 4);
+        let est = VisionWorkspace::estimated_vram_bytes(&cfg, 2304, 4, false);
         assert!(est > 40 * 1024 * 1024 && est < 256 * 1024 * 1024);
+        assert!(VisionWorkspace::estimated_vram_bytes(&cfg, 2304, 4, true) > est);
 
         let mut bad = cfg.clone();
         bad.head_dim = 64;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn plan_vision_pass_chunks_splits_at_image_boundaries_and_preserves_oversized_single() {
+        type ChunkCase<'a> = (&'a [i32], &'a [(usize, usize)]);
+        let cases: &[ChunkCase<'_>] = &[
+            (&[0, 3000], &[(0, 1)]),
+            (&[0, 9000], &[(0, 1)]),
+            (&[0, 2000, 4000, 6000, 8000], &[(0, 2), (2, 4)]),
+            (&[0, 1000, 10000, 12000, 14000], &[(0, 1), (1, 2), (2, 4)]),
+        ];
+        for &(cu, expected) in cases {
+            assert_eq!(plan_vision_pass_chunks(cu, 5120).unwrap(), expected);
+        }
+        assert!(plan_vision_pass_chunks(&[0, 4000, 2000], 5120).is_err());
     }
 }

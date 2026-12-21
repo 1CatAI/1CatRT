@@ -2193,6 +2193,662 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
   return true;
 }
 
+// ---- Test 10: TP=2 Fused 1-Stage Sentinel-Push HC Combine + DFlash2 P2P-LL ----
+bool test_tp2_fused_collectives(int32_t dev_count) {
+  if (dev_count < 2) {
+    std::printf(
+        "[SKIP] test_tp2_fused_collectives (requires >= 2 GPUs, found %d)\n",
+        dev_count);
+    return true;
+  }
+
+  constexpr int32_t W = 2;
+  OnecatSession sessions[W] = {};
+  OnecatComm comms[W] = {};
+  OnecatStream streams[W] = {};
+  for (int32_t r = 0; r < W; ++r) {
+    CHECK_OK(onecat_session_create(r, &sessions[r]));
+    streams[r] = onecat_session_compute_stream(sessions[r]);
+  }
+  CHECK_OK(onecat_comm_create_local_p2p(sessions, W, comms));
+
+  auto cleanup_comm = [&]() {
+    for (int32_t r = 0; r < W; ++r) {
+      if (comms[r]) onecat_comm_destroy(comms[r]);
+      if (sessions[r]) onecat_session_destroy(sessions[r]);
+    }
+  };
+
+  if (!onecat_comm_has_nvlink_p2p(comms[0])) {
+    std::printf(
+        "[SKIP] test_tp2_fused_collectives (TP=2 full-mesh P2P not enabled)\n");
+    cleanup_comm();
+    return true;
+  }
+
+  auto run_tp2 = [&](auto&& fn) -> bool {
+    std::atomic<bool> ok{true};
+    std::thread t0([&]() {
+      if (!fn(0)) ok.store(false);
+    });
+    std::thread t1([&]() {
+      if (!fn(1)) ok.store(false);
+    });
+    t0.join();
+    t1.join();
+    return ok.load();
+  };
+
+  // --- 10a. Invalid/Unsupported guard checks for 1stage_push_hc_combine ---
+  {
+    OnecatCommHcCombineDesc bad{};
+    bad.num_tokens = 1;
+    CHECK_TRUE(onecat_comm_1stage_push_hc_combine_rms_norm_fp16(
+                   comms[0], &bad, streams[0]) == ONECAT_ERR_INVALID_ARG,
+               "expected INVALID_ARG on null required pointers");
+
+    void* dummy[W] = {};
+    for (int32_t r = 0; r < W; ++r) {
+      CHECK_OK(onecat_vram_alloc(sessions[r], 4096, &dummy[r]));
+    }
+    bad.x_residual = dummy[0];
+    bad.block_partial = dummy[0];
+    bad.inj_logits = dummy[0];
+    bad.out_hyper = dummy[0];
+    bad.next_w_inj = dummy[0];
+    bad.out_next_inj = dummy[0];
+    CHECK_TRUE(onecat_comm_1stage_push_hc_combine_rms_norm_fp16(
+                   comms[0], &bad, streams[0]) == ONECAT_ERR_INVALID_ARG,
+               "expected INVALID_ARG when next_w_inj set without norm_w");
+
+    bad.next_w_inj = nullptr;
+    bad.out_next_inj = nullptr;
+    bad.hc_count = 3;
+    bad.hidden_size = 2048;
+    CHECK_TRUE(onecat_comm_1stage_push_hc_combine_rms_norm_fp16(
+                   comms[0], &bad, streams[0]) == ONECAT_ERR_UNSUPPORTED,
+               "expected UNSUPPORTED for hc_count != 4");
+
+    bad.hc_count = 4;
+    bad.hidden_size = 1024;
+    CHECK_TRUE(onecat_comm_1stage_push_hc_combine_rms_norm_fp16(
+                   comms[0], &bad, streams[0]) == ONECAT_ERR_UNSUPPORTED,
+               "expected UNSUPPORTED for hidden_size != 2048/2560");
+
+    bad.hidden_size = 2048;
+    bad.num_tokens = 65;
+    CHECK_TRUE(onecat_comm_1stage_push_hc_combine_rms_norm_fp16(
+                   comms[0], &bad, streams[0]) == ONECAT_ERR_UNSUPPORTED,
+               "expected UNSUPPORTED for num_tokens > 64");
+    onecat_clear_error();
+    for (int32_t r = 0; r < W; ++r) {
+      onecat_vram_free(sessions[r], dummy[r]);
+    }
+  }
+
+  // --- 10b. Bit-exactness of TP=2 onecat_comm_1stage_push_hc_combine_rms_norm_fp16 ---
+  auto verify_hc_combine_case = [&](int32_t num_tokens, int32_t hidden_size,
+                                    bool per_branch_weight, bool has_norm,
+                                    bool has_next_inj, bool in_place,
+                                    bool use_graph) -> bool {
+    constexpr int32_t kHc = 4;
+    constexpr float kEps = 1e-6f;
+    const size_t blk_elems =
+        static_cast<size_t>(num_tokens) * static_cast<size_t>(hidden_size);
+    const size_t hyper_elems = blk_elems * static_cast<size_t>(kHc);
+    const size_t inj_elems =
+        static_cast<size_t>(num_tokens) * static_cast<size_t>(kHc);
+    const size_t norm_w_elems =
+        static_cast<size_t>(per_branch_weight ? kHc : 1) *
+        static_cast<size_t>(hidden_size);
+    const size_t next_w_elems =
+        static_cast<size_t>(kHc) * static_cast<size_t>(kHc) *
+        static_cast<size_t>(hidden_size);
+
+    std::vector<uint16_t> h_res(hyper_elems);
+    std::vector<uint16_t> h_inj(inj_elems);
+    std::vector<uint16_t> h_norm_w(norm_w_elems);
+    std::vector<uint16_t> h_next_w(next_w_elems);
+    std::vector<uint16_t> h_partial[W];
+    for (size_t i = 0; i < hyper_elems; ++i) {
+      const float v =
+          static_cast<float>(static_cast<int32_t>((i * 37u + 11u) % 29u) - 14) *
+          0.0625f;
+      h_res[i] = float_to_fp16(v);
+    }
+    for (size_t i = 0; i < inj_elems; ++i) {
+      const float v =
+          static_cast<float>(static_cast<int32_t>((i * 19u + 5u) % 23u) - 11) *
+          0.125f;
+      h_inj[i] = float_to_fp16(v);
+    }
+    for (size_t i = 0; i < norm_w_elems; ++i) {
+      const float v =
+          static_cast<float>(static_cast<int32_t>((i * 13u + 3u) % 17u) - 8) *
+          0.03125f;
+      h_norm_w[i] = float_to_fp16(v);
+    }
+    for (size_t i = 0; i < next_w_elems; ++i) {
+      const float v =
+          static_cast<float>(static_cast<int32_t>((i * 29u + 7u) % 19u) - 9) *
+          0.015625f;
+      h_next_w[i] = float_to_fp16(v);
+    }
+    for (int32_t r = 0; r < W; ++r) {
+      h_partial[r].resize(blk_elems);
+      for (size_t i = 0; i < blk_elems; ++i) {
+        const float v =
+            static_cast<float>(
+                static_cast<int32_t>((i * 41u + static_cast<size_t>(r) * 17u) %
+                                     31u) -
+                15) *
+            0.0625f;
+        h_partial[r][i] = float_to_fp16(v);
+      }
+    }
+
+    void *d_res[W] = {}, *d_part[W] = {}, *d_inj[W] = {}, *d_nw[W] = {};
+    void *d_next_w[W] = {}, *d_out_hyper[W] = {}, *d_out_norm[W] = {};
+    void *d_out_inj[W] = {};
+    void *d_ref_ar[W] = {}, *d_ref_hyper = nullptr, *d_ref_norm = nullptr;
+    void *d_ref_inj = nullptr;
+
+    for (int32_t r = 0; r < W; ++r) {
+      CHECK_OK(onecat_vram_alloc(sessions[r], hyper_elems * 2, &d_res[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], blk_elems * 2, &d_part[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], inj_elems * 2, &d_inj[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], norm_w_elems * 2, &d_nw[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], next_w_elems * 2, &d_next_w[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], hyper_elems * 2, &d_out_hyper[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], hyper_elems * 2, &d_out_norm[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], inj_elems * 2, &d_out_inj[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], blk_elems * 2, &d_ref_ar[r]));
+
+      CHECK_OK(onecat_memcpy_h2d_async(d_res[r], h_res.data(), hyper_elems * 2,
+                                       streams[r]));
+      CHECK_OK(onecat_memcpy_h2d_async(d_part[r], h_partial[r].data(),
+                                       blk_elems * 2, streams[r]));
+      CHECK_OK(onecat_memcpy_h2d_async(d_inj[r], h_inj.data(), inj_elems * 2,
+                                       streams[r]));
+      CHECK_OK(onecat_memcpy_h2d_async(d_nw[r], h_norm_w.data(),
+                                       norm_w_elems * 2, streams[r]));
+      CHECK_OK(onecat_memcpy_h2d_async(d_next_w[r], h_next_w.data(),
+                                       next_w_elems * 2, streams[r]));
+      CHECK_OK(onecat_stream_sync(streams[r]));
+    }
+    CHECK_OK(onecat_vram_alloc(sessions[0], hyper_elems * 2, &d_ref_hyper));
+    CHECK_OK(onecat_vram_alloc(sessions[0], hyper_elems * 2, &d_ref_norm));
+    CHECK_OK(onecat_vram_alloc(sessions[0], inj_elems * 2, &d_ref_inj));
+
+    // Sequential reference on GPU: all_reduce(FP16) + hc_combine[_rms_norm[_inj]].
+    CHECK_TRUE(run_tp2([&](int32_t r) {
+                 return onecat_comm_all_reduce(comms[r], d_part[r], d_ref_ar[r],
+                                               blk_elems, ONECAT_DTYPE_FP16,
+                                               streams[r]) == ONECAT_OK &&
+                        onecat_stream_sync(streams[r]) == ONECAT_OK;
+               }),
+               "reference TP2 all_reduce failed");
+    {
+      OnecatHcCombineDesc ref_d{};
+      ref_d.x_residual = d_res[0];
+      ref_d.block_out = d_ref_ar[0];
+      ref_d.inj_logits = d_inj[0];
+      ref_d.norm_w = has_norm ? d_nw[0] : nullptr;
+      ref_d.next_w_inj = has_next_inj ? d_next_w[0] : nullptr;
+      ref_d.out_hyper = d_ref_hyper;
+      ref_d.out_normed = has_norm ? d_ref_norm : nullptr;
+      ref_d.out_next_inj = has_next_inj ? d_ref_inj : nullptr;
+      ref_d.num_tokens = num_tokens;
+      ref_d.hc_count = kHc;
+      ref_d.hidden_size = hidden_size;
+      ref_d.eps = kEps;
+      ref_d.per_branch_weight = per_branch_weight;
+      if (!has_norm) {
+        CHECK_OK(onecat_hc_combine_fp16(&ref_d, streams[0]));
+      } else if (!has_next_inj) {
+        CHECK_OK(onecat_hc_combine_rms_norm_fp16(&ref_d, streams[0]));
+      } else {
+        CHECK_OK(onecat_hc_combine_rms_norm_inj_fp16(&ref_d, streams[0]));
+      }
+      CHECK_OK(onecat_stream_sync(streams[0]));
+    }
+
+    auto build_desc = [&](int32_t r) -> OnecatCommHcCombineDesc {
+      OnecatCommHcCombineDesc d{};
+      d.x_residual = d_res[r];
+      d.block_partial = d_part[r];
+      d.inj_logits = d_inj[r];
+      d.norm_w = has_norm ? d_nw[r] : nullptr;
+      d.next_w_inj = has_next_inj ? d_next_w[r] : nullptr;
+      d.out_hyper = in_place ? d_res[r] : d_out_hyper[r];
+      d.out_normed = has_norm ? d_out_norm[r] : nullptr;
+      d.out_next_inj = has_next_inj ? (in_place ? d_inj[r] : d_out_inj[r]) : nullptr;
+      d.num_tokens = num_tokens;
+      d.hc_count = kHc;
+      d.hidden_size = hidden_size;
+      d.eps = kEps;
+      d.per_branch_weight = per_branch_weight;
+      return d;
+    };
+
+    if (use_graph) {
+      OnecatGraphCache gc[W] = {};
+      for (int32_t r = 0; r < W; ++r) {
+        CHECK_OK(onecat_graph_cache_create(sessions[r], &gc[r]));
+      }
+      CHECK_TRUE(run_tp2([&](int32_t r) {
+                   const OnecatCommHcCombineDesc d = build_desc(r);
+                   if (onecat_graph_begin_capture(gc[r], streams[r]) != ONECAT_OK)
+                     return false;
+                   if (onecat_comm_1stage_push_hc_combine_rms_norm_fp16(
+                           comms[r], &d, streams[r]) != ONECAT_OK)
+                     return false;
+                   return onecat_graph_end_capture(gc[r], 11u, streams[r]) ==
+                          ONECAT_OK;
+                 }),
+                 "TP2 hc_combine graph capture failed");
+      // Replay 4x to verify ping-pong push_gen slot rotation inside CUDA Graph.
+      CHECK_TRUE(run_tp2([&](int32_t r) {
+                   for (int it = 0; it < 4; ++it) {
+                     if (onecat_graph_launch(gc[r], 11u, streams[r]) != ONECAT_OK)
+                       return false;
+                   }
+                   return onecat_stream_sync(streams[r]) == ONECAT_OK;
+                 }),
+                 "TP2 hc_combine graph replay failed");
+      for (int32_t r = 0; r < W; ++r) {
+        onecat_graph_cache_destroy(gc[r]);
+      }
+    } else {
+      CHECK_TRUE(run_tp2([&](int32_t r) {
+                   const OnecatCommHcCombineDesc d = build_desc(r);
+                   return onecat_comm_1stage_push_hc_combine_rms_norm_fp16(
+                              comms[r], &d, streams[r]) == ONECAT_OK &&
+                          onecat_stream_sync(streams[r]) == ONECAT_OK;
+                 }),
+                 "TP2 1stage_push_hc_combine_rms_norm_fp16 failed");
+    }
+
+    std::vector<uint16_t> ref_hyper(hyper_elems);
+    std::vector<uint16_t> ref_norm(has_norm ? hyper_elems : 0u);
+    std::vector<uint16_t> ref_inj(has_next_inj ? inj_elems : 0u);
+    CHECK_OK(onecat_memcpy_d2h_async(ref_hyper.data(), d_ref_hyper,
+                                     hyper_elems * 2, streams[0]));
+    if (has_norm) {
+      CHECK_OK(onecat_memcpy_d2h_async(ref_norm.data(), d_ref_norm,
+                                       hyper_elems * 2, streams[0]));
+    }
+    if (has_next_inj) {
+      CHECK_OK(onecat_memcpy_d2h_async(ref_inj.data(), d_ref_inj, inj_elems * 2,
+                                       streams[0]));
+    }
+    CHECK_OK(onecat_stream_sync(streams[0]));
+
+    std::vector<uint16_t> got_hyper(hyper_elems);
+    std::vector<uint16_t> got_norm(has_norm ? hyper_elems : 0u);
+    std::vector<uint16_t> got_inj(has_next_inj ? inj_elems : 0u);
+    for (int32_t r = 0; r < W; ++r) {
+      void* hyper_ptr = in_place ? d_res[r] : d_out_hyper[r];
+      void* inj_ptr = in_place ? d_inj[r] : d_out_inj[r];
+      CHECK_OK(onecat_memcpy_d2h_async(got_hyper.data(), hyper_ptr,
+                                       hyper_elems * 2, streams[r]));
+      if (has_norm) {
+        CHECK_OK(onecat_memcpy_d2h_async(got_norm.data(), d_out_norm[r],
+                                         hyper_elems * 2, streams[r]));
+      }
+      if (has_next_inj) {
+        CHECK_OK(onecat_memcpy_d2h_async(got_inj.data(), inj_ptr, inj_elems * 2,
+                                         streams[r]));
+      }
+      CHECK_OK(onecat_stream_sync(streams[r]));
+      CHECK_TRUE(got_hyper == ref_hyper,
+                 "TP2 1stage_push_hc_combine out_hyper not bit-exact");
+      if (has_norm) {
+        CHECK_TRUE(got_norm == ref_norm,
+                   "TP2 1stage_push_hc_combine out_normed not bit-exact");
+      }
+      if (has_next_inj) {
+        CHECK_TRUE(got_inj == ref_inj,
+                   "TP2 1stage_push_hc_combine out_next_inj not bit-exact");
+      }
+    }
+
+    onecat_vram_free(sessions[0], d_ref_inj);
+    onecat_vram_free(sessions[0], d_ref_norm);
+    onecat_vram_free(sessions[0], d_ref_hyper);
+    for (int32_t r = 0; r < W; ++r) {
+      onecat_vram_free(sessions[r], d_ref_ar[r]);
+      onecat_vram_free(sessions[r], d_out_inj[r]);
+      onecat_vram_free(sessions[r], d_out_norm[r]);
+      onecat_vram_free(sessions[r], d_out_hyper[r]);
+      onecat_vram_free(sessions[r], d_next_w[r]);
+      onecat_vram_free(sessions[r], d_nw[r]);
+      onecat_vram_free(sessions[r], d_inj[r]);
+      onecat_vram_free(sessions[r], d_part[r]);
+      onecat_vram_free(sessions[r], d_res[r]);
+    }
+    return true;
+  };
+
+  const int32_t test_ms[] = {1, 2, 4, 8, 12, 16, 32};
+  for (int32_t m : test_ms) {
+    for (bool per_br : {false, true}) {
+      // Combine-only (has_norm=0, has_next_inj=0)
+      if (!verify_hc_combine_case(m, 2048, per_br, false, false, false, false))
+        return false;
+      // Combine + GemmaRMSNorm (has_norm=1, has_next_inj=0)
+      if (!verify_hc_combine_case(m, 2048, per_br, true, false, false, false))
+        return false;
+      // Combine + GemmaRMSNorm + NextInj (has_norm=1, has_next_inj=1)
+      if (!verify_hc_combine_case(m, 2048, per_br, true, true, false, false))
+        return false;
+    }
+  }
+  // In-place aliasing + CUDA Graph 4x replay + H=2560 parity.
+  if (!verify_hc_combine_case(8, 2048, true, true, true, true, false))
+    return false;
+  if (!verify_hc_combine_case(16, 2048, false, true, true, false, true))
+    return false;
+  if (!verify_hc_combine_case(8, 2560, true, true, true, false, false))
+    return false;
+  std::printf(
+      "  [PASS] TP=2 1-Stage Push HC Combine+RMSNorm+Inj bit-exact across "
+      "M={1,2,4,8,12,16,32}, H={2048,2560}, in-place & CUDA Graph\n");
+
+  // --- 10c. TP=2 onecat_p2p_ll_init + onecat_p2p_ll_ar_conv_rmsnorm ---
+  void* p2p_ll[W] = {};
+  CHECK_TRUE(run_tp2([&](int32_t r) {
+               return onecat_p2p_ll_init(comms[r], &p2p_ll[r]) == ONECAT_OK &&
+                      p2p_ll[r] != nullptr;
+             }),
+             "TP=2 onecat_p2p_ll_init failed");
+
+  // TP4-only HCX buffer accessor must cleanly reject TP=2 handle.
+  uint8_t dummy_pod[256] = {};
+  CHECK_TRUE(onecat_p2p_ll_get_bufs(p2p_ll[0], dummy_pod) ==
+                 ONECAT_ERR_UNSUPPORTED,
+             "expected UNSUPPORTED for onecat_p2p_ll_get_bufs on TP=2");
+  onecat_clear_error();
+
+  auto verify_dflash2_tp2 = [&](int32_t num_tokens, int32_t block_size,
+                                bool with_row_scales, bool exact_dyadic,
+                                int32_t iters) -> bool {
+    constexpr int32_t kH = 2048;
+    constexpr int32_t kTaps = 2;
+    constexpr int32_t kGrpSize = 16;
+    constexpr int32_t kNumGroups = kH / kGrpSize;  // 128
+    constexpr int32_t kDStride0 = kTaps * kNumGroups;  // 256
+    constexpr int32_t kDStride1 = kNumGroups;          // 128
+    constexpr float kResScale = 256.0f;
+    constexpr float kEps = 1e-6f;
+
+    const size_t act_elems =
+        static_cast<size_t>(num_tokens) * static_cast<size_t>(kH);
+    const size_t delta_elems =
+        static_cast<size_t>(num_tokens) * static_cast<size_t>(kDStride0);
+    const size_t base_elems =
+        static_cast<size_t>(kTaps) * static_cast<size_t>(kH);
+
+    std::vector<uint16_t> h_partial[W];
+    std::vector<uint16_t> h_delta(delta_elems);
+    std::vector<uint16_t> h_base(base_elems);
+    std::vector<float> h_res(act_elems);
+    std::vector<uint16_t> h_nw(kH);
+    std::vector<float> h_scales[W];
+
+    for (size_t i = 0; i < delta_elems; ++i) {
+      const float v = exact_dyadic
+                          ? ((i & 1u) ? 0.25f : -0.125f)
+                          : (static_cast<float>(
+                                 static_cast<int32_t>((i * 17u + 3u) % 15u) - 7) *
+                             0.03125f);
+      h_delta[i] = float_to_fp16(v);
+    }
+    for (size_t i = 0; i < base_elems; ++i) {
+      const float v = exact_dyadic
+                          ? 0.5f
+                          : (static_cast<float>(
+                                 static_cast<int32_t>((i * 23u + 5u) % 13u) - 6) *
+                             0.0625f);
+      h_base[i] = float_to_fp16(v);
+    }
+    for (size_t i = 0; i < act_elems; ++i) {
+      const float v =
+          exact_dyadic
+              ? static_cast<float>(static_cast<int32_t>(i % 4u) - 1) * 0.5f
+              : static_cast<float>(static_cast<int32_t>((i * 19u + 1u) % 21u) -
+                                   10) *
+                    0.25f;
+      h_res[i] = v;
+    }
+    for (int32_t i = 0; i < kH; ++i) {
+      h_nw[static_cast<size_t>(i)] =
+          float_to_fp16(exact_dyadic ? 1.0f : (0.75f + 0.015625f * (i % 16)));
+    }
+    for (int32_t r = 0; r < W; ++r) {
+      h_partial[r].resize(act_elems);
+      h_scales[r].resize(static_cast<size_t>(num_tokens));
+      for (int32_t t = 0; t < num_tokens; ++t) {
+        h_scales[r][static_cast<size_t>(t)] =
+            exact_dyadic ? 128.0f : (64.0f + 16.0f * static_cast<float>((t + r) % 4));
+      }
+      for (size_t i = 0; i < act_elems; ++i) {
+        const float v =
+            exact_dyadic
+                ? ((r == 0) ? 0.0625f : 0.03125f)
+                : (static_cast<float>(
+                       static_cast<int32_t>(
+                           (i * 31u + static_cast<size_t>(r) * 11u) % 19u) -
+                       9) *
+                   0.00390625f);
+        h_partial[r][i] = float_to_fp16(v);
+      }
+    }
+
+    void *d_part[W] = {}, *d_delta[W] = {}, *d_base[W] = {}, *d_res_in[W] = {};
+    void *d_nw[W] = {}, *d_scales[W] = {}, *d_out_norm[W] = {}, *d_out_res[W] = {};
+    void *d_ref_part[W] = {}, *d_ref_conv = nullptr, *d_ref_res = nullptr;
+    void *d_ref_norm = nullptr;
+
+    for (int32_t r = 0; r < W; ++r) {
+      CHECK_OK(onecat_vram_alloc(sessions[r], act_elems * 2, &d_part[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], delta_elems * 2, &d_delta[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], base_elems * 2, &d_base[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], act_elems * 4, &d_res_in[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], kH * 2, &d_nw[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], static_cast<size_t>(num_tokens) * 4,
+                                 &d_scales[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], act_elems * 2, &d_out_norm[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], act_elems * 4, &d_out_res[r]));
+      CHECK_OK(onecat_vram_alloc(sessions[r], act_elems * 2, &d_ref_part[r]));
+
+      CHECK_OK(onecat_memcpy_h2d_async(d_part[r], h_partial[r].data(),
+                                       act_elems * 2, streams[r]));
+      CHECK_OK(onecat_memcpy_h2d_async(d_ref_part[r], h_partial[r].data(),
+                                       act_elems * 2, streams[r]));
+      CHECK_OK(onecat_memcpy_h2d_async(d_delta[r], h_delta.data(),
+                                       delta_elems * 2, streams[r]));
+      CHECK_OK(onecat_memcpy_h2d_async(d_base[r], h_base.data(), base_elems * 2,
+                                       streams[r]));
+      CHECK_OK(onecat_memcpy_h2d_async(d_res_in[r], h_res.data(), act_elems * 4,
+                                       streams[r]));
+      CHECK_OK(onecat_memcpy_h2d_async(d_nw[r], h_nw.data(), kH * 2, streams[r]));
+      CHECK_OK(onecat_memcpy_h2d_async(d_scales[r], h_scales[r].data(),
+                                       static_cast<size_t>(num_tokens) * 4,
+                                       streams[r]));
+      CHECK_OK(onecat_stream_sync(streams[r]));
+    }
+    CHECK_OK(onecat_vram_alloc(sessions[0], act_elems * 2, &d_ref_conv));
+    CHECK_OK(onecat_vram_alloc(sessions[0], act_elems * 4, &d_ref_res));
+    CHECK_OK(onecat_vram_alloc(sessions[0], act_elems * 2, &d_ref_norm));
+    CHECK_OK(onecat_memcpy_h2d_async(d_ref_res, h_res.data(), act_elems * 4,
+                                     streams[0]));
+    CHECK_OK(onecat_stream_sync(streams[0]));
+
+    // Sequential GPU reference: optional scale_rows -> all_reduce -> grouped_conv -> rmsnorm_f32_res.
+    CHECK_TRUE(run_tp2([&](int32_t r) {
+                 if (with_row_scales) {
+                   if (onecat_spec_scale_rows_fp16(d_ref_part[r], d_scales[r],
+                                                   num_tokens, kH, kResScale,
+                                                   streams[r]) != ONECAT_OK) {
+                     return false;
+                   }
+                 }
+                 return onecat_comm_all_reduce(comms[r], d_ref_part[r],
+                                               d_ref_part[r], act_elems,
+                                               ONECAT_DTYPE_FP16,
+                                               streams[r]) == ONECAT_OK &&
+                        onecat_stream_sync(streams[r]) == ONECAT_OK;
+               }),
+               "DFlash2 reference TP2 all_reduce failed");
+    {
+      OnecatSpecGroupedConvDesc cd{};
+      cd.x = d_ref_part[0];
+      cd.delta_full = d_delta[0];
+      cd.base = d_base[0];
+      cd.out = d_ref_conv;
+      cd.in_row_scales = nullptr;
+      cd.num_tokens = num_tokens;
+      cd.hidden_size = kH;
+      cd.block_size = block_size;
+      cd.num_groups = kNumGroups;
+      cd.group_size = kGrpSize;
+      cd.taps = kTaps;
+      cd.delta_row_stride = kDStride0;
+      cd.delta_side_offset = 0;
+      cd.output_scale = 1.0f;
+      cd.in_residual_scale = 1.0f;
+      CHECK_OK(onecat_spec_grouped_conv_fp16(&cd, streams[0]));
+
+      OnecatSpecRmsNormResDesc rd{};
+      rd.x = d_ref_conv;
+      rd.residual_f32 = d_ref_res;
+      rd.weight = d_nw[0];
+      rd.out = d_ref_norm;
+      rd.num_tokens = num_tokens;
+      rd.hidden_size = kH;
+      rd.eps = kEps;
+      rd.residual_scale = kResScale;
+      rd.has_residual = true;
+      CHECK_OK(onecat_spec_rmsnorm_f32_res(&rd, streams[0]));
+      CHECK_OK(onecat_stream_sync(streams[0]));
+    }
+
+    // Fused TP=2 P2P-LL kernel (run `iters` rounds to exercise 4-page ring wrap-around).
+    CHECK_TRUE(run_tp2([&](int32_t r) {
+                 OnecatP2pArConvRmsNormDesc fd{};
+                 fd.partial = d_part[r];
+                 fd.delta = d_delta[r];
+                 fd.base = d_base[r];
+                 fd.residual_f32 = d_res_in[r];
+                 fd.norm_weight = d_nw[r];
+                 fd.row_scales = with_row_scales ? d_scales[r] : nullptr;
+                 fd.out_norm = d_out_norm[r];
+                 fd.out_res_f32 = d_out_res[r];
+                 fd.num_tokens = num_tokens;
+                 fd.hidden_size = kH;
+                 fd.block_size = block_size;
+                 fd.d_stride0 = kDStride0;
+                 fd.d_stride1 = kDStride1;
+                 fd.residual_scale = kResScale;
+                 fd.eps = kEps;
+                 for (int32_t it = 0; it < iters; ++it) {
+                   if (onecat_p2p_ll_ar_conv_rmsnorm(p2p_ll[r], &fd,
+                                                     streams[r]) != ONECAT_OK) {
+                     return false;
+                   }
+                 }
+                 return onecat_stream_sync(streams[r]) == ONECAT_OK;
+               }),
+               "TP=2 onecat_p2p_ll_ar_conv_rmsnorm failed");
+
+    std::vector<uint16_t> ref_norm(act_elems);
+    std::vector<float> ref_res(act_elems);
+    CHECK_OK(onecat_memcpy_d2h_async(ref_norm.data(), d_ref_norm, act_elems * 2,
+                                     streams[0]));
+    CHECK_OK(onecat_memcpy_d2h_async(ref_res.data(), d_ref_res, act_elems * 4,
+                                     streams[0]));
+    CHECK_OK(onecat_stream_sync(streams[0]));
+
+    std::vector<uint16_t> got_norm[W];
+    std::vector<float> got_res[W];
+    for (int32_t r = 0; r < W; ++r) {
+      got_norm[r].resize(act_elems);
+      got_res[r].resize(act_elems);
+      CHECK_OK(onecat_memcpy_d2h_async(got_norm[r].data(), d_out_norm[r],
+                                       act_elems * 2, streams[r]));
+      CHECK_OK(onecat_memcpy_d2h_async(got_res[r].data(), d_out_res[r],
+                                       act_elems * 4, streams[r]));
+      CHECK_OK(onecat_stream_sync(streams[r]));
+    }
+
+    // Both ranks must be 100% bit-identical.
+    CHECK_TRUE(got_norm[0] == got_norm[1],
+               "TP=2 p2p_ll_ar_conv_rmsnorm rank0 != rank1 out_norm");
+    CHECK_TRUE(std::memcmp(got_res[0].data(), got_res[1].data(),
+                           act_elems * sizeof(float)) == 0,
+               "TP=2 p2p_ll_ar_conv_rmsnorm rank0 != rank1 out_res_f32");
+
+    if (exact_dyadic) {
+      CHECK_TRUE(got_norm[0] == ref_norm,
+                 "TP=2 p2p_ll_ar_conv_rmsnorm dyadic out_norm not bit-exact");
+      CHECK_TRUE(std::memcmp(got_res[0].data(), ref_res.data(),
+                             act_elems * sizeof(float)) == 0,
+                 "TP=2 p2p_ll_ar_conv_rmsnorm dyadic out_res_f32 not bit-exact");
+    } else {
+      float max_norm_err = 0.0f;
+      float max_res_rel = 0.0f;
+      for (size_t i = 0; i < act_elems; ++i) {
+        const float gn = fp16_to_float(got_norm[0][i]);
+        const float rn = fp16_to_float(ref_norm[i]);
+        max_norm_err = std::max(max_norm_err, std::fabs(gn - rn));
+        const float denom = std::max(1.0f, std::fabs(ref_res[i]));
+        max_res_rel =
+            std::max(max_res_rel, std::fabs(got_res[0][i] - ref_res[i]) / denom);
+      }
+      CHECK_TRUE(max_norm_err <= 2e-2f,
+                 "TP=2 p2p_ll_ar_conv_rmsnorm out_norm error too high");
+      CHECK_TRUE(max_res_rel <= 2e-2f,
+                 "TP=2 p2p_ll_ar_conv_rmsnorm out_res_f32 rel error too high");
+    }
+
+    onecat_vram_free(sessions[0], d_ref_norm);
+    onecat_vram_free(sessions[0], d_ref_res);
+    onecat_vram_free(sessions[0], d_ref_conv);
+    for (int32_t r = 0; r < W; ++r) {
+      onecat_vram_free(sessions[r], d_ref_part[r]);
+      onecat_vram_free(sessions[r], d_out_res[r]);
+      onecat_vram_free(sessions[r], d_out_norm[r]);
+      onecat_vram_free(sessions[r], d_scales[r]);
+      onecat_vram_free(sessions[r], d_nw[r]);
+      onecat_vram_free(sessions[r], d_res_in[r]);
+      onecat_vram_free(sessions[r], d_base[r]);
+      onecat_vram_free(sessions[r], d_delta[r]);
+      onecat_vram_free(sessions[r], d_part[r]);
+    }
+    return true;
+  };
+
+  // Exact dyadic bit-exactness check (with and without row_scales).
+  if (!verify_dflash2_tp2(8, 8, false, true, 1)) return false;
+  if (!verify_dflash2_tp2(8, 4, true, true, 1)) return false;
+  // Multi-chunk + 6-iteration 4-page sentinel ring wrap-around checks.
+  if (!verify_dflash2_tp2(8, 8, false, false, 6)) return false;
+  if (!verify_dflash2_tp2(16, 4, true, false, 6)) return false;
+  if (!verify_dflash2_tp2(32, 2, false, false, 2)) return false;
+
+  for (int32_t r = 0; r < W; ++r) {
+    onecat_p2p_ll_release(p2p_ll[r]);
+  }
+  std::printf(
+      "  [PASS] TP=2 P2P-LL DFlash2 AR+Conv+RMSNorm (M={8,16,32}, "
+      "block_size={2,4,8}, 4-page ring wrap, bit-exact dyadic & rank0==rank1)\n");
+
+  cleanup_comm();
+  std::printf("[PASS] test_tp2_fused_collectives\n");
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -2225,6 +2881,7 @@ int main() {
   ok &= test_cuda_tracer();
   ok &= test_nvlink_p2p_collectives(dev_count);
   ok &= test_sm_partition_and_dual_comm(dev_count);
+  ok &= test_tp2_fused_collectives(dev_count);
 
   if (!ok || g_failures > 0) {
     std::fprintf(stderr, "=== FAILED (%d failure(s)) ===\n", g_failures);

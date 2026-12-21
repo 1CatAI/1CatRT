@@ -437,6 +437,46 @@ impl Default for OnecatCommMoeRouteSumRmsNormDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatCommHcCombineDesc {
+    pub x_residual: *const c_void,
+    pub block_partial: *const c_void,
+    pub inj_logits: *const c_void,
+    pub norm_w: *const c_void,
+    pub next_w_inj: *const c_void,
+    pub out_hyper: *mut c_void,
+    pub out_normed: *mut c_void,
+    pub out_next_inj: *mut c_void,
+    pub num_tokens: i32,
+    pub hc_count: i32,
+    pub hidden_size: i32,
+    pub eps: f32,
+    pub per_branch_weight: bool,
+    pub _pad: [u8; 7],
+}
+
+impl Default for OnecatCommHcCombineDesc {
+    fn default() -> Self {
+        Self {
+            x_residual: std::ptr::null(),
+            block_partial: std::ptr::null(),
+            inj_logits: std::ptr::null(),
+            norm_w: std::ptr::null(),
+            next_w_inj: std::ptr::null(),
+            out_hyper: std::ptr::null_mut(),
+            out_normed: std::ptr::null_mut(),
+            out_next_inj: std::ptr::null_mut(),
+            num_tokens: 0,
+            hc_count: 0,
+            hidden_size: 0,
+            eps: 0.0,
+            per_branch_weight: false,
+            _pad: [0; 7],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatP2pArConvRmsNormDesc {
     pub partial: *const c_void,
     pub delta: *const c_void,
@@ -6438,6 +6478,11 @@ unsafe extern "C" {
         desc: *const OnecatCommMoeRouteSumRmsNormDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_1stage_push_hc_combine_rms_norm_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommHcCombineDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_top1x_argmax(
         comm: OnecatComm,
         local_packed: *const c_void,
@@ -7156,6 +7201,12 @@ unsafe extern "C" {
         desc: *const OnecatQsaSparseAttnDesc,
         q_gate: *const c_void,
         min_sparse_kv_len: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_qsa_sparse_prefill_union_d256(
+        sess: OnecatSession,
+        desc: *const OnecatQsaSparseAttnDesc,
+        q_gate: *const c_void,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_qsa_sparse_prefill_union_d256_fp16(

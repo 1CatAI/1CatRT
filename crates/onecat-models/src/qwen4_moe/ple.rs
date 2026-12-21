@@ -26,23 +26,16 @@ use super::{
     prefetch_ple_row, record_already_warm, start_ple_prefetch_if_cold,
 };
 
-// ============================================================================
-// Exact OCP FP8 E4M3FN -> IEEE FP16 Conversion for Precomputed PLE LUT
-// (reuses `onecat_weights` shared FP8/FP16 helpers with exact NaN->0 & +-65504 clamp)
-// ============================================================================
-
 fn build_ple_fp8_to_fp16_lut(weight_scale: f32) -> [u16; 256] {
-    let mut lut = [0u16; 256];
-    for (b, slot) in lut.iter_mut().enumerate() {
+    std::array::from_fn(|b| {
         let raw = onecat_weights::pack_ops::fp8_e4m3_to_f32(b as u8);
         let scaled = if raw.is_nan() {
-            0.0f32
+            0.0
         } else {
             (raw * weight_scale).clamp(-65504.0, 65504.0)
         };
-        *slot = onecat_weights::f32_to_f16(scaled);
-    }
-    lut
+        onecat_weights::f32_to_f16(scaled)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -86,14 +79,12 @@ pub(super) fn init_ple_state(
     let ple_row_dim = meta_vals[2] as usize;
     let eos_token_id = meta_vals[3];
 
-    let (_, mult_ptr) = arena.get(&format!("layers.{ple_layer_idx}.ple.layer_multipliers"))?;
-    let (_, offs_ptr) = arena.get(&format!("layers.{ple_layer_idx}.ple.ngram_heads_offsets"))?;
-    let (_, vsiz_ptr) = arena.get(&format!(
-        "layers.{ple_layer_idx}.ple.ngram_heads_vocab_sizes"
-    ))?;
-    let (_, ws_ptr) = arena.get(&format!("layers.{ple_layer_idx}.ple.weight_scale"))?;
-    let (path_meta, path_ptr) =
-        arena.get(&format!("layers.{ple_layer_idx}.ple.table_path_utf8"))?;
+    let ple_key = |suffix: &str| format!("layers.{ple_layer_idx}.ple.{suffix}");
+    let (_, mult_ptr) = arena.get(&ple_key("layer_multipliers"))?;
+    let (_, offs_ptr) = arena.get(&ple_key("ngram_heads_offsets"))?;
+    let (_, vsiz_ptr) = arena.get(&ple_key("ngram_heads_vocab_sizes"))?;
+    let (_, ws_ptr) = arena.get(&ple_key("weight_scale"))?;
+    let (path_meta, path_ptr) = arena.get(&ple_key("table_path_utf8"))?;
 
     let mult_v: Vec<i64> = ops_mem::read_device_vec(DevicePtr::from_raw(mult_ptr), 3, stream)?;
     let offs_v: Vec<i64> = ops_mem::read_device_vec(DevicePtr::from_raw(offs_ptr), 16, stream)?;
@@ -105,7 +96,7 @@ pub(super) fn init_ple_state(
         stream,
     )?;
     let path_str = String::from_utf8(path_bytes)
-        .with_context(|| format!("invalid UTF-8 in layers.{ple_layer_idx}.ple.table_path_utf8"))?;
+        .with_context(|| format!("invalid UTF-8 in {}", ple_key("table_path_utf8")))?;
     let table_path = onecat_weights::validate_local_ple_sidecar(
         arena.pack_dir(),
         &path_str,
@@ -119,28 +110,17 @@ pub(super) fn init_ple_state(
     let use_anon_ram = ple_ram_mode_is_anon();
     let t_ple = std::time::Instant::now();
     let mmap = if use_anon_ram {
-        MmapReadOnly::open_ram_shared(&table_path).with_context(|| {
-            format!(
-                "failed to load local PLE sidecar '{}' into shared anonymous RAM",
-                table_path.display()
-            )
-        })?
+        MmapReadOnly::open_ram_shared(&table_path)
     } else {
-        MmapReadOnly::open_random(&table_path).with_context(|| {
-            format!(
-                "failed to mmap local PLE sidecar '{}'",
-                table_path.display()
-            )
-        })?
-    };
+        MmapReadOnly::open_random(&table_path)
+    }
+    .with_context(|| format!("failed to map PLE sidecar '{}'", table_path.display()))?;
     anyhow::ensure!(
         mmap.len() == expected_bytes,
-        "local PLE sidecar '{}' mapped {} bytes, expected {} bytes ({} rows x {} dim)",
+        "local PLE sidecar '{}' mapped {} bytes, expected {} ({ple_num_rows}x{ple_row_dim})",
         table_path.display(),
         mmap.len(),
-        expected_bytes,
-        ple_num_rows,
-        ple_row_dim
+        expected_bytes
     );
     if rank == 0 {
         if use_anon_ram {
@@ -150,32 +130,32 @@ pub(super) fn init_ple_state(
         }
     }
 
-    let mut multipliers = [0i64; 3];
-    multipliers.copy_from_slice(&mult_v);
-    let mut head_offsets = [0i64; 16];
-    head_offsets.copy_from_slice(&offs_v);
-    let mut head_vocab_sizes = [0i64; 16];
-    head_vocab_sizes.copy_from_slice(&vsiz_v);
+    let multipliers: [i64; 3] = mult_v
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("PLE mult len"))?;
+    let head_offsets: [i64; 16] = offs_v
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("PLE offs len"))?;
+    let head_vocab_sizes: [i64; 16] = vsiz_v
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("PLE vocab len"))?;
 
     let ple_conv_slot_bytes = (hyper_dim as usize) * 9 * 2;
     let conv_state = sess.alloc_zeroed(total_gdn_slots * ple_conv_slot_bytes, stream)?;
     let scratch = PleScratch::alloc(sess, hidden_size, hyper_dim, max_step_tokens, stream)?;
 
-    let key_proj = LinearWeight::resolve(arena, &format!("layers.{ple_layer_idx}.ple.key_proj"))?;
-    let value_proj =
-        LinearWeight::resolve(arena, &format!("layers.{ple_layer_idx}.ple.value_proj"))?;
-    let (_, norm_key) = arena.get(&format!("layers.{ple_layer_idx}.ple.norm_key.weight"))?;
-    let (_, norm_query) = arena.get(&format!("layers.{ple_layer_idx}.ple.norm_query.weight"))?;
-    let (_, norm_conv) = arena.get(&format!("layers.{ple_layer_idx}.ple.norm_conv.weight"))?;
-    let (_, conv_weight) = arena.get(&format!("layers.{ple_layer_idx}.ple.conv1d.weight"))?;
+    let key_proj = LinearWeight::resolve(arena, &ple_key("key_proj"))?;
+    let value_proj = LinearWeight::resolve(arena, &ple_key("value_proj"))?;
+    let (_, norm_key) = arena.get(&ple_key("norm_key.weight"))?;
+    let (_, norm_query) = arena.get(&ple_key("norm_query.weight"))?;
+    let (_, norm_conv) = arena.get(&ple_key("norm_conv.weight"))?;
+    let (_, conv_weight) = arena.get(&ple_key("conv1d.weight"))?;
 
     if rank == 0 {
+        let (rows, row_dim, weight_scale) = (ple_num_rows, ple_row_dim, ws_v[0]);
         if mmap.is_anon_ram() {
             info!(
-                ple_layer_idx,
-                rows = ple_num_rows,
-                row_dim = ple_row_dim,
-                weight_scale = ws_v[0],
+                ple_layer_idx, rows, row_dim, weight_scale,
                 gb = format_args!("{:.2}", mmap.len() as f64 / 1e9),
                 elapsed_s = format_args!("{:.3}", t_ple.elapsed().as_secs_f64()),
                 table = %table_path.display(),
@@ -183,39 +163,29 @@ pub(super) fn init_ple_state(
             );
         } else {
             info!(
-                ple_layer_idx,
-                rows = ple_num_rows,
-                row_dim = ple_row_dim,
-                weight_scale = ws_v[0],
-                table = %table_path.display(),
+                ple_layer_idx, rows, row_dim, weight_scale, table = %table_path.display(),
                 "mapped RAM-resident PLE FP8 ngram table (0 VRAM)"
             );
         }
     }
 
-    let (m8_kv_proj, m8_kv_ns) = if let (
-        LinearWeight::Fp16 {
-            weight: kw,
-            n: kn,
-            k: kk,
-        },
-        LinearWeight::Fp16 {
-            weight: vw,
-            n: vn,
-            k: vk,
-        },
-    ) = (&key_proj, &value_proj)
-    {
-        if *kk == *vk {
-            (
-                pack_m8_concat(sess, &[(*kw, *kn), (*vw, *vn)], *kk, stream)?,
-                [*kn, *vn],
-            )
-        } else {
-            (None, [0, 0])
-        }
-    } else {
-        (None, [0, 0])
+    let (m8_kv_proj, m8_kv_ns) = match (&key_proj, &value_proj) {
+        (
+            LinearWeight::Fp16 {
+                weight: kw,
+                n: kn,
+                k: kk,
+            },
+            LinearWeight::Fp16 {
+                weight: vw,
+                n: vn,
+                k: vk,
+            },
+        ) if kk == vk => (
+            pack_m8_concat(sess, &[(*kw, *kn), (*vw, *vn)], *kk, stream)?,
+            [*kn, *vn],
+        ),
+        _ => (None, [0, 0]),
     };
 
     let ngram_ctx = (0..total_gdn_slots)
@@ -389,15 +359,76 @@ impl PleShared {
         )
     }
 
-    /// Split-Verify zero-bubble PLE preparation: hides yield-guard entry, `pinned_ring.acquire`,
-    /// anchor (`j == 0`) tokens, and padded bucket rows inside `MTP_DRAFT_GRAPH` BEFORE
-    /// `wait_for_draft_ids()` syncs `copy_stream`, leaving only `actual_b * k` drafted tokens
-    /// on the Layer-0 overlap critical path.
+    /// Two-pass split-verify PLE fill when `draft_ids` are already resident on host
+    /// (`--spec-suffix` external drafts or large-batch fallback): computes all `eff_b * (k + 1)`
+    /// row offsets in one pass and streams `PREFETCH_AHEAD = 16` decodes with zero drain.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_split_verify_immediate_buf(
+        &self,
+        row_offs_buf: &mut Vec<usize>,
+        h_buf: &mut [u16],
+        anchor_tokens: &[i32],
+        draft_ids: &[i32],
+        state_slots: &[i32],
+        out_state_slots: &[i32],
+        actual_b: usize,
+        eff_b: usize,
+        k: usize,
+        use_parallel: bool,
+    ) {
+        let k1 = k + 1;
+        let total = eff_b * k1;
+        let total_rows = total * 16;
+        if total_rows > row_offs_buf.len() {
+            row_offs_buf.resize(total_rows, 0);
+        }
+        let row_offs = &mut row_offs_buf[..total_rows];
+        for (s, &slot) in state_slots.iter().enumerate().take(eff_b) {
+            let mut ctx = self.ctx_at(slot);
+            for j in 0..k1 {
+                let tok = s * k1 + j;
+                let cur = if s >= actual_b {
+                    0i64
+                } else if j == 0 {
+                    anchor_tokens[s] as i64
+                } else {
+                    draft_ids[s * k + (j - 1)] as i64
+                };
+                let base = tok * 16;
+                self.table.compute_token_row_offs(
+                    cur,
+                    ctx[1],
+                    ctx[0],
+                    &mut row_offs[base..base + 16],
+                );
+                ctx = [ctx[1], cur];
+                self.set_ctx(out_state_slots[tok], ctx);
+            }
+        }
+        let table = self.table.mmap.as_slice();
+        let row_dim = self.table.row_dim;
+        if use_parallel {
+            decode_ple_rows_parallel(table, row_offs, row_dim, &self.table.fp8_lut, h_buf, total);
+        } else {
+            decode_ple_rows_serial(table, row_offs, row_dim, &self.table.fp8_lut, h_buf);
+        }
+    }
+
+    /// Split-Verify zero-bubble PLE preparation:
+    /// - When `immediate_draft_ids` is `Some(ids)` (`--spec-suffix` host-proposed drafts), decodes
+    ///   all `eff_b * (k + 1)` tokens immediately in one `PREFETCH_AHEAD = 16` pass without calling
+    ///   `wait_for_draft_ids()` or `stream_sync(copy_stream)`.
+    /// - When `None` (GPU-drafted), hides `pinned_ring.acquire`, anchors (`j == 0`), and padded
+    ///   rows inside `MTP_DRAFT_GRAPH` before `wait_for_draft_ids()` syncs `copy_stream`.
+    ///
+    /// Caller must fence `h2d_stream` against prior Layer-1 `d_emb` reads (via `ver_meta_safe_ev`);
+    /// `PinnedRing::acquire` protects the pinned host staging slot against in-flight H2D reuse.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_split_verify_embeddings<'a, F>(
         &self,
         scratch: &mut PleScratch,
         anchor_tokens: &[i32],
+        immediate_draft_ids: Option<&[i32]>,
         state_slots: &[i32],
         out_state_slots: &[i32],
         actual_b: usize,
@@ -415,13 +446,31 @@ impl PleShared {
         let emb_dim = 16 * row_dim;
         let eos = self.table.eos_token_id;
         let slot_idx = {
-            let _ple_yield = PlePrefetchYieldGuard::enter();
+            let ple_yield = PlePrefetchYieldGuard::enter();
+            let use_parallel = (ple_yield.is_active() && total > 16) || total >= 256;
             let (slot_idx, h_buf) = ops_mem::pinned_ring_acquire_slice::<u16>(
                 &mut scratch.pinned_ring,
                 total * emb_dim,
             )?;
             let draft_tokens = actual_b * k;
-            if actual_b <= 64 && draft_tokens <= 512 {
+            if immediate_draft_ids.is_some() || actual_b > 64 || draft_tokens > 512 {
+                let draft_ids = match immediate_draft_ids {
+                    Some(ids) => ids,
+                    None => wait_for_draft_ids()?,
+                };
+                self.fill_split_verify_immediate_buf(
+                    &mut scratch.row_offs,
+                    h_buf,
+                    anchor_tokens,
+                    draft_ids,
+                    state_slots,
+                    out_state_slots,
+                    actual_b,
+                    eff_b,
+                    k,
+                    use_parallel,
+                );
+            } else {
                 let mut anchor_ctx = [[eos, eos]; 64];
                 for s in 0..actual_b {
                     let ctx = self.ctx_at(state_slots[s]);
@@ -434,9 +483,7 @@ impl PleShared {
                         ctx[0],
                     );
                     anchor_ctx[s] = [ctx[1], cur];
-                }
-                for (s, &ctx) in anchor_ctx.iter().enumerate().take(actual_b) {
-                    self.set_ctx(out_state_slots[s * k1], ctx);
+                    self.set_ctx(out_state_slots[tok], anchor_ctx[s]);
                 }
                 for (s, &slot) in state_slots.iter().enumerate().take(eff_b).skip(actual_b) {
                     let mut ctx = self.ctx_at(slot);
@@ -452,8 +499,11 @@ impl PleShared {
                         self.set_ctx(out_state_slots[tok], ctx);
                     }
                 }
-
                 let draft_ids = wait_for_draft_ids()?;
+                let total_rows = draft_tokens * 16;
+                if total_rows > scratch.row_offs.len() {
+                    scratch.row_offs.resize(total_rows, 0);
+                }
                 for (s, &init_ctx) in anchor_ctx.iter().enumerate().take(actual_b) {
                     let mut ctx = init_ctx;
                     for j in 0..k {
@@ -469,9 +519,7 @@ impl PleShared {
                         self.set_ctx(out_state_slots[s * k1 + 1 + j], ctx);
                     }
                 }
-
                 let table = self.table.mmap.as_slice();
-                let total_rows = draft_tokens * 16;
                 const PREFETCH_AHEAD: usize = 16;
                 for &off in scratch.row_offs.iter().take(total_rows.min(PREFETCH_AHEAD)) {
                     prefetch_ple_row(table, off, row_dim);
@@ -497,29 +545,6 @@ impl PleShared {
                             );
                             idx += 1;
                         }
-                    }
-                }
-            } else {
-                let draft_ids = wait_for_draft_ids()?;
-                for s in 0..eff_b {
-                    let mut ctx = self.ctx_at(state_slots[s]);
-                    for j in 0..k1 {
-                        let tok = s * k1 + j;
-                        let cur = if s >= actual_b {
-                            0i64
-                        } else if j == 0 {
-                            anchor_tokens[s] as i64
-                        } else {
-                            draft_ids[s * k + (j - 1)] as i64
-                        };
-                        self.table.fill_token_embedding_into(
-                            &mut h_buf[tok * emb_dim..(tok + 1) * emb_dim],
-                            cur,
-                            ctx[1],
-                            ctx[0],
-                        );
-                        ctx = [ctx[1], cur];
-                        self.set_ctx(out_state_slots[tok], ctx);
                     }
                 }
             }
@@ -590,15 +615,15 @@ impl Qwen4ExecView<'_> {
             ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
         }
         // Fused key + value projection (1 INT8 QPN8 launch at 1 <= M <= 32, cuBLAS for M > 32)
+        let outs_arr = [
+            DeviceMutPtr::from_buf(&self.scratch.d_hc_gate_logits),
+            DeviceMutPtr::from_buf(&self.scratch.d_hidden),
+        ];
         let mut kv_fused = false;
         if self.allow_m8_decode_proj(max_q_len)
             && num_tokens <= 32
             && let Some(ref pw) = ple.m8_kv_proj
         {
-            let outs_arr = [
-                DeviceMutPtr::from_buf(&self.scratch.d_hc_gate_logits),
-                DeviceMutPtr::from_buf(&self.scratch.d_hidden),
-            ];
             ops_linear::gemm_int8_qpn8_sm70(
                 &OnecatGemmInt8Qpn8Desc {
                     a: ple_scratch.d_emb.as_ptr(),
@@ -636,10 +661,6 @@ impl Qwen4ExecView<'_> {
             && (*vn % 16) == 0
         {
             let ws_arr = [*kw, *vw];
-            let outs_arr = [
-                DeviceMutPtr::from_buf(&self.scratch.d_hc_gate_logits),
-                DeviceMutPtr::from_buf(&self.scratch.d_hidden),
-            ];
             let ns_arr = [*kn, *vn];
             ops_linear::gemm_fp16_multi5_sm70(
                 &OnecatGemmFp16MultiDesc {
@@ -657,28 +678,12 @@ impl Qwen4ExecView<'_> {
             kv_fused = true;
         }
         if !kv_fused {
-            linear_forward_fast(
-                &ple.key_proj,
-                sess,
-                DevicePtr::from_buf(&ple_scratch.d_emb),
-                DeviceMutPtr::from_buf(&self.scratch.d_hc_gate_logits),
-                num_tokens,
-                1.0,
-                ws_ptr,
-                ws_bytes,
-                stream,
-            )?;
-            linear_forward_fast(
-                &ple.value_proj,
-                sess,
-                DevicePtr::from_buf(&ple_scratch.d_emb),
-                DeviceMutPtr::from_buf(&self.scratch.d_hidden),
-                num_tokens,
-                1.0,
-                ws_ptr,
-                ws_bytes,
-                stream,
-            )?;
+            let emb_in = DevicePtr::from_buf(&ple_scratch.d_emb);
+            for (proj, out) in [(&ple.key_proj, outs_arr[0]), (&ple.value_proj, outs_arr[1])] {
+                linear_forward_fast(
+                    proj, sess, emb_in, out, num_tokens, 1.0, ws_ptr, ws_bytes, stream,
+                )?;
+            }
         }
         if was_async {
             // Layer 1's key/value projections are the sole consumer of `d_emb`;
@@ -706,33 +711,31 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         } else {
-            ops_hc::hc_rms_norm_fp16(
-                &OnecatHcNormDesc {
-                    x: self.scratch.d_hc_gate_logits.as_ptr(),
-                    weight: ple.norm_key.as_ptr(),
-                    output: self.scratch.d_hc_gate_logits.as_mut_ptr(),
-                    num_tokens,
-                    hc_count: self.shared.hc_count,
-                    hidden_size: self.shared.hidden_size,
-                    eps: self.shared.rms_eps,
-                    per_branch_weight: true,
-                    ..Default::default()
-                },
-                stream,
+            let hc_norm = |x, w, out| {
+                ops_hc::hc_rms_norm_fp16(
+                    &OnecatHcNormDesc {
+                        x,
+                        weight: w,
+                        output: out,
+                        num_tokens,
+                        hc_count: self.shared.hc_count,
+                        hidden_size: self.shared.hidden_size,
+                        eps: self.shared.rms_eps,
+                        per_branch_weight: true,
+                        ..Default::default()
+                    },
+                    stream,
+                )
+            };
+            hc_norm(
+                self.scratch.d_hc_gate_logits.as_ptr(),
+                ple.norm_key.as_ptr(),
+                self.scratch.d_hc_gate_logits.as_mut_ptr(),
             )?;
-            ops_hc::hc_rms_norm_fp16(
-                &OnecatHcNormDesc {
-                    x: self.scratch.d_hyper.as_ptr(),
-                    weight: ple.norm_query.as_ptr(),
-                    output: self.scratch.d_hc_normed.as_mut_ptr(),
-                    num_tokens,
-                    hc_count: self.shared.hc_count,
-                    hidden_size: self.shared.hidden_size,
-                    eps: self.shared.rms_eps,
-                    per_branch_weight: true,
-                    ..Default::default()
-                },
-                stream,
+            hc_norm(
+                self.scratch.d_hyper.as_ptr(),
+                ple.norm_query.as_ptr(),
+                self.scratch.d_hc_normed.as_mut_ptr(),
             )?;
             ops_hc::ngram_embed_gate_mul_fp16(
                 &OnecatNgramGateDesc {
@@ -747,19 +750,10 @@ impl Qwen4ExecView<'_> {
                 },
                 stream,
             )?;
-            ops_hc::hc_rms_norm_fp16(
-                &OnecatHcNormDesc {
-                    x: ple_scratch.d_gated_val.as_ptr(),
-                    weight: ple.norm_conv.as_ptr(),
-                    output: self.scratch.d_hc_normed.as_mut_ptr(),
-                    num_tokens,
-                    hc_count: self.shared.hc_count,
-                    hidden_size: self.shared.hidden_size,
-                    eps: self.shared.rms_eps,
-                    per_branch_weight: true,
-                    ..Default::default()
-                },
-                stream,
+            hc_norm(
+                ple_scratch.d_gated_val.as_ptr(),
+                ple.norm_conv.as_ptr(),
+                self.scratch.d_hc_normed.as_mut_ptr(),
             )?;
         }
         // Dilated causal Conv1D (d=3, k=4, state=9) + SiLU + hyper += gated_val + conv_out

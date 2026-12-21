@@ -2,7 +2,12 @@
 // 1Cat-vLLM 2.3.0 — Exact pre-load Qwen4-MoE / Flash-Next VRAM budget mirror of
 // `onecat_models::qwen4_moe::buffers::compute_qwen4_kv_budget` (pure Rust, zero FFI).
 
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
 use onecat_ops::DeviceInfo;
+use serde::Deserialize;
 
 use crate::SPEC_VERIFY_K_CEIL;
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
@@ -16,6 +21,52 @@ use super::vram_budget::{
     compute_dynamic_prefix_gdn_slots_plan, estimate_dcp_scratch_bytes, gdn_slot_bytes_per_rank,
     target_min_kv_bytes,
 };
+
+/// Scratch VRAM reserved for lazy-allocated `VisionWorkspace` (up to `5120` GELU ViT patches =
+/// ~207 MiB) when multimodal `visual.*` weights are present.
+const VISION_WORKSPACE_RESERVE_BYTES: u64 = 224 * MIB;
+
+#[derive(Deserialize)]
+struct VisionProbeManifest {
+    #[serde(default)]
+    tensors: Vec<VisionProbeTensor>,
+}
+
+#[derive(Deserialize)]
+struct VisionProbeTensor {
+    name: String,
+}
+
+/// Checks `rank0.1cw` manifest for packed ViT weights (`visual.patch_embed.proj.weight` or
+/// `model.visual.patch_embed.proj.weight`). Returns `None` when no valid `rank0.1cw` is present.
+fn pack_has_vision_weights(pack_dir: &Path) -> Option<bool> {
+    if pack_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let mut file = fs::File::open(pack_dir.join("rank0.1cw")).ok()?;
+    let mut hdr = [0u8; 80];
+    file.read_exact(&mut hdr).ok()?;
+    if &hdr[0..8] != b"1CW00001" {
+        return None;
+    }
+    let manifest_offset = u64::from_le_bytes([
+        hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+    ]);
+    let manifest_bytes = u64::from_le_bytes([
+        hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
+    ]);
+    if manifest_bytes == 0 || manifest_bytes > 64 * MIB {
+        return None;
+    }
+    file.seek(SeekFrom::Start(manifest_offset)).ok()?;
+    let mut buf = vec![0u8; manifest_bytes as usize];
+    file.read_exact(&mut buf).ok()?;
+    let manifest: VisionProbeManifest = serde_json::from_slice(&buf).ok()?;
+    Some(manifest.tensors.iter().any(|t| {
+        t.name == "visual.patch_embed.proj.weight"
+            || t.name == "model.visual.patch_embed.proj.weight"
+    }))
+}
 
 /// Exact pre-load mirror of `onecat_models::qwen4_moe::buffers::compute_qwen4_kv_budget` +
 /// `PrefillLanePlan::resolve_for_plan`, using exact `rank0.1cw` `arena_bytes` when available.
@@ -117,6 +168,14 @@ pub(crate) fn evaluate_qwen4_single(
     let base_gdn_no_lane =
         ((phys_gdn_no_lane + 1) as u64).saturating_mul(gdn_slot_bytes) + replay_bytes;
 
+    let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
+        config.pack_dir.as_path()
+    } else {
+        model_cfg.sources.pack_dir.as_path()
+    };
+    let has_vision = pack_has_vision_weights(pack_dir)
+        .unwrap_or_else(|| model_cfg.architecture.contains("ConditionalGeneration"));
+
     let runtime_and_scratch_bytes = estimate_qwen4_scratch_bytes(
         config,
         model_cfg,
@@ -127,6 +186,8 @@ pub(crate) fn evaluate_qwen4_single(
         spec_rbuf_nmax,
         use_hc,
         has_dflash2,
+        has_vision,
+        usable_vram_bytes.saturating_sub(estimated_weights_bytes) >= 12 * GIB,
         num_kv_layers,
         num_gdn_layers,
         pack_probe,
@@ -178,9 +239,9 @@ pub(crate) fn evaluate_qwen4_single(
         max_batch,
         min_kv_bytes,
     );
-    // On tight post-base VRAM (< 6 GiB, e.g. Flash-Next 32GB or 35B 16GB), charge the exact
-    // dynamic prefix budget so `plan` matches post-load `buffers.rs` within ~1%. On spacious
-    // hosts (>= 6 GiB, e.g. 35B 32GB), keep the 16-slot baseline charge in `gdn_state_bytes`.
+    // Keep decoupled baseline `gdn_state_bytes` reporting consistent on spacious hosts while
+    // subtracting the exact dynamic `prefix_gdn_budget_bytes` from `avail_kv_bytes` so
+    // `num_kv_blocks` mirrors `buffers.rs::compute_qwen4_kv_budget` 1:1.
     let charged_prefix_bytes = if free_after_base < TIGHT_POST_BASE_BYTES {
         prefix_gdn_budget_bytes
     } else {
@@ -189,10 +250,8 @@ pub(crate) fn evaluate_qwen4_single(
     let gdn_state_bytes = base_gdn_bytes.saturating_add(charged_prefix_bytes);
     let mut activation_workspace_bytes =
         runtime_and_scratch_bytes.saturating_add(lane_reserve_bytes);
-    let mut avail_kv_bytes = free_after_base.saturating_sub(charged_prefix_bytes);
-    let mut exact_avail_kv = free_after_base.saturating_sub(prefix_gdn_budget_bytes);
+    let mut avail_kv_bytes = free_after_base.saturating_sub(prefix_gdn_budget_bytes);
     let mut num_kv_blocks = avail_kv_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
-    let mut exact_blocks = exact_avail_kv.checked_div(kv_block_bytes).unwrap_or(0) as usize;
 
     // Mirror `qwen4_moe::buffers::alloc_kv_and_gdn_caches` DFlash2 2048 sliding KV ring decoupling
     // when Mini-PD is inactive, PP==1, QSA+GDN are present, and `meta[10]` carries a positive window.
@@ -214,7 +273,7 @@ pub(crate) fn evaluate_qwen4_single(
         if let Some(ring_blocks) = pages
             .checked_mul(slots)
             .and_then(|b| b.checked_add(1))
-            .filter(|&b| b < exact_blocks)
+            .filter(|&b| b < num_kv_blocks)
         {
             let ctx_for_tbl = if config.max_context > 0 {
                 config.max_context
@@ -234,20 +293,15 @@ pub(crate) fn evaluate_qwen4_single(
             kv_block_bytes = kv_block_bytes.saturating_sub(df_kv_bytes).max(1);
             activation_workspace_bytes = activation_workspace_bytes.saturating_add(ring_reserved);
             avail_kv_bytes = avail_kv_bytes.saturating_sub(ring_reserved);
-            exact_avail_kv = exact_avail_kv.saturating_sub(ring_reserved);
             let max_blocks_cap = (i32::MAX as usize / config.block_size).saturating_sub(1);
             num_kv_blocks = (avail_kv_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize)
-                .min(max_blocks_cap);
-            exact_blocks = (exact_avail_kv.checked_div(kv_block_bytes).unwrap_or(0) as usize)
                 .min(max_blocks_cap);
         }
     }
     let kv_capacity_tokens = num_kv_blocks
         .saturating_sub(1)
         .saturating_mul(config.block_size);
-    let effective_kv_tokens = exact_blocks
-        .saturating_sub(1)
-        .saturating_mul(config.block_size);
+    let effective_kv_tokens = kv_capacity_tokens;
 
     let vram = VramBudget {
         total_vram_bytes,
@@ -404,9 +458,7 @@ fn estimate_qwen4_weights_bytes(
     } else {
         0.0
     };
-    let vision_bytes = if model_cfg.num_experts >= 512
-        && model_cfg.architecture.contains("ConditionalGeneration")
-    {
+    let vision_bytes = if model_cfg.architecture.contains("ConditionalGeneration") {
         856.0 * (MIB as f64)
     } else {
         0.0
@@ -439,6 +491,8 @@ fn estimate_qwen4_scratch_bytes(
     spec_rbuf_nmax: usize,
     use_hc: bool,
     has_dflash2: bool,
+    has_vision: bool,
+    spacious_post_weights: bool,
     num_kv_layers: usize,
     num_gdn_layers: usize,
     pack_probe: Option<OnecwPackProbe>,
@@ -490,12 +544,22 @@ fn estimate_qwen4_scratch_bytes(
         0
     };
     let df_aux_pack_bytes = if has_dflash2 { 384 * MIB } else { 0 };
-    let spec_multitier_graph_headroom = if spec_steps > 1 { 48 * MIB } else { 0 };
-    let runtime_graph_headroom = if has_dflash2 {
-        if max_batch <= 4 { 288 * MIB } else { 384 * MIB }
+    let runtime_graph_headroom = if has_dflash2 && spec_steps > 1 && spacious_post_weights {
+        // Multi-tier DFlash2 + wide-suffix (`k<=15`, `[15, 11]`) CUDA Graph pool growth (~510 MiB).
+        512 * MIB
     } else {
-        256 * MIB
-    } + spec_multitier_graph_headroom;
+        let spec_multitier_graph_headroom = if spec_steps > 1 { 48 * MIB } else { 0 };
+        (if has_dflash2 {
+            if max_batch <= 4 { 288 * MIB } else { 384 * MIB }
+        } else {
+            256 * MIB
+        }) + spec_multitier_graph_headroom
+    };
+    let vision_workspace_reserve_bytes = if has_vision {
+        VISION_WORKSPACE_RESERVE_BYTES
+    } else {
+        0
+    };
 
     workspace_bytes
         + act_bytes
@@ -506,6 +570,7 @@ fn estimate_qwen4_scratch_bytes(
         + hc_m8_pack_bytes
         + df_aux_pack_bytes
         + runtime_graph_headroom
+        + vision_workspace_reserve_bytes
 }
 
 fn estimate_moe_prepack_ws(
@@ -541,4 +606,115 @@ fn estimate_moe_prepack_ws(
         need = need.max(w13.max(w2));
     }
     need
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_v100_32gb() -> DeviceInfo {
+        DeviceInfo {
+            device_id: 0,
+            sm_major: 7,
+            sm_minor: 0,
+            sm_count: 80,
+            sm_clock_mhz: 1530,
+            mem_clock_mhz: 877,
+            total_vram_bytes: 34_069_626_880,
+            free_vram_bytes: 33_600_000_000,
+            nvlink_peers_mask: 0b1110,
+            ecc_uncorrected: 0,
+            name: "Tesla V100-SXM2-32GB".to_string(),
+        }
+    }
+
+    fn qwen4_35b_model(arch: &str) -> ModelConfig {
+        ModelConfig::from_json_value(&json!({
+            "architectures": [arch],
+            "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]},
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "vocab_size": 248320,
+                "hidden_size": 2048,
+                "intermediate_size": 4096,
+                "num_hidden_layers": 40,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "max_position_embeddings": 262144,
+                "full_attention_interval": 4,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512,
+                "mtp_num_hidden_layers": 1
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn qwen4_35b_budget_reserves_vision_workspace_512m_graph_and_exact_prefix_gdn() {
+        let gpu = test_v100_32gb();
+        let cfg = EngineConfig {
+            tp_size: 4,
+            max_concurrency: 64,
+            kv_codec: KvCodecKind::Fp16,
+            mtp_steps: 7,
+            ..EngineConfig::default()
+        };
+        let vlm = qwen4_35b_model("Qwen4MoeForConditionalGeneration");
+        let text = qwen4_35b_model("Qwen4MoeForCausalLM");
+
+        let eval_vlm = evaluate_qwen4_single(
+            &cfg,
+            &vlm,
+            &gpu,
+            true,
+            (SpecAccelPolicy::DFlash2Parallel, 7),
+            2,
+            4096,
+            gpu.total_vram_bytes,
+            gpu.free_vram_bytes,
+            None,
+        );
+        let eval_text = evaluate_qwen4_single(
+            &cfg,
+            &text,
+            &gpu,
+            true,
+            (SpecAccelPolicy::DFlash2Parallel, 7),
+            2,
+            4096,
+            gpu.total_vram_bytes,
+            gpu.free_vram_bytes,
+            None,
+        );
+        // 1. Qwen4-35B (256E) ConditionalGeneration reserves 224 MiB vision workspace + vision weights.
+        assert_eq!(
+            eval_vlm.vram.activation_workspace_bytes - eval_text.vram.activation_workspace_bytes,
+            VISION_WORKSPACE_RESERVE_BYTES
+        );
+        assert!(eval_vlm.vram.estimated_weights_bytes > eval_text.vram.estimated_weights_bytes);
+        // 2. Spacious 32GB host charges ALL dynamic prefix_gdn_slots (>= 64), matching effective KV 1:1.
+        assert!(eval_vlm.prefix_gdn_slots >= 64);
+        assert_eq!(
+            eval_vlm.vram.kv_capacity_tokens,
+            eval_vlm.effective_kv_tokens
+        );
+        // 3. Spacious 32GB DFlash2 + wide-suffix reserves 512 MiB graph headroom (including C=4,
+        //    +176 MiB over tight C=4's 336 MiB and +80 MiB over tight C=8+'s 432 MiB).
+        let scratch_spacious_c4 = estimate_qwen4_scratch_bytes(
+            &cfg, &text, 2, 4096, 4, 7, 64, false, true, false, true, 10, 30, None,
+        );
+        let scratch_tight_c4 = estimate_qwen4_scratch_bytes(
+            &cfg, &text, 2, 4096, 4, 7, 64, false, true, false, false, 10, 30, None,
+        );
+        assert_eq!(scratch_spacious_c4 - scratch_tight_c4, 176 * MIB);
+    }
 }

@@ -574,35 +574,32 @@ fn parse_cgroup_reclaimable_file_bytes(stat_text: &str) -> u64 {
 
 #[cfg(target_os = "linux")]
 fn read_cgroup_memory_limits() -> (Option<u64>, Option<u64>) {
-    // Cgroup v2 first
-    if let Ok(max_txt) = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
-        && let Some(limit) = parse_cgroup_limit_bytes(&max_txt)
-    {
-        let avail = std::fs::read_to_string("/sys/fs/cgroup/memory.current")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|cur| {
-                let file_cache = std::fs::read_to_string("/sys/fs/cgroup/memory.stat")
-                    .ok()
-                    .map_or(0, |st| parse_cgroup_reclaimable_file_bytes(&st));
-                limit.saturating_sub(cur.saturating_sub(file_cache))
-            });
-        return (Some(limit), avail);
-    }
-    // Cgroup v1 fallback
-    if let Ok(lim_txt) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-        && let Some(limit) = parse_cgroup_limit_bytes(&lim_txt)
-    {
-        let avail = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|cur| {
-                let file_cache = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.stat")
-                    .ok()
-                    .map_or(0, |st| parse_cgroup_reclaimable_file_bytes(&st));
-                limit.saturating_sub(cur.saturating_sub(file_cache))
-            });
-        return (Some(limit), avail);
+    for (lim_p, cur_p, stat_p) in [
+        (
+            "/sys/fs/cgroup/memory.max",
+            "/sys/fs/cgroup/memory.current",
+            "/sys/fs/cgroup/memory.stat",
+        ),
+        (
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+            "/sys/fs/cgroup/memory/memory.stat",
+        ),
+    ] {
+        if let Ok(lim_txt) = std::fs::read_to_string(lim_p)
+            && let Some(limit) = parse_cgroup_limit_bytes(&lim_txt)
+        {
+            let avail = std::fs::read_to_string(cur_p)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|cur| {
+                    let file_cache = std::fs::read_to_string(stat_p)
+                        .ok()
+                        .map_or(0, |st| parse_cgroup_reclaimable_file_bytes(&st));
+                    limit.saturating_sub(cur.saturating_sub(file_cache))
+                });
+            return (Some(limit), avail);
+        }
     }
     (None, None)
 }
@@ -670,18 +667,33 @@ fn ple_evict_bytes_for_rank(
     page_aligned.min(this_rank_file_bytes)
 }
 
-fn compute_ple_evict_bytes(pack_dir: &Path, world_size: usize, this_rank_bytes: u64) -> u64 {
-    // Also protect host-resident Engram RAM slabs (`ONECAT_ENGRAM_LOCAL_ROWS` / `ONECAT_ENGRAM_SERVE`,
-    // ~47 GiB/node) from being pushed into swap by stale `.1cw` OS page cache after H2D finishes.
-    let engram_ram_active = std::env::var_os("ONECAT_ENGRAM_LOCAL_ROWS")
-        .is_some_and(|v| !v.is_empty())
-        || std::env::var_os("ONECAT_ENGRAM_SERVE").is_some_and(|v| !v.is_empty());
-    let ple_bytes = detect_ple_file_bytes(pack_dir);
-    let sidecar_bytes = if engram_ram_active {
-        ple_bytes.max(48 * 1024 * 1024 * 1024)
+/// Computes effective non-`.1cw` RAM sidecar footprint, adding anonymous THP + concurrent
+/// streaming headroom when `ONECAT_PLE_RAM_MODE=ram` overlaps with `.1cw` H2D loading.
+fn effective_ple_sidecar_bytes(ple_bytes: u64, engram_ram_active: bool, ple_ram_anon: bool) -> u64 {
+    let ple_effective = if ple_ram_anon && ple_bytes > 0 {
+        ple_bytes.saturating_add((ple_bytes / 2).max(4 * 1024 * 1024 * 1024))
     } else {
         ple_bytes
     };
+    if engram_ram_active {
+        ple_effective.max(48 * 1024 * 1024 * 1024)
+    } else {
+        ple_effective
+    }
+}
+
+fn compute_ple_evict_bytes(pack_dir: &Path, world_size: usize, this_rank_bytes: u64) -> u64 {
+    let engram_ram_active = std::env::var_os("ONECAT_ENGRAM_LOCAL_ROWS")
+        .is_some_and(|v| !v.is_empty())
+        || std::env::var_os("ONECAT_ENGRAM_SERVE").is_some_and(|v| !v.is_empty());
+    let ple_ram_anon = std::env::var("ONECAT_PLE_RAM_MODE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "ram" | "anon"));
+    let sidecar_bytes = effective_ple_sidecar_bytes(
+        detect_ple_file_bytes(pack_dir),
+        engram_ram_active,
+        ple_ram_anon,
+    );
     if sidecar_bytes == 0 || this_rank_bytes == 0 {
         return 0;
     }
@@ -695,8 +707,8 @@ fn compute_ple_evict_bytes(pack_dir: &Path, world_size: usize, this_rank_bytes: 
 #[cfg(test)]
 mod tests {
     use super::{
-        HostMemSnapshot, parse_cgroup_limit_bytes, parse_cgroup_reclaimable_file_bytes,
-        parse_meminfo_snapshot, ple_evict_bytes_for_rank,
+        HostMemSnapshot, effective_ple_sidecar_bytes, parse_cgroup_limit_bytes,
+        parse_cgroup_reclaimable_file_bytes, parse_meminfo_snapshot, ple_evict_bytes_for_rank,
     };
 
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -723,55 +735,47 @@ mod tests {
 
     #[test]
     fn rsi_0072_handles_tight_host_ample_host_cgroup_and_non_ple() {
-        let ev =
-            |m: HostMemSnapshot, rt: u64, tr: u64, p: u64| ple_evict_bytes_for_rank(m, rt, tr, p);
-        // Ample 256 GiB host keeps 100% of .1cw + PLE.
-        let ample = HostMemSnapshot {
-            mem_total_bytes: 256 * GIB,
-            mem_available_bytes: Some(240 * GIB),
-            ..Default::default()
+        let ev = ple_evict_bytes_for_rank;
+        let snap = |tot, av, cg_lim, cg_av| HostMemSnapshot {
+            mem_total_bytes: tot,
+            mem_available_bytes: Some(av),
+            cgroup_limit_bytes: cg_lim,
+            cgroup_available_bytes: cg_av,
         };
+        let ample = snap(256 * GIB, 240 * GIB, None, None);
+        let host62 = snap(62 * GIB, 57 * GIB, None, None);
         assert_eq!(ev(ample, 40 * GIB, 10 * GIB, 20 * GIB), 0);
-
-        // Non-PLE pack never triggers PLE eviction.
-        let host62 = HostMemSnapshot {
-            mem_total_bytes: 62 * GIB,
-            mem_available_bytes: Some(57 * GIB),
-            ..Default::default()
-        };
         assert_eq!(ev(host62, 40 * GIB, 10 * GIB, 0), 0);
-
-        // Flash-Next on 62 GiB host (84 GiB .1cw + 51 GiB PLE): evicts 100% of .1cw so
-        // 51 GiB PLE stays resident with zero decode page faults, while 256 GiB host retains 100%.
-        let evict_fn = ev(host62, 84 * GIB, 21 * GIB, 51 * GIB);
-        assert_eq!(evict_fn, 21 * GIB);
+        assert_eq!(ev(host62, 84 * GIB, 21 * GIB, 51 * GIB), 21 * GIB);
         assert_eq!(ev(ample, 84 * GIB, 21 * GIB, 51 * GIB), 0);
 
-        // Cgroup 48 GiB container cap overrides 256 GiB host total.
-        let cg48 = HostMemSnapshot {
-            mem_total_bytes: 256 * GIB,
-            mem_available_bytes: Some(240 * GIB),
-            cgroup_limit_bytes: Some(48 * GIB),
-            cgroup_available_bytes: Some(46 * GIB),
-        };
+        // Cgroup 48 GiB cap + RAM-PLE anon THP/streaming headroom (ample 256 GiB still retains 100%).
+        let cg48 = snap(256 * GIB, 240 * GIB, Some(48 * GIB), Some(46 * GIB));
         assert_eq!(ev(cg48, 40 * GIB, 10 * GIB, 20 * GIB), 5 * GIB);
+        let ram_ple = effective_ple_sidecar_bytes(20 * GIB, false, true);
+        assert_eq!(ram_ple, 30 * GIB);
+        assert!(ev(cg48, 40 * GIB, 10 * GIB, ram_ple) > 5 * GIB);
+        assert_eq!(ev(ample, 40 * GIB, 10 * GIB, ram_ple), 0);
 
-        // Live memory pressure (MemAvailable = 32 GiB): evicts 80% safely.
-        let busy = HostMemSnapshot {
-            mem_total_bytes: 62 * GIB,
-            mem_available_bytes: Some(32 * GIB),
-            ..Default::default()
-        };
-        assert_eq!(ev(busy, 40 * GIB, 10 * GIB, 20 * GIB), 8 * GIB);
-
-        // Tight 26 GiB container with 20 GiB PLE: evicts 100% of .1cw.
-        let tight = HostMemSnapshot {
-            mem_total_bytes: 62 * GIB,
-            mem_available_bytes: Some(58 * GIB),
-            cgroup_limit_bytes: Some(26 * GIB),
-            cgroup_available_bytes: Some(25 * GIB),
-        };
-        assert_eq!(ev(tight, 40 * GIB, 10 * GIB, 20 * GIB), 10 * GIB);
+        // Live memory pressure (32 GiB avail -> 80% evict) and tight 26 GiB container (100% evict).
+        assert_eq!(
+            ev(
+                snap(62 * GIB, 32 * GIB, None, None),
+                40 * GIB,
+                10 * GIB,
+                20 * GIB
+            ),
+            8 * GIB
+        );
+        assert_eq!(
+            ev(
+                snap(62 * GIB, 58 * GIB, Some(26 * GIB), Some(25 * GIB)),
+                40 * GIB,
+                10 * GIB,
+                20 * GIB
+            ),
+            10 * GIB
+        );
 
         assert_eq!(
             parse_meminfo_snapshot("MemTotal:       65522572 kB\nMemAvailable:   59733940 kB\n"),

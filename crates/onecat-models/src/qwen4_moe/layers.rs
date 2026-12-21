@@ -14,7 +14,7 @@ use crate::blocks::{LayerCancelPacer, StepCancelContext, require_comm};
 
 use super::Qwen4MoeRank;
 use super::shared::{Qwen4ExecView, qwen4_allow_hc_1hop_tp4};
-use super::sp_hc::tp4_sp_hc_dims_eligible;
+use super::sp_hc::sp_hc_dims_eligible;
 use super::types::{HcWeights, Qwen4AttnBlock, TargetStepPtrs};
 
 impl Qwen4ExecView<'_> {
@@ -63,23 +63,24 @@ impl Qwen4ExecView<'_> {
 
         let num_layers = sh.layers.len();
 
-        // TP4 Sequence-Parallel HyperConnection prefill (general `H % 8 == 0`, `HC = 4`):
+        // TP2/TP4 Sequence-Parallel HyperConnection prefill (general `H % 8 == 0`, `HC = 4`):
         // after optional Layer-1 PLE finishes on full `d_hyper`, shard the remaining HC
-        // steps across all 4 TP ranks (4x less HBM2 traffic & 4x smaller HC GEMMs,
-        // gathered via host-free <=16 MiB NVLink P2P AllGather into `d_hidden`!).
+        // steps across all TP ranks (TPx less HBM2 traffic & TPx smaller HC GEMMs,
+        // gathered via host-free <=16 MiB P2P AllGather into `d_hidden`!).
         let sp_start_layer = sh.ple.as_ref().map_or(0, |p| p.layer_idx);
-        let sp_lt = (num_tokens as usize).div_ceil(4);
+        let sp_lt = (num_tokens as usize).div_ceil(sh.tp_size.max(1));
         let sp_row_start = sh.rank * sp_lt;
         let sp_my_rows = (num_tokens as usize)
             .saturating_sub(sp_row_start)
             .min(sp_lt) as i32;
         let mtp_needs_hyper = sh.mtp.as_ref().is_some_and(|m| m.use_hc);
         let sp_hc_eligible = sh.use_hc
-            && sh.tp_size == 4
+            && matches!(sh.tp_size, 2 | 4)
             && comm.is_some()
             && layer_start <= sp_start_layer
             && do_final_hc
-            && tp4_sp_hc_dims_eligible(
+            && sp_hc_dims_eligible(
+                sh.tp_size,
                 sh.hidden_size,
                 sh.hc_count,
                 sh.hc_lowrank,
@@ -99,7 +100,7 @@ impl Qwen4ExecView<'_> {
 
         let sp_hc_graph_safe = self.sp_hc_graph_safe;
 
-        let hc_peer = if sp_hc_eligible {
+        let hc_peer = if sp_hc_eligible && sh.tp_size == 4 {
             comm.and_then(|c| self.ensure_hc_peer_pool(sess, c, stream))
                 .filter(|p| (4 * sp_lt) <= p.max_rows() as usize)
         } else {
@@ -241,7 +242,7 @@ impl Qwen4ExecView<'_> {
                         if sp_hc_active {
                             attn_in_ptr = self.hc_mix_sp_tp4(
                                 sess,
-                                require_comm(comm, "TP4 SP-HC")?,
+                                require_comm(comm, "SP-HC")?,
                                 hc_peer,
                                 ahc,
                                 num_tokens,
@@ -375,7 +376,7 @@ impl Qwen4ExecView<'_> {
                 };
                 if !hcx_done {
                     if sp_hc_active {
-                        let c = require_comm(comm, "TP4 SP-HC")?;
+                        let c = require_comm(comm, "SP-HC")?;
                         let (mlp_norm_done, mlp_inj_done) = self.all_reduce_and_hc_combine_sp_tp4(
                             c,
                             hc_peer,
@@ -516,7 +517,7 @@ impl Qwen4ExecView<'_> {
             if sp_hc_active {
                 let _ = self.hc_mix_sp_tp4(
                     sess,
-                    require_comm(comm, "TP4 SP-HC")?,
+                    require_comm(comm, "SP-HC")?,
                     hc_peer,
                     fhc,
                     num_tokens,
@@ -549,11 +550,11 @@ impl Qwen4ExecView<'_> {
         // Standalone HC-MTP reads full `[num_tokens, hyper_dim]` from `sc.d_hyper` after target
         // layers finish (prefill KV sync, prefill lane, and speculative verify). One in-place
         // AllGather restores bit-identical `d_hyper` on every TP rank while keeping all interior
-        // HC steps 4x sequence-parallel.
+        // HC steps TPx sequence-parallel.
         if sp_hc_active && mtp_needs_hyper {
             let hyper_row_bytes = (sh.hyper_dim as usize) * 2;
             ops_comm::all_gather(
-                require_comm(comm, "TP4 SP-HC MTP d_hyper gather")?,
+                require_comm(comm, "SP-HC MTP d_hyper gather")?,
                 DevicePtr::from_buf_offset(&sc.d_hyper, sp_row_start * hyper_row_bytes),
                 DeviceMutPtr::from_buf(&sc.d_hyper),
                 sp_lt * (sh.hyper_dim as usize),

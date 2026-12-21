@@ -10,7 +10,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
 
 use anyhow::{Context, Result, bail};
@@ -52,37 +52,30 @@ impl HostPtr {
     pub const fn from_raw(ptr: *const c_void) -> Self {
         Self(ptr)
     }
-
     #[inline]
     pub fn from_slice<T>(slice: &[T]) -> Self {
         Self(slice.as_ptr() as *const c_void)
     }
-
     #[inline]
     pub fn from_raw_u64(addr: u64) -> Self {
         Self(addr as usize as *const c_void)
     }
-
     #[inline]
     pub fn as_u64(self) -> u64 {
         self.0 as usize as u64
     }
-
     #[inline]
     pub fn byte_add(self, bytes: usize) -> Self {
         Self(self.0.cast::<u8>().wrapping_add(bytes).cast())
     }
-
     #[inline]
     pub fn elem_add<T>(self, elems: usize) -> Self {
         self.byte_add(elems.saturating_mul(size_of::<T>()))
     }
-
     #[inline]
     pub const fn as_ptr(self) -> *const c_void {
         self.0
     }
-
     #[inline]
     pub const fn as_device_ptr(self) -> DevicePtr {
         DevicePtr::from_raw(self.0)
@@ -270,8 +263,48 @@ impl Drop for MmapBacking {
     }
 }
 
-type SharedRamEntry = Arc<Mutex<Weak<MmapBacking>>>;
-static SHARED_RAM_TABLES: OnceLock<Mutex<HashMap<PathBuf, SharedRamEntry>>> = OnceLock::new();
+type RamTableTuple = (Weak<MmapBacking>, Option<Arc<MmapBacking>>, bool);
+
+#[derive(Default)]
+struct RamTableEntry {
+    state: Mutex<RamTableTuple>,
+    ready: Condvar,
+}
+
+struct RamLoadGuard<'a>(&'a RamTableEntry, bool);
+
+impl Drop for RamLoadGuard<'_> {
+    fn drop(&mut self) {
+        if !self.1 {
+            if let Ok(mut st) = self.0.state.lock() {
+                st.2 = false;
+            }
+            self.0.ready.notify_all();
+        }
+    }
+}
+
+static SHARED_RAM_TABLES: OnceLock<Mutex<HashMap<PathBuf, Arc<RamTableEntry>>>> = OnceLock::new();
+
+#[inline]
+fn env_pin_ram_table() -> bool {
+    std::env::var("ONECAT_PLE_RAM_MODE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "ram" | "anon"))
+}
+
+fn open_nonempty_file(path: &Path) -> Result<(File, usize)> {
+    let file =
+        File::open(path).with_context(|| format!("failed to open file {}", path.display()))?;
+    let len = file
+        .metadata()
+        .with_context(|| format!("failed to stat {}", path.display()))?
+        .len() as usize;
+    if len == 0 {
+        bail!("file {} is empty", path.display());
+    }
+    Ok((file, len))
+}
 
 /// Read-only memory mapping (`MAP_PRIVATE` file mmap or shared THP-backed anonymous RAM)
 /// with page-residency probing.
@@ -284,15 +317,7 @@ unsafe impl Sync for MmapReadOnly {}
 
 impl MmapReadOnly {
     pub fn open_random(path: &Path) -> Result<Self> {
-        let file = File::open(path)
-            .with_context(|| format!("failed to open mmap file {}", path.display()))?;
-        let len = file
-            .metadata()
-            .with_context(|| format!("failed to stat {}", path.display()))?
-            .len() as usize;
-        if len == 0 {
-            bail!("mmap file {} is empty", path.display());
-        }
+        let (file, len) = open_nonempty_file(path)?;
         let mapped = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -319,42 +344,55 @@ impl MmapReadOnly {
         })
     }
 
-    /// Loads `path` into a process-shared, read-only, THP-backed anonymous RAM allocation
-    /// (`MAP_PRIVATE | MAP_ANONYMOUS` + `MADV_HUGEPAGE` + `mprotect(PROT_READ)`).
-    /// Concurrent TP ranks calling this with the same path share a single physical allocation
-    /// via `Arc`, and the source file's OS page cache is dropped afterward via `fadvise_dontneed`.
+    /// Loads `path` into a process-shared, read-only, THP-backed anonymous RAM allocation.
+    /// Concurrent callers deduplicate via a per-key `Condvar` coordinator (single disk read).
     pub fn open_ram_shared(path: &Path) -> Result<Self> {
-        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let file = File::open(&key)
-            .with_context(|| format!("failed to open RAM table file {}", key.display()))?;
-        let len = file
-            .metadata()
-            .with_context(|| format!("failed to stat {}", key.display()))?
-            .len() as usize;
-        if len == 0 {
-            bail!("RAM table file {} is empty", key.display());
-        }
+        Self::open_ram_shared_with_progress(path, env_pin_ram_table(), |_| {})
+    }
 
+    /// Like `open_ram_shared`, streaming per-chunk `fadvise_dontneed` + `on_chunk(bytes)` and
+    /// optionally pinning the backing `Arc` for process lifetime (`/v1/sleep` -> `/v1/wake` reuse).
+    pub fn open_ram_shared_with_progress<F: Fn(u64) + Sync>(
+        path: &Path,
+        pin: bool,
+        on_chunk: F,
+    ) -> Result<Self> {
+        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let (file, len) = open_nonempty_file(&key)?;
         let map = SHARED_RAM_TABLES.get_or_init(|| Mutex::new(HashMap::new()));
-        let entry_lock = {
-            let mut guard = map
+        let entry = {
+            let mut g = map
                 .lock()
                 .map_err(|_| anyhow::anyhow!("SHARED_RAM_TABLES mutex poisoned"))?;
-            Arc::clone(
-                guard
-                    .entry(key.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new(Weak::new()))),
-            )
+            Arc::clone(g.entry(key.clone()).or_default())
         };
-        let mut slot = entry_lock
-            .lock()
-            .map_err(|_| anyhow::anyhow!("RAM table entry mutex poisoned"))?;
-        if let Some(existing) = slot.upgrade()
-            && existing.len == len
         {
-            return Ok(Self { inner: existing });
+            let mut st = entry
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("RAM table mutex poisoned"))?;
+            loop {
+                if let Some(ex) = st.1.as_ref().cloned().or_else(|| st.0.upgrade())
+                    && ex.len == len
+                {
+                    if pin && st.1.is_none() {
+                        st.1 = Some(Arc::clone(&ex));
+                    }
+                    drop(st);
+                    on_chunk(len as u64);
+                    return Ok(Self { inner: ex });
+                }
+                if !st.2 {
+                    st.2 = true;
+                    break;
+                }
+                st = entry
+                    .ready
+                    .wait(st)
+                    .map_err(|_| anyhow::anyhow!("RAM table condvar wait failed"))?;
+            }
         }
-
+        let mut load_guard = RamLoadGuard(&entry, false);
         let mapped = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -368,7 +406,6 @@ impl MmapReadOnly {
         if mapped == libc::MAP_FAILED || mapped.is_null() {
             bail!("anonymous mmap failed for {} ({len} bytes)", key.display());
         }
-        // Wrap immediately so any error during parallel read or mprotect unmaps cleanly.
         let backing = MmapBacking {
             _file: None,
             ptr: mapped as *const u8,
@@ -387,24 +424,20 @@ impl MmapReadOnly {
             .unwrap_or(8)
             .clamp(1, 16)
             .min(num_chunks.max(1));
-        let next_chunk = AtomicUsize::new(0);
-        let had_error = AtomicBool::new(false);
-        let base_addr = mapped as usize;
+        let (next_chunk, had_error, base_addr) =
+            (AtomicUsize::new(0), AtomicBool::new(false), mapped as usize);
+        let on_chunk_ref = &on_chunk;
         thread::scope(|s| {
             let (file_ref, next_ref, err_ref) = (&file, &next_chunk, &had_error);
             for _ in 0..threads {
                 s.spawn(move || {
-                    loop {
-                        if err_ref.load(Ordering::Acquire) {
-                            return;
-                        }
+                    while !err_ref.load(Ordering::Acquire) {
                         let ci = next_ref.fetch_add(1, Ordering::Relaxed);
                         if ci >= num_chunks {
                             return;
                         }
                         let off = ci * CHUNK_BYTES;
                         let take = (len - off).min(CHUNK_BYTES);
-                        // SAFETY: disjoint `[off..off+take]` slices inside `[0..len]` writable mmap.
                         let dst = unsafe {
                             std::slice::from_raw_parts_mut((base_addr + off) as *mut u8, take)
                         };
@@ -412,6 +445,8 @@ impl MmapReadOnly {
                             err_ref.store(true, Ordering::Release);
                             return;
                         }
+                        fadvise_dontneed(file_ref, off as i64, take as i64);
+                        on_chunk_ref(take as u64);
                     }
                 });
             }
@@ -419,16 +454,25 @@ impl MmapReadOnly {
         if had_error.load(Ordering::Acquire) {
             bail!("failed reading {} into anonymous RAM", key.display());
         }
-
-        let rc = unsafe { libc::mprotect(mapped, len, libc::PROT_READ) };
-        if rc != 0 {
+        if unsafe { libc::mprotect(mapped, len, libc::PROT_READ) } != 0 {
             bail!("mprotect(PROT_READ) failed for {}", key.display());
         }
-        // Release the duplicate OS page-cache copy of the source file now that it lives in RAM.
         fadvise_dontneed(&file, 0, len as i64);
 
         let arc = Arc::new(backing);
-        *slot = Arc::downgrade(&arc);
+        {
+            let mut st = entry
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("RAM table mutex poisoned"))?;
+            st.0 = Arc::downgrade(&arc);
+            if pin {
+                st.1 = Some(Arc::clone(&arc));
+            }
+            st.2 = false;
+        }
+        load_guard.1 = true;
+        entry.ready.notify_all();
         Ok(Self { inner: arc })
     }
 
@@ -625,9 +669,7 @@ pub fn fadvise_dontneed(file: &File, offset: i64, len: i64) {
         );
     }
     #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (file, offset, len);
-    }
+    let _ = (file, offset, len);
 }
 
 /// Hints to the OS kernel to asynchronously read ahead `[offset..offset+len]` of `file`.
@@ -648,17 +690,11 @@ pub fn decode_fp8_row_lut(src: &[u8], dst: &mut [u16], lut: &[u16; 256]) {
     let n = src.len().min(dst.len());
     let mut d = 0usize;
     unsafe {
-        let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr();
+        let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
         while d + 8 <= n {
-            *dp.add(d) = *lut.get_unchecked(*sp.add(d) as usize);
-            *dp.add(d + 1) = *lut.get_unchecked(*sp.add(d + 1) as usize);
-            *dp.add(d + 2) = *lut.get_unchecked(*sp.add(d + 2) as usize);
-            *dp.add(d + 3) = *lut.get_unchecked(*sp.add(d + 3) as usize);
-            *dp.add(d + 4) = *lut.get_unchecked(*sp.add(d + 4) as usize);
-            *dp.add(d + 5) = *lut.get_unchecked(*sp.add(d + 5) as usize);
-            *dp.add(d + 6) = *lut.get_unchecked(*sp.add(d + 6) as usize);
-            *dp.add(d + 7) = *lut.get_unchecked(*sp.add(d + 7) as usize);
+            for k in 0..8 {
+                *dp.add(d + k) = *lut.get_unchecked(*sp.add(d + k) as usize);
+            }
             d += 8;
         }
         while d < n {
@@ -671,7 +707,6 @@ pub fn decode_fp8_row_lut(src: &[u8], dst: &mut [u16], lut: &[u16; 256]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
     fn parse_numa_online_mask_handles_ranges_lists_and_invalid() {
@@ -711,32 +746,53 @@ mod tests {
 
     #[test]
     fn open_ram_shared_loads_exact_bytes_and_deduplicates() {
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "onecat_ram_shared_test_{}_{}.bin",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "onecat_ram_shared_{}_{nanos}.bin",
+            std::process::id()
         ));
         let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i * 31 % 251) as u8).collect();
-        {
-            let mut f = File::create(&path).unwrap();
-            f.write_all(&payload).unwrap();
-            f.sync_all().unwrap();
-        }
-        let m1 = MmapReadOnly::open_ram_shared(&path).unwrap();
-        let m2 = MmapReadOnly::open_ram_shared(&path).unwrap();
-        assert!(m1.is_anon_ram());
-        assert!(m2.is_anon_ram());
-        assert_eq!(m1.len(), payload.len());
-        assert_eq!(m1.as_slice(), payload.as_slice());
+        fs::write(&path, &payload).unwrap();
+        let (m1, m2) = (
+            MmapReadOnly::open_ram_shared(&path).unwrap(),
+            MmapReadOnly::open_ram_shared(&path).unwrap(),
+        );
+        assert!(m1.is_anon_ram() && m2.is_anon_ram() && m1.as_slice() == payload.as_slice());
         assert_eq!(m1.as_slice().as_ptr(), m2.as_slice().as_ptr());
         assert_eq!(m1.sampled_residency(32), (32, 32));
         assert!(m1.is_range_resident(0, payload.len()));
-        drop(m1);
-        drop(m2);
+        drop((m1, m2));
+
+        let reported = std::sync::atomic::AtomicU64::new(0);
+        let pinned = MmapReadOnly::open_ram_shared_with_progress(&path, true, |n| {
+            reported.fetch_add(n, Ordering::Relaxed);
+        })
+        .unwrap();
+        let ptr_addr = pinned.as_slice().as_ptr() as usize;
+        assert_eq!(reported.load(Ordering::Relaxed), payload.len() as u64);
+        drop(pinned); // Simulate /v1/sleep dropping all rank handles; pinned Arc must survive.
+        let ptrs: Vec<usize> = thread::scope(|s| {
+            let expected = payload.as_slice();
+            let hs: Vec<_> = (0..4)
+                .map(|_| {
+                    let p = &path;
+                    s.spawn(move || {
+                        let m = MmapReadOnly::open_ram_shared(p).unwrap();
+                        assert_eq!(m.as_slice(), expected);
+                        m.as_slice().as_ptr() as usize
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(ptrs.iter().all(|&p| p == ptr_addr));
+        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if let Some(map) = SHARED_RAM_TABLES.get() {
+            let _ = map.lock().unwrap().remove(&key);
+        }
         let _ = fs::remove_file(&path);
     }
 }

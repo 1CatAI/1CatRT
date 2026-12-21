@@ -14,7 +14,8 @@ use onecat_sys::{Comm, check, ffi};
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
 pub use onecat_sys::ffi::{
-    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommSandwichNormDesc, OnecatCommWideResDesc,
+    OnecatCommHcCombineDesc, OnecatCommMoeRouteSumRmsNormDesc, OnecatCommSandwichNormDesc,
+    OnecatCommWideResDesc,
 };
 
 // ============================================================================
@@ -410,6 +411,18 @@ pub fn push_1stage_moe_route_sum_rms_norm_fp16(
 ) -> Result<()> {
     check(unsafe {
         ffi::onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(comm.raw(), desc, stream)
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn comm_1stage_push_hc_combine_rms_norm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommHcCombineDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_1stage_push_hc_combine_rms_norm_fp16(comm.raw(), desc, stream)
     })?;
     Ok(())
 }

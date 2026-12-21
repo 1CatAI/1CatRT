@@ -513,7 +513,7 @@ impl Inkling2Rank {
                     0,
                     stream,
                 )?;
-            } else if self.tp_size == 1 || p2p_ll.is_some() {
+            } else if self.tp_size == 1 || (self.tp_size == 4 && p2p_ll.is_some()) {
                 let p2p_raw = if self.tp_size > 1 {
                     p2p_ll.map_or(ptr::null_mut(), P2pLlHandle::raw)
                 } else {

@@ -131,6 +131,10 @@ static __device__ __forceinline__ uint2 qd_ldcg_u2(const uint2* p) {
 
 namespace onecat::qsa_detail {
 
+size_t qsa_sparse_prefill_union_workspace_bytes(int32_t num_tokens,
+                                                int32_t gqa_ratio,
+                                                int32_t topk_num_pages);
+
 OnecatStatus launch_qsa_sparse_prefill_union_d256(
     const OnecatQsaSparseAttnDesc* d, const __half* q_gate,
     cudaStream_t stream);

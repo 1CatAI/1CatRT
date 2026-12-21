@@ -336,9 +336,10 @@ impl VisionWorkspace {
         cfg: &VisionTowerConfig,
         max_patches: usize,
         max_images: usize,
+        uses_swiglu_mlp: bool,
     ) -> Result<Self> {
         let mut ws = Self::empty(sess)?;
-        ws.ensure_capacity(sess, cfg, max_patches, max_images)?;
+        ws.ensure_capacity(sess, cfg, max_patches, max_images, uses_swiglu_mlp)?;
         Ok(ws)
     }
 
@@ -346,11 +347,17 @@ impl VisionWorkspace {
         cfg: &VisionTowerConfig,
         max_patches: usize,
         max_images: usize,
+        uses_swiglu_mlp: bool,
     ) -> usize {
         let patch_dim = cfg.patch_dim();
         let m2 = (cfg.merge_size * cfg.merge_size).max(1);
         let max_merged = max_patches.div_ceil(m2);
         let half_dim = cfg.head_dim / 2;
+        let swiglu_bytes = if uses_swiglu_mlp {
+            max_patches * cfg.intermediate_size * 6
+        } else {
+            0
+        };
         max_patches * patch_dim
             + (max_images + 1) * 4
             + max_images * 8
@@ -358,6 +365,7 @@ impl VisionWorkspace {
             + max_patches * patch_dim * 2
             + max_patches * cfg.hidden_size * 20
             + max_patches * cfg.intermediate_size * 2
+            + swiglu_bytes
             + max_merged * (cfg.merged_dim() + cfg.projector_hidden_size + cfg.text_hidden_size) * 2
             + max_merged * 4
     }
@@ -368,6 +376,7 @@ impl VisionWorkspace {
         cfg: &VisionTowerConfig,
         num_patches: usize,
         num_images: usize,
+        uses_swiglu_mlp: bool,
     ) -> Result<()> {
         let patch_dim = cfg.patch_dim();
         let m2 = cfg.merge_size * cfg.merge_size;
@@ -394,16 +403,18 @@ impl VisionWorkspace {
             &mut self.d_mlp_mid,
             num_patches * cfg.intermediate_size * 2,
         )?;
-        ensure_buf(
-            sess,
-            &mut self.d_mlp_aux,
-            num_patches * cfg.intermediate_size * 2,
-        )?;
-        ensure_buf(
-            sess,
-            &mut self.d_mlp_gate_up,
-            num_patches * cfg.intermediate_size * 4,
-        )?;
+        if uses_swiglu_mlp {
+            ensure_buf(
+                sess,
+                &mut self.d_mlp_aux,
+                num_patches * cfg.intermediate_size * 2,
+            )?;
+            ensure_buf(
+                sess,
+                &mut self.d_mlp_gate_up,
+                num_patches * cfg.intermediate_size * 4,
+            )?;
+        }
         ensure_buf(sess, &mut self.d_merged, num_merged * cfg.merged_dim() * 2)?;
         ensure_buf(
             sess,
@@ -484,7 +495,49 @@ impl VisionWorkspace {
 
 fn ensure_buf(sess: &Session, slot: &mut DeviceBuffer, needed_bytes: usize) -> Result<()> {
     if slot.len() < needed_bytes {
+        // Release the old GPU allocation before growing so peak VRAM never transiently doubles.
+        *slot = sess.alloc_buffer(0)?;
         *slot = sess.alloc_buffer(needed_bytes)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn qwen4_vit_cfg() -> VisionTowerConfig {
+        VisionTowerConfig {
+            hidden_size: 1152,
+            intermediate_size: 4304,
+            num_layers: 27,
+            num_heads: 16,
+            head_dim: 72,
+            patch_size: 16,
+            temporal_patch_size: 2,
+            merge_size: 2,
+            projector_hidden_size: 4608,
+            text_hidden_size: 2560,
+            layer_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            neox_rope: true,
+            merge_grouped_patches: true,
+            dst_channel_first_patches: true,
+            image_mean: [0.5, 0.5, 0.5],
+            image_std: [0.5, 0.5, 0.5],
+            min_pixels: 64 * 1024,
+            max_pixels: 1280 * 1024,
+        }
+    }
+
+    #[test]
+    fn gelu_vit_workspace_skips_swiglu_scratch_and_fits_224_mib_reserve() {
+        let cfg = qwen4_vit_cfg();
+        let gelu = VisionWorkspace::estimated_vram_bytes(&cfg, 5120, 4, false);
+        let swiglu = VisionWorkspace::estimated_vram_bytes(&cfg, 5120, 4, true);
+        let saved = swiglu - gelu;
+        assert_eq!(saved, 5120 * cfg.intermediate_size * 6);
+        assert!(gelu < 224 * 1024 * 1024);
+        assert!(saved * 100 / swiglu >= 35);
+    }
 }

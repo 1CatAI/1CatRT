@@ -883,6 +883,7 @@ void preload_comm_allreduce_module(int world_size);
 void preload_comm_fused_norm_module(int world_size);
 void preload_comm_direct_push_module(int world_size);
 void preload_comm_sandwich_norm_module(int world_size);
+void preload_comm_hc_combine_module(int world_size);
 
 static __device__ __forceinline__ void st_cg_u32(uint32_t* ptr, uint32_t val) {
   asm volatile("st.global.cg.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");

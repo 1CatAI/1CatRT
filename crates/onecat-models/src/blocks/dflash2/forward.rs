@@ -82,7 +82,7 @@ impl SharedDFlash2Engine {
         let delta_side1_off = sh.conv_taps * sh.conv_num_groups;
         let softmax_scale = 1.0f32 / (sh.head_dim as f32).sqrt();
         let p2p_ll = lm_head.ensure_p2p_ll_ready(comm, false)?;
-        let can_fused_df_ar = sh.host.tp_size == 4
+        let can_fused_df_ar = matches!(sh.host.tp_size, 2 | 4)
             && h == 2048
             && (8 % k1) == 0
             && sh.conv_taps == 2

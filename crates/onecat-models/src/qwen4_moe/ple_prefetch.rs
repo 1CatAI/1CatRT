@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mem::{MmapReadOnly, decode_fp8_row_lut, prefetch_t0};
-use tracing::info;
+use tracing::{info, warn};
 
 const PLE_WARM_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 const PLE_WARM_READ_SLICE: usize = 1024 * 1024;
@@ -578,13 +578,10 @@ pub(crate) fn record_already_warm(file_len: u64) {
     }
 }
 
-fn spawn_ple_prefetch_with_slice(
-    key: PathBuf,
-    file_len: u64,
-    chunk_bytes: usize,
-    read_slice: usize,
-    cooldown_ms: u64,
-) -> bool {
+fn spawn_ple_worker<F>(key: PathBuf, file_len: u64, thread_name: &str, work: F) -> bool
+where
+    F: FnOnce(PathBuf) -> WarmupOutcome + Send + 'static,
+{
     let lock = PLE_PREFETCH_HANDLES.get_or_init(|| Mutex::new(HashMap::new()));
     let stale = {
         let Ok(mut map) = lock.lock() else {
@@ -609,14 +606,13 @@ fn spawn_ple_prefetch_with_slice(
 
         let spawn_path = key.clone();
         let spawned = thread::Builder::new()
-            .name("onecat-ple-prefetch".to_string())
+            .name(thread_name.to_string())
             .spawn(move || {
                 let mut guard = InflightJobGuard {
                     file_len,
                     completed: false,
                 };
-                let outcome =
-                    warm_ple_file_with_slice(&spawn_path, chunk_bytes, read_slice, cooldown_ms);
+                let outcome = work(spawn_path);
                 guard.completed = outcome.completed;
                 outcome
             });
@@ -639,6 +635,18 @@ fn spawn_ple_prefetch_with_slice(
         let _ = h.join();
     }
     true
+}
+
+fn spawn_ple_prefetch_with_slice(
+    key: PathBuf,
+    file_len: u64,
+    chunk_bytes: usize,
+    read_slice: usize,
+    cooldown_ms: u64,
+) -> bool {
+    spawn_ple_worker(key, file_len, "onecat-ple-prefetch", move |spawn_path| {
+        warm_ple_file_with_slice(&spawn_path, chunk_bytes, read_slice, cooldown_ms)
+    })
 }
 
 pub(crate) fn start_ple_prefetch_if_cold(path: &Path, mmap: &MmapReadOnly) {
@@ -674,15 +682,55 @@ pub(crate) fn start_ple_prefetch_if_cold(path: &Path, mmap: &MmapReadOnly) {
     );
 }
 
-/// Starts asynchronous multi-threaded PLE page-cache warm-up before `WeightArena` loading
-/// so 20 GB `ple_ngram_fp8.bin` warm-up overlaps 100% with 4-rank `.1cw` H2D loading.
+fn spawn_ple_ram_preload(key: PathBuf, file_len: u64) -> bool {
+    spawn_ple_worker(key, file_len, "onecat-ple-ram-preload", move |spawn_path| {
+        let t0 = Instant::now();
+        match MmapReadOnly::open_ram_shared_with_progress(&spawn_path, true, |bytes| {
+            PLE_PREFETCH_BYTES_DONE.fetch_add(bytes, Ordering::Relaxed);
+        }) {
+            Ok(mmap) => {
+                info!(
+                    table = %spawn_path.display(),
+                    gb = format_args!("{:.2}", mmap.len() as f64 / 1e9),
+                    elapsed_s = format_args!("{:.3}", t0.elapsed().as_secs_f64()),
+                    "completed overlapped RAM-PLE preload (THP anonymous RAM, pinned)"
+                );
+                WarmupOutcome {
+                    completed: true,
+                    eviction_capped: false,
+                }
+            }
+            Err(err) => {
+                warn!(
+                    table = %spawn_path.display(),
+                    error = %err,
+                    "overlapped RAM-PLE preload failed; rank load will retry synchronously"
+                );
+                WarmupOutcome {
+                    completed: false,
+                    eviction_capped: false,
+                }
+            }
+        }
+    })
+}
+
+/// Starts asynchronous multi-threaded PLE warm-up (page-cache prefetch or overlapped THP
+/// anonymous RAM preload when `ONECAT_PLE_RAM_MODE=ram`) before `WeightArena` loading
+/// so 20 GB `ple_ngram_fp8.bin` I/O overlaps 100% with 4-rank `.1cw` H2D loading.
 pub fn start_ple_prefetch_for_pack_dir(pack_dir: &Path) {
-    if ple_ram_mode_is_anon() {
-        return;
-    }
     let Some(bin_path) = resolve_ple_bin_path(pack_dir) else {
         return;
     };
+    if ple_ram_mode_is_anon() {
+        if let Ok(meta) = fs::metadata(&bin_path)
+            && meta.len() >= 4096
+        {
+            let key = fs::canonicalize(&bin_path).unwrap_or(bin_path);
+            let _ = spawn_ple_ram_preload(key, meta.len());
+        }
+        return;
+    }
     if let Ok(mmap) = MmapReadOnly::open_random(&bin_path) {
         start_ple_prefetch_if_cold(&bin_path, &mmap);
     }

@@ -267,7 +267,9 @@ impl Qwen4MoeRank {
                 graph_cache.launch(draft_key, stream)?;
             }
             self.spec_timer.mark_after_draft(stream)?;
-            self.dflash2_ref()?.draft_ids_ready_ev.record(stream)?;
+            if !use_ext {
+                self.dflash2_ref()?.draft_ids_ready_ev.record(stream)?;
+            }
 
             // Build `h_ver_meta_slab` on CPU while `MTP_DRAFT_GRAPH` runs on GPU.
             // Draft token slots (`j = 1..k1`) are filled directly on GPU by
@@ -304,24 +306,31 @@ impl Qwen4MoeRank {
                 ops_mem::stream_wait_event(stream, &df.ver_meta_h2d_done_ev)?;
                 df.verify_l0_graphs.launch_bucket(sub_key, stream)?;
 
-                // Queue D2H of `actual_b * k` drafted IDs on `copy_stream` (waits for `draft_ids_ready_ev`).
-                ops_mem::stream_wait_event(copy_stream, &df.draft_ids_ready_ev)?;
-                df.d_draft_out_ids
-                    .copy_to_host_slice(&mut df.h_draft_ids[..actual_b * k], copy_stream)?;
+                // Model-drafted rounds D2H `actual_b * k` drafted IDs on `copy_stream` after
+                // `draft_ids_ready_ev`; external/suffix drafts are already in `df.h_draft_ids`
+                // on host, eliminating the D2H round-trip and `stream_sync(copy_stream)` bubble.
+                if !use_ext {
+                    ops_mem::stream_wait_event(copy_stream, &df.draft_ids_ready_ev)?;
+                    df.d_draft_out_ids
+                        .copy_to_host_slice(&mut df.h_draft_ids[..actual_b * k], copy_stream)?;
+                }
                 s
             };
 
             // Hide `pinned_ring.acquire`, anchor (`j == 0`), and padded PLE decode inside
-            // `MTP_DRAFT_GRAPH` BEFORE `stream_sync(copy_stream)`, leaving only `actual_b * k`
-            // drafted tokens on the Layer-0 overlap critical path!
+            // `MTP_DRAFT_GRAPH` BEFORE `stream_sync(copy_stream)` for model-drafted rounds;
+            // for host-proposed drafts (`use_ext`), decode all tokens immediately on host with
+            // zero `stream_sync(copy_stream)` while Layer-0 Verify executes on GPU!
             if let (Some(df), Some(ple), Some(ple_scratch)) = (
                 self.dflash2.as_ref(),
                 self.shared.ple.as_deref(),
                 self.ple_scratch.as_mut(),
             ) {
+                let immediate_drafts = use_ext.then_some(&df.h_draft_ids[..actual_b * k]);
                 ple.prepare_split_verify_embeddings(
                     ple_scratch,
                     &round.last_accepted_tokens[..actual_b],
+                    immediate_drafts,
                     &df.h_ver_meta_slab[7 * s..7 * s + eff_b],
                     &df.h_ver_meta_slab[11 * s..11 * s + total],
                     actual_b,
@@ -333,7 +342,7 @@ impl Qwen4MoeRank {
                         Ok(&df.h_draft_ids[..actual_b * k])
                     },
                 )?;
-            } else {
+            } else if !use_ext {
                 ops_mem::stream_sync(copy_stream)?;
             }
             if let (Some(df), Some(fe), Some(fe_scratch)) = (

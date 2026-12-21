@@ -272,6 +272,81 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatCommMoeRouteSumRmsNormDesc, eps),
     ),
     (
+        "OnecatCommHcCombineDesc",
+        None,
+        size_of::<ffi::OnecatCommHcCombineDesc>(),
+    ),
+    (
+        "OnecatCommHcCombineDesc",
+        Some("x_residual"),
+        offset_of!(ffi::OnecatCommHcCombineDesc, x_residual),
+    ),
+    (
+        "OnecatCommHcCombineDesc",
+        Some("block_partial"),
+        offset_of!(ffi::OnecatCommHcCombineDesc, block_partial),
+    ),
+    (
+        "OnecatCommHcCombineDesc",
+        Some("inj_logits"),
+        offset_of!(ffi::OnecatCommHcCombineDesc, inj_logits),
+    ),
+    (
+        "OnecatCommHcCombineDesc",
+        Some("norm_w"),
+        offset_of!(ffi::OnecatCommHcCombineDesc, norm_w),
+    ),
+    (
+        "OnecatCommHcCombineDesc",
+        Some("next_w_inj"),
+        offset_of!(ffi::OnecatCommHcCombineDesc, next_w_inj),
+    ),
+    (
+        "OnecatCommHcCombineDesc",
+        Some("out_hyper"),
+        offset_of!(ffi::OnecatCommHcCombineDesc, out_hyper),
+    ),
+    (
+        "OnecatCommHcCombineDesc",
+        Some("out_normed"),
+        offset_of!(ffi::OnecatCommHcCombineDesc, out_normed),
+    ),
+    (
+        "OnecatCommHcCombineDesc",
+        Some("out_next_inj"),
+        offset_of!(ffi::OnecatCommHcCombineDesc, out_next_inj),
+    ),
+    (
+        "OnecatCommHcCombineDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatCommHcCombineDesc, num_tokens),
+    ),
+    (
+        "OnecatCommHcCombineDesc",
+        Some("hc_count"),
+        offset_of!(ffi::OnecatCommHcCombineDesc, hc_count),
+    ),
+    (
+        "OnecatCommHcCombineDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatCommHcCombineDesc, hidden_size),
+    ),
+    (
+        "OnecatCommHcCombineDesc",
+        Some("eps"),
+        offset_of!(ffi::OnecatCommHcCombineDesc, eps),
+    ),
+    (
+        "OnecatCommHcCombineDesc",
+        Some("per_branch_weight"),
+        offset_of!(ffi::OnecatCommHcCombineDesc, per_branch_weight),
+    ),
+    (
+        "OnecatCommHcCombineDesc",
+        Some("_pad"),
+        offset_of!(ffi::OnecatCommHcCombineDesc, _pad),
+    ),
+    (
         "OnecatP2pArConvRmsNormDesc",
         None,
         size_of::<ffi::OnecatP2pArConvRmsNormDesc>(),

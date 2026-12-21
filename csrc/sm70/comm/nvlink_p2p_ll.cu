@@ -90,6 +90,7 @@ struct Tp4Top1BufsPod {
 
 struct Tp4LlGroup {
   const void* key = nullptr;
+  int32_t world_size = 0;
   std::mutex mu;
   std::condition_variable cv;
   bool rank_ready[kTp4] = {false, false, false, false};
@@ -132,6 +133,7 @@ struct Tp4LlGroup {
 struct Tp4LlRankHandle {
   std::shared_ptr<Tp4LlGroup> group;
   int32_t rank = 0;
+  int32_t world_size = 0;
   int32_t device_id = 0;
 };
 
@@ -210,7 +212,9 @@ __device__ __forceinline__ uint2 ll_poll_top1_peer(const uint4* ptr,
   return make_uint2(pv.x, pv.z);
 }
 
-__global__ __launch_bounds__(512, 1) void p2p_ll_top1x_tp4_kernel(Top1xArgs a) {
+template <int WORLD_SIZE>
+__global__ __launch_bounds__(512, 1) void p2p_ll_top1x_kernel(Top1xArgs a) {
+  static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4);
   const int32_t row = static_cast<int32_t>(threadIdx.x);
   const uint32_t tag = ll_ld_vol_u32(a.seq_ptr) + 1u;
   const uint32_t slot = tag & 3u;
@@ -235,37 +239,57 @@ __global__ __launch_bounds__(512, 1) void p2p_ll_top1x_tp4_kernel(Top1xArgs a) {
     const uint4 pkt = make_uint4(v_bits, tag, id_u, tag);
     const size_t own_idx = slot_off + static_cast<size_t>(rk) * kTop1MaxRows + row;
     ll_st_vol_u4(a.buf_p0 + own_idx, pkt);
-    ll_st_vol_u4(a.buf_p1 + own_idx, pkt);
-    ll_st_vol_u4(a.buf_p2 + own_idx, pkt);
+    if constexpr (WORLD_SIZE == 4) {
+      ll_st_vol_u4(a.buf_p1 + own_idx, pkt);
+      ll_st_vol_u4(a.buf_p2 + own_idx, pkt);
+    }
     __threadfence_system();
 
     const uint2 own_pk = make_uint2(v_bits, id_u);
     const uint4* const base_self = a.buf_self + slot_off + row;
     const uint2 r0 = (rk == 0) ? own_pk : ll_poll_top1_peer(base_self + 0 * kTop1MaxRows, tag);
     const uint2 r1 = (rk == 1) ? own_pk : ll_poll_top1_peer(base_self + 1 * kTop1MaxRows, tag);
-    const uint2 r2 = (rk == 2) ? own_pk : ll_poll_top1_peer(base_self + 2 * kTop1MaxRows, tag);
-    const uint2 r3 = (rk == 3) ? own_pk : ll_poll_top1_peer(base_self + 3 * kTop1MaxRows, tag);
 
-    if (a.out_gather_packed != nullptr) {
-      a.out_gather_packed[0 * a.num_rows + row] = r0;
-      a.out_gather_packed[1 * a.num_rows + row] = r1;
-      a.out_gather_packed[2 * a.num_rows + row] = r2;
-      a.out_gather_packed[3 * a.num_rows + row] = r3;
-    }
+    if constexpr (WORLD_SIZE == 2) {
+      if (a.out_gather_packed != nullptr) {
+        a.out_gather_packed[0 * a.num_rows + row] = r0;
+        a.out_gather_packed[1 * a.num_rows + row] = r1;
+      }
+      if (a.out_ids != nullptr) {
+        float bv = __uint_as_float(r0.x);
+        int32_t bi = static_cast<int32_t>(r0.y);
+        const float v1 = __uint_as_float(r1.x);
+        const int32_t i1 = static_cast<int32_t>(r1.y);
+        if (v1 > bv || (v1 == bv && i1 < bi)) {
+          bi = i1;
+        }
+        a.out_ids[row] = bi;
+      }
+    } else {
+      const uint2 r2 = (rk == 2) ? own_pk : ll_poll_top1_peer(base_self + 2 * kTop1MaxRows, tag);
+      const uint2 r3 = (rk == 3) ? own_pk : ll_poll_top1_peer(base_self + 3 * kTop1MaxRows, tag);
 
-    if (a.out_ids != nullptr) {
-      float bv = __uint_as_float(r0.x);
-      int32_t bi = static_cast<int32_t>(r0.y);
-      const float v1 = __uint_as_float(r1.x);
-      const int32_t i1 = static_cast<int32_t>(r1.y);
-      if (v1 > bv || (v1 == bv && i1 < bi)) { bv = v1; bi = i1; }
-      const float v2 = __uint_as_float(r2.x);
-      const int32_t i2 = static_cast<int32_t>(r2.y);
-      if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; }
-      const float v3 = __uint_as_float(r3.x);
-      const int32_t i3 = static_cast<int32_t>(r3.y);
-      if (v3 > bv || (v3 == bv && i3 < bi)) { bv = v3; bi = i3; }
-      a.out_ids[row] = bi;
+      if (a.out_gather_packed != nullptr) {
+        a.out_gather_packed[0 * a.num_rows + row] = r0;
+        a.out_gather_packed[1 * a.num_rows + row] = r1;
+        a.out_gather_packed[2 * a.num_rows + row] = r2;
+        a.out_gather_packed[3 * a.num_rows + row] = r3;
+      }
+
+      if (a.out_ids != nullptr) {
+        float bv = __uint_as_float(r0.x);
+        int32_t bi = static_cast<int32_t>(r0.y);
+        const float v1 = __uint_as_float(r1.x);
+        const int32_t i1 = static_cast<int32_t>(r1.y);
+        if (v1 > bv || (v1 == bv && i1 < bi)) { bv = v1; bi = i1; }
+        const float v2 = __uint_as_float(r2.x);
+        const int32_t i2 = static_cast<int32_t>(r2.y);
+        if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; }
+        const float v3 = __uint_as_float(r3.x);
+        const int32_t i3 = static_cast<int32_t>(r3.y);
+        if (v3 > bv || (v3 == bv && i3 < bi)) { bv = v3; bi = i3; }
+        a.out_ids[row] = bi;
+      }
     }
   }
 
@@ -350,6 +374,41 @@ __device__ __forceinline__ uint4 df_escape_sentinel_u4(uint4 b) {
   return b;
 }
 
+__device__ __forceinline__ uint32_t df_sum2_h2_exact(uint32_t w0, uint32_t w1) {
+  const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&w0));
+  const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&w1));
+  const half2 h = __floats2half2_rn(f0.x + f1.x, f0.y + f1.y);
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ uint4 df_reduce2_u4_exact(uint4 u0, uint4 u1) {
+  return make_uint4(df_sum2_h2_exact(u0.x, u1.x),
+                    df_sum2_h2_exact(u0.y, u1.y),
+                    df_sum2_h2_exact(u0.z, u1.z),
+                    df_sum2_h2_exact(u0.w, u1.w));
+}
+
+__device__ __forceinline__ uint4 df_reduce_canon2(int32_t rk, uint4 own_u4,
+                                                  uint4 v_p0) {
+  const uint4 c0 = (rk == 0) ? own_u4 : v_p0;
+  const uint4 c1 = (rk == 0) ? v_p0 : own_u4;
+  return df_reduce2_u4_exact(c0, c1);
+}
+
+__device__ __forceinline__ uint4 df_poll1_u4(const uint4* in_p0,
+                                             int32_t u4_off) {
+  const long long t0_poll = clock64();
+  uint32_t iter = 0u;
+  uint4 v;
+  do {
+    v = ll_ld_vol_u4(in_p0 + u4_off);
+    if (((++iter & 0xffffu) == 0u) && (clock64() - t0_poll > 45000000000LL)) {
+      __trap();
+    }
+  } while (df_has_sentinel_u4(v));
+  return v;
+}
+
 __device__ __forceinline__ uint32_t df_sum4_h2_exact(uint32_t w0, uint32_t w1,
                                                      uint32_t w2, uint32_t w3) {
   const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&w0));
@@ -420,29 +479,37 @@ __device__ __forceinline__ void df_poll3_u4(const uint4* in_p0,
   }
 }
 
-// 8-CTA x 256-thread (1 CTA per row, full H=2048 per CTA) Zero-Barrier TP4
-// NVLink P2P AllReduce + Grouped Conv + BF16-RNE Residual Add & RMSNorm:
+// 8-CTA x 256-thread (1 CTA per row, full H=2048 per CTA) Zero-Barrier TP2/TP4
+// P2P AllReduce + Grouped Conv + BF16-RNE Residual Add & RMSNorm:
 //   - Eliminates the 16-CTA global atom.acq_rel.gpu + ld.acquire.gpu spin
 //     barrier and global sq_part L2 round-trip (intra-CTA 8-warp SMEM sum in
 //     bit-exact left-to-right order!).
-//   - Two-stage 3-way poll (reuses 3 uint4 regs -> ~56 regs vs 96 regs).
+//   - Two-stage peer poll (reuses 1 or 3 uint4 regs -> <= 64 regs, lmem == 0B).
 //   - Defers 2-ahead sentinel clearing off critical path via L2-coherent st.cg
 //     and commits epoch via lock-free last-CTA atomicAdd.
-__global__ __launch_bounds__(256, 2) void dflash_ar_conv_rmsnorm_h2048_tp4_kernel(
+template <int WORLD_SIZE>
+__global__ __launch_bounds__(256, 2) void dflash_ar_conv_rmsnorm_h2048_kernel(
     DFlashArConvNormArgs a) {
+  static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4);
   const int32_t row = static_cast<int32_t>(blockIdx.x);    // 0..7 within chunk
   const int32_t chunk = static_cast<int32_t>(blockIdx.y);  // 0..chunks-1
   const int32_t tid = static_cast<int32_t>(threadIdx.x);   // 0..255 (H/8)
   const int32_t warp = tid >> 5;                           // 0..7
   const int32_t lane = tid & 31;                           // 0..31
   const int32_t rk = a.rank;
-  const int32_t p0 = rk ^ 1, p1 = rk ^ 2, p2 = rk ^ 3;
+  const int32_t p0 = rk ^ 1;
+  const int32_t p1 = (WORLD_SIZE == 4) ? (rk ^ 2) : 0;
+  const int32_t p2 = (WORLD_SIZE == 4) ? (rk ^ 3) : 0;
+  (void)p1;
+  (void)p2;
 
   const size_t chunk_byte_off = static_cast<size_t>(chunk) * kDfPushChunkBytes;
   unsigned char* const self_buf = a.ar_self + chunk_byte_off;
   unsigned char* const b_p0 = a.ar_p0 + chunk_byte_off;
-  unsigned char* const b_p1 = a.ar_p1 + chunk_byte_off;
-  unsigned char* const b_p2 = a.ar_p2 + chunk_byte_off;
+  unsigned char* const b_p1 = (WORLD_SIZE == 4) ? (a.ar_p1 + chunk_byte_off) : nullptr;
+  unsigned char* const b_p2 = (WORLD_SIZE == 4) ? (a.ar_p2 + chunk_byte_off) : nullptr;
+  (void)b_p1;
+  (void)b_p2;
 
   const int64_t row_off = static_cast<int64_t>(chunk) * 8;
   const half* const partial_c = a.partial + row_off * 2048;
@@ -467,13 +534,15 @@ __global__ __launch_bounds__(256, 2) void dflash_ar_conv_rmsnorm_h2048_tp4_kerne
   const size_t slot_base = static_cast<size_t>(slot) * kDfPushSlotBytes;
   const size_t own_off = slot_base + static_cast<size_t>(rk) * kDfPushRankBytes;
 
-  // 1. Push sentinel-escaped own 16B packet to 3 remote peers (1 full row/CTA).
+  // 1. Push sentinel-escaped own 16B packet to peer(s) (1 full row/CTA).
   const uint4 own_v = df_escape_sentinel_u4(raw_own);
   ll_st_vol_u4(reinterpret_cast<uint4*>(b_p0 + own_off) + row_u4_off, own_v);
-  ll_st_vol_u4(reinterpret_cast<uint4*>(b_p1 + own_off) + row_u4_off, own_v);
-  ll_st_vol_u4(reinterpret_cast<uint4*>(b_p2 + own_off) + row_u4_off, own_v);
+  if constexpr (WORLD_SIZE == 4) {
+    ll_st_vol_u4(reinterpret_cast<uint4*>(b_p1 + own_off) + row_u4_off, own_v);
+    ll_st_vol_u4(reinterpret_cast<uint4*>(b_p2 + own_off) + row_u4_off, own_v);
+  }
 
-  // 2. Overlap local HBM/L2 loads with 1-way NVLink flight (sentinel clears
+  // 2. Overlap local HBM/L2 loads with 1-way P2P flight (sentinel clears
   //    deferred off critical path after out_norm!).
   const int32_t pos = row & (a.block_size - 1);
   const int32_t grp = tid >> 1;
@@ -503,20 +572,34 @@ __global__ __launch_bounds__(256, 2) void dflash_ar_conv_rmsnorm_h2048_tp4_kerne
   const float4 r1_f4 = __ldg(r_f4 + tid * 2 + 1);
   const uint4 wh_u4 = __ldg(reinterpret_cast<const uint4*>(a.norm_weight) + tid);
 
-  // 3. Two-stage 3-way NVLink poll + canonical (0, 1, 2, 3) FP16 reduction
+  // 3. Two-stage peer poll + canonical (0..W-1) FP16 reduction
   //    + Grouped Conv (taps=2, group_size=16).
   const uint4* const in_p0 = reinterpret_cast<const uint4*>(
       self_buf + slot_base + static_cast<size_t>(p0) * kDfPushRankBytes);
-  const uint4* const in_p1 = reinterpret_cast<const uint4*>(
-      self_buf + slot_base + static_cast<size_t>(p1) * kDfPushRankBytes);
-  const uint4* const in_p2 = reinterpret_cast<const uint4*>(
-      self_buf + slot_base + static_cast<size_t>(p2) * kDfPushRankBytes);
+  const uint4* const in_p1 =
+      (WORLD_SIZE == 4)
+          ? reinterpret_cast<const uint4*>(
+                self_buf + slot_base + static_cast<size_t>(p1) * kDfPushRankBytes)
+          : nullptr;
+  const uint4* const in_p2 =
+      (WORLD_SIZE == 4)
+          ? reinterpret_cast<const uint4*>(
+                self_buf + slot_base + static_cast<size_t>(p2) * kDfPushRankBytes)
+          : nullptr;
+  (void)in_p1;
+  (void)in_p2;
 
-  uint4 q0 = make_uint4(0u, 0u, 0u, 0u);
-  uint4 q1 = make_uint4(0u, 0u, 0u, 0u);
-  uint4 q2 = make_uint4(0u, 0u, 0u, 0u);
-  df_poll3_u4(in_p0, in_p1, in_p2, row_u4_off, q0, q1, q2);
-  const uint4 xv0 = df_reduce_canon(rk, own_v, q0, q1, q2);
+  uint4 xv0;
+  if constexpr (WORLD_SIZE == 2) {
+    const uint4 q0 = df_poll1_u4(in_p0, row_u4_off);
+    xv0 = df_reduce_canon2(rk, own_v, q0);
+  } else {
+    uint4 q0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 q1 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 q2 = make_uint4(0u, 0u, 0u, 0u);
+    df_poll3_u4(in_p0, in_p1, in_p2, row_u4_off, q0, q1, q2);
+    xv0 = df_reduce_canon(rk, own_v, q0, q1, q2);
+  }
 
   half2 acc0 = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv0.x), d0),
                        *reinterpret_cast<const half2*>(&xv0.x));
@@ -528,8 +611,17 @@ __global__ __launch_bounds__(256, 2) void dflash_ar_conv_rmsnorm_h2048_tp4_kerne
                        *reinterpret_cast<const half2*>(&xv0.w));
 
   if (pos >= 1) {
-    df_poll3_u4(in_p0, in_p1, in_p2, prev_u4_off, q0, q1, q2);
-    const uint4 xv1 = df_reduce_canon(rk, own_prev, q0, q1, q2);
+    uint4 xv1;
+    if constexpr (WORLD_SIZE == 2) {
+      const uint4 q0 = df_poll1_u4(in_p0, prev_u4_off);
+      xv1 = df_reduce_canon2(rk, own_prev, q0);
+    } else {
+      uint4 q0 = make_uint4(0u, 0u, 0u, 0u);
+      uint4 q1 = make_uint4(0u, 0u, 0u, 0u);
+      uint4 q2 = make_uint4(0u, 0u, 0u, 0u);
+      df_poll3_u4(in_p0, in_p1, in_p2, prev_u4_off, q0, q1, q2);
+      xv1 = df_reduce_canon(rk, own_prev, q0, q1, q2);
+    }
     acc0 = __hadd2(acc0,
                    __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv1.x), d1),
                            *reinterpret_cast<const half2*>(&xv1.x)));
@@ -618,16 +710,18 @@ __global__ __launch_bounds__(256, 2) void dflash_ar_conv_rmsnorm_h2048_tp4_kerne
                                static_cast<size_t>(p0) * kDfPushRankBytes) +
           row_u4_off,
       empty_v);
-  ll_st_cg_u4(
-      reinterpret_cast<uint4*>(self_buf + clr_base +
-                               static_cast<size_t>(p1) * kDfPushRankBytes) +
-          row_u4_off,
-      empty_v);
-  ll_st_cg_u4(
-      reinterpret_cast<uint4*>(self_buf + clr_base +
-                               static_cast<size_t>(p2) * kDfPushRankBytes) +
-          row_u4_off,
-      empty_v);
+  if constexpr (WORLD_SIZE == 4) {
+    ll_st_cg_u4(
+        reinterpret_cast<uint4*>(self_buf + clr_base +
+                                 static_cast<size_t>(p1) * kDfPushRankBytes) +
+            row_u4_off,
+        empty_v);
+    ll_st_cg_u4(
+        reinterpret_cast<uint4*>(self_buf + clr_base +
+                                 static_cast<size_t>(p2) * kDfPushRankBytes) +
+            row_u4_off,
+        empty_v);
+  }
 
   __threadfence();
   __syncthreads();
@@ -655,6 +749,10 @@ OnecatStatus p2p_ll_get_top1_bufs(void* handle, void* out_bufs) {
     return ONECAT_ERR_INVALID_ARG;
   }
   const auto* h = static_cast<const Tp4LlRankHandle*>(handle);
+  if (h->world_size != kTp4) {
+    onecat::detail::set_last_error("p2p_ll_get_top1_bufs: requires TP4");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const auto* g = h->group.get();
   auto* dst = static_cast<Tp4Top1BufsPod*>(out_bufs);
   dst->rank = h->rank;
@@ -677,9 +775,10 @@ OnecatStatus onecat_p2p_ll_init(OnecatComm comm, void** out_handle) {
   }
   *out_handle = nullptr;
   auto* impl = reinterpret_cast<OnecatCommImpl*>(comm);
+  const int32_t W = impl->world_size;
   if (impl->backend != onecat::comm::CommBackend::LOCAL_P2P ||
-      !impl->has_nvlink_p2p || impl->world_size != kTp4 ||
-      impl->rank < 0 || impl->rank >= kTp4 || impl->p2p_group == nullptr) {
+      !impl->has_nvlink_p2p || (W != 2 && W != kTp4) ||
+      impl->rank < 0 || impl->rank >= W || impl->p2p_group == nullptr) {
     return ONECAT_ERR_UNSUPPORTED;
   }
 
@@ -691,6 +790,7 @@ OnecatStatus onecat_p2p_ll_init(OnecatComm comm, void** out_handle) {
     if (!slot) {
       slot = std::make_shared<Tp4LlGroup>();
       slot->key = key;
+      slot->world_size = W;
     }
     group = slot;
   }
@@ -698,7 +798,8 @@ OnecatStatus onecat_p2p_ll_init(OnecatComm comm, void** out_handle) {
   const int32_t rk = impl->rank;
   const int32_t dev = impl->device_id;
 
-  // Allocate this rank's own NVLink P2P + scratch buffers on its own device.
+  // Allocate this rank's own P2P + scratch buffers on its own device.
+  // TP2 skips the TP4-only 1-hop HCX ring buffers (saves ~10 MiB/GPU).
   uint4* p_ar = nullptr;
   uint4* p_lora = nullptr;
   uint4* p_hb = nullptr;
@@ -744,26 +845,32 @@ OnecatStatus onecat_p2p_ll_init(OnecatComm comm, void** out_handle) {
       }
       return true;
     };
-    if (!chk(cudaMalloc(&p_ar, kArTotalBytes), "ll_alloc(ar)") ||
-        !chk(cudaMemset(p_ar, 0x7f, kArTotalBytes), "ll_init(ar)") ||
-        !chk(cudaMalloc(&p_lora, kLoraTotalBytes), "ll_alloc(lora)") ||
-        !chk(cudaMemset(p_lora, 0x7f, kLoraTotalBytes), "ll_init(lora)") ||
-        !chk(cudaMalloc(&p_hb, kHbTotalBytes), "ll_alloc(hb)") ||
-        !chk(cudaMemset(p_hb, 0x7f, kHbTotalBytes), "ll_init(hb)") ||
-        !chk(cudaMalloc(&p_df, kDfPushTotalBytes), "ll_alloc(dflash_ar)") ||
+    if (W == kTp4) {
+      if (!chk(cudaMalloc(&p_ar, kArTotalBytes), "ll_alloc(ar)") ||
+          !chk(cudaMemset(p_ar, 0x7f, kArTotalBytes), "ll_init(ar)") ||
+          !chk(cudaMalloc(&p_lora, kLoraTotalBytes), "ll_alloc(lora)") ||
+          !chk(cudaMemset(p_lora, 0x7f, kLoraTotalBytes), "ll_init(lora)") ||
+          !chk(cudaMalloc(&p_hb, kHbTotalBytes), "ll_alloc(hb)") ||
+          !chk(cudaMemset(p_hb, 0x7f, kHbTotalBytes), "ll_init(hb)") ||
+          !chk(cudaMalloc(&p_sq, kSqBytes), "ll_alloc(sq)") ||
+          !chk(cudaMemset(p_sq, 0, kSqBytes), "ll_init(sq)") ||
+          !chk(cudaMalloc(&p_dpart, kDpartBytes), "ll_alloc(dpart)") ||
+          !chk(cudaMemset(p_dpart, 0, kDpartBytes), "ll_init(dpart)") ||
+          !chk(cudaMalloc(&p_bar, kBarBytes), "ll_alloc(bar)") ||
+          !chk(cudaMemset(p_bar, 0, kBarBytes), "ll_init(bar)") ||
+          !chk(cudaMalloc(&p_seq, kSeqBytes), "ll_alloc(seq)") ||
+          !chk(cudaMemset(p_seq, 0, kSeqBytes), "ll_init(seq)")) {
+        std::lock_guard<std::mutex> lk(group->mu);
+        group->ref_count -= 1;
+        return ONECAT_ERR_CUDA;
+      }
+    }
+    if (!chk(cudaMalloc(&p_df, kDfPushTotalBytes), "ll_alloc(dflash_ar)") ||
         !chk(cudaMemset(p_df, 0x7f, kDfPushEpochOff), "ll_init(dflash_ar)") ||
         !chk(cudaMemset(p_df + kDfPushEpochOff, 0, kDfPushCtrlBytes),
              "ll_init(dflash_ctrl)") ||
         !chk(cudaMalloc(&p_top1, kTop1TotalBytes), "ll_alloc(top1)") ||
         !chk(cudaMemset(p_top1, 0, kTop1TotalBytes), "ll_init(top1)") ||
-        !chk(cudaMalloc(&p_sq, kSqBytes), "ll_alloc(sq)") ||
-        !chk(cudaMemset(p_sq, 0, kSqBytes), "ll_init(sq)") ||
-        !chk(cudaMalloc(&p_dpart, kDpartBytes), "ll_alloc(dpart)") ||
-        !chk(cudaMemset(p_dpart, 0, kDpartBytes), "ll_init(dpart)") ||
-        !chk(cudaMalloc(&p_bar, kBarBytes), "ll_alloc(bar)") ||
-        !chk(cudaMemset(p_bar, 0, kBarBytes), "ll_init(bar)") ||
-        !chk(cudaMalloc(&p_seq, kSeqBytes), "ll_alloc(seq)") ||
-        !chk(cudaMemset(p_seq, 0, kSeqBytes), "ll_init(seq)") ||
         !chk(cudaMalloc(&p_tseq, kSeqBytes), "ll_alloc(top1_seq)") ||
         !chk(cudaMemset(p_tseq, 0, kSeqBytes), "ll_init(top1_seq)") ||
         !chk(cudaDeviceSynchronize(), "ll_init(sync)")) {
@@ -774,10 +881,15 @@ OnecatStatus onecat_p2p_ll_init(OnecatComm comm, void** out_handle) {
 
     // Eagerly force-load P2P-LL CUDA kernels on this rank's device so CUDA 12
     // lazy module loading never acquires libcudart's global lock while another
-    // concurrent comm group is spin-waiting on NVLink.
+    // concurrent comm group is spin-waiting on P2P.
     cudaFuncAttributes attr{};
-    (void)cudaFuncGetAttributes(&attr, p2p_ll_top1x_tp4_kernel);
-    (void)cudaFuncGetAttributes(&attr, dflash_ar_conv_rmsnorm_h2048_tp4_kernel);
+    if (W == kTp4) {
+      (void)cudaFuncGetAttributes(&attr, p2p_ll_top1x_kernel<4>);
+      (void)cudaFuncGetAttributes(&attr, dflash_ar_conv_rmsnorm_h2048_kernel<4>);
+    } else {
+      (void)cudaFuncGetAttributes(&attr, p2p_ll_top1x_kernel<2>);
+      (void)cudaFuncGetAttributes(&attr, dflash_ar_conv_rmsnorm_h2048_kernel<2>);
+    }
     (void)cudaGetLastError();
 
     std::unique_lock<std::mutex> lk(group->mu);
@@ -801,13 +913,13 @@ OnecatStatus onecat_p2p_ll_init(OnecatComm comm, void** out_handle) {
       cleanup_local();
       lk.lock();
     }
-    group->cv.wait(lk, [&]() { return group->ready_count == kTp4; });
+    group->cv.wait(lk, [&]() { return group->ready_count == W; });
   } else {
     std::unique_lock<std::mutex> lk(group->mu);
-    group->cv.wait(lk, [&]() { return group->ready_count == kTp4; });
+    group->cv.wait(lk, [&]() { return group->ready_count == W; });
   }
 
-  auto* h = new Tp4LlRankHandle{group, rk, dev};
+  auto* h = new Tp4LlRankHandle{group, rk, W, dev};
   *out_handle = h;
   return ONECAT_OK;
 }
@@ -847,6 +959,10 @@ OnecatStatus onecat_p2p_ll_get_bufs(void* handle, void* out_bufs) {
     return ONECAT_ERR_INVALID_ARG;
   }
   const auto* h = static_cast<const Tp4LlRankHandle*>(handle);
+  if (h->world_size != kTp4) {
+    onecat::detail::set_last_error("onecat_p2p_ll_get_bufs: requires TP4");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const auto* g = h->group.get();
   auto* dst = static_cast<Tp4HcxBufsPod*>(out_bufs);
   dst->rank = h->rank;
@@ -876,6 +992,10 @@ OnecatStatus onecat_p2p_ll_top1x(void* handle,
   if (num_rows == 0) return ONECAT_OK;
 
   const auto* h = static_cast<const Tp4LlRankHandle*>(handle);
+  const int32_t W = h->world_size;
+  if (W != 2 && W != kTp4) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const auto* g = h->group.get();
   onecat::detail::ScopedDevice dev_guard(h->device_id);
   if (dev_guard.err != cudaSuccess) {
@@ -891,15 +1011,19 @@ OnecatStatus onecat_p2p_ll_top1x(void* handle,
   args.out_gather_packed = static_cast<uint2*>(out_gather_packed);
   args.buf_self = g->top1[rk];
   args.buf_p0 = g->top1[rk ^ 1];
-  args.buf_p1 = g->top1[rk ^ 2];
-  args.buf_p2 = g->top1[rk ^ 3];
+  args.buf_p1 = (W == kTp4) ? g->top1[rk ^ 2] : nullptr;
+  args.buf_p2 = (W == kTp4) ? g->top1[rk ^ 3] : nullptr;
   args.seq_ptr = g->top1_seq[rk];
   args.rank = rk;
   args.num_rows = num_rows;
 
   const uint32_t threads =
       (num_rows <= 64) ? 64u : ((num_rows <= 256) ? 256u : 512u);
-  p2p_ll_top1x_tp4_kernel<<<1u, threads, 0, cu_stream>>>(args);
+  if (W == 2) {
+    p2p_ll_top1x_kernel<2><<<1u, threads, 0, cu_stream>>>(args);
+  } else {
+    p2p_ll_top1x_kernel<4><<<1u, threads, 0, cu_stream>>>(args);
+  }
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_p2p_ll_top1x");
 }
@@ -946,6 +1070,10 @@ OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
   const float eps = desc->eps;
 
   const auto* h = static_cast<const Tp4LlRankHandle*>(handle);
+  const int32_t W = h->world_size;
+  if (W != 2 && W != kTp4) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const auto* g = h->group.get();
   onecat::detail::ScopedDevice dev_guard(h->device_id);
   if (dev_guard.err != cudaSuccess) {
@@ -973,8 +1101,8 @@ OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
                           : nullptr;
     args.ar_self = g->dflash_ar[rk];
     args.ar_p0 = g->dflash_ar[rk ^ 1];
-    args.ar_p1 = g->dflash_ar[rk ^ 2];
-    args.ar_p2 = g->dflash_ar[rk ^ 3];
+    args.ar_p1 = (W == kTp4) ? g->dflash_ar[rk ^ 2] : nullptr;
+    args.ar_p2 = (W == kTp4) ? g->dflash_ar[rk ^ 3] : nullptr;
     args.rank = rk;
     args.block_size = block_size;
     args.d_stride0 = d_stride0;
@@ -984,7 +1112,11 @@ OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
     args.eps = eps;
 
     const dim3 grid(8u, static_cast<unsigned int>(cur_chunks), 1u);
-    dflash_ar_conv_rmsnorm_h2048_tp4_kernel<<<grid, 256u, 0, cu_stream>>>(args);
+    if (W == 2) {
+      dflash_ar_conv_rmsnorm_h2048_kernel<2><<<grid, 256u, 0, cu_stream>>>(args);
+    } else {
+      dflash_ar_conv_rmsnorm_h2048_kernel<4><<<grid, 256u, 0, cu_stream>>>(args);
+    }
     OnecatStatus st = onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_p2p_ll_ar_conv_rmsnorm");
     if (st != ONECAT_OK) return st;

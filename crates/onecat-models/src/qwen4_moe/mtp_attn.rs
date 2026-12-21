@@ -130,7 +130,6 @@ impl Qwen4ExecView<'_> {
         let can_union_prefill = num_tokens >= 32
             && sh.head_dim == 256
             && mtp.kv_arena.block_size == 16
-            && kv_is_unscaled
             && (sh.local_q_heads % (sh.local_kv_heads * 4)) == 0
             && sh.qsa_topk_num_pages <= 192;
 
@@ -309,7 +308,7 @@ impl Qwen4ExecView<'_> {
                     ws_bytes,
                     stream,
                 )?;
-                ops_attn::qsa_sparse_prefill_union_d256_fp16(sess, &sparse_desc, gate_ptr, stream)?;
+                ops_attn::qsa_sparse_prefill_union_d256(sess, &sparse_desc, gate_ptr, stream)?;
                 gate_fused = true;
             } else {
                 self.run_mtp_qsa_scorer_topk(

@@ -486,6 +486,7 @@ impl Qwen4MoeRank {
                 ple.prepare_split_verify_embeddings(
                     ple_scratch,
                     &round.last_accepted_tokens[..actual_b],
+                    None,
                     &mtp.h_round_meta[off.v_ss..off.v_ss + eff_b],
                     &mtp.h_round_meta[off.v_out_ss..off.v_out_ss + verify_tokens],
                     actual_b,

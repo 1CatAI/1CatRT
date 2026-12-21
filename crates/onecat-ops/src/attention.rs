@@ -158,6 +158,19 @@ pub fn qsa_sparse_decode_gated(
 }
 
 #[inline]
+pub fn qsa_sparse_prefill_union_d256(
+    sess: &Session,
+    desc: &OnecatQsaSparseAttnDesc,
+    q_gate: DevicePtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_qsa_sparse_prefill_union_d256(sess.raw(), desc, q_gate.as_ptr(), stream)
+    })?;
+    Ok(())
+}
+
+#[inline]
 pub fn qsa_sparse_prefill_union_d256_fp16(
     sess: &Session,
     desc: &OnecatQsaSparseAttnDesc,
