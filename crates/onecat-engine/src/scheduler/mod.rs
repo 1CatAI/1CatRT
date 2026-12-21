@@ -531,6 +531,17 @@ impl ContinuousScheduler {
         self.kv_pool.has_active_overflow()
     }
 
+    /// Returns `true` when Unified Active Sparse Host KV is configured (`l1_hot < total`).
+    #[inline]
+    pub fn has_tiered_kv(&self) -> bool {
+        self.kv_pool.l1_hot_blocks() < self.kv_pool.total_blocks()
+    }
+
+    #[inline]
+    pub fn kv_l1_hot_blocks(&self) -> usize {
+        self.kv_pool.l1_hot_blocks()
+    }
+
     pub fn waiting_count(&self) -> usize {
         self.waiting.len()
     }

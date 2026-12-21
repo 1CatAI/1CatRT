@@ -81,9 +81,11 @@ use self::weights::{resolve_embed_and_lm_head, resolve_hc_weights, resolve_targe
 
 /// Per-rank runner for Qwen4-MoE (mHC + PLE + GDN + QSA + 256-expert FP8 MoE + DFlash2).
 pub struct Qwen4MoeRank {
+    // Drop `tiered_scratch` BEFORE `shared` so `write_behind_stream.sync()` always completes
+    // before `TieredKvShared.host_layers` pinned buffers can be freed.
+    pub(super) tiered_scratch: Option<TieredKvLaneScratch>,
     shared: Arc<Qwen4Shared>,
     scratch: Qwen4Scratch,
-    pub(super) tiered_scratch: Option<TieredKvLaneScratch>,
     pub(super) accel: AccelerationProfile,
 
     pub(super) dcp: Option<DcpAttentionState>,

@@ -324,7 +324,13 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_prepare_writes_mark_kernel(
   if (atomicExch(&d.seen_epoch[pb], cur_ep) != cur_ep) {
     const uint32_t idx = atomicAdd(&d.state_hdr[kHdrWriteMissCount], 1U);
     if (static_cast<int32_t>(idx) < d.miss_capacity) {
-      d.miss_list[idx] = (pb << 1) | (off > 0 ? 1 : 0);
+      // Skip redundant Host->GPU read when off == 0 is written in this same step
+      // (contiguous per-sequence slots in prefill/verify), while still restoring
+      // partially-filled cold pages whenever earlier tokens predate this step.
+      const bool page_starts_at_zero =
+          (off == 0) ||
+          (r >= off && w.virtual_slots[r - off] == vb * d.block_size);
+      d.miss_list[idx] = (pb << 1) | (page_starts_at_zero ? 0 : 1);
     } else {
       atomicAdd(&d.state_hdr[kHdrOverflowCount], 1U);
     }
@@ -412,7 +418,9 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_prepare_writes_map_kernel(
   }
   const int32_t pb = vb >> dcp_shift;
   const int32_t hs = (pb < d.host_pages) ? d.pb_to_slot[pb] : -1;
-  if (hs >= 0 && hs < d.hot_capacity) {
+  const uint64_t gen = d.generations[vb];
+  if (hs >= 0 && hs < d.hot_capacity && d.hot_owners[hs] == pb &&
+      gen != 0ULL && d.hot_tags[hs] == gen) {
     w.phys_write_slots[r] = hs * d.block_size + off;
   } else {
     w.phys_write_slots[r] = d.phys_hot_dummy * d.block_size + off;
@@ -641,7 +649,9 @@ __device__ __forceinline__ int32_t remap_virtual_block(
   }
   const int32_t pb = vb >> dcp_shift;
   const int32_t hs = (pb < d.host_pages) ? d.pb_to_slot[pb] : -1;
-  if (hs >= 0 && hs < d.hot_capacity) {
+  const uint64_t gen = d.generations[vb];
+  if (hs >= 0 && hs < d.hot_capacity && d.hot_owners[hs] == pb &&
+      gen != 0ULL && d.hot_tags[hs] == gen) {
     return (hs << dcp_shift) | d.dcp_rank;
   }
   return (d.phys_hot_dummy << dcp_shift) | d.dcp_rank;
@@ -800,8 +810,12 @@ __global__ __launch_bounds__(256, 2) void tiered_kv_prepare_writes_fused_kernel(
           } else if (atomicExch(&d.seen_epoch[my_pb], cur_ep) != cur_ep) {
             const uint32_t idx = atomicAdd(&s_miss_cnt, 1U);
             if (idx < 256U) {
+              const bool page_starts_at_zero =
+                  (my_off == 0) ||
+                  (r >= my_off &&
+                   w.virtual_slots[r - my_off] == my_vb * d.block_size);
               s_miss_pb[idx] = my_pb;
-              s_miss_restore[idx] = (my_off > 0) ? 1U : 0U;
+              s_miss_restore[idx] = page_starts_at_zero ? 0U : 1U;
             }
           }
         }
@@ -853,10 +867,14 @@ __global__ __launch_bounds__(256, 2) void tiered_kv_prepare_writes_fused_kernel(
       const int32_t hs = (my_pb >= 0 && my_pb < d.host_pages)
                              ? d.pb_to_slot[my_pb]
                              : -1;
+      const uint64_t gen =
+          (my_vb >= 0 && my_vb < d.virtual_host_dummy) ? d.generations[my_vb] : 0ULL;
+      const bool valid = hs >= 0 && hs < d.hot_capacity &&
+                         d.hot_owners[hs] == my_pb && gen != 0ULL &&
+                         d.hot_tags[hs] == gen;
       w.phys_write_slots[r] =
-          (hs >= 0 && hs < d.hot_capacity)
-              ? (hs * d.block_size + my_off)
-              : (d.phys_hot_dummy * d.block_size + my_off);
+          valid ? (hs * d.block_size + my_off)
+                : (d.phys_hot_dummy * d.block_size + my_off);
     }
   }
   if (threadIdx.x == 0 && m_cnt > 0) {

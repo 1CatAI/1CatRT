@@ -219,7 +219,7 @@ async fn main() -> Result<()> {
                 gpu_memory_util,
                 strict_plan: !no_strict,
                 min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
-                hicache_cpu_gb: hicache_gb.max(0.0),
+                hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
@@ -307,7 +307,7 @@ async fn main() -> Result<()> {
                     strict_plan: !no_strict,
                     enable_cudagraph: !no_cudagraph,
                     repack_qpn2_on_load: !no_repack_qpn2,
-                    hicache_cpu_gb: hicache_gb.max(0.0),
+                    hicache_cpu_gb: hicache_gb,
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
@@ -343,7 +343,7 @@ async fn main() -> Result<()> {
                 strict_plan: !no_strict,
                 enable_cudagraph: !no_cudagraph,
                 repack_qpn2_on_load: !no_repack_qpn2,
-                hicache_cpu_gb: hicache_gb.max(0.0),
+                hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
@@ -465,7 +465,7 @@ async fn main() -> Result<()> {
                     enable_cudagraph: !no_cudagraph,
                     min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
                     repack_qpn2_on_load: !no_repack_qpn2,
-                    hicache_cpu_gb: hicache_gb.max(0.0),
+                    hicache_cpu_gb: hicache_gb,
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
@@ -505,7 +505,7 @@ async fn main() -> Result<()> {
                 host: host.clone(),
                 port,
                 repack_qpn2_on_load: !no_repack_qpn2,
-                hicache_cpu_gb: hicache_gb.max(0.0),
+                hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };

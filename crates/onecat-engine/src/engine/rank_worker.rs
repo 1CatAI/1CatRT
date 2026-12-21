@@ -159,6 +159,31 @@ pub(super) fn rank_worker_main(
                     break;
                 }
             }
+            WorkerCmd::SyncTieredKv {
+                dirty_generations,
+                overflow_active,
+            } => {
+                let res = (|| -> Result<WorkerResult> {
+                    stream_sync(primary_stream)?;
+                    if let Some(ref p) = main_restricted {
+                        p.sync()?;
+                    }
+                    if let Some(st) = active.as_mut() {
+                        sync_tiered_kv_lockstep(
+                            &ctx,
+                            st,
+                            &dirty_generations,
+                            overflow_active,
+                            primary_stream,
+                        )?;
+                        stream_sync(primary_stream)?;
+                    }
+                    Ok(WorkerResult::Synced)
+                })();
+                if done_tx.send(res).is_err() {
+                    break;
+                }
+            }
             WorkerCmd::Shutdown => {
                 let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
                 step_io::clear_active_decode_ring();

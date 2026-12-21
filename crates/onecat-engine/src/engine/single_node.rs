@@ -89,7 +89,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
     let mut is_sleeping = false;
     let mut main_dirty = MainStreamDirty::default();
     let mut captured_graphs = CapturedGraphTracker::default();
-    let mut overflow_primed = false;
+    let mut last_kv_overflow_active = false;
     let mut fatal_exit = false;
     let world_size = worker_done_rxs.len();
     let mut mtp_pacer = RoundWakePacer::default();
@@ -163,7 +163,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 } else {
                     None
                 };
-        let dirty_kv_generations = scheduler.drain_dirty_kv_generations();
+                let dirty_kv_generations = scheduler.drain_dirty_kv_generations();
                 let kv_overflow_active = scheduler.has_active_kv_overflow();
                 let mut needs_excl = captured_graphs.needs_exclusive_primary(
                     &$work,
@@ -171,8 +171,8 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     &mtp_graph_buckets,
                     graph_max_kv_len,
                 );
-                if kv_overflow_active && !overflow_primed {
-                    overflow_primed = true;
+                if kv_overflow_active != last_kv_overflow_active {
+                    last_kv_overflow_active = kv_overflow_active;
                     captured_graphs.reset();
                     needs_excl = true;
                 }
@@ -263,7 +263,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 if !is_sleeping {
                     main_dirty.clear();
                     captured_graphs.reset();
-                    overflow_primed = false;
+                    last_kv_overflow_active = false;
                 }
                 continue;
             }

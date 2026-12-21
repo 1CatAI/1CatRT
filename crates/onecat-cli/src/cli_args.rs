@@ -151,7 +151,7 @@ pub(crate) enum Commands {
         /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
-        /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
+        /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (opt-in; 0 disables).
         #[arg(long, default_value_t = 0.0)]
         hicache_gb: f32,
         /// Disable adaptive dynamic speculative width (force fixed-K draft steps).
@@ -337,7 +337,7 @@ pub(crate) enum Commands {
         /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
-        /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
+        /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (opt-in; 0 disables).
         #[arg(long, default_value_t = 0.0)]
         hicache_gb: f32,
         /// Disable adaptive dynamic speculative width (force fixed-K for regression benchmarks).
@@ -426,7 +426,7 @@ pub(crate) enum Commands {
         /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
-        /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
+        /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (opt-in; 0 disables).
         #[arg(long, default_value_t = 0.0)]
         hicache_gb: f32,
         /// Disable adaptive dynamic speculative width (default: enabled for serve).

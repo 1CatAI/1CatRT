@@ -82,6 +82,7 @@ struct TieredKvLayerDir {
 struct TieredKvHostState {
     h_generations: Vec<u64>,
     lane_boundary_host: i32,
+    host_seeded: bool,
 }
 
 /// Shared (`Send + Sync`) GPU hot directory and pinned compact-page Host RAM backing for
@@ -107,6 +108,13 @@ pub struct TieredKvShared {
     d_generations: DeviceBuffer,
     d_lane_boundary: DeviceBuffer,
     d_invalidate_ids: DeviceBuffer,
+    /// Pre-allocated identity seed indices `[0..hot_capacity)` & per-layer arena pointer
+    /// tables so `seed_l1_pages_to_host` performs ZERO runtime `cudaMalloc`/`cudaFree`/H2D.
+    d_seed_ids: DeviceBuffer,
+    d_layer_k_ptrs: DeviceBuffer,
+    d_layer_v_ptrs: DeviceBuffer,
+    d_layer_ks_ptrs: Option<DeviceBuffer>,
+    d_layer_vs_ptrs: Option<DeviceBuffer>,
     overflow_active: AtomicBool,
     lane_boundary_atomic: AtomicI32,
     state: Mutex<TieredKvHostState>,
@@ -187,8 +195,16 @@ impl TieredKvShared {
             .context("TieredKvShared host layer byte size overflow")?;
         {
             let _numa = NumaInterleaveGuard::enter();
-            for _ in 0..num_layers {
-                host_layers.push(PinnedBuf::zeroed(layer_host_bytes)?);
+            let total_gib = (num_layers * layer_host_bytes) as f64 / (1024.0 * 1024.0 * 1024.0);
+            for li in 0..num_layers {
+                host_layers.push(PinnedBuf::zeroed(layer_host_bytes).with_context(|| {
+                    format!(
+                        "failed to pin {:.2} GiB Host RAM for Active Sparse Host KV (rank={rank}, \
+                         layer={li}/{num_layers}); check available host RAM, container memory limit, \
+                         and `ulimit -l`, or pass a smaller `--hicache-gb`",
+                        total_gib
+                    )
+                })?);
             }
         }
 
@@ -202,6 +218,47 @@ impl TieredKvShared {
         let d_lane_boundary = sess.alloc_buffer(4)?;
         d_lane_boundary.copy_from_host_slice(&[lane_boundary_host], stream)?;
         let d_invalidate_ids = sess.alloc_zeroed(MAX_INVALIDATE_BATCH * 4, stream)?;
+
+        // Pre-populate identity seed IDs and per-layer arena base pointers once at boot so
+        // `seed_l1_pages_to_host()` never allocates GPU memory or issues stack-temp H2D copies.
+        let seed_ids: Vec<i32> = (0..hot_capacity as i32).collect();
+        let d_seed_ids = sess.alloc_buffer(hot_capacity.max(1) * 4)?;
+        if !seed_ids.is_empty() {
+            d_seed_ids.copy_from_host_slice(&seed_ids, stream)?;
+        }
+        let k_addrs: Vec<u64> = kv_arena
+            .layers
+            .iter()
+            .map(|l| DevicePtr::from_buf(&l.k_cache).as_u64())
+            .collect();
+        let v_addrs: Vec<u64> = kv_arena
+            .layers
+            .iter()
+            .map(|l| DevicePtr::from_buf(&l.v_cache).as_u64())
+            .collect();
+        let d_layer_k_ptrs = sess.alloc_buffer(num_layers * 8)?;
+        let d_layer_v_ptrs = sess.alloc_buffer(num_layers * 8)?;
+        d_layer_k_ptrs.copy_from_host_slice(&k_addrs, stream)?;
+        d_layer_v_ptrs.copy_from_host_slice(&v_addrs, stream)?;
+        let (d_layer_ks_ptrs, d_layer_vs_ptrs) = if kv_arena.scale_bytes_per_block > 0 {
+            let ks_addrs: Vec<u64> = kv_arena
+                .layers
+                .iter()
+                .map(|l| DevicePtr::from_opt_buf(l.k_scales.as_ref()).as_u64())
+                .collect();
+            let vs_addrs: Vec<u64> = kv_arena
+                .layers
+                .iter()
+                .map(|l| DevicePtr::from_opt_buf(l.v_scales.as_ref()).as_u64())
+                .collect();
+            let ks_buf = sess.alloc_buffer(num_layers * 8)?;
+            let vs_buf = sess.alloc_buffer(num_layers * 8)?;
+            ks_buf.copy_from_host_slice(&ks_addrs, stream)?;
+            vs_buf.copy_from_host_slice(&vs_addrs, stream)?;
+            (Some(ks_buf), Some(vs_buf))
+        } else {
+            (None, None)
+        };
 
         let mut dir_layers = Vec::with_capacity(num_layers);
         for _ in 0..num_layers {
@@ -238,11 +295,17 @@ impl TieredKvShared {
             d_generations,
             d_lane_boundary,
             d_invalidate_ids,
+            d_seed_ids,
+            d_layer_k_ptrs,
+            d_layer_v_ptrs,
+            d_layer_ks_ptrs,
+            d_layer_vs_ptrs,
             overflow_active: AtomicBool::new(false),
             lane_boundary_atomic: AtomicI32::new(lane_boundary_host),
             state: Mutex::new(TieredKvHostState {
                 h_generations,
                 lane_boundary_host,
+                host_seeded: false,
             }),
         };
 
@@ -337,7 +400,7 @@ impl TieredKvShared {
     /// performs the one-time L1 -> Host RAM seed the first time `overflow_active` flips `true`.
     pub fn sync_state(
         &self,
-        sess: &Session,
+        _sess: &Session,
         kv_arena: &PagedKvArena,
         dirty_generations: &[(i32, u64)],
         overflow_active: bool,
@@ -409,8 +472,17 @@ impl TieredKvShared {
         }
 
         let prev_overflow = self.overflow_active.load(Ordering::Acquire);
-        if overflow_active && !prev_overflow {
-            self.seed_l1_pages_to_host(sess, kv_arena, stream)?;
+        if overflow_active && !st.host_seeded {
+            self.seed_l1_pages_to_host(kv_arena, stream)?;
+            st.host_seeded = true;
+        } else if !overflow_active && prev_overflow {
+            // Pool has completely drained (0 live seqs & 0 radix blocks): reset the GPU
+            // directory back to clean identity mapping so the next Fast Path wave is fresh.
+            for li in 0..self.num_layers {
+                let desc = self.layer_desc(kv_arena, li, 0);
+                ops_attn::tiered_kv_init_directory(&desc, self.hot_capacity as i32, stream)?;
+            }
+            st.host_seeded = false;
         }
         self.overflow_active
             .store(overflow_active, Ordering::Release);
@@ -420,57 +492,27 @@ impl TieredKvShared {
     /// One-time transition when active blocks first cross GPU L1 capacity: copies all live
     /// identity-mapped L1 hot pages `[0..hot_capacity)` into compact Host RAM and re-syncs
     /// GPU hot tags with current `d_generations` so zero live KV data is ever lost.
-    fn seed_l1_pages_to_host(
-        &self,
-        sess: &Session,
-        kv_arena: &PagedKvArena,
-        stream: OnecatStream,
-    ) -> Result<()> {
+    /// Performs zero runtime `cudaMalloc`/`cudaFree` or host-temp H2D copies.
+    fn seed_l1_pages_to_host(&self, kv_arena: &PagedKvArena, stream: OnecatStream) -> Result<()> {
         let count = self.hot_capacity;
         if count == 0 {
             return Ok(());
         }
-        let ids: Vec<i32> = (0..count as i32).collect();
-        let d_ids = sess.alloc_buffer(count * 4)?;
-        d_ids.copy_from_host_slice(&ids, stream)?;
-        let d_k_ptr = sess.alloc_buffer(8)?;
-        let d_v_ptr = sess.alloc_buffer(8)?;
-        let d_ks_ptr = if self.scale_bytes_per_page > 0 {
-            Some(sess.alloc_buffer(8)?)
-        } else {
-            None
-        };
-        let d_vs_ptr = if self.scale_bytes_per_page > 0 {
-            Some(sess.alloc_buffer(8)?)
-        } else {
-            None
-        };
-
         for li in 0..self.num_layers {
-            let kv = &kv_arena.layers[li];
-            d_k_ptr.copy_from_host_slice(&[DevicePtr::from_buf(&kv.k_cache).as_u64()], stream)?;
-            d_v_ptr.copy_from_host_slice(&[DevicePtr::from_buf(&kv.v_cache).as_u64()], stream)?;
-            if let (Some(ks_b), Some(vs_b)) = (d_ks_ptr.as_ref(), d_vs_ptr.as_ref()) {
-                ks_b.copy_from_host_slice(
-                    &[DevicePtr::from_opt_buf(kv.k_scales.as_ref()).as_u64()],
-                    stream,
-                )?;
-                vs_b.copy_from_host_slice(
-                    &[DevicePtr::from_opt_buf(kv.v_scales.as_ref()).as_u64()],
-                    stream,
-                )?;
-            }
+            let off = li * 8;
             ops_attn::tiered_kv_pack_blocks(
                 &OnecatTieredKvPackDesc {
-                    layer_k_ptrs: d_k_ptr.as_ptr() as *const *mut c_void,
-                    layer_v_ptrs: d_v_ptr.as_ptr() as *const *mut c_void,
-                    layer_ks_ptrs: d_ks_ptr
-                        .as_ref()
-                        .map_or(ptr::null(), |b| b.as_ptr() as *const *mut c_void),
-                    layer_vs_ptrs: d_vs_ptr
-                        .as_ref()
-                        .map_or(ptr::null(), |b| b.as_ptr() as *const *mut c_void),
-                    phys_block_ids: d_ids.as_ptr() as *const i32,
+                    layer_k_ptrs: DevicePtr::from_buf_offset(&self.d_layer_k_ptrs, off).as_ptr()
+                        as *const *mut c_void,
+                    layer_v_ptrs: DevicePtr::from_buf_offset(&self.d_layer_v_ptrs, off).as_ptr()
+                        as *const *mut c_void,
+                    layer_ks_ptrs: self.d_layer_ks_ptrs.as_ref().map_or(ptr::null(), |b| {
+                        DevicePtr::from_buf_offset(b, off).as_ptr() as *const *mut c_void
+                    }),
+                    layer_vs_ptrs: self.d_layer_vs_ptrs.as_ref().map_or(ptr::null(), |b| {
+                        DevicePtr::from_buf_offset(b, off).as_ptr() as *const *mut c_void
+                    }),
+                    phys_block_ids: self.d_seed_ids.as_ptr() as *const i32,
                     packed_staging: self.host_layers[li].as_device_mut_ptr().as_mut_ptr(),
                     num_blocks: count as i32,
                     num_layers: 1,
@@ -487,7 +529,7 @@ impl TieredKvShared {
         info!(
             seeded_hot_pages = count,
             num_layers = self.num_layers,
-            "seeded GPU L1 hot KV pages to Host RAM on first active overflow transition"
+            "seeded GPU L1 hot KV pages to Host RAM on active overflow transition"
         );
         Ok(())
     }

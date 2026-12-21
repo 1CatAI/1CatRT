@@ -63,9 +63,11 @@ fn compute_qwen4_lane_workspace_bytes(
 
 /// Concurrent Same-GPU Mini-PD prefill lane runner for Qwen4-MoE (mHC + PLE + GDN + QSA + MoE).
 pub(super) struct Qwen4PrefillLaneRunner {
+    // Drop `tiered_scratch` BEFORE `shared` so `write_behind_stream.sync()` always completes
+    // before `TieredKvShared.host_layers` pinned buffers can be freed.
+    tiered_scratch: Option<TieredKvLaneScratch>,
     shared: Arc<Qwen4Shared>,
     scratch: Qwen4Scratch,
-    tiered_scratch: Option<TieredKvLaneScratch>,
     step_io: StepDeviceStaging,
     dcp: Option<DcpAttentionState>,
     d_embed_local_ids: Option<DeviceBuffer>,
@@ -121,11 +123,13 @@ impl Qwen4PrefillLaneRunner {
             alloc_residual,
         );
         let scratch = Qwen4Scratch::alloc(lane_sess, &scratch_cfg, stream)?;
-        let tiered_scratch = if let Some(ref tkv) = shared.tiered_kv {
-            tkv.set_lane_partition(true, stream)?;
+        let tiered_scratch = if shared.tiered_kv.is_some() {
+            // Prefill Lane runs exclusively (`Full` tier) whenever Active Sparse overflow is
+            // active, so both Main and Lane share 100% of GPU L1 hot capacity (`lane_id = 0`)
+            // without permanently carving 25% off Main Path or racing on shared directory headers.
             Some(TieredKvLaneScratch::alloc(
                 lane_sess,
-                1,
+                0,
                 shared.kv_arena.num_layers(),
                 alloc_tokens,
                 max_lane_seqs,

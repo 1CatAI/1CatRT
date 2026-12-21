@@ -220,14 +220,35 @@ pub(super) fn execute_hicache_lockstep(
     let Some(ref mut hc) = st.hicache_host else {
         return Ok(());
     };
+    let split_shared_replica =
+        hc.replica_group_size() > 1 && !evict_ops.is_empty() && !prefetch_ops.is_empty();
     let runner = st.runner.as_ref();
-    run_lockstep_cuda_alloc(
-        ctx.world_size,
-        &ctx.graph_barrier,
-        &ctx.lockstep_failed_gen,
-        &mut st.lockstep_gen,
-        || hc.execute_ops(runner, evict_ops, prefetch_ops, stream),
-    )
+    if split_shared_replica {
+        // When TP ranks share a deduplicated host slab, complete leader D2H evictions across
+        // a lockstep barrier BEFORE any follower rank reads prefetches from that shared slab.
+        run_lockstep_cuda_alloc(
+            ctx.world_size,
+            &ctx.graph_barrier,
+            &ctx.lockstep_failed_gen,
+            &mut st.lockstep_gen,
+            || hc.execute_ops(runner, evict_ops, &[], stream),
+        )?;
+        run_lockstep_cuda_alloc(
+            ctx.world_size,
+            &ctx.graph_barrier,
+            &ctx.lockstep_failed_gen,
+            &mut st.lockstep_gen,
+            || hc.execute_ops(runner, &[], prefetch_ops, stream),
+        )
+    } else {
+        run_lockstep_cuda_alloc(
+            ctx.world_size,
+            &ctx.graph_barrier,
+            &ctx.lockstep_failed_gen,
+            &mut st.lockstep_gen,
+            || hc.execute_ops(runner, evict_ops, prefetch_ops, stream),
+        )
+    }
 }
 
 pub(super) fn prepare_step_lockstep(

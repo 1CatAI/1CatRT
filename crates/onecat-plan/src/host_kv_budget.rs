@@ -145,7 +145,6 @@ pub(crate) fn resolve_host_kv_plan(
     let dcp = dcp_size.max(1);
     let total_host_ram_bytes = ((f64::from(hicache_cpu_gb)) * (GIB as f64)) as u64;
     let unique_groups = (tp / replica_group).max(1);
-    let per_rank_total = total_host_ram_bytes / (tp as u64);
 
     let prefix_only = HostKvPlan {
         mode: HostKvTierMode::PrefixHiCacheOnly,
@@ -234,16 +233,10 @@ pub(crate) fn resolve_host_kv_plan(
     total_virtual_blocks = (total_virtual_blocks / dcp) * dcp;
 
     // Only activate UnifiedActiveSparse when Host RAM genuinely expands total KV capacity
-    // beyond native GPU-resident capacity! Otherwise keep 100% GPU-resident + PrefixHiCache.
+    // beyond native GPU-resident capacity! Otherwise keep 100% GPU-resident + deduplicated
+    // PrefixHiCache (`prefix_only` already divides by `unique_groups`).
     if total_virtual_blocks <= native_gpu_blocks {
-        return HostKvPlan {
-            prefix_hicache_bytes_per_rank: if enable_prefix_cache {
-                per_rank_total
-            } else {
-                0
-            },
-            ..prefix_only
-        };
+        return prefix_only;
     }
 
     let idx_vram_used = total_virtual_blocks.saturating_mul(idx_per_vblock);
@@ -270,6 +263,88 @@ pub(crate) fn resolve_host_kv_plan(
         total_capacity_tokens: total_virtual_blocks.saturating_mul(block_size),
         l1_hot_capacity_tokens: l1_hot_virtual_blocks.saturating_mul(block_size),
         kv_replica_group_size: replica_group,
+    }
+}
+
+/// Computes the maximum safe pinned Host RAM budget from container/OS available RAM,
+/// always preserving at least `max(4 GiB, 25% of available RAM)` for OS, page cache,
+/// and runtime overhead so `--hicache-gb` never triggers Linux OOM-Killer.
+#[inline]
+pub fn safe_pinned_host_ram_cap_bytes(available_host_ram_bytes: u64) -> u64 {
+    const MIN_OS_RESERVE_BYTES: u64 = 4 * GIB;
+    let after_fixed = available_host_ram_bytes.saturating_sub(MIN_OS_RESERVE_BYTES);
+    let pct_75 = (available_host_ram_bytes / 4).saturating_mul(3);
+    after_fixed.min(pct_75)
+}
+
+impl crate::SM70ExecutionPlan {
+    /// Clamps `self.hicache_cpu_gb` and `self.host_kv` once at engine startup against real
+    /// container/host available RAM so all TP ranks receive an identical safe pinned budget.
+    /// Returns `Some(warning)` when clamping or disabling occurred.
+    pub fn clamp_host_kv_to_available_ram(
+        &mut self,
+        model_cfg: &ModelConfig,
+        pack_dir: &std::path::Path,
+        available_host_ram_bytes: u64,
+    ) -> Option<String> {
+        if self.hicache_cpu_gb <= 0.0 || self.host_kv.total_host_ram_bytes == 0 {
+            return None;
+        }
+        let safe_cap = safe_pinned_host_ram_cap_bytes(available_host_ram_bytes);
+        if self.host_kv.total_host_ram_bytes <= safe_cap {
+            return None;
+        }
+        let requested_gb = self.hicache_cpu_gb;
+        let avail_gb = available_host_ram_bytes as f64 / GIB as f64;
+        let clamped_gb = if safe_cap < GIB / 2 {
+            0.0
+        } else {
+            ((safe_cap as f64 / GIB as f64) * 10.0).floor() as f32 / 10.0
+        };
+        let mtp_steps = if self.accel.spec.active {
+            self.accel.spec_draft_steps
+        } else {
+            0
+        };
+        let pack_probe = crate::accel::probe_onecw_pack(pack_dir);
+        let new_host_kv = resolve_host_kv_plan(
+            model_cfg,
+            clamped_gb,
+            self.enable_prefix_cache,
+            self.kv_codec,
+            self.block_size,
+            self.tp_size,
+            self.pp_size,
+            self.dcp_size,
+            self.accel.spec.policy,
+            mtp_steps,
+            pack_probe,
+            self.vram.kv_cache_bytes,
+            self.vram.num_kv_blocks,
+        );
+        self.hicache_cpu_gb = clamped_gb;
+        self.host_kv = new_host_kv;
+        let eff_cap = if self.host_kv.active_sparse_enabled() {
+            self.host_kv
+                .total_capacity_tokens
+                .max(self.vram.kv_capacity_tokens)
+        } else {
+            self.vram.kv_capacity_tokens
+        };
+        if self.max_context > eff_cap && eff_cap >= self.block_size {
+            self.max_context = (eff_cap / self.block_size) * self.block_size;
+        }
+        if clamped_gb <= 0.0 {
+            Some(format!(
+                "--hicache-gb {requested_gb:.1} disabled: only {avail_gb:.1} GiB host RAM available \
+                 (requires >4.5 GiB headroom to avoid Linux OOM-Killer); continuing with GPU-only KV"
+            ))
+        } else {
+            Some(format!(
+                "--hicache-gb {requested_gb:.1} clamped to {clamped_gb:.1} GiB based on \
+                 {avail_gb:.1} GiB available host RAM (reserving OS/cgroup headroom to prevent OOM)"
+            ))
+        }
     }
 }
 
@@ -393,5 +468,36 @@ mod tests {
         assert_eq!(plan.kv_replica_group_size, 2);
         // 2 replica groups across 4 ranks -> each unique group gets 32 GiB instead of 16 GiB!
         assert_eq!(plan.prefix_hicache_bytes_per_rank, 32 * GIB);
+    }
+
+    #[test]
+    fn small_hicache_fallback_preserves_replica_group_dedup_and_safe_ram_cap() {
+        let cfg = mock_qwen4_cfg(40, 4);
+        // TP=4, DCP=1, 2 KV heads -> replica_group = 2, unique_groups = 2.
+        // 4 GiB hicache cannot beat native 32K blocks -> falls back to PrefixHiCacheOnly
+        // and MUST keep `4 GiB / 2 = 2 GiB` per rank (not `4 GiB / 4 = 1 GiB`).
+        let plan = resolve_host_kv_plan(
+            &cfg,
+            4.0,
+            true,
+            KvCodecKind::Fp16,
+            16,
+            4,
+            1,
+            1,
+            SpecAccelPolicy::None,
+            0,
+            None,
+            8 * GIB,
+            32_768,
+        );
+        assert_eq!(plan.mode, HostKvTierMode::PrefixHiCacheOnly);
+        assert_eq!(plan.kv_replica_group_size, 2);
+        assert_eq!(plan.prefix_hicache_bytes_per_rank, 2 * GIB);
+
+        // Safe host RAM cap reserves at least max(4 GiB, 25% of available RAM).
+        assert_eq!(safe_pinned_host_ram_cap_bytes(3 * GIB), 0);
+        assert_eq!(safe_pinned_host_ram_cap_bytes(12 * GIB), 8 * GIB);
+        assert_eq!(safe_pinned_host_ram_cap_bytes(64 * GIB), 48 * GIB);
     }
 }
