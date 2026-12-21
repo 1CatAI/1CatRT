@@ -75,13 +75,14 @@ pub struct PagedKvPool {
     pub(crate) recycled_bt: Vec<i32>,
     pub(crate) prefix_hits: u64,
     pub(crate) prefix_lookups: u64,
-    /// GPU L1 hot block threshold (`<= num_blocks`). Blocks `< l1_hot_blocks` are preferred
-    /// first so workloads fitting in GPU L1 stay on the zero-overhead Fast Path automatically.
+    /// GPU L1 hot threshold (`<= num_blocks`); `< l1_hot_blocks` are preferred for Fast Path.
     pub(crate) l1_hot_blocks: usize,
-    /// Monotonic generation counter incremented on every fresh physical block allocation.
+    /// Monotonic generation counter incremented on fresh allocations.
     pub(crate) next_generation: u64,
-    /// Count of currently active (`ref_count > 0`) overflow blocks (`id >= l1_hot_blocks`).
+    /// Active (`ref_count > 0`) overflow blocks (`id >= l1_hot_blocks`).
     pub(crate) active_overflow_blocks: usize,
+    /// Latched once any overflow block (`id >= l1_hot_blocks`) is used; resets once `seqs` & `radix` drain.
+    pub(crate) overflow_mode_latched: bool,
     /// Delta `(block_id, generation)` updates emitted since the last `drain_dirty_generations()`.
     pub(crate) dirty_generations: Vec<(i32, u64)>,
 }
@@ -119,6 +120,7 @@ impl PagedKvPool {
             l1_hot_blocks: num_blocks,
             next_generation: 2,
             active_overflow_blocks: 0,
+            overflow_mode_latched: false,
             dirty_generations: Vec::new(),
         }
     }
@@ -237,6 +239,7 @@ impl PagedKvPool {
                 _ => {}
             }
         }
+        self.maybe_reset_overflow_latch();
         reclaimed
     }
 
@@ -789,6 +792,7 @@ impl PagedKvPool {
             for phys_id in seq.block_table {
                 self.release_block(phys_id);
             }
+            self.maybe_reset_overflow_latch();
         }
     }
 
@@ -809,6 +813,7 @@ impl PagedKvPool {
         blk.in_radix = false;
         blk.tier = BlockTierState::L2HostOnly;
         self.push_free_unhashed(id);
+        self.maybe_reset_overflow_latch();
         true
     }
 
@@ -826,6 +831,7 @@ impl PagedKvPool {
             BlockTierState::L1Resident
         } else {
             self.active_overflow_blocks += 1;
+            self.overflow_mode_latched = true;
             BlockTierState::L1HotMirrored
         };
         self.dirty_generations.push((id, block_gen));
@@ -923,6 +929,7 @@ impl PagedKvPool {
             if !blk.in_radix {
                 self.push_free_unhashed(phys_id);
             }
+            self.maybe_reset_overflow_latch();
         }
     }
 }

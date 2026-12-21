@@ -174,6 +174,12 @@ pub(super) enum WorkerCmd {
     /// `Restricted`/`Full` lane execution so overlapped GPU work never violates SM disjointness.
     /// Apply queued releases before a lane can reset a recycled logical slot.
     DrainPrimary(Vec<i32>),
+    /// Synchronizes `TieredKvShared` generations and overflow state across all ranks in TP lockstep
+    /// before launching a Mini-PD Prefill Lane chunk on an overflow-capable tiered KV pool.
+    SyncTieredKv {
+        dirty_generations: Vec<(i32, u64)>,
+        overflow_active: bool,
+    },
     Step(Arc<StepDispatch>),
     /// Consumes the in-flight lookahead Step `N+1`, optionally chaining Step `N+2` before sync.
     ContinueLookahead {

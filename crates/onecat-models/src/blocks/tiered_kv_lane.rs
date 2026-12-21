@@ -31,7 +31,6 @@ pub struct TieredKvLaneScratch {
     write_behind_stream: Stream,
     ev_kv_written: Vec<Event>,
     ev_flush_done: Event,
-    flush_pending: bool,
 }
 
 impl TieredKvLaneScratch {
@@ -75,7 +74,6 @@ impl TieredKvLaneScratch {
             write_behind_stream: Stream::new(sess, false)?,
             ev_kv_written,
             ev_flush_done: Event::new(sess, false)?,
-            flush_pending: false,
         })
     }
 
@@ -220,11 +218,6 @@ impl TieredKvLaneScratch {
             ops_mem::stream_wait_event(compute_stream, &self.ev_flush_done)?;
         }
         Ok(())
-    }
-
-    #[inline]
-    pub fn set_flush_pending(&mut self, pending: bool) {
-        self.flush_pending = pending;
     }
 
     #[inline]

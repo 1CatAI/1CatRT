@@ -219,7 +219,7 @@ fn async_overlap_coordinator_tp2_standard_and_mtp_deterministic_output() {
                             break;
                         }
                     }
-                    WorkerCmd::MtpSync { .. } => {
+                    WorkerCmd::MtpSync { .. } | WorkerCmd::SyncTieredKv { .. } => {
                         if done_tx.send(Ok(WorkerResult::Synced)).is_err() {
                             break;
                         }
@@ -380,7 +380,7 @@ fn sleep_drains_rejects_and_wake_resumes_exact_generation() {
                             sync_launched_in_round: false,
                         }));
                     }
-                    WorkerCmd::MtpSync { .. } => {
+                    WorkerCmd::MtpSync { .. } | WorkerCmd::SyncTieredKv { .. } => {
                         let _ = done_tx.send(Ok(WorkerResult::Synced));
                     }
                     WorkerCmd::EmbedChunk { .. } => {

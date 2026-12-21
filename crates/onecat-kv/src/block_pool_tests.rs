@@ -393,19 +393,34 @@ fn tiered_l1_first_fast_path_overflow_and_monotonic_generations() {
         BlockTierState::L1HotMirrored
     );
 
-    // Free overflow seq 2 -> immediately returns to Fast Path!
+    // Free overflow seq 2 while seq 1 is STILL live: overflow latch MUST stay true because
+    // seq 1's L1 slots may have been remapped/evicted to Host RAM during seq 2's overflow!
     let prev_gen = pool.block_generation(bt2[0] as usize);
     pool.free_sequence(2);
-    assert!(!pool.has_active_overflow());
+    assert!(pool.has_active_overflow());
 
-    // Free seq 1 -> L1 blocks are pushed to front, so next seq stays on Fast Path too!
+    // Once seq 1 ALSO finishes (0 live seqs & 0 radix blocks), overflow latch cleanly resets
+    // back to 0%-overhead Fast Path, and seq 3 prefers L1 blocks again!
     pool.free_sequence(1);
+    assert!(!pool.has_active_overflow());
     pool.register_sequence(3, &[3; 9], false).unwrap();
     pool.append_slots(3, 8).unwrap();
     let bt3 = pool.block_table(3).unwrap().to_vec();
     assert!(bt3.iter().all(|&b| (b as usize) < 6));
     assert!(!pool.has_active_overflow());
     assert!(pool.block_generation(bt3[0] as usize) > prev_gen);
+    pool.free_sequence(3);
+
+    // Overflow blocks committed into RadixCache keep overflow latched even after the sequence
+    // finishes (preventing identity Fast Path from misreading or crashing on Radix overflow blocks).
+    let long_prompt: Vec<i32> = (0..33).collect();
+    pool.register_sequence(4, &long_prompt, true).unwrap();
+    pool.append_slots(4, 32).unwrap();
+    pool.commit_prefix_blocks(4, &long_prompt);
+    assert!(pool.has_active_overflow());
+    pool.free_sequence(4);
+    assert!(pool.radix_cached_blocks() >= 8);
+    assert!(pool.has_active_overflow());
 
     // Verify KvBackingStore trait on L2HostHiCache.
     let l2 = L2HostHiCache::new(1024 * 1024, 4096);

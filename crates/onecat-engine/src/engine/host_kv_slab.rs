@@ -203,7 +203,14 @@ impl SharedHostKvRegistry {
             return Ok(Arc::clone(existing));
         }
         let _numa = NumaInterleaveGuard::enter();
-        let buf = Arc::new(PinnedBuf::zeroed(slab_bytes)?);
+        let gib = slab_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let buf = Arc::new(PinnedBuf::zeroed(slab_bytes).with_context(|| {
+            format!(
+                "failed to pin {gib:.2} GiB shared L2 HiCache Host RAM (group={group_id}); \
+                 check available host RAM, container memory limit, and `ulimit -l`, or pass \
+                 a smaller `--hicache-gb`"
+            )
+        })?);
         map.insert(group_id, Arc::clone(&buf));
         Ok(buf)
     }
@@ -279,7 +286,17 @@ impl RankHiCacheHost {
             (reg.get_or_alloc(group_id, kv_slab_bytes)?, leader)
         } else {
             let _numa = NumaInterleaveGuard::enter();
-            (Arc::new(PinnedBuf::zeroed(kv_slab_bytes)?), true)
+            let gib = kv_slab_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            (
+                Arc::new(PinnedBuf::zeroed(kv_slab_bytes).with_context(|| {
+                    format!(
+                        "failed to pin {gib:.2} GiB L2 HiCache Host RAM (rank={rank}); \
+                         check available host RAM, container memory limit, and `ulimit -l`, \
+                         or pass a smaller `--hicache-gb`"
+                    )
+                })?),
+                true,
+            )
         };
 
         let dma_stream = Stream::new(sess, false)?;
@@ -314,6 +331,11 @@ impl RankHiCacheHost {
             compute_ready_ev,
             dma_done_ev,
         }))
+    }
+
+    #[inline]
+    pub(super) fn replica_group_size(&self) -> usize {
+        self.replica_group_size
     }
 
     pub(super) fn execute_ops(

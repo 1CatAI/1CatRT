@@ -128,6 +128,19 @@ impl OnecatEngine {
             model_cfg.dcp_enabled,
             scheduler_policy,
         )?;
+        if plan.hicache_cpu_gb > 0.0
+            && let Some(avail_ram) = onecat_ops::host::available_host_ram_bytes()
+        {
+            let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
+                config.pack_dir.as_path()
+            } else {
+                model_cfg.sources.pack_dir.as_path()
+            };
+            if let Some(msg) = plan.clamp_host_kv_to_available_ram(&model_cfg, pack_dir, avail_ram)
+            {
+                warn!("{msg}");
+            }
+        }
         if plan.prefill_lane.enabled {
             let all_supported = plan.devices.iter().all(|&dev| {
                 SmPartition::supported(dev)

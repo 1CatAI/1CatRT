@@ -48,6 +48,11 @@ impl SchedulerCliArgs {
         self,
         hicache_gb: Option<f32>,
     ) -> anyhow::Result<SchedulerPolicyConfig> {
+        if let Some(v) = hicache_gb
+            && (!v.is_finite() || v < 0.0)
+        {
+            anyhow::bail!("--hicache-gb must be a finite non-negative value, got {v}");
+        }
         // Omitting `--hicache-gb` keeps lazy-pinned State-Only L2 auto-enabled; passing
         // `--hicache-gb 0` explicitly disables ALL L2 offload (both KV and prefix state).
         let auto_l2_state_pool = !matches!(hicache_gb, Some(v) if v <= 0.0);
@@ -163,7 +168,7 @@ pub(crate) enum Commands {
         /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
-        /// L2 pinned CPU RAM HiCache capacity in GiB (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
+        /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
         #[arg(long)]
         hicache_gb: Option<f32>,
         /// Disable adaptive dynamic speculative width (force fixed-K draft steps).
@@ -349,7 +354,7 @@ pub(crate) enum Commands {
         /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
-        /// L2 pinned CPU RAM HiCache capacity in GiB (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
+        /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
         #[arg(long)]
         hicache_gb: Option<f32>,
         /// Disable adaptive dynamic speculative width (force fixed-K for regression benchmarks).
@@ -438,7 +443,7 @@ pub(crate) enum Commands {
         /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
-        /// L2 pinned CPU RAM HiCache capacity in GiB (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
+        /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
         #[arg(long)]
         hicache_gb: Option<f32>,
         /// Disable adaptive dynamic speculative width (default: enabled for serve).

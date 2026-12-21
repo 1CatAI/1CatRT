@@ -97,11 +97,24 @@ impl PagedKvPool {
         self.l1_hot_blocks
     }
 
-    /// Returns `true` when at least one active sequence currently holds an overflow block
-    /// (`block_id >= l1_hot_blocks`). When `false`, execution can take the 0%-overhead Fast Path.
+    /// Returns `true` when GPU L1 hot slots may be remapped / backed by Host RAM (either an
+    /// active sequence holds an overflow block `>= l1_hot_blocks` OR overflow mode is latched
+    /// until all live sequences and cached RadixTree blocks drain). When `false`, execution
+    /// takes the 0%-overhead identity-mapped Fast Path safely.
     #[inline]
     pub fn has_active_overflow(&self) -> bool {
-        self.active_overflow_blocks > 0
+        self.overflow_mode_latched || self.active_overflow_blocks > 0
+    }
+
+    #[inline]
+    pub(crate) fn maybe_reset_overflow_latch(&mut self) {
+        if self.overflow_mode_latched
+            && self.active_overflow_blocks == 0
+            && self.seqs.is_empty()
+            && self.radix.total_cached_blocks() == 0
+        {
+            self.overflow_mode_latched = false;
+        }
     }
 
     #[inline]
@@ -139,6 +152,7 @@ impl PagedKvPool {
         let blk = &mut self.blocks[idx];
         if blk.ref_count == 0 && idx >= self.l1_hot_blocks {
             self.active_overflow_blocks += 1;
+            self.overflow_mode_latched = true;
         }
         blk.ref_count += 1;
     }
