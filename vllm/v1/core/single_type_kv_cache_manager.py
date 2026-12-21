@@ -1498,14 +1498,57 @@ class MambaManager(SingleTypeKVCacheManager):
                     # speculative blocks in previous step.
                     num_new_blocks = 1
                 else:
-                    # First prefill. Allocate 1 block for running state and the
-                    # speculative blocks.
-                    num_new_blocks = 1 + self.num_speculative_blocks
+                    # First prefill. Count the blocks both allocation phases
+                    # add: the running-state (and speculative) blocks plus any
+                    # state block materialized for external computed tokens.
+                    num_new_blocks = self._align_first_prefill_blocks(
+                        num_required_blocks,
+                        new_computed_blocks,
+                        total_computed_tokens,
+                    )
 
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
             )
             return max(0, num_new_blocks) + num_evictable_computed_blocks
+
+    def _align_first_prefill_blocks(
+        self,
+        num_required_blocks: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+    ) -> int:
+        """Blocks a first align-mode prefill allocates in both phases.
+
+        ``allocate_new_computed_blocks`` pads skipped positions with null
+        blocks, reuses locally cached blocks, and materializes a real state
+        block for external computed tokens (an early-admitted host KV load).
+        ``allocate_new_blocks`` then pads to the last skipped position and adds
+        the running-state and speculative blocks. Count both phases so the
+        admission check matches what the allocator takes from the pool.
+        """
+        block_size = self.block_size
+        local_computed_tokens = len(new_computed_blocks) * block_size
+        external_computed_tokens = max(total_computed_tokens - local_computed_tokens, 0)
+        num_skipped_tokens = max(self.get_num_skipped_tokens(total_computed_tokens), 0)
+        num_skipped_blocks = num_skipped_tokens // block_size
+        if num_skipped_blocks > 0:
+            computed_blocks = max(len(new_computed_blocks) - num_skipped_blocks, 0)
+            external_computed_tokens = min(
+                total_computed_tokens - num_skipped_tokens,
+                external_computed_tokens,
+            )
+        else:
+            computed_blocks = len(new_computed_blocks)
+        num_blocks = num_skipped_blocks + computed_blocks
+        allocated = 0
+        if external_computed_tokens > 0:
+            allocated = max(cdiv(total_computed_tokens, block_size) - num_blocks, 0)
+            num_blocks += allocated
+        required_skipped_blocks = num_required_blocks - self.num_speculative_blocks - 1
+        if num_blocks < required_skipped_blocks:
+            num_blocks = required_skipped_blocks
+        return allocated + max(num_required_blocks - num_blocks, 0)
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
