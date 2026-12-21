@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Rank Worker Initialization, Barrier-Safe Lockstep Graph Capture & L2 HiCache DMA.
 
+mod rank_worker_warmup;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
@@ -607,10 +609,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
     let (timings, mut runner, graph_cache, overlap, hicache_host, sampler_bufs, max_batch) =
         init_res?;
     let stream = ctx.sess.compute_stream();
-    // Eagerly initialize rank-lockstep P2P collective pools (e.g. Qwen4 HcPeerPool) at boot/wake
-    // before any concurrent Mini-PD Prefill Lane starts, eliminating runtime cudaMalloc/cudaMemset.
-    runner.warmup_comm(&ctx.sess, ctx.comm.as_ref(), stream)?;
-    stream_sync(stream)?;
+    rank_worker_warmup::warmup(ctx, runner.as_mut(), stream)?;
 
     // 1. Priority Eager capture ONLY [1, 2, 4] at boot; larger buckets capture lazily on first use.
     let before_graph = query_used_vram(ctx.sess.device_id());

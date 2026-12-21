@@ -20,7 +20,8 @@ mod weights;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
 
 use anyhow::{Result, bail, ensure};
 use onecat_ops::comm as ops_comm;
@@ -126,6 +127,33 @@ pub(super) fn validate_mistral5_config(
     Ok(blocks)
 }
 
+/// Runs one warmup phase without allowing an early error return to strand peers at a later
+/// barrier. The post-phase barrier also covers Rust drops during closure unwinding.
+pub(super) fn lockstep_phase<T>(
+    barrier: &Barrier,
+    abort: &AtomicBool,
+    phase: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    barrier.wait();
+    let result = phase();
+    if result.is_err() {
+        abort.store(true, Ordering::Release);
+    }
+    barrier.wait();
+    // Fixed schedule: every rank executes this barrier on success and failure.
+    barrier.wait();
+    if abort.load(Ordering::Acquire) {
+        return match result {
+            Err(e) => Err(e),
+            Ok(value) => {
+                drop(value);
+                Err(anyhow::anyhow!("peer rank failed during Mistral5 warmup"))
+            }
+        };
+    }
+    result
+}
+
 /// Synchronizes `[pre_kv_free, live_free, req_a, req_b, floor]` across all TP ranks via
 /// `all_gather`, returning global `(min_pre, min_live, max_a, max_b, max_floor)` so optional
 /// VRAM-gated allocations (QPN8/QPN4 LM-head, static M8 packs) decide in 100% lockstep.
@@ -135,6 +163,8 @@ pub(super) fn comm_sync_vram_bounds(
     tp_size: usize,
     local: [usize; 5],
     stream: OnecatStream,
+    barrier: &Barrier,
+    abort: &AtomicBool,
 ) -> Result<[usize; 5]> {
     if tp_size <= 1 {
         return Ok(local);
@@ -142,22 +172,70 @@ pub(super) fn comm_sync_vram_bounds(
     let Some(comm_ref) = comm else {
         return Ok(local);
     };
+    // Fixed four-phase schedule: preceding work, preparation, collective/D2H, then destruction.
+    // Every rank executes every barrier on both success and failure.
+    barrier.wait();
     let send = local.map(|v| v as u64);
     let msg_bytes = std::mem::size_of_val(&send);
-    let d_in = sess.alloc_buffer(msg_bytes)?;
-    let d_out = sess.alloc_buffer(tp_size * msg_bytes)?;
-    d_in.copy_from_host_slice(&send, stream)?;
-    ops_comm::all_gather(
-        comm_ref,
-        DevicePtr::from_buf(&d_in),
-        DeviceMutPtr::from_buf(&d_out),
-        msg_bytes,
-        OnecatDtype::ONECAT_DTYPE_UINT8,
-        stream,
-    )?;
-    let mut gathered = vec![0u64; tp_size * 5];
-    d_out.copy_to_host_slice(&mut gathered, stream)?;
-    ops_mem::stream_sync(stream)?;
+    let prep = (|| -> Result<_> {
+        let d_in = sess.alloc_buffer(msg_bytes)?;
+        let d_out = sess.alloc_buffer(tp_size * msg_bytes)?;
+        d_in.copy_from_host_slice(&send, stream)?;
+        Ok((d_in, d_out))
+    })();
+    if prep.is_err() {
+        abort.store(true, Ordering::Release);
+    }
+    barrier.wait();
+    let mut buffers = None;
+    let mut prep_error = None;
+    match prep {
+        Ok((d_in, d_out)) => buffers = Some((d_in, d_out)),
+        Err(e) => prep_error = Some(e),
+    }
+    let mut gather_error = None;
+    let mut gathered = Vec::new();
+    if !abort.load(Ordering::Acquire)
+        && let Some((d_in, d_out)) = &buffers
+    {
+        let gather = (|| -> Result<Vec<u64>> {
+            ops_comm::all_gather(
+                comm_ref,
+                DevicePtr::from_buf(d_in),
+                DeviceMutPtr::from_buf(d_out),
+                msg_bytes,
+                OnecatDtype::ONECAT_DTYPE_UINT8,
+                stream,
+            )?;
+            let mut values = vec![0u64; tp_size * 5];
+            d_out.copy_to_host_slice(&mut values, stream)?;
+            ops_mem::stream_sync(stream)?;
+            Ok(values)
+        })();
+        match gather {
+            Ok(values) => gathered = values,
+            Err(e) => {
+                abort.store(true, Ordering::Release);
+                gather_error = Some(e);
+            }
+        }
+    }
+    barrier.wait();
+    // No peer may enter QPN/static-M8 allocation or graph capture until every rank has finished
+    // these cudaFree calls (including partial preparation cleanup on the error path).
+    drop(buffers);
+    barrier.wait();
+    if abort.load(Ordering::Acquire) {
+        if let Some(e) = prep_error {
+            return Err(e);
+        }
+        if let Some(e) = gather_error {
+            return Err(e);
+        }
+        return Err(anyhow::anyhow!(
+            "peer rank failed during VRAM synchronization"
+        ));
+    }
     let mut out = send;
     for chunk in gathered.chunks_exact(5) {
         out[0] = out[0].min(chunk[0]);
