@@ -3,8 +3,16 @@
 # 1CatRT 2.0.1 — Pure C++20 / CUDA 12.8 SM70 Build (Zero Torch, Zero Python).
 cmake_minimum_required(VERSION 3.20)
 
-# Lock Volta SM70 AOT target before project() initializes CUDA language flags.
-set(CMAKE_CUDA_ARCHITECTURES 70 CACHE STRING "Target CUDA architectures (SM70 Volta)" FORCE)
+# SM86 is an isolated compatibility build. Keep the default Volta codegen intact.
+option(ONECAT_EXPERIMENTAL_SM86 "Build the experimental SM86-only backend" OFF)
+if(ONECAT_EXPERIMENTAL_SM86)
+  set(ONECAT_ARCH 86-real)
+  set(ONECAT_LIBRARY 1cat_sm86)
+else()
+  set(ONECAT_ARCH 70)
+  set(ONECAT_LIBRARY 1cat_sm70)
+endif()
+set(CMAKE_CUDA_ARCHITECTURES "${ONECAT_ARCH}" CACHE STRING "Target CUDA architecture" FORCE)
 
 project(onecat_sm70 VERSION 2.0.1 LANGUAGES CXX CUDA)
 
@@ -65,13 +73,17 @@ add_library(1cat_sm70 SHARED
 )
 
 set_target_properties(1cat_sm70 PROPERTIES
-  OUTPUT_NAME "1cat_sm70"
-  CUDA_ARCHITECTURES "70"
+  OUTPUT_NAME "${ONECAT_LIBRARY}"
+  CUDA_ARCHITECTURES "${ONECAT_ARCH}"
   CUDA_SEPARABLE_COMPILATION OFF
   POSITION_INDEPENDENT_CODE ON
   BUILD_RPATH "\$ORIGIN"
   INSTALL_RPATH "\$ORIGIN"
 )
+
+if(ONECAT_EXPERIMENTAL_SM86)
+  target_compile_definitions(1cat_sm70 PUBLIC ONECAT_EXPERIMENTAL_SM86=1)
+endif()
 
 target_include_directories(1cat_sm70
   PUBLIC
@@ -118,7 +130,7 @@ function(onecat_add_test_if_exists target_name base_relpath)
       $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>
     )
     set_target_properties(${target_name} PROPERTIES
-      CUDA_ARCHITECTURES "70"
+      CUDA_ARCHITECTURES "${ONECAT_ARCH}"
       BUILD_RPATH "\$ORIGIN"
     )
     target_link_libraries(${target_name} PRIVATE
@@ -168,7 +180,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")
   target_compile_options(bench_local_topk PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
   set_target_properties(bench_local_topk PROPERTIES
-    CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+    CUDA_ARCHITECTURES "${ONECAT_ARCH}" BUILD_RPATH "\$ORIGIN")
   target_link_libraries(bench_local_topk PRIVATE 1cat_sm70 CUDA::cudart pthread)
 endif()
 

@@ -210,7 +210,29 @@ impl SM70ExecutionPlan {
             selected_hw.push(info);
         }
 
-        // 1. Validate SM70 hardware & clocks & ECC
+        // The SM86 artifact is opt-in and single-device. Keep the
+        // existing Volta plans (including offline planning) independent of it.
+        let sm86 = onecat_ops::runtime::EXPERIMENTAL_SM86
+            && selected_hw
+                .iter()
+                .any(|h| (h.sm_major, h.sm_minor) == (8, 6));
+        if sm86
+            && (config.tp_size != 1
+                || config.pp_size != 1
+                || config.kv_codec != KvCodecKind::Fp16
+                || config.mtp_steps != 0
+                || model_cfg.family != ModelFamily::Qwen35Dense
+                || model_cfg.quant_scheme != QuantScheme::Fp8Block
+                || model_cfg.num_gdn_layers() == 0
+                || model_cfg.num_experts != 0
+                || model_cfg.hidden_size != 5120
+                || model_cfg.num_hidden_layers != 64)
+        {
+            bail!(
+                "experimental SM86 requires Qwen3.8-27B-FP8 (dense GDN), TP1/PP1, --kv-codec fp16 and --mtp-steps 0"
+            );
+        }
+        // 1. Validate hardware, clocks and ECC
         let strict_check = |msg: String, tag: &str| -> Result<()> {
             if config.strict_plan {
                 bail!("{msg} [{tag}]");
@@ -222,7 +244,7 @@ impl SM70ExecutionPlan {
         let mut min_total_vram = u64::MAX;
         let mut min_free_vram = u64::MAX;
         for info in &selected_hw {
-            if info.sm_major != 7 || info.sm_minor != 0 {
+            if !sm86 && (info.sm_major != 7 || info.sm_minor != 0) {
                 strict_check(
                     format!(
                         "GPU {} ({}) is SM{}{}, expected SM70 (Tesla V100)",
@@ -456,7 +478,7 @@ impl SM70ExecutionPlan {
             "pcie_ll_sm70"
         };
 
-        let kernels = KernelSelection {
+        let mut kernels = KernelSelection {
             gemm: gemm_kernel.to_string(),
             attention: attn_kernel.to_string(),
             moe: moe_kernel.to_string(),
@@ -466,7 +488,18 @@ impl SM70ExecutionPlan {
             sampler: "sm70_gpu_sampler_topk_topp".to_string(),
         };
 
-        let accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
+        let mut accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
+        if sm86 {
+            // Compatibility kernels reuse the Volta layout, not native FP8 MMA.
+            kernels.gemm = "sm86_fp8_qpn8_compat + cublaslt_fp16_prefill".into();
+            kernels.attention = "sm86_paged_compat".into();
+            kernels.ssm = "sm86_gdn_compat".into();
+            kernels.sampler = "sm86_gpu_sampler_topk_topp".into();
+            accel.gemm = crate::accel::AccelDecision::fallback(
+                crate::accel::GemmAccelPolicy::Fp8Qpn8,
+                "SM86 compatibility: emulated FP8 QPN8 decode, cuBLASLt FP16 prefill",
+            );
+        }
         let mtp_steps = if accel.spec.active
             && matches!(
                 accel.spec.policy,

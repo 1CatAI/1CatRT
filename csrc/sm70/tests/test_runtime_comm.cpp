@@ -204,6 +204,15 @@ bool test_abi_and_error() {
   CHECK_OK(onecat_query_backend_info(&bi));
   CHECK_TRUE(bi.abi_version == ONECAT_ABI_VERSION,
              "backend info abi_version mismatch");
+#ifdef ONECAT_EXPERIMENTAL_SM86
+  CHECK_TRUE(bi.min_sm == 86u && bi.max_sm == 86u, "expected SM86 only");
+  CHECK_TRUE(std::strcmp(bi.arch_name, "sm86") == 0, "expected SM86");
+  CHECK_TRUE(std::strcmp(bi.backend_lib, "lib1cat_sm86.so") == 0,
+             "expected SM86 library");
+  CHECK_TRUE(bi.caps_mask == (ONECAT_CAP_WMMA_FP16 | ONECAT_CAP_FP8_EMULATED |
+                               ONECAT_CAP_KV_TQ4_QSA_D256),
+             "unexpected SM86 compatibility capabilities");
+#else
   CHECK_TRUE(bi.min_sm == 70u && bi.max_sm == 70u,
              "expected SM70 backend min_sm=70, max_sm=70");
   CHECK_TRUE(std::strcmp(bi.arch_name, "sm70") == 0,
@@ -220,6 +229,7 @@ bool test_abi_and_error() {
       static_cast<uint32_t>(ONECAT_CAP_KV_TQ4_QSA_D256);
   CHECK_TRUE((bi.caps_mask & expected_caps) == expected_caps,
              "expected SM70 backend capability bits missing");
+#endif
   std::printf("[PASS] test_abi_and_error (ABI=%u, arch=%s, lib=%s, caps=0x%x)\n",
               onecat_abi_version(), bi.arch_name, bi.backend_lib, bi.caps_mask);
   return true;

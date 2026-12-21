@@ -369,7 +369,13 @@ OnecatStatus onecat_session_create(int32_t device_id, OnecatSession* out_sess) {
   impl->comm_stream.owned = false;
 
   ONECAT_CUBLAS_CHECK(cublasCreate(&impl->cublas));
+#ifdef ONECAT_EXPERIMENTAL_SM86
+  // Legacy TENSOR_OP_MATH allows SGEMM inputs to narrow to FP16. BF16
+  // weights expanded to float can exceed 65504 (test_gemm_moe_norm).
+  ONECAT_CUBLAS_CHECK(cublasSetMathMode(impl->cublas, CUBLAS_DEFAULT_MATH));
+#else
   ONECAT_CUBLAS_CHECK(cublasSetMathMode(impl->cublas, CUBLAS_TENSOR_OP_MATH));
+#endif
   ONECAT_CUBLAS_CHECK(
       cublasSetStream(impl->cublas, impl->compute_stream.stream));
 

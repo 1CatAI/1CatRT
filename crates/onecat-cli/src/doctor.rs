@@ -69,13 +69,21 @@ fn build_doctor_report(
     let mut hints = Vec::new();
     let mut gpu_items = Vec::with_capacity(gpus.len());
     let mut has_idle_clock = false;
-    let mut has_non_sm70 = false;
+    let mut incompatible = false;
+    let sm86 = backend.min_sm == 86 && backend.max_sm == 86;
     let mut v3_plugin_targets: Vec<&'static str> = Vec::new();
 
     for g in gpus {
         let target_backend = ArchBackend::from_compute_capability(g.sm_major, g.sm_minor);
-        if g.sm_major != 7 || g.sm_minor != 0 {
-            has_non_sm70 = true;
+        let matches_sm86 = sm86 && (g.sm_major, g.sm_minor) == (8, 6);
+        if sm86 && !matches_sm86 {
+            incompatible = true;
+            warnings.push(format!(
+                "GPU {} ({}) requires an SM86 device for this experimental build",
+                g.device_id, g.name
+            ));
+        } else if !sm86 && (g.sm_major != 7 || g.sm_minor != 0) {
+            incompatible = true;
             if let Some(target) = target_backend {
                 let lib = target.backend_lib_name();
                 if !v3_plugin_targets.contains(&lib) {
@@ -123,17 +131,19 @@ fn build_doctor_report(
             "total_vram_gib": (g.total_vram_bytes as f64 / GIB * 100.0).round() / 100.0,
             "ecc_uncorrected": g.ecc_uncorrected,
             "nvlink_peers_mask": g.nvlink_peers_mask,
-            "target_backend": target_backend.map(ArchBackend::arch_name),
-            "target_backend_lib": target_backend.map(ArchBackend::backend_lib_name),
+            "target_backend": if matches_sm86 { Some(backend.arch_name.as_str()) } else { target_backend.map(ArchBackend::arch_name) },
+            "target_backend_lib": if matches_sm86 { Some(backend.backend_lib.as_str()) } else { target_backend.map(ArchBackend::backend_lib_name) },
         }));
     }
 
-    if has_idle_clock {
+    if has_idle_clock && !sm86 {
         hints.push(
             "Idle V100 GPUs drop to 135 MHz (P8). For peak low-latency serving, enable persistence and lock boost clocks: sudo nvidia-smi -pm 1 && sudo nvidia-smi -lgc 1380,1530".to_string()
         );
     }
-    if has_non_sm70 {
+    if sm86 {
+        hints.push("Experimental SM86 compatibility build: select one GPU for Qwen3.8-27B-FP8 with --tp 1 --mtp-steps 0 and FP16 KV.".to_string());
+    } else if incompatible {
         if v3_plugin_targets.is_empty() {
             hints.push(
                 "1CatRT native AOT kernels target SM70 (Tesla V100). Use CUDA_VISIBLE_DEVICES to select only V100 GPUs on mixed-GPU hosts.".to_string()
@@ -162,7 +172,7 @@ fn build_doctor_report(
             "capabilities": cap_flags,
             "resolved_library_path": resolved_path_str,
         },
-        "healthy": !has_non_sm70 && gpus.iter().all(|g| g.ecc_uncorrected == 0),
+        "healthy": !incompatible && gpus.iter().all(|g| g.ecc_uncorrected == 0),
         "warnings": warnings,
         "hints": hints,
         "gpu_count": gpus.len(),
@@ -344,6 +354,27 @@ mod tests {
         assert!(sm90.contains(&"bf16_native"));
         assert!(sm90.contains(&"tma_wgmma"));
         assert!(!sm90.contains(&"fp8_emulated"));
+    }
+
+    #[test]
+    fn doctor_reports_sm86_artifact_instead_of_future_ampere_plugin() {
+        let backend = BackendInfo {
+            arch_name: "sm86".into(),
+            backend_lib: "lib1cat_sm86.so".into(),
+            min_sm: 86,
+            max_sm: 86,
+            ..sample_sm70_backend()
+        };
+        let gpus = [sample_gpu(0, "RTX 3090", 8, 6)];
+        let report = build_doctor_report(backend.abi_version, &backend, None, &gpus, 0);
+        assert_eq!(report.json_payload["healthy"], true);
+        assert_eq!(
+            report.json_payload["gpus"][0]["target_backend_lib"],
+            "lib1cat_sm86.so"
+        );
+        let other = [sample_gpu(0, "A100", 8, 0)];
+        let report = build_doctor_report(backend.abi_version, &backend, None, &other, 0);
+        assert_eq!(report.json_payload["healthy"], false);
     }
 
     #[test]

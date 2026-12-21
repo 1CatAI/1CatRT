@@ -140,6 +140,15 @@ OnecatStatus onecat_query_backend_info(OnecatBackendInfo* out) {
   }
   std::memset(out, 0, sizeof(OnecatBackendInfo));
   out->abi_version = ONECAT_ABI_VERSION;
+#ifdef ONECAT_EXPERIMENTAL_SM86
+  out->min_sm = out->max_sm = 86u;
+  out->caps_mask = static_cast<uint32_t>(ONECAT_CAP_WMMA_FP16) |
+                   static_cast<uint32_t>(ONECAT_CAP_FP8_EMULATED) |
+                   static_cast<uint32_t>(ONECAT_CAP_KV_TQ4_QSA_D256);
+  std::snprintf(out->arch_name, sizeof(out->arch_name), "%s", "sm86");
+  std::snprintf(out->backend_lib, sizeof(out->backend_lib), "%s",
+                "lib1cat_sm86.so");
+#else
   out->min_sm = 70u;
   out->max_sm = 70u;
   out->caps_mask = static_cast<uint32_t>(ONECAT_CAP_WMMA_FP16) |
@@ -152,6 +161,7 @@ OnecatStatus onecat_query_backend_info(OnecatBackendInfo* out) {
   std::snprintf(out->arch_name, sizeof(out->arch_name), "%s", "sm70");
   std::snprintf(out->backend_lib, sizeof(out->backend_lib), "%s",
                 "lib1cat_sm70.so");
+#endif
   return ONECAT_OK;
 }
 
