@@ -47,14 +47,15 @@ def sm70_default_cudagraph_mode(
     dflash: bool,
     tensor_parallel_size: int,
 ) -> CUDAGraphMode:
-    """FULL decode graphs; skip piecewise mixed graphs when they cannot help.
+    """FULL decode graphs; keep piecewise mixed graphs when they are used.
 
-    Tight VRAM and phase-pure MTP skip unused mixed captures. SM70 DFlash
-    piecewise mixed graphs have produced deterministic garbage under TP2, so
-    that topology stays on FULL_DECODE_ONLY. Other TP sizes keep mixed
-    piecewise graphs unless those other reasons already apply.
+    Tight VRAM skips unused mixed captures. Phase-pure MTP keeps the piecewise
+    graphs when VRAM is not tight: its decode steps never use them, but its
+    prompt steps of a captured size do (#1783). SM70 DFlash piecewise mixed
+    graphs have produced deterministic garbage under TP2, so that topology
+    stays on FULL_DECODE_ONLY. Other TP sizes keep mixed piecewise graphs.
     """
-    if tight_vram or phase_pure_mtp or (dflash and tensor_parallel_size == 2):
+    if tight_vram or (dflash and tensor_parallel_size == 2):
         return CUDAGraphMode.FULL_DECODE_ONLY
     return CUDAGraphMode.FULL_AND_PIECEWISE
 
@@ -619,11 +620,16 @@ def apply_runtime_policy_defaults(self):
                 and getattr(self.speculative_config, "method", None) == "dflash"
             )
             if self.compilation_config.cudagraph_mode is None:
-                # Under tight VRAM (e.g. 16 GB V100 / <= 18 GiB budget) or
-                # phase-pure MTP (decode and prefill are separated so piecewise
-                # mixed graphs are unused), keep FULL decode graphs while
-                # skipping PIECEWISE graphs to save ~350-550 MiB/GPU of graph
-                # memory without hurting decode throughput.
+                # Under tight VRAM (e.g. 16 GB V100 / <= 18 GiB budget), keep
+                # FULL decode graphs while skipping PIECEWISE graphs to save
+                # ~350-550 MiB/GPU of graph memory without hurting decode
+                # throughput.
+                # Phase-pure MTP keeps the PIECEWISE graphs when VRAM is not
+                # tight. Its decode steps never use them, but its prompt steps
+                # of a captured size do: a short new prompt, and the tail of a
+                # prompt whose prefix is in the cache. Without them those steps
+                # run uncaptured and the first token takes two to three times
+                # as long (#1783).
                 # SM70 DFlash piecewise mixed graphs have produced deterministic
                 # garbage under TP2; FULL_DECODE_ONLY is the verified-safe mode
                 # for that topology only.

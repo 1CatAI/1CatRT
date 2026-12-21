@@ -211,15 +211,15 @@ def test_baseline_still_auto_enables_unset_fields(policy):
     [
         (False, False, False, 1, "FULL_AND_PIECEWISE"),
         (True, False, False, 1, "FULL_DECODE_ONLY"),
-        (False, True, False, 1, "FULL_DECODE_ONLY"),
+        (False, True, False, 1, "FULL_AND_PIECEWISE"),
         (True, False, False, 4, "FULL_DECODE_ONLY"),
-        (False, True, False, 4, "FULL_DECODE_ONLY"),
+        (False, True, False, 4, "FULL_AND_PIECEWISE"),
         (False, False, True, 2, "FULL_DECODE_ONLY"),
         (False, False, True, 1, "FULL_AND_PIECEWISE"),
         (False, False, True, 4, "FULL_AND_PIECEWISE"),
         (False, False, True, 8, "FULL_AND_PIECEWISE"),
         (True, False, True, 4, "FULL_DECODE_ONLY"),
-        (False, True, True, 4, "FULL_DECODE_ONLY"),
+        (False, True, True, 4, "FULL_AND_PIECEWISE"),
         (True, True, True, 2, "FULL_DECODE_ONLY"),
     ],
 )
