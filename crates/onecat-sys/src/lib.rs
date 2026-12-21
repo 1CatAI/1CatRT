@@ -112,9 +112,10 @@ pub fn verify_abi_version() -> Result<u32> {
         if (backend.min_sm, backend.max_sm) != (86, 86)
             || backend.backend_lib != "lib1cat_sm86.so"
             || backend.arch_name != "sm86"
+            || !backend.has_cap(OnecatBackendCaps::ONECAT_CAP_NVLINK_P2P_LL)
         {
             return Err(OnecatError::InvalidArg(
-                "expected the experimental SM86-only backend".into(),
+                "expected the experimental SM86 backend with NVLink P2P support".into(),
             ));
         }
     }

@@ -142,7 +142,7 @@ fn build_doctor_report(
         );
     }
     if sm86 {
-        hints.push("Experimental SM86 compatibility build: select one GPU for Qwen3.8-27B-FP8 with --tp 1 --mtp-steps 0 and FP16 KV.".to_string());
+        hints.push("Experimental SM86 compatibility build: select one GPU (--tp 1) or an NVLink pair (--tp 2) for Qwen3.8-27B-FP8 with --mtp-steps 0 and FP16 KV.".to_string());
     } else if incompatible {
         if v3_plugin_targets.is_empty() {
             hints.push(

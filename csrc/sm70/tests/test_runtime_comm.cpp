@@ -209,8 +209,8 @@ bool test_abi_and_error() {
   CHECK_TRUE(std::strcmp(bi.arch_name, "sm86") == 0, "expected SM86");
   CHECK_TRUE(std::strcmp(bi.backend_lib, "lib1cat_sm86.so") == 0,
              "expected SM86 library");
-  CHECK_TRUE(bi.caps_mask == (ONECAT_CAP_WMMA_FP16 | ONECAT_CAP_FP8_EMULATED |
-                               ONECAT_CAP_KV_TQ4_QSA_D256),
+  CHECK_TRUE(bi.caps_mask == (ONECAT_CAP_WMMA_FP16 | ONECAT_CAP_NVLINK_P2P_LL |
+                               ONECAT_CAP_FP8_EMULATED | ONECAT_CAP_KV_TQ4_QSA_D256),
              "unexpected SM86 compatibility capabilities");
 #else
   CHECK_TRUE(bi.min_sm == 70u && bi.max_sm == 70u,

@@ -35,12 +35,6 @@ fn sm86_fp8_compatibility_is_opt_in_and_bounded() {
             crate::accel::GemmAccelPolicy::Fp8Qpn8
         );
         assert!(!plan.accel.gemm.active);
-        let mut tp2 = cfg.clone();
-        tp2.tp_size = 2;
-        let mut two = hw.clone();
-        two.push(hw[0].clone());
-        two[1].device_id = 1;
-        assert!(SM70ExecutionPlan::resolve(&tp2, &two, &model).is_err());
         cfg.strict_plan = false;
         assert!(resolve(&cfg, &qwen35_dense_cfg()).is_err());
         cfg.mtp_steps = 1;
@@ -51,4 +45,53 @@ fn sm86_fp8_compatibility_is_opt_in_and_bounded() {
     } else {
         assert!(resolve(&cfg, &model).is_err());
     }
+}
+
+#[test]
+fn sm86_tp2_requires_two_distinct_mutual_peers() {
+    let mut model = qwen35_dense_cfg();
+    model.quant_scheme = QuantScheme::Fp8Block;
+    let mut hw = full_mesh_v100s(4);
+    for gpu in &mut hw {
+        gpu.name = "RTX 3090".into();
+        gpu.sm_major = 8;
+        gpu.sm_minor = 6;
+        gpu.sm_count = 82;
+    }
+    let mut cfg = EngineConfig {
+        tp_size: 2,
+        devices: vec![1, 0],
+        max_context: 8192,
+        max_concurrency: 1,
+        mtp_steps: 0,
+        ..EngineConfig::default()
+    };
+    let resolve =
+        |cfg: &EngineConfig, hw: &[DeviceInfo]| SM70ExecutionPlan::resolve(cfg, hw, &model);
+    if !onecat_ops::runtime::EXPERIMENTAL_SM86 {
+        assert!(resolve(&cfg, &hw).is_err());
+        return;
+    }
+    let plan = resolve(&cfg, &hw).unwrap();
+    assert_eq!(plan.devices, [1, 0]);
+    assert!(plan.nvlink_full_mesh);
+    assert!(plan.accel.comm.active);
+    assert_eq!(
+        plan.accel.comm.policy,
+        crate::accel::CommAccelPolicy::P2pLl1Rtt
+    );
+    assert_eq!(plan.kernels.comm, "nvlink_p2p_fused_ar_rmsnorm");
+
+    cfg.strict_plan = false;
+    hw[1].nvlink_peers_mask = 0;
+    assert!(resolve(&cfg, &hw).is_err());
+    hw[1].nvlink_peers_mask = 1;
+    hw[0].sm_minor = 0;
+    assert!(resolve(&cfg, &hw).is_err());
+    hw[0].sm_minor = 6;
+    cfg.devices = vec![0, 0];
+    assert!(resolve(&cfg, &hw).is_err());
+    cfg.devices.clear();
+    cfg.tp_size = 4;
+    assert!(resolve(&cfg, &hw).is_err());
 }

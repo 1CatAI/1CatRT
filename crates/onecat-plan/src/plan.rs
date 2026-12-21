@@ -210,14 +210,16 @@ impl SM70ExecutionPlan {
             selected_hw.push(info);
         }
 
-        // The SM86 artifact is opt-in and single-device. Keep the
-        // existing Volta plans (including offline planning) independent of it.
+        // Keep the opt-in SM86 constraints independent of offline Volta plans.
         let sm86 = onecat_ops::runtime::EXPERIMENTAL_SM86
             && selected_hw
                 .iter()
                 .any(|h| (h.sm_major, h.sm_minor) == (8, 6));
         if sm86
-            && (config.tp_size != 1
+            && (!matches!(config.tp_size, 1 | 2)
+                || selected_hw
+                    .iter()
+                    .any(|h| (h.sm_major, h.sm_minor) != (8, 6))
                 || config.pp_size != 1
                 || config.kv_codec != KvCodecKind::Fp16
                 || config.mtp_steps != 0
@@ -229,7 +231,7 @@ impl SM70ExecutionPlan {
                 || model_cfg.num_hidden_layers != 64)
         {
             bail!(
-                "experimental SM86 requires Qwen3.8-27B-FP8 (dense GDN), TP1/PP1, --kv-codec fp16 and --mtp-steps 0"
+                "experimental SM86 requires Qwen3.8-27B-FP8 (dense GDN), TP1 or TP2 on SM86, PP1, --kv-codec fp16 and --mtp-steps 0"
             );
         }
         // 1. Validate hardware, clocks and ECC
@@ -284,6 +286,11 @@ impl SM70ExecutionPlan {
         // 2. Validate NVLink topology for TP > 1 (full-mesh, or 8-GPU 2x4 dual-island bridge)
         let nvlink_full_mesh = if config.tp_size > 1 {
             let ok = has_nvlink_p2p_topology(&selected_hw, &selected_ids);
+            if sm86 && (!ok || selected_ids[0] == selected_ids[1]) {
+                bail!(
+                    "experimental SM86 TP2 requires two distinct GPUs with bidirectional NVLink P2P and native atomics"
+                );
+            }
             if !ok {
                 warn!(
                     "NVLink full-mesh or 2x4 dual-island bridge not detected across TP{} devices {:?}; probing direct PCIe P2P at communicator initialization with host-mapped fallback",
@@ -490,6 +497,12 @@ impl SM70ExecutionPlan {
 
         let mut accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
         if sm86 {
+            if config.tp_size == 2 {
+                accel.comm = crate::accel::AccelDecision::active(
+                    crate::accel::CommAccelPolicy::P2pLl1Rtt,
+                    "SM86 NVLink TP2 P2P fused AR+RMSNorm",
+                );
+            }
             // Compatibility kernels reuse the Volta layout, not native FP8 MMA.
             kernels.gemm = "sm86_fp8_qpn8_compat + cublaslt_fp16_prefill".into();
             kernels.attention = "sm86_paged_compat".into();
