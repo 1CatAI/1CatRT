@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Inkling-2 Loop Controller Blend Dispatch (Sub-step 1B, ref only).
 //
 // Two paths, both preserving the legacy FP16/FP32 rounding boundaries and
