@@ -77,7 +77,7 @@ cubins and applies Volta resource limits. Run it on the default SM70 artifact.
 An SM86-specific resource audit and V100 hardware performance comparison are
 still needed before release.
 
-## Optional 1catmarlin 0.1.0 experiment
+## Optional 1catmarlin 0.2.0 experiment
 
 This SM86 build links `lib1cat_sm86_marlin.so`. It runs the upstream FP8
 Marlin kernel for 1 to 16 rows. Larger calls expand Marlin weights in balanced
@@ -97,11 +97,12 @@ at build time. See NOTICE and LICENSES/Apache-2.0.txt.
 cmake -S csrc/sm70 -B build/marlin -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DONECAT_EXPERIMENTAL_SM86=ON -DONECAT_MARLIN_SOURCE="$SGLANG_SRC"
 cmake --build build/marlin -j 16 --target 1cat_sm70 test_fp8_marlin \
-  test_abi_layout test_runtime_comm test_comm_allgather_stress
+  test_abi_layout test_runtime_comm test_comm_allgather_stress \
+  test_sm86_prefill test_attn_ssm_spec
 export ONECAT_SM86_LIB_DIR="$PWD/build/marlin"
 export LD_LIBRARY_PATH="$ONECAT_SM86_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ctest --test-dir build/marlin --output-on-failure \
-  -R 'test_(fp8_marlin|abi_layout|runtime_comm|comm_allgather_stress)$'
+  -R 'test_(fp8_marlin|sm86_prefill|attn_ssm_spec|abi_layout|runtime_comm|comm_allgather_stress)$'
 cargo build --manifest-path crates/Cargo.toml --workspace --release --locked \
   --features onecat-models/sm86-marlin --target-dir build/rust-marlin
 BIN="$PWD/build/rust-marlin/release/onecat"
@@ -117,7 +118,28 @@ N and K divisible by 128, both at most 65536 and N*K within signed 32-bit
 indexing. The loader repacks codes once using its existing scratch space,
 preserves FP32 scales, and keeps a separate in-memory layout tag. Other shapes
 retain the existing QPN8 or raw weight handling. The disk pack is unchanged.
-Multi-projection and gate/up calls can fall back to separate linear calls.
+The SM86 Marlin target adds two prefill kernels.
+
+* Causal, single-sequence FP16 KV with 16-token pages, 256-wide heads,
+  and 64 to 65536 queries uses a warp per eight queries. It streams 32 keys
+  per step with double-buffered asynchronous loads, online softmax and FP32
+  output accumulation. The schedule follows [FlashAttention-2](https://arxiv.org/abs/2307.08691).
+  Sliding windows, other codecs and small tails retain the existing dispatch.
+* The [Gated DeltaNet](https://arxiv.org/abs/2412.06464) recurrence reuses
+  the WY preparation and normalization. Each warp owns a 128 by 8 FP32 state
+  tile. The original scale boundaries, 64-token chunk length and FP16
+  intermediate rounding points are preserved. Tensor Core reduction order
+  can change, so always compare outputs against a reference.
+* Compatible groups of two to four FP8 projections share the same input.
+  At M >= 256 one kernel expands their weights into a common matrix, then
+  one FP32-accumulation GEMM computes the outputs. The scratch requirement
+  is `2 * sum(N) * (K + M)` bytes. At M <= 16 the group shares a metadata
+  launch and retains the original split-K reduction for each matrix.
+  Intermediate sizes, insufficient workspace and incompatible shapes
+  use the existing individual paths. This covers Q, gate, K, V in full
+  attention and QKV, Z in the recurrent layers. No extra persistent buffers
+  or new pack formats are needed.
+
 The SM86 variant was exercised on two NVLink 48 GiB 3090s with concurrency 1,
 FP16 KV and MTP disabled. Default speculation, other GPUs, and other model
 families have no qualification from these results.

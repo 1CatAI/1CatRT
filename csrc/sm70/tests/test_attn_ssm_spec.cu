@@ -2756,10 +2756,9 @@ bool test_gdn_verify_3in1_f32_scratch(OnecatSession sess, OnecatStream st) {
 bool run_gdn_chunked_wy_case(OnecatSession sess, OnecatStream st,
                              const char* label,
                              const std::vector<int32_t>& seq_lens,
-                             bool run_cpu_fp64, bool bench_timing) {
+                             bool run_cpu_fp64, bool bench_timing,
+                             int32_t num_k_heads = 4, int32_t num_v_heads = 12) {
   const int32_t num_seqs = static_cast<int32_t>(seq_lens.size());
-  const int32_t num_k_heads = 4;
-  const int32_t num_v_heads = 12;
   const int32_t k_dim = 128;
   const int32_t v_dim = 128;
   const int32_t conv_k = 4;
@@ -3566,6 +3565,12 @@ bool test_gdn_chunked_wy_prefill(OnecatSession sess, OnecatStream st) {
   if (!run_gdn_chunked_wy_case(sess, st, "prefill seq_len=2048", {2048}, true,
                                true))
     return false;
+#ifdef ONECAT_SM86_MARLIN
+  // TP2 shard with a partial final WY chunk in each sequence.
+  if (!run_gdn_chunked_wy_case(sess, st, "HV=24 HK=8 uneven tails", {269, 69},
+                               true, false, 8, 24))
+    return false;
+#endif
   if (!test_gdn_chunked_wy_schedule_invariance_and_strong_decay(sess, st))
     return false;
   if (!test_gdn_chunk_o_f32_and_rsi0003_hot_tail(sess, st)) return false;

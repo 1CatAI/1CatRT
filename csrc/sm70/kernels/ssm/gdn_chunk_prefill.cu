@@ -4,6 +4,9 @@
 // 100% Pure AOT SM70 CUDA — ZERO Triton JIT, ZERO getenv, LOCAL == 0.
 
 #include "gdn_common.cuh"
+#ifdef ONECAT_SM86_MARLIN
+#include "gdn_recurrent_sm86.cuh"
+#endif
 
 #include <atomic>
 #include <mutex>
@@ -1425,6 +1428,15 @@ OnecatStatus try_launch_gdn_chunk_prefill_impl(const OnecatGdnStepDesc* desc,
         ssm_ptr, ws.o_f32, desc->state_slots, desc->query_start_loc,
         desc->num_tokens, desc->num_k_heads, desc->num_v_heads);
   };
+#ifdef ONECAT_SM86_MARLIN
+  if (desc->num_seqs <= 65535) {
+    const dim3 grid(desc->num_v_heads * 4, desc->num_seqs);
+    onecat::sm86::wy::recurrent<StateVK><<<grid, 128, 0, cu_stream>>>(
+        ws.q_norm, ws.k_norm, ws.v_act, ws.a_bar_buf, ws.p_buf, ws.g_buf,
+        ssm_ptr, ws.o_f32, desc->state_slots, desc->query_start_loc,
+        desc->num_tokens, desc->num_k_heads, desc->num_v_heads);
+  } else
+#endif
   if (desc->num_v_heads == 12 && desc->num_seqs == 1) {
     launch_rec.template operator()<0>(dim3(80u, 1u));
   } else if (desc->num_v_heads == 8 && desc->num_seqs == 1) {

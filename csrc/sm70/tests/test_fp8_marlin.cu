@@ -99,6 +99,92 @@ void check(OnecatSession session, int n, int k, const std::vector<int>& rows) {
     REQUIRE(largest <= 0.02 * std::sqrt(ref_sq / count) + 0.002);
   }
 }
+
+void projections(OnecatSession session, int parts) {
+  constexpr int k = 512, rows = 257, n = 1152;
+  const int widths[] = {384, 512, 128, 128};
+  const auto stream = onecat_session_compute_stream(session);
+  std::mt19937 gen(2881);
+  std::vector<half> x(rows * k);
+  std::vector<uint8_t> b(n * k);
+  std::vector<float> s(n / 128 * (k / 128));
+  for (auto& v : x) v = __float2half((int(gen() % 257) - 128) / 128.f);
+  for (auto& v : b) v = (gen() % 127) | (gen() & 128);
+  for (auto& v : s) v = (1 + gen() % 91) * 0.000019f;
+  Buffer<half> input(x.size()), actual(rows*n), expected(rows*n);
+  Buffer<uint8_t> raw(b.size()), packed(b.size()), ws(8u << 20);
+  Buffer<float> scales(s.size());
+  input.set(x);
+  raw.set(b);
+  scales.set(s);
+  const void* codes[4]{};
+  const void* gains[4]{};
+  void* outputs[4]{};
+  int base = 0;
+  for (int i = 0; i < parts; ++i) {
+    codes[i] = packed.ptr + base*k;
+    gains[i] = scales.ptr + (base/128)*(k/128);
+    outputs[i] = actual.ptr + base*rows;
+    REQUIRE(onecat_fp8_marlin_pack(raw.ptr + base*k, packed.ptr + base*k,
+                                   widths[i], k, stream) == ONECAT_OK);
+    base += widths[i];
+  }
+  OnecatDenseLinearExDesc d{};
+  d.a_fp16 = input.ptr;
+  d.w_codes = codes;
+  d.w_scales = gains;
+  d.outputs = outputs;
+  d.w_n_list = d.out_n_list = widths;
+  d.num_weights = d.num_outs = parts;
+  d.weight_dtype = ONECAT_DTYPE_FP8_E4M3;
+  d.layout = ONECAT_LAYOUT_FP8_MARLIN;
+  d.block_k = d.block_n = 128;
+  d.workspace = ws.ptr;
+  d.k = k;
+  for (int m : {1, 8, 9, 16, 17, 255, 256, 257}) {
+    d.m = m;
+    d.workspace_bytes = 64;
+    REQUIRE(onecat_dense_linear_ex(session, &d, stream) == ONECAT_ERR_UNSUPPORTED);
+    d.workspace_bytes = 8u << 20;
+    const auto st = onecat_dense_linear_ex(session, &d, stream);
+    if (m > 16 && m < 256) {
+      REQUIRE(st == ONECAT_ERR_UNSUPPORTED);
+      continue;
+    }
+    REQUIRE(st == ONECAT_OK);
+    int off = 0;
+    for (int i = 0; i < parts; ++i) {
+      OnecatGemmFp8Desc ref{};
+      ref.input = d.a_fp16;
+      ref.weight_codes = codes[i];
+      ref.weight_scales = gains[i];
+      ref.output = expected.ptr + off;
+      ref.workspace = ws.ptr;
+      ref.workspace_bytes = d.workspace_bytes;
+      ref.m = m;
+      ref.k = k;
+      ref.n = widths[i];
+      ref.block_n = ref.block_k = 128;
+      ref.layout = d.layout;
+      REQUIRE(onecat_gemm_fp8(session, &ref, stream) == ONECAT_OK);
+      REQUIRE(onecat_stream_sync(stream) == ONECAT_OK);
+      const int count = m*widths[i];
+      std::vector<half> lhs(count), rhs(count);
+      REQUIRE(cudaMemcpy(lhs.data(), outputs[i], count*2, cudaMemcpyDeviceToHost) == cudaSuccess);
+      REQUIRE(cudaMemcpy(rhs.data(), ref.output, count*2, cudaMemcpyDeviceToHost) == cudaSuccess);
+      double diff = 0, norm = 0;
+      for (int j = 0; j < count; ++j) {
+        if (m <= 16) REQUIRE(__half_as_ushort(lhs[j]) == __half_as_ushort(rhs[j]));
+        const double err = double(float(lhs[j])) - float(rhs[j]);
+        diff += err*err;
+        norm += double(float(rhs[j]))*float(rhs[j]);
+      }
+      REQUIRE(std::sqrt(diff/norm) <= 0.002);
+      off += rows*widths[i];
+    }
+    std::printf("Grouped projections parts=%d m=%d matched separate GEMMs\n", parts, m);
+  }
+}
 }  // namespace
 
 int main() {
@@ -108,6 +194,7 @@ int main() {
   check(session, 384, 512, {1,2,7,8,9,15,16,17,31,32,33,47,48,49,63,64,65,1025});
   check(session, 17408, 5120, {1, 128});
   check(session, 5120, 8704, {1, 64});
+  for (int parts : {2, 3, 4}) projections(session, parts);
   onecat_session_destroy(session);
   return 0;
 }

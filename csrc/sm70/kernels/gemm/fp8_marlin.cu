@@ -35,7 +35,7 @@ __global__ __launch_bounds__(256, 2) void pack_codes(
 
 // All 128 output columns share one scale, so the within-tile scale
 // permutation is an identity. Compensate for the E4M3 to binary16 exponent.
-__global__ __launch_bounds__(128, 4) void stage_metadata(
+__device__ __forceinline__ void stage_block(
     const float* __restrict__ src, uint4* __restrict__ dst, int n, int k,
     int* locks, int sms) {
   // Each lane broadcasts one block scale to eight adjacent columns.
@@ -49,15 +49,20 @@ __global__ __launch_bounds__(128, 4) void stage_metadata(
   dst[i] = make_uint4(pair, pair, pair, pair);
 }
 
+__global__ __launch_bounds__(128, 4) void stage_metadata(
+    const float* src, uint4* dst, int n, int k, int* locks, int sms) {
+  stage_block(src, dst, n, k, locks, sms);
+}
+
 // For long prefill use the existing NN cuBLASLt cache and balanced N slices.
 // A 16x64 Marlin tile reads 256 packed words. The XOR swizzle transposes
 // from the fragment order to contiguous N stores without shared bank conflicts.
-__global__ __launch_bounds__(256, 3) void expand_kn(
+__device__ __forceinline__ void expand_tile(
     const uint32_t* codes, const float* scales, half* out,
     int n, int k, int offset, int width) {
   __shared__ uint32_t tile[256];
   const int t = threadIdx.x;
-  const int n0 = offset + blockIdx.x * 64;
+  const int n0 = offset;
   const int k0 = blockIdx.y * 16;
   tile[t ^ ((t / 32) * 4)] = codes[((k0 / 16) * (n / 64) + n0 / 64) * 256 + t];
   __syncthreads();
@@ -75,6 +80,54 @@ __global__ __launch_bounds__(256, 3) void expand_kn(
     dst[(8 * i) * width] = __low2half(v);
     dst[(8 * i + 1) * width] = __high2half(v);
   }
+}
+
+__global__ __launch_bounds__(256, 3) void expand_kn(
+    const uint32_t* codes, const float* scales, half* out,
+    int n, int k, int offset, int width) {
+  expand_tile(codes, scales, out, n, k, offset + blockIdx.x * 64, width);
+}
+
+// Independent records keep the original Marlin K partitioning for small M.
+// For long prefill each block expands a 16x64 tile directly into a shared
+// [K,sum(N)] matrix. The checkpoint and resident weights stay separate.
+struct Group {
+  const uint32_t* codes[4];
+  const float* scales[4];
+  uint4* outputs[4];
+  int start[4], width[4];
+  int n, k;
+
+  __device__ int part(int col) const {
+    return (col >= start[1]) + (col >= start[2]) + (col >= start[3]);
+  }
+};
+
+__global__ __launch_bounds__(256, 3) void expand_group(Group group, half* out) {
+  const int col = blockIdx.x * 64;
+  const int i = group.part(col);
+  expand_tile(group.codes[i], group.scales[i], out, group.width[i], group.k,
+              col - group.start[i], group.n);
+}
+
+__global__ __launch_bounds__(256, 3) void split_group(Group group, const uint4* src) {
+  const int idx = blockIdx.x * 256 + threadIdx.x;
+  const int col = idx * 8;
+  if (col >= group.n) return;
+  const int i = group.part(col);
+  group.outputs[i][(blockIdx.y * group.width[i] + col - group.start[i]) / 8] =
+      src[blockIdx.y * (group.n / 8) + idx];
+}
+
+// Fuse scale conversion and lock initialization across projections. Keep
+// one lock range per projection. The GEMMs reuse the same FP32 scratch
+// in stream order without changing the split-K order of any projection.
+__global__ __launch_bounds__(128, 4) void stage_group(
+    Group group, uint4* dst, int* locks, int stride, int sms) {
+  const int part = blockIdx.y;
+  const int offset = group.start[part] / 8 * (group.k / 128);
+  stage_block(group.scales[part], dst + offset, group.width[part], group.k,
+              locks + part * stride, sms);
 }
 
 OnecatStatus prefill(OnecatSession sess, const OnecatGemmFp8Desc& d,
@@ -151,6 +204,76 @@ extern "C" OnecatStatus onecat_fp8_marlin_pack(const void* src, void* dst,
 }
 
 namespace onecat::sm86 {
+OnecatStatus project(OnecatSession sess, const OnecatDenseLinearExDesc& d,
+                     int device, cudaStream_t stream) {
+  if (!d.workspace || !d.w_scales || d.block_k != 128 || d.block_n != 128 ||
+      d.m > 65535 || (d.m > kMaxRows && d.m < 256) || (uintptr_t(d.workspace) & 15))
+    return ONECAT_ERR_UNSUPPORTED;
+  Group group{};
+  group.k = d.k;
+  int widest = 0;
+  for (int i = 0; i < d.num_weights; ++i) {
+    const int n = d.w_n_list[i];
+    if (!valid_dims(n, d.k) || d.out_n_list[i] != n || !d.w_scales[i] ||
+        ((uintptr_t(d.w_codes[i]) | uintptr_t(d.outputs[i])) & 15))
+      return ONECAT_ERR_UNSUPPORTED;
+    group.start[i] = group.n;
+    group.width[i] = n;
+    group.codes[i] = static_cast<const uint32_t*>(d.w_codes[i]);
+    group.scales[i] = static_cast<const float*>(d.w_scales[i]);
+    group.outputs[i] = static_cast<uint4*>(d.outputs[i]);
+    group.n += n;
+    widest = std::max(widest, n);
+  }
+  for (int i = d.num_weights; i < 4; ++i) group.start[i] = group.n;
+  const int n = group.n;
+  if (!valid_dims(n, d.k) || d.m > INT32_MAX / n || d.m > INT32_MAX / d.k)
+    return ONECAT_ERR_UNSUPPORTED;
+  if (d.m <= kMaxRows) {
+    int32_t sms = 0;
+    auto st = detail::device_sm_count(device, &sms);
+    if (st != ONECAT_OK) return st;
+    const int stride = (sms + 3) / 4 * 4;
+    const size_t lock_bytes = stride * sizeof(int) * d.num_weights;
+    const size_t tmp_bytes = size_t(sms) * kMaxRows * kColumns * sizeof(float);
+    if (d.workspace_bytes < lock_bytes + tmp_bytes + sizeof(half) * n * (d.k / 128))
+      return ONECAT_ERR_UNSUPPORTED;
+    auto* scratch = static_cast<uint8_t*>(d.workspace);
+    auto* locks = reinterpret_cast<int*>(scratch);
+    auto* temp = reinterpret_cast<int4*>(scratch + lock_bytes);
+    auto* scales = reinterpret_cast<half*>(scratch + lock_bytes + tmp_bytes);
+    const int blocks = div_ceil(std::max(widest / 8 * (d.k / 128), sms), 128);
+    stage_group<<<dim3(blocks, d.num_weights), 128, 0, stream>>>(
+        group, reinterpret_cast<uint4*>(scales), locks, stride, sms);
+    auto fn = d.m <= 8 ? run<8> : run<16>;
+    for (int i = 0; i < d.num_weights; ++i) {
+      OnecatGemmFp8Desc part{};
+      part.input = d.a_fp16;
+      part.weight_codes = group.codes[i];
+      part.output = group.outputs[i];
+      part.n = group.width[i];
+      part.k = d.k;
+      fn(part, 0, d.m, sms, locks + i * stride, temp,
+         scales + group.start[i] * (d.k / 128), stream);
+    }
+    return check_cuda(cudaGetLastError(), "Marlin grouped decode");
+  }
+  if (d.workspace_bytes < sizeof(half) * n * (d.k + d.m))
+    return ONECAT_ERR_UNSUPPORTED;
+  auto* w = static_cast<half*>(d.workspace);
+  auto* y = w + n * d.k;
+  expand_group<<<dim3(n / 64, d.k / 16), 256, 0, stream>>>(group, w);
+  auto err = cudaGetLastError();
+  if (err != cudaSuccess) return check_cuda(err, "Marlin grouped expansion");
+  auto st = sm70::gemm_detail::cublaslt_nn_f16_f32acc(
+      sess, device, n, d.m, d.k, 1.f, w, n, static_cast<const half*>(d.a_fp16),
+      d.k, y, n, stream);
+  if (st != ONECAT_OK) return st;
+  split_group<<<dim3(div_ceil(n, 2048), d.m), 256, 0, stream>>>(
+      group, reinterpret_cast<const uint4*>(y));
+  return check_cuda(cudaGetLastError(), "Marlin grouped output");
+}
+
 OnecatStatus launch_marlin(OnecatSession sess, const OnecatGemmFp8Desc& d,
                            int device, cudaStream_t stream) {
   if (!valid_dims(d.n, d.k) || d.block_n != 128 || d.block_k != 128 ||
