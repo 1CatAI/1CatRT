@@ -29,12 +29,21 @@ fn sm86_fp8_compatibility_is_opt_in_and_bounded() {
         let summary = plan.format_summary();
         assert!(summary.contains("SM86 Execution Plan"));
         assert!(summary.contains("SM86 Acceleration Matrix"));
-        assert!(plan.kernels.gemm.starts_with("sm86_fp8_qpn8"));
-        assert_eq!(
-            plan.accel.gemm.policy,
-            crate::accel::GemmAccelPolicy::Fp8Qpn8
-        );
-        assert!(!plan.accel.gemm.active);
+        if onecat_ops::linear::SM86_MARLIN {
+            assert!(plan.kernels.gemm.starts_with("sm86_fp8_marlin"));
+            assert_eq!(
+                plan.accel.gemm.policy,
+                crate::accel::GemmAccelPolicy::Fp8Marlin
+            );
+            assert!(plan.accel.gemm.active);
+        } else {
+            assert!(plan.kernels.gemm.starts_with("sm86_fp8_qpn8"));
+            assert_eq!(
+                plan.accel.gemm.policy,
+                crate::accel::GemmAccelPolicy::Fp8Qpn8
+            );
+            assert!(!plan.accel.gemm.active);
+        }
         cfg.strict_plan = false;
         assert!(resolve(&cfg, &qwen35_dense_cfg()).is_err());
         cfg.mtp_steps = 1;

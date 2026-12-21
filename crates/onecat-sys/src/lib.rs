@@ -109,8 +109,13 @@ pub fn verify_abi_version() -> Result<u32> {
     }
     if EXPERIMENTAL_SM86 {
         let backend = query_backend_info()?;
+        let library = if cfg!(feature = "sm86-marlin") {
+            "lib1cat_sm86_marlin.so"
+        } else {
+            "lib1cat_sm86.so"
+        };
         if (backend.min_sm, backend.max_sm) != (86, 86)
-            || backend.backend_lib != "lib1cat_sm86.so"
+            || backend.backend_lib != library
             || backend.arch_name != "sm86"
             || !backend.has_cap(OnecatBackendCaps::ONECAT_CAP_NVLINK_P2P_LL)
         {

@@ -92,6 +92,7 @@ pub enum OnecatQuantLayout {
     ONECAT_LAYOUT_AWQ_QPN = 7,
     ONECAT_LAYOUT_MARLIN = 8,
     ONECAT_LAYOUT_GGUF_NATIVE = 9,
+    ONECAT_LAYOUT_FP8_MARLIN = 10,
 }
 
 #[repr(C)]
@@ -6488,6 +6489,14 @@ unsafe extern "C" {
     pub fn onecat_dequant_nvfp4_to_fp16(
         sess: OnecatSession,
         desc: *const OnecatDequantNvfp4Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    #[cfg(feature = "sm86-marlin")]
+    pub fn onecat_fp8_marlin_pack(
+        src: *const c_void,
+        dst: *mut c_void,
+        n: i32,
+        k: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_gemm_fp8(

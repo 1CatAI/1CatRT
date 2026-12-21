@@ -458,17 +458,18 @@ impl Qwen35DenseRank {
         )?;
         let workspace_bytes = scratch.d_workspace.len();
 
-        // 5b. Boot-time in-place FP8 -> SM70 QPN8 prepack (zero extra persistent VRAM)
-        let fp8_qpn8_prepacked = prepack_qwen35_fp8_weights_in_place(
+        // 5b. Boot-time in-place FP8 prepack (zero extra persistent VRAM)
+        let fp8_prepacked = prepack_qwen35_fp8_weights_in_place(
             &mut resolved.layers,
             resolved.mtp_weights.as_mut(),
             &scratch.d_workspace,
             stream,
         )?;
-        if fp8_qpn8_prepacked > 0 && rank == 0 {
+        if fp8_prepacked > 0 && rank == 0 {
             info!(
-                fp8_qpn8_prepacked,
-                "prepacked Qwen35Dense FP8 linear weights in-place to SM70 QPN8"
+                fp8_prepacked,
+                marlin_enabled = onecat_ops::linear::SM86_MARLIN,
+                "prepacked Qwen35Dense FP8 linear weights in-place"
             );
         }
 

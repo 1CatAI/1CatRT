@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 
+[features]
+sm86-marlin = ["onecat-sys/sm86-marlin"]
+
 [dependencies]
 anyhow.workspace = true
 libc.workspace = true

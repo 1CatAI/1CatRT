@@ -503,15 +503,22 @@ impl SM70ExecutionPlan {
                     "SM86 NVLink TP2 P2P fused AR+RMSNorm",
                 );
             }
-            // Compatibility kernels reuse the Volta layout, not native FP8 MMA.
-            kernels.gemm = "sm86_fp8_qpn8_compat + cublaslt_fp16_prefill".into();
+            if onecat_ops::linear::SM86_MARLIN {
+                kernels.gemm = "sm86_fp8_marlin + cublaslt_fp16_prefill".into();
+                accel.gemm = crate::accel::AccelDecision::active(
+                    crate::accel::GemmAccelPolicy::Fp8Marlin,
+                    "SM86 E4M3 Marlin for M<=16 on aligned 128x128 blocks, QPN8 fallback",
+                );
+            } else {
+                kernels.gemm = "sm86_fp8_qpn8_compat + cublaslt_fp16_prefill".into();
+                accel.gemm = crate::accel::AccelDecision::fallback(
+                    crate::accel::GemmAccelPolicy::Fp8Qpn8,
+                    "SM86 compatibility: emulated FP8 QPN8 decode, cuBLASLt FP16 prefill",
+                );
+            }
             kernels.attention = "sm86_paged_compat".into();
             kernels.ssm = "sm86_gdn_compat".into();
             kernels.sampler = "sm86_gpu_sampler_topk_topp".into();
-            accel.gemm = crate::accel::AccelDecision::fallback(
-                crate::accel::GemmAccelPolicy::Fp8Qpn8,
-                "SM86 compatibility: emulated FP8 QPN8 decode, cuBLASLt FP16 prefill",
-            );
         }
         let mtp_steps = if accel.spec.active
             && matches!(

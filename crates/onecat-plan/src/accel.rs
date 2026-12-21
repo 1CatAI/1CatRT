@@ -64,6 +64,7 @@ impl<T> AccelDecision<T> {
 pub enum GemmAccelPolicy {
     Nvfp4Qpn2DirectPush,
     Fp8Qpn8,
+    Fp8Marlin,
     Wna16QpnHmma,
     GgufDp4a,
     Fp16M8,
@@ -75,6 +76,7 @@ impl GemmAccelPolicy {
         match self {
             Self::Nvfp4Qpn2DirectPush => "nvfp4_qpn2_direct_push",
             Self::Fp8Qpn8 => "fp8_qpn8",
+            Self::Fp8Marlin => "fp8_marlin",
             Self::Wna16QpnHmma => "wna16_qpn_hmma",
             Self::GgufDp4a => "gguf_dp4a",
             Self::Fp16M8 => "fp16_m8",

@@ -100,6 +100,12 @@ typedef struct OnecatGemmFp8Desc {
   OnecatQuantLayout layout;  // FP8_BLOCK32 or FP8_QPN8
 } OnecatGemmFp8Desc;
 
+// Optional SM86 extension. Pack codes only, leaving 128x128 scales unchanged.
+#ifdef ONECAT_SM86_MARLIN
+OnecatStatus onecat_fp8_marlin_pack(const void* src, void* dst, int32_t n,
+                                    int32_t k, OnecatStream stream);
+#endif
+
 OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,
                              OnecatStream stream);
 

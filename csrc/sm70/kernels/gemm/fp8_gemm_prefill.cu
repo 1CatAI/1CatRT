@@ -7,6 +7,13 @@
 #include "dense_tiled_hmma.cuh"
 #include "fp8_gemm_common.cuh"
 
+#ifdef ONECAT_SM86_MARLIN
+namespace onecat::sm86 {
+OnecatStatus launch_marlin(OnecatSession sess, const OnecatGemmFp8Desc& d,
+                           int device, cudaStream_t stream);
+}
+#endif
+
 namespace {
 
 using onecat::sm70::align_up_size;
@@ -376,6 +383,16 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
         "onecat_gemm_fp8: invalid k or null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
+#ifdef ONECAT_SM86_MARLIN
+  if (desc->layout == ONECAT_LAYOUT_FP8_MARLIN) {
+    const int device = onecat::sm70::resolve_device(sess, stream);
+    onecat::detail::ScopedDevice guard(device);
+    if (guard.err != cudaSuccess) {
+      return onecat::detail::check_cuda(guard.err, "onecat_gemm_fp8");
+    }
+    return onecat::sm86::launch_marlin(sess, *desc, device, onecat::detail::unwrap_stream(stream));
+  }
+#endif
   if (desc->layout != ONECAT_LAYOUT_FP8_BLOCK32 &&
       desc->layout != ONECAT_LAYOUT_FP8_QPN8 &&
       desc->layout != ONECAT_LAYOUT_ROW_MAJOR) {

@@ -66,6 +66,43 @@ file(GLOB_RECURSE ONECAT_KERNEL_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.cu"
 )
 
+# Optional, offline AOT build. Only five reviewed device headers enter the
+# compiler include path. The ordinary Volta and Ampere builds need none of them.
+set(ONECAT_MARLIN_SOURCE "" CACHE PATH "Local SGLang checkout for SM86 FP8 Marlin")
+set(marlin_src "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/fp8_marlin.cu")
+if(ONECAT_MARLIN_SOURCE)
+  if(NOT ONECAT_EXPERIMENTAL_SM86)
+    message(FATAL_ERROR "Marlin requires ONECAT_EXPERIMENTAL_SM86=ON")
+  endif()
+  set(ONECAT_LIBRARY 1cat_sm86_marlin)
+  set(marlin_root "${ONECAT_MARLIN_SOURCE}/python/sglang/kernels/jit")
+  set(marlin_inc "${CMAKE_CURRENT_BINARY_DIR}/marlin")
+  function(onecat_marlin_header from to digest)
+    file(SHA256 "${marlin_root}/${from}" actual)
+    if(NOT actual STREQUAL digest)
+      message(FATAL_ERROR "Unexpected Marlin source revision: ${from}")
+    endif()
+    configure_file("${marlin_root}/${from}" "${marlin_inc}/${to}" COPYONLY)
+  endfunction()
+  onecat_marlin_header(include/sgl_kernel/scalar_type.hpp sgl_kernel/scalar_type.hpp
+    e1c15e090e603b230c14b0589455217773c4565b432549aed8126dfdffaa3e7b)
+  onecat_marlin_header(csrc/gemm/marlin/marlin_template.h marlin_template.h
+    b5455015463fa453d71c8466ae5ab980a7edc9887ee9b19a5cca6d07d5e22c41)
+  onecat_marlin_header(csrc/gemm/marlin/marlin.cuh marlin.cuh
+    bce2c9316e047749af8553b35a30a9d5decb062d174952b6d5e46f9096494419)
+  onecat_marlin_header(csrc/gemm/marlin/marlin_dtypes.cuh marlin_dtypes.cuh
+    fbddccaab5802b44e6167ee3747a207b88defeda2addbb04f737b85843b36185)
+  onecat_marlin_header(csrc/gemm/marlin/dequant.h dequant.h
+    f07f0e1284431bd630d605b438c054509573c495d66d3a2b2e017396d84887a0)
+  configure_file(kernels/gemm/fp8_marlin_compat.cuh "${marlin_inc}/sgl_kernel/utils.cuh" COPYONLY)
+  set_source_files_properties("${marlin_src}" PROPERTIES INCLUDE_DIRECTORIES "${marlin_inc}")
+  set_source_files_properties(kernels/gemm/fp8_gemm_prefill.cu
+    runtime/error.cpp "${marlin_src}"
+    PROPERTIES COMPILE_DEFINITIONS ONECAT_SM86_MARLIN=1)
+else()
+  list(REMOVE_ITEM ONECAT_KERNEL_SRCS "${marlin_src}")
+endif()
+
 add_library(1cat_sm70 SHARED
   ${ONECAT_RUNTIME_SRCS}
   ${ONECAT_COMM_SRCS}
@@ -143,6 +180,10 @@ function(onecat_add_test_if_exists target_name base_relpath)
   endif()
 endfunction()
 
+if(ONECAT_MARLIN_SOURCE)
+  onecat_add_test_if_exists(test_fp8_marlin "tests/test_fp8_marlin")
+  target_compile_definitions(1cat_sm70 INTERFACE ONECAT_SM86_MARLIN=1)
+endif()
 onecat_add_test_if_exists(test_abi_layout "tests/test_abi_layout")
 onecat_add_test_if_exists(test_runtime_comm "tests/test_runtime_comm")
 onecat_add_test_if_exists(test_launch_validation "tests/test_launch_validation")

@@ -76,3 +76,48 @@ MoE test need follow-up on Ampere. The existing strict audit requires SM70
 cubins and applies Volta resource limits. Run it on the default SM70 artifact.
 An SM86-specific resource audit and V100 hardware performance comparison are
 still needed before release.
+
+## Optional 1catmarlin 0.1.0 experiment
+
+This SM86 build links `lib1cat_sm86_marlin.so`. It runs the upstream FP8
+Marlin kernel for 1 to 16 rows. Larger calls expand Marlin weights in balanced
+N slices and use the existing FP16 cuBLASLt NN path with FP32 accumulation.
+The kernel uses FP16 activations and FP16 block scales after exponent
+compensation. The checkpoint stays E4M3. Compare floating-point results using
+the limits in `test_fp8_marlin` and paired task scores.
+
+Provide a local copy of the
+[pinned SGLang source](https://github.com/sgl-project/sglang/tree/87c7111d60cd96885c2df5a4f0b6f7ceefd45c95)
+at `SGLANG_SRC`. CMake verifies all five input headers. Only CUDA headers and
+templates are compiled into the library. The source checkout is only needed
+at build time. See NOTICE and LICENSES/Apache-2.0.txt.
+
+```bash
+: "${SGLANG_SRC:?Set SGLANG_SRC to the pinned SGLang checkout}"
+cmake -S csrc/sm70 -B build/marlin -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DONECAT_EXPERIMENTAL_SM86=ON -DONECAT_MARLIN_SOURCE="$SGLANG_SRC"
+cmake --build build/marlin -j 16 --target 1cat_sm70 test_fp8_marlin \
+  test_abi_layout test_runtime_comm test_comm_allgather_stress
+export ONECAT_SM86_LIB_DIR="$PWD/build/marlin"
+export LD_LIBRARY_PATH="$ONECAT_SM86_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+ctest --test-dir build/marlin --output-on-failure \
+  -R 'test_(fp8_marlin|abi_layout|runtime_comm|comm_allgather_stress)$'
+cargo build --manifest-path crates/Cargo.toml --workspace --release --locked \
+  --features onecat-models/sm86-marlin --target-dir build/rust-marlin
+BIN="$PWD/build/rust-marlin/release/onecat"
+```
+
+Use the TP2 commands above starting at `TP=2`. The experimental bundle also
+includes `bin/1catmarlin` as an alias for `bin/onecat`. For that bundle, set
+`BIN="$PWD/bin/1catmarlin"` and prepend `$PWD/lib` to `LD_LIBRARY_PATH` from
+the extracted directory. Confirm the active library with `"$BIN" doctor --json`.
+
+Only the dense runner opts in. Eligible local shards have 128 by 128 blocks,
+N and K divisible by 128, both at most 65536 and N*K within signed 32-bit
+indexing. The loader repacks codes once using its existing scratch space,
+preserves FP32 scales, and keeps a separate in-memory layout tag. Other shapes
+retain the existing QPN8 or raw weight handling. The disk pack is unchanged.
+Multi-projection and gate/up calls can fall back to separate linear calls.
+The SM86 variant was exercised on two NVLink 48 GiB 3090s with concurrency 1,
+FP16 KV and MTP disabled. Default speculation, other GPUs, and other model
+families have no qualification from these results.

@@ -42,6 +42,21 @@ of the following CUDA, C++, testing and build changes:
   Leon     #1974, #1975
   Jozkah   #1910, #1992
 
+Optional SM86 FP8 Marlin build
+Copyright (C) Marlin.2024 Elias Frantar
+Modified by Neural Magic
+SGLang project contributors
+https://github.com/IST-DASLab/marlin
+https://github.com/sgl-project/sglang/tree/87c7111d60cd96885c2df5a4f0b6f7ceefd45c95
+
+The opt-in lib1cat_sm86_marlin.so includes Apache-2.0 device code from
+python/sglang/kernels/jit/ at the revision above. The build uses
+csrc/gemm/marlin/{marlin_template.h,marlin.cuh,marlin_dtypes.cuh,dequant.h}
+and include/sgl_kernel/scalar_type.hpp without modifying their contents.
+1CatAI supplies CUDA type aliases, AOT instantiation, an FP8 layout adapter
+compatible with gptq_marlin_repack, and 1CatRT dispatch and prefill paths.
+The upstream code retains the Apache-2.0 license in LICENSES/Apache-2.0.txt.
+
 vLLM project material
 Copyright contributors to the vLLM project
 https://github.com/vllm-project/vllm

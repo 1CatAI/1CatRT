@@ -3,7 +3,9 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
-    let (dir_var, library) = if cfg!(feature = "experimental-sm86") {
+    let (dir_var, library) = if cfg!(feature = "sm86-marlin") {
+        ("ONECAT_SM86_LIB_DIR", "1cat_sm86_marlin")
+    } else if cfg!(feature = "experimental-sm86") {
         ("ONECAT_SM86_LIB_DIR", "1cat_sm86")
     } else {
         ("ONECAT_SM70_LIB_DIR", "1cat_sm70")

@@ -7,6 +7,7 @@ license-file.workspace = true
 
 [features]
 experimental-sm86 = []
+sm86-marlin = ["experimental-sm86"]
 
 [dependencies]
 thiserror.workspace = true
