@@ -97,7 +97,8 @@ if(ONECAT_MARLIN_SOURCE)
   configure_file(kernels/gemm/fp8_marlin_compat.cuh "${marlin_inc}/sgl_kernel/utils.cuh" COPYONLY)
   set_source_files_properties("${marlin_src}" PROPERTIES INCLUDE_DIRECTORIES "${marlin_inc}")
   set_source_files_properties(kernels/gemm/fp8_gemm_prefill.cu
-    kernels/attention/paged_attn_prefill_d256.cu kernels/ssm/gdn_chunk_prefill.cu
+    kernels/attention/paged_attention.cu kernels/attention/paged_attn_prefill_d256.cu
+    kernels/ssm/gdn_chunk_prefill.cu
     kernels/gemm/dense_linear_unified.cu runtime/error.cpp "${marlin_src}"
     PROPERTIES COMPILE_DEFINITIONS ONECAT_SM86_MARLIN=1)
 else()
@@ -184,6 +185,7 @@ endfunction()
 if(ONECAT_MARLIN_SOURCE)
   onecat_add_test_if_exists(test_fp8_marlin "tests/test_fp8_marlin")
   onecat_add_test_if_exists(test_sm86_prefill "tests/test_sm86_prefill")
+  onecat_add_test_if_exists(test_sm86_decode "tests/test_sm86_decode")
   target_compile_definitions(1cat_sm70 INTERFACE ONECAT_SM86_MARLIN=1)
 endif()
 onecat_add_test_if_exists(test_abi_layout "tests/test_abi_layout")
