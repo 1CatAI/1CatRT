@@ -23,6 +23,20 @@ use crate::{MtpRoundInput, MtpSyncInput, StepInput};
 use super::Inkling2Rank;
 use super::sconv::VerifySconvCtx;
 
+/// Where a DSpark drafter's proposed tokens live after `sample_dspark_draft_tokens`.
+///
+/// - `DeviceStepMajor`: the RNN-Markov path (B-2.1). Drafts stay device-resident in
+///   `Dspark::d_draft_out` in step-major `[k, num_seqs]` layout (the autoregressive
+///   Markov loop's natural output). The caller scatters them into the verify token
+///   slab via `onecat_spec_scatter_draft_tokens_stepmajor` (zero host sync on the
+///   draft->verify handoff) and reads them back once at end-of-round.
+/// - `HostSeqMajor`: the legacy-Markov / plain-greedy fallback paths return a
+///   seq-major `[num_seqs, k]` host Vec (unchanged from pre-B-2.1).
+pub(super) enum DraftTokens {
+    DeviceStepMajor,
+    HostSeqMajor(Vec<i32>),
+}
+
 impl Inkling2Rank {
     /// Commits prefill target aux features into DSpark's context KV cache and updates per-seq `f_rnn`.
     pub(super) fn dspark_prefill_sync_impl(
@@ -387,19 +401,77 @@ impl Inkling2Rank {
             }
         }
 
-        let drafts = self.sample_dspark_draft_tokens(sess, comm, round, actual_b, k, k1, stream)?;
+        let drafts_tokens =
+            self.sample_dspark_draft_tokens(sess, comm, round, actual_b, k, k1, stream)?;
+        // B-2.1 zero-bubble draft->verify handoff: RNN-Markov drafts stay device-resident
+        // (step-major `d_draft_out`). Record the ready event, stage verify meta with zero
+        // placeholders (the anchor j=0 is staged from `last_accepted_tokens`), scatter the
+        // real drafts into the verify token slab on-GPU, and hide the host readback behind
+        // Target Verify on the copy stream. Host-draft paths (legacy Markov / greedy) stage
+        // the seq-major drafts directly, exactly as pre-B-2.1.
+        let device_drafts = matches!(drafts_tokens, DraftTokens::DeviceStepMajor);
+        if device_drafts {
+            let ds = self
+                .dspark
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("DSpark drafter missing"))?;
+            ds.draft_ids_ready_ev.record(stream)?;
+        }
 
-        let (dst_stride, eff_max_kv_len) = self.step_io.upload_mtp_verify_round(
-            round,
-            &drafts,
-            actual_b,
-            false,
-            self.kv_arena.dummy_block,
-            self.kv_arena.block_size,
-            self.dummy_state_slot,
-            self.graph_max_kv_len,
-            stream,
-        )?;
+        let zero_staging = vec![0i32; actual_b * k];
+        let (dst_stride, eff_max_kv_len) = {
+            let upload_src: &[i32] = if device_drafts {
+                &zero_staging
+            } else if let DraftTokens::HostSeqMajor(ref v) = drafts_tokens {
+                v.as_slice()
+            } else {
+                &zero_staging
+            };
+            self.step_io.upload_mtp_verify_round(
+                round,
+                upload_src,
+                actual_b,
+                false,
+                self.kv_arena.dummy_block,
+                self.kv_arena.block_size,
+                self.dummy_state_slot,
+                self.graph_max_kv_len,
+                stream,
+            )?
+        };
+        if device_drafts {
+            // Scatter device-resident step-major drafts into the seq-major verify token slab:
+            // `d_token_ids[b*k1 + 1 + j] = d_draft_out[j*actual_b + b]`. Ordered after the
+            // verify-meta H2D by `flush_padded_h2d`'s `h2d_ready_event` wait on this stream.
+            let (draft_out_ptr, ver_tok_ptr) = {
+                let ds = self
+                    .dspark
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("DSpark drafter missing"))?;
+                (
+                    DevicePtr::from_buf(&ds.d_draft_out),
+                    DeviceMutPtr::from_buf(&self.step_io.d_token_ids),
+                )
+            };
+            ops_spec::spec_scatter_draft_tokens_stepmajor(
+                draft_out_ptr,
+                ver_tok_ptr,
+                actual_b as i32,
+                k as i32,
+                stream,
+            )?;
+            // Overlap the draft-ID D2H on the copy stream behind Target Verify (zero host
+            // bubble), mirroring DFlash2 `draft_and_prepare_verify_zero_bubble`.
+            let ds = self
+                .dspark
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("DSpark drafter missing"))?;
+            let copy_stream = sess.copy_stream();
+            ops_mem::stream_wait_event(copy_stream, &ds.draft_ids_ready_ev)?;
+            ds.d_draft_out
+                .copy_to_host_slice(&mut ds.h_draft_stepmajor[..actual_b * k], copy_stream)?;
+            ds.draft_d2h_pending = true;
+        }
         if dst_stride != max_blocks
             && let Some(ref mut swa) = self.swa_ring
         {
@@ -430,6 +502,32 @@ impl Inkling2Rank {
             stream,
         )?;
 
+        // B-2.1: materialize the seq-major `[actual_b, k]` drafts for the rejection sampler.
+        // Device path: the overlapped D2H completed behind Target Verify; sync the copy stream
+        // and transpose step-major -> seq-major on the host (off the GPU critical path). Host
+        // path: the drafts were already on the host.
+        let drafts: Vec<i32> = if device_drafts {
+            let ds = self
+                .dspark
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("DSpark drafter missing"))?;
+            if ds.draft_d2h_pending {
+                ops_mem::stream_sync(sess.copy_stream())?;
+                ds.draft_d2h_pending = false;
+            }
+            let mut out = vec![0i32; actual_b * k];
+            for b in 0..actual_b {
+                for j in 0..k {
+                    out[b * k + j] = ds.h_draft_stepmajor[j * actual_b + b];
+                }
+            }
+            out
+        } else if let DraftTokens::HostSeqMajor(v) = drafts_tokens {
+            v
+        } else {
+            Vec::new()
+        };
+
         self.finish_inkling2_verify_lm_head(
             sess,
             comm,
@@ -450,13 +548,17 @@ impl Inkling2Rank {
         k: usize,
         k1: usize,
         stream: OnecatStream,
-    ) -> Result<Vec<i32>> {
+    ) -> Result<DraftTokens> {
         let has_rnn_markov = self
             .dspark
             .as_ref()
             .is_some_and(|ds| ds.rnn_markov.is_some());
         if has_rnn_markov {
-            return self.sample_rnn_markov_drafts(sess, comm, round, actual_b, k, k1, stream);
+            // B-2.1: RNN-Markov drafts stay device-resident (step-major `d_draft_out`);
+            // no mid-round D2H. The caller scatters them into the verify token slab and
+            // reads them back once at end-of-round.
+            self.sample_rnn_markov_drafts(sess, comm, round, actual_b, k, k1, stream)?;
+            return Ok(DraftTokens::DeviceStepMajor);
         }
 
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
@@ -598,7 +700,7 @@ impl Inkling2Rank {
                 // `sample_from_anchor = false`: mask rows are `1..k1`.
                 drafts.extend_from_slice(&full_out[s * k1 + 1..s * k1 + k1]);
             }
-            return Ok(drafts);
+            return Ok(DraftTokens::HostSeqMajor(drafts));
         }
 
         self.project_inkling2_logits_and_local_argmax(
@@ -624,7 +726,7 @@ impl Inkling2Rank {
             // `sample_from_anchor = false`: mask rows are `1..k1`.
             drafts.extend_from_slice(&full_out[s * k1 + 1..s * k1 + k1]);
         }
-        Ok(drafts)
+        Ok(DraftTokens::HostSeqMajor(drafts))
     }
 
     /// Post-verify DSpark sync: overwrites accepted token positions in `dspark.kv_arena`

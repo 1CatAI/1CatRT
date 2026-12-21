@@ -372,7 +372,7 @@ impl Inkling2Rank {
         k: usize,
         k1: usize,
         stream: OnecatStream,
-    ) -> Result<Vec<i32>> {
+    ) -> Result<()> {
         let ds = self
             .dspark
             .as_ref()
@@ -556,15 +556,12 @@ impl Inkling2Rank {
             )?;
         }
 
-        let mut step_major = vec![0i32; k * actual_b];
-        ds.d_draft_out.copy_to_host_slice(&mut step_major, stream)?;
-        ops_mem::stream_sync(stream)?;
-        let mut drafts = vec![0i32; actual_b * k];
-        for step in 0..k {
-            for b in 0..actual_b {
-                drafts[b * k + step] = step_major[step * actual_b + b];
-            }
-        }
-        Ok(drafts)
+        // B-2.1: drafts remain device-resident in `ds.d_draft_out` (step-major
+        // [k, actual_b]). The caller (`execute_dspark_round_impl`) scatters them
+        // into the verify token slab with `onecat_spec_scatter_draft_tokens_stepmajor`
+        // (zero host sync on the draft->verify handoff) and reads them back once at
+        // the end of the round. This removes the mid-round D2H + stream_sync host
+        // round-trip that forced the eager draft->verify bubble.
+        Ok(())
     }
 }
