@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import os
 import time
 from collections import defaultdict
 from dataclasses import replace
 
 import torch
 
+from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorStats,
 )
@@ -39,7 +39,7 @@ from vllm.v1.kv_offload.worker.worker import (
 logger = init_logger(__name__)
 
 # Opt-in diagnostic trace for layer-wise load overlap (off by default).
-_TRACE_LAYERWISE = os.environ.get("VLLM_CP23_LAYERWISE_TRACE") == "1"
+_TRACE_LAYERWISE = envs.VLLM_CP23_LAYERWISE_TRACE
 
 
 class OffloadingConnectorWorker:

@@ -472,6 +472,7 @@ if TYPE_CHECKING:
     VLLM_SM70_ASYNC_CPU_TRACE: bool = False
     VLLM_SM70_ASYNC_CPU_TRACE_EVERY: int = 16
     VLLM_TP_ALLREDUCE_TRACE: bool = False
+    VLLM_CP23_LAYERWISE_TRACE: bool = False
     VLLM_EXPERT_CACHE_MEMLOG: bool = False
     VLLM_INPLACE_AR_MIN: str = "0"
     VLLM_INKLING2_ROUTER_BUILD: str | None = None
@@ -7746,6 +7747,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
+    ),
+    "VLLM_CP23_LAYERWISE_TRACE": env_var(
+        lambda: bool(int(os.getenv("VLLM_CP23_LAYERWISE_TRACE", "0"))),
+        description=(
+            "Diagnostic trace for layer-wise host-KV load overlap: logs "
+            "load_submit, per-layer layer_wait readiness/timing, and "
+            "load_finished from the OffloadingConnector worker. Off by default."
+        ),
+        category="debug",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
     ),
     "VLLM_EXPERT_CACHE_MEMLOG": env_var(
         lambda: bool(os.getenv("VLLM_EXPERT_CACHE_MEMLOG")),
@@ -23199,6 +23214,7 @@ def compile_factors(kernel_config=None, *, vllm_config=None) -> dict[str, object
         "VLLM_KV_RETENTION_P80",
         "VLLM_KV_RETENTION_SOFT_CAP",
         "VLLM_STARTUP_LOG_FILE",
+        "VLLM_CP23_LAYERWISE_TRACE",
         "VLLM_INPLACE_AR_MIN",
         "VLLM_INKLING2_ROUTER_BUILD",
         "VLLM_INKLING2_SM70_ATTN2_2CTA",
