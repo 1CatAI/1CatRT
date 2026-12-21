@@ -50,18 +50,7 @@ impl Qwen35ExecView<'_> {
             }
             _ => None,
         };
-        let marlin_group = cfg!(feature = "sm86-marlin")
-            && matches!(
-                &gdn.in_proj_qkvz,
-                GdnQkvzProj::Separate {
-                    in_proj_qkv: LinearWeight::Fp8 {
-                        layout: onecat_ops::OnecatQuantLayout::ONECAT_LAYOUT_FP8_MARLIN,
-                        ..
-                    },
-                    ..
-                }
-            );
-        let (ran_unified_gdn, fused_qkvz_u, fused_ba_u) = if num_tokens <= 256 || marlin_group {
+        let (ran_unified_gdn, fused_qkvz_u, fused_ba_u) = if num_tokens <= 256 {
             match &gdn.in_proj_qkvz {
                 GdnQkvzProj::Fused(qkvz) => {
                     let ws = [qkvz];

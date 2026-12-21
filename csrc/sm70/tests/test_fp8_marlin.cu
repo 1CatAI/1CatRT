@@ -147,7 +147,7 @@ void projections(OnecatSession session, int parts) {
     REQUIRE(onecat_dense_linear_ex(session, &d, stream) == ONECAT_ERR_UNSUPPORTED);
     d.workspace_bytes = 8u << 20;
     const auto st = onecat_dense_linear_ex(session, &d, stream);
-    if (m > 16 && m < 256) {
+    if (m > 16 && (m < 256 || parts == 2)) {
       REQUIRE(st == ONECAT_ERR_UNSUPPORTED);
       continue;
     }

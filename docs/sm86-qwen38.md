@@ -131,14 +131,16 @@ The SM86 Marlin target adds two prefill kernels.
   intermediate rounding points are preserved. Tensor Core reduction order
   can change, so always compare outputs against a reference.
 * Compatible groups of two to four FP8 projections share the same input.
-  At M >= 256 one kernel expands their weights into a common matrix, then
+  At M >= 256 one kernel expands groups of three or four into a common matrix, then
   one FP32-accumulation GEMM computes the outputs. The scratch requirement
   is `2 * sum(N) * (K + M)` bytes. At M <= 16 the group shares a metadata
   launch and retains the original split-K reduction for each matrix.
-  Intermediate sizes, insufficient workspace and incompatible shapes
-  use the existing individual paths. This covers Q, gate, K, V in full
-  attention and QKV, Z in the recurrent layers. No extra persistent buffers
-  or new pack formats are needed.
+  Two-way prefill uses individual GEMMs. With 2048 rows the joint QKV
+  and Z projection measured 2.90 ms versus 2.65 ms for two GEMMs on one
+  TP2 rank. The four-way Q, gate, K, V projection measured 2.29 ms versus
+  2.46 ms including expansion and splitting. These are profiler averages.
+  Intermediate sizes, insufficient workspace and incompatible shapes use
+  individual paths. No extra persistent buffers or new pack formats are needed.
 
 The SM86 variant was exercised on two NVLink 48 GiB 3090s with concurrency 1,
 FP16 KV and MTP disabled. Default speculation, other GPUs, and other model

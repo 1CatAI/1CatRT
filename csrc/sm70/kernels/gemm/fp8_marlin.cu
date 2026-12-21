@@ -209,6 +209,9 @@ OnecatStatus project(OnecatSession sess, const OnecatDenseLinearExDesc& d,
   if (!d.workspace || !d.w_scales || d.block_k != 128 || d.block_n != 128 ||
       d.m > 65535 || (d.m > kMaxRows && d.m < 256) || (uintptr_t(d.workspace) & 15))
     return ONECAT_ERR_UNSUPPORTED;
+  // Two wide prefill projections already saturate the device separately.
+  // On SM86 their joint GEMM and output split cost more than two calls.
+  if (d.m > kMaxRows && d.num_weights == 2) return ONECAT_ERR_UNSUPPORTED;
   Group group{};
   group.k = d.k;
   int widest = 0;
