@@ -179,6 +179,22 @@ impl MuseGlimmerVisionWorkspace {
         }
         Ok(())
     }
+
+    /// Pre-allocates workspace buffers for the peak image dimensions of a step so
+    /// `prepare_step` completes all `cudaMalloc`/`cudaFree` under the TP lockstep barrier.
+    pub fn ensure_for_dims(
+        &mut self,
+        sess: &Session,
+        tower: &MuseGlimmerVisionTower,
+        max_rows: usize,
+        max_merged: usize,
+        max_windows: usize,
+    ) -> Result<()> {
+        if max_rows == 0 || max_merged == 0 || max_windows == 0 {
+            return Ok(());
+        }
+        self.ensure(sess, tower, max_rows, max_merged, max_windows)
+    }
 }
 
 /// TP-sharded Muse-Glimmer vision tower loaded from the vision sidecar arena.
@@ -340,6 +356,28 @@ impl MuseGlimmerVisionTower {
             },
             stream,
         )
+    }
+
+    /// Computes `(rows, merged, windows)` required by `MuseGlimmerVisionWorkspace` for a
+    /// resized `height x width` picture, or `None` if dimensions are not valid cell multiples.
+    pub fn dims_for_image(&self, height: usize, width: usize) -> Option<(usize, usize, usize)> {
+        let m = &self.meta;
+        let ps = m.patch_size;
+        let cell = ps.saturating_mul(m.merge_size);
+        if cell == 0
+            || height == 0
+            || width == 0
+            || !height.is_multiple_of(cell)
+            || !width.is_multiple_of(cell)
+        {
+            return None;
+        }
+        let (gh, gw) = (height / ps, width / ps);
+        let rows = gh * gw;
+        let merged = rows / (m.merge_size * m.merge_size);
+        let win = m.pos_side.max(1);
+        let windows = gh.div_ceil(win) * gw.div_ceil(win);
+        Some((rows, merged, windows))
     }
 
     /// Encodes one picture already resized to `gh * patch` x `gw * patch` pixels; returns the

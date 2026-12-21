@@ -34,14 +34,14 @@ impl MuseGlimmerRank {
 impl ModelRunner for MuseGlimmerRank {
     fn prepare_step(
         &mut self,
-        _sess: &Session,
+        sess: &Session,
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
         self.invalidate_dflash2_block_table();
         if let Some(vis) = self.vision.as_mut() {
-            vis.stage(input.is_pure_decode, &input.vision_inputs);
+            vis.stage_and_ensure(sess, input.is_pure_decode, &input.vision_inputs)?;
         }
         if let Some(ref mut swa) = self.swa_ring {
             swa.reset_slots(&input.reset_state_slots);

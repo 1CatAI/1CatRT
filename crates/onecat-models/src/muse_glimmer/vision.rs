@@ -94,11 +94,37 @@ impl MuseGlimmerVisionState {
         )))
     }
 
-    pub(super) fn stage(&mut self, is_pure_decode: bool, inputs: &[VisionStepInput]) {
+    pub(super) fn stage_and_ensure(
+        &mut self,
+        sess: &Session,
+        is_pure_decode: bool,
+        inputs: &[VisionStepInput],
+    ) -> Result<()> {
         self.pending.clear();
-        if !is_pure_decode {
-            self.pending.extend(inputs.iter().cloned());
+        if is_pure_decode || inputs.is_empty() {
+            return Ok(());
         }
+        self.pending.extend(inputs.iter().cloned());
+        let th = self.tower.meta.text_hidden_size;
+        let (mut max_rows, mut max_merged, mut max_windows) = (0usize, 0usize, 0usize);
+        for vi in &self.pending {
+            if !vi.video_frames.is_empty() {
+                continue;
+            }
+            let img = vi.image.as_ref();
+            let dims = self.tower.dims_for_image(img.height, img.width);
+            if let Some((rows, merged, windows)) = dims {
+                max_rows = max_rows.max(rows);
+                max_merged = max_merged.max(merged);
+                max_windows = max_windows.max(windows);
+            }
+        }
+        if max_merged > 0 {
+            self.ensure_pos(sess, max_merged)?;
+            self.ensure_embeds(sess, max_merged * th)?;
+            self.ws.ensure_for_dims(sess, &self.tower, max_rows, max_merged, max_windows)?;
+        }
+        Ok(())
     }
 
     pub(super) fn clear_pending(&mut self) {
