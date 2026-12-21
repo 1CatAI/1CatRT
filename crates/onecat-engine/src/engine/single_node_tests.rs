@@ -57,17 +57,18 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
         captured_spec_ks: vec![(1, vec![2]), (2, vec![2]), (4, vec![2]), (8, vec![2])],
         free_after_capture: 1 << 30,
         usable_kv_blocks: 64,
+        l1_hot_kv_blocks: 64,
         usable_gdn_slots: 32,
         num_gdn_prefix_slots: 0,
         gdn_prefix_slot_start: 33,
         graph_max_kv_len: 128,
         kv_host_bytes_per_block: 0,
         gdn_host_bytes_per_slot: 0,
+        prefix_hicache_bytes_per_rank: 0,
         supports_embeddings: true,
         has_vision_tower: false,
     }
 }
-
 fn push_test_req(
     shared: &SharedState,
     id: u64,
@@ -75,27 +76,26 @@ fn push_test_req(
     max_tokens: usize,
 ) -> tokio_mpsc::UnboundedReceiver<crate::request::TokenOutput> {
     let (tx, rx) = tokio_mpsc::unbounded_channel();
-    {
-        let mut q = shared.incoming.lock();
-        q.push(GenerateRequest {
-            lora_adapter: None,
-            id,
-            prompt_tokens,
-            vision_images: Vec::new(),
-            mrope_positions: None,
-            mrope_position_delta: 0,
-            sampling: SamplingParams {
-                temperature: 0.0,
-                max_tokens,
-                ..SamplingParams::default()
-            },
-            token_mask: None,
-            prefix_leader_id: None,
-            cancel: CancellationToken::new(),
-            tx,
-        });
-        shared.has_incoming.store(true, Ordering::Release);
-    }
+    let mut q = shared.incoming.lock();
+    q.push(GenerateRequest {
+        lora_adapter: None,
+        id,
+        prompt_tokens,
+        vision_images: Vec::new(),
+        mrope_positions: None,
+        mrope_position_delta: 0,
+        sampling: SamplingParams {
+            temperature: 0.0,
+            max_tokens,
+            ..SamplingParams::default()
+        },
+        token_mask: None,
+        prefix_leader_id: None,
+        cancel: CancellationToken::new(),
+        tx,
+    });
+    shared.has_incoming.store(true, Ordering::Release);
+    drop(q);
     shared.wake.notify_one();
     rx
 }

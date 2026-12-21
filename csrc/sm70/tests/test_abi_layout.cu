@@ -18,8 +18,8 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20304u,
-                "expected 1CatRT 2.0.0 ABI 20304");
+  static_assert(ONECAT_ABI_VERSION == 20305u,
+                "expected 1CatRT 2.0.0 ABI 20305");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 144);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 160);
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {
@@ -115,8 +115,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 141u) {
-    std::fprintf(stderr, "[FAIL] expected 141 guarded ABI structs, got %zu\n",
+  if (num_structs != 145u) {
+    std::fprintf(stderr, "[FAIL] expected 145 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -163,6 +163,10 @@ int main() {
       "OnecatCommWideResDesc",
       "OnecatCommSandwichNormDesc",
       "OnecatCommMoeRouteSumRmsNormDesc",
+      "OnecatTieredKvPackDesc",
+      "OnecatTieredKvLayerDesc",
+      "OnecatTieredKvWriteDesc",
+      "OnecatTieredKvResolveDesc",
   };
   for (const char* req : kRequiredStructs) {
     if (seen_structs.find(req) == seen_structs.end()) {
@@ -199,6 +203,10 @@ int main() {
   static_assert(sizeof(OnecatLayerNormDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatDsaIndexerPrepDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatDcpMqaKvWriteDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatTieredKvPackDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatTieredKvLayerDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatTieredKvWriteDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatTieredKvResolveDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatRmsNormDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatSpecMarkovDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatGdnStepDesc) > 0, "empty desc");

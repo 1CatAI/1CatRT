@@ -7,9 +7,7 @@
 use std::ffi::c_void;
 
 use anyhow::Result;
-use onecat_ops::{
-    Comm, DeviceMutPtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
-};
+use onecat_ops::{Comm, DeviceMutPtr, GraphCache, OnecatStream, Session};
 use onecat_plan::AccelerationProfile;
 
 use crate::blocks::{SharedDFlash2Engine, SpecGpuTiming};
@@ -430,38 +428,5 @@ impl ModelRunner for MuseGlimmerRank {
         df.spec_timer.take_last()
     }
 
-    #[inline]
-    fn kv_host_bytes_per_block(&self) -> usize {
-        self.shared.kv_arena.host_bytes_per_block()
-    }
-
-    fn evict_kv_block_to_host_async(
-        &self,
-        block_id: usize,
-        dst_host_buf: HostMutPtr,
-        dma_stream: OnecatStream,
-        done_event: &Event,
-    ) -> Result<usize> {
-        self.shared.kv_arena.evict_block_to_host_async(
-            block_id,
-            dst_host_buf,
-            dma_stream,
-            done_event,
-        )
-    }
-
-    fn prefetch_kv_block_from_host_async(
-        &self,
-        src_host_buf: HostPtr,
-        block_id: usize,
-        dma_stream: OnecatStream,
-        done_event: &Event,
-    ) -> Result<usize> {
-        self.shared.kv_arena.prefetch_block_from_host_async(
-            src_host_buf,
-            block_id,
-            dma_stream,
-            done_event,
-        )
-    }
+    crate::delegate_kv_arena_hicache!(shared.kv_arena);
 }

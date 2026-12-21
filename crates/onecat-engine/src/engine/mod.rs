@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
 // and Full MTP k=1..4 Speculative Decoding.
 
+mod host_kv_slab;
 mod lane_boot;
 mod lane_worker;
 mod lora;
@@ -41,6 +42,7 @@ use crate::request::{
 use crate::scheduler::ContinuousScheduler;
 use crate::tokenizer::OnecatTokenizer;
 
+use self::host_kv_slab::{SharedHostKvRegistry, effective_prefix_hicache_bytes};
 use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
@@ -199,6 +201,7 @@ impl OnecatEngine {
         let graph_abort = Arc::new(AtomicBool::new(false));
         let mtp_graph_abort = Arc::new(AtomicBool::new(false));
         let lockstep_failed_gen = Arc::new(AtomicU64::new(0));
+        let shared_host_kv = SharedHostKvRegistry::new();
         let (init_tx, init_rx) = std_mpsc::channel::<Result<RankInitReport>>();
         let mut starting = StartingRanks::default();
         let mut worker_done_rxs = Vec::with_capacity(world_size);
@@ -226,6 +229,7 @@ impl OnecatEngine {
             let abort_clone = Arc::clone(&graph_abort);
             let mtp_abort_clone = Arc::clone(&mtp_graph_abort);
             let lockstep_failed_gen_clone = Arc::clone(&lockstep_failed_gen);
+            let shared_host_kv_clone = Arc::clone(&shared_host_kv);
             let init_tx_clone = init_tx.clone();
 
             let handle = thread::Builder::new()
@@ -248,6 +252,7 @@ impl OnecatEngine {
                         abort_clone,
                         mtp_abort_clone,
                         lockstep_failed_gen_clone,
+                        shared_host_kv_clone,
                         init_tx_clone,
                         cmd_rx,
                         done_tx,
@@ -289,6 +294,13 @@ impl OnecatEngine {
             .min_by_key(|r| r.usable_kv_blocks)
             .map(|r| (r.rank, r.usable_kv_blocks))
             .unwrap_or((0, plan.vram.num_kv_blocks));
+        let l1_hot_kv_blocks = reports
+            .iter()
+            .map(|r| r.l1_hot_kv_blocks)
+            .min()
+            .unwrap_or(usable_kv_blocks)
+            .min(usable_kv_blocks);
+        let prefix_hicache_bytes = effective_prefix_hicache_bytes(&plan, world_size);
         plan.reconcile_context(&config, usable_kv_blocks)?;
         let usable_gdn_slots = reports
             .iter()
@@ -380,8 +392,10 @@ impl OnecatEngine {
             scheduler_policy: plan.scheduler,
         };
         let scheduler = sched_cfg
-            .build(
+            .build_tiered(
                 usable_kv_blocks,
+                l1_hot_kv_blocks,
+                prefix_hicache_bytes,
                 usable_gdn_slots,
                 num_gdn_prefix_slots,
                 gdn_prefix_slot_start,

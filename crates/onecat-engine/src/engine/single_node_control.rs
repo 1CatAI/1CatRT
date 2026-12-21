@@ -360,6 +360,12 @@ pub(super) fn apply_wake_reports(
         .map(|r| r.usable_kv_blocks)
         .min()
         .unwrap_or(scheduler.kv_blocks_total());
+    let l1_hot_blocks = reports
+        .iter()
+        .map(|r| r.l1_hot_kv_blocks)
+        .min()
+        .unwrap_or(kv_blocks)
+        .min(kv_blocks);
     let gdn_slots = reports
         .iter()
         .map(|r| r.usable_gdn_slots)
@@ -384,9 +390,18 @@ pub(super) fn apply_wake_reports(
     let uses_ngram = r0.accel.as_ref().map_or(sched_cfg.uses_ngram_drafter, |a| {
         a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active
     });
+    let prefix_hicache_bytes = reports
+        .iter()
+        .map(|r| r.prefix_hicache_bytes_per_rank)
+        .min()
+        .unwrap_or_else(|| {
+            super::host_kv_slab::hicache_per_rank_bytes(sched_cfg.hicache_cpu_gb, sched_cfg.tp_size)
+        });
     *scheduler = sched_cfg
-        .build(
+        .build_tiered(
             kv_blocks,
+            l1_hot_blocks,
+            prefix_hicache_bytes,
             gdn_slots,
             gdn_pfx,
             r0.gdn_prefix_slot_start,

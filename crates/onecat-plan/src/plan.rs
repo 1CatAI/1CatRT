@@ -11,6 +11,7 @@ use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
 use crate::config::{EngineConfig, KvCodecKind};
+use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::scheduler_config::SchedulerPolicyConfig;
@@ -59,6 +60,8 @@ pub struct SM70ExecutionPlan {
     pub vram: VramBudget,
     pub accel: AccelerationProfile,
     pub prefill_lane: PrefillLanePlan,
+    #[serde(default)]
+    pub host_kv: HostKvPlan,
     #[serde(default)]
     pub scheduler: SchedulerPolicyConfig,
 }
@@ -534,7 +537,33 @@ impl SM70ExecutionPlan {
                 vram.kv_capacity_tokens,
             );
         }
-        vram.validate_requested_max_context(&effective, model_cfg, dcp_size)?;
+        let spec_dynamic =
+            accel.spec.active && spec_dynamic_active(config, model_cfg, accel.spec_draft_steps);
+        let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
+            config.pack_dir.as_path()
+        } else {
+            model_cfg.sources.pack_dir.as_path()
+        };
+        let pack_probe = crate::accel::probe_onecw_pack(pack_dir);
+        let host_kv = resolve_host_kv_plan(
+            model_cfg,
+            hicache_cpu_gb,
+            config.enable_prefix_cache,
+            kv_codec,
+            config.block_size,
+            config.tp_size,
+            config.pp_size,
+            dcp_size,
+            accel.spec.policy,
+            mtp_steps,
+            pack_probe,
+            vram.kv_cache_bytes,
+            vram.num_kv_blocks,
+        );
+        if !host_kv.active_sparse_enabled() || effective.max_context > host_kv.total_capacity_tokens
+        {
+            vram.validate_requested_max_context(&effective, model_cfg, dcp_size)?;
+        }
 
         let graph_buckets = if config.enable_cudagraph {
             DEFAULT_GRAPH_BUCKETS
@@ -550,10 +579,15 @@ impl SM70ExecutionPlan {
         } else {
             32_768
         };
+        let effective_kv_cap_tokens = if host_kv.active_sparse_enabled() {
+            host_kv.total_capacity_tokens.max(vram.kv_capacity_tokens)
+        } else {
+            vram.kv_capacity_tokens
+        };
         let resolved_max_context = if config.max_context > 0 {
             config.max_context
         } else {
-            let kv_cap = (vram.kv_capacity_tokens / config.block_size) * config.block_size;
+            let kv_cap = (effective_kv_cap_tokens / config.block_size) * config.block_size;
             native_ctx
                 .min(kv_cap.max(config.block_size))
                 .max(config.block_size)
@@ -571,9 +605,6 @@ impl SM70ExecutionPlan {
         ) {
             warn!("{msg}");
         }
-
-        let spec_dynamic =
-            accel.spec.active && spec_dynamic_active(config, model_cfg, accel.spec_draft_steps);
         Ok(Self {
             model_family: model_cfg.family,
             architecture: model_cfg.architecture.clone(),
@@ -601,6 +632,7 @@ impl SM70ExecutionPlan {
             vram,
             accel,
             prefill_lane,
+            host_kv,
             scheduler,
         })
     }

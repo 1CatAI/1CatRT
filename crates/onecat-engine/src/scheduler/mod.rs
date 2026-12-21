@@ -519,6 +519,18 @@ impl ContinuousScheduler {
         self.running.len()
     }
 
+    /// Drains newly allocated/reallocated `(block_id, generation)` updates for GPU tiered KV sync.
+    #[inline]
+    pub fn drain_dirty_kv_generations(&mut self) -> Vec<(i32, u64)> {
+        self.kv_pool.drain_dirty_generations()
+    }
+
+    /// Returns `true` when any live block exceeds the GPU L1 hot capacity (engaging Active Overflow).
+    #[inline]
+    pub fn has_active_kv_overflow(&self) -> bool {
+        self.kv_pool.has_active_overflow()
+    }
+
     pub fn waiting_count(&self) -> usize {
         self.waiting.len()
     }
