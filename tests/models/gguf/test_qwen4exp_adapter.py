@@ -239,7 +239,7 @@ def test_shared_input_rows_match_split_gguf(tmp_path, kind):
         values = np.random.default_rng(3).normal(size=(sum(rows), width))
         data = gguf.quants.quantize(values.astype(np.float32), kind)
         writers[0].add_tensor(f"blk.0.{name}.weight", data, raw_dtype=kind)
-        for component, part in zip(names, np.split(data, [rows[0]])):
+        for component, part in zip(names, np.split(data, [rows[0]]), strict=True):
             writers[1].add_tensor(f"blk.0.{component}.weight", part, raw_dtype=kind)
     for writer in writers:
         writer.write_header_to_file()

@@ -93,7 +93,7 @@ class Qwen4ExpAdapter(Qwen35MoeAdapter):
                 raise ValueError(f"Invalid merged GGUF projection shape for {raw}")
             del expanded[raw]
             start = 0
-            for name, count in zip(names, rows):
+            for name, count in zip(names, rows, strict=True):
                 key = f"blk.{parts[1]}.{name}.weight"
                 if key in expanded:
                     raise ValueError(f"Duplicate GGUF projection {key} in {raw}")
