@@ -814,7 +814,10 @@ mod usage_cache_tests {
         let usage = Usage::with_cache(100, 40, 10);
         let value = serde_json::to_value(&usage).unwrap();
         assert_eq!(value["prompt_tokens"].as_u64(), Some(100));
-        assert_eq!(value["prompt_tokens_details"]["cached_tokens"].as_u64(), Some(40));
+        assert_eq!(
+            value["prompt_tokens_details"]["cached_tokens"].as_u64(),
+            Some(40)
+        );
         assert_eq!(value["prompt_cache_hit_tokens"].as_u64(), Some(40));
         assert_eq!(value["prompt_cache_miss_tokens"].as_u64(), Some(60));
         assert_eq!(value["prefix_cache_hit_rate"].as_f64(), Some(0.4));
