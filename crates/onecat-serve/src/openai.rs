@@ -339,6 +339,7 @@ pub async fn chat_completions_handler(
         })
     });
     let max_cached_tokens = collected.iter().map(|i| i.cached_tokens).min().unwrap_or(0);
+    let mut reasoning_tokens_total: usize = 0;
     let mut choices = Vec::with_capacity(collected.len());
     for (index, item) in collected.into_iter().enumerate() {
         let Some(finish) = item.finish else {
@@ -367,6 +368,16 @@ pub async fn chat_completions_handler(
             guard.finish_err();
             let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
             return openai_error(StatusCode::INTERNAL_SERVER_ERROR, err.err_type, err.message);
+        }
+        // v1-parity reasoning_tokens: re-encode the parsed reasoning segment.
+        // Approximate at segment boundaries (the streaming path counts
+        // reasoning-classified engine tokens directly instead).
+        if let Some(ref reasoning) = parsed.reasoning {
+            reasoning_tokens_total += state
+                .engine
+                .encode_raw(reasoning)
+                .map(|ids| ids.len())
+                .unwrap_or(0);
         }
         if let Some(ref c) = constraint {
             finalize_structured_content(
@@ -424,7 +435,8 @@ pub async fn chat_completions_handler(
             prompt_len,
             comp_tokens,
             state.engine.plan().max_context,
-        )));
+        )))
+        .with_reasoning_tokens(reasoning_tokens_total);
     let metrics = single_telemetry
         .as_ref()
         .and_then(crate::openai_types::ResponseMetrics::from_telemetry);

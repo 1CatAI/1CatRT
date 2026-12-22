@@ -283,7 +283,8 @@ pub struct TokenizeResponse {
 }
 
 pub use crate::openai::openai_prompt::{
-    ContextUsage, PromptTokensDetails, ResponseMetrics, SpeculativeDecodingMetrics, UsageTimings,
+    CompletionTokensDetails, ContextUsage, PromptTokensDetails, ResponseMetrics,
+    SpeculativeDecodingMetrics, UsageTimings,
 };
 pub(crate) use crate::openai::openai_prompt::{openai_error, openai_stream_eof_error};
 
@@ -294,6 +295,12 @@ pub struct Usage {
     pub total_tokens: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// Reasoning-token breakdown of the completion (1Cat-vLLM v1 parity:
+    /// `usage.completion_tokens_details.reasoning_tokens`). Streaming counts
+    /// reasoning-classified engine tokens directly; non-streaming re-encodes
+    /// the parsed reasoning segment (an approximation at segment boundaries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
     /// Prefix-cache split of the prompt (1Cat-vLLM v1 parity:
     /// `usage.prompt_cache_hit_tokens` / `usage.prompt_cache_miss_tokens`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -326,6 +333,7 @@ impl Usage {
             prompt_tokens_details: Some(PromptTokensDetails {
                 cached_tokens: cached,
             }),
+            completion_tokens_details: None,
             prompt_cache_hit_tokens: Some(cached),
             prompt_cache_miss_tokens: Some(prompt_tokens.saturating_sub(cached)),
             prefix_cache_hit_rate: Some(if prompt_tokens > 0 {
@@ -345,6 +353,11 @@ impl Usage {
 
     pub fn with_context(mut self, context: Option<ContextUsage>) -> Self {
         self.context = context;
+        self
+    }
+
+    pub fn with_reasoning_tokens(mut self, reasoning_tokens: usize) -> Self {
+        self.completion_tokens_details = Some(CompletionTokensDetails { reasoning_tokens });
         self
     }
 }
@@ -835,5 +848,19 @@ mod usage_cache_tests {
         let value = serde_json::to_value(&empty).unwrap();
         assert_eq!(value["prefix_cache_hit_rate"].as_f64(), Some(0.0));
         assert_eq!(value["prompt_cache_miss_tokens"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn usage_reasoning_tokens_serialize_and_default_absent() {
+        let plain = Usage::with_cache(10, 0, 5);
+        let value = serde_json::to_value(&plain).unwrap();
+        assert!(value.get("completion_tokens_details").is_none());
+
+        let with_reasoning = Usage::with_cache(10, 0, 5).with_reasoning_tokens(3);
+        let value = serde_json::to_value(&with_reasoning).unwrap();
+        assert_eq!(
+            value["completion_tokens_details"]["reasoning_tokens"].as_u64(),
+            Some(3)
+        );
     }
 }

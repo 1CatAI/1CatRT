@@ -191,6 +191,13 @@ pub struct PromptTokensDetails {
     pub cached_tokens: usize,
 }
 
+/// Reasoning-token details included in OpenAI `usage.completion_tokens_details`
+/// (1Cat-vLLM v1 parity: `completion_tokens_details.reasoning_tokens`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompletionTokensDetails {
+    pub reasoning_tokens: usize,
+}
+
 /// Per-request phase timings included in single-choice OpenAI `usage.timings` (#1944).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UsageTimings {

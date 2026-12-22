@@ -61,6 +61,70 @@ fn test_chat_sse_driver_reasoning_and_tool_calls() {
 }
 
 #[test]
+fn test_chat_sse_driver_reasoning_tokens_usage() {
+    let parser = OutputStreamParser::new(ParserFamily::Qwen, false, true, true);
+    let mut driver = ChatSseDriver::new(
+        "chatcmpl-test".to_string(),
+        "qwen4".to_string(),
+        1_700_000_000,
+        true,
+        12,
+        parser,
+    );
+
+    let mut payloads = Vec::new();
+    let deltas = [
+        ("<think>reason", None, 1),
+        ("ing about x</think>", None, 2),
+        (" Final answer.", Some(FinishReason::Stop), 5),
+    ];
+    for (txt, fr, ct) in deltas {
+        payloads.extend(driver.push_token(txt, fr, 12, ct));
+    }
+
+    let chunks: Vec<Value> = payloads
+        .iter()
+        .map(|p| serde_json::from_str::<Value>(p).unwrap())
+        .collect();
+    let usage_chunk = chunks.last().unwrap();
+    let reasoning_tokens = usage_chunk["usage"]["completion_tokens_details"]["reasoning_tokens"]
+        .as_u64()
+        .expect("usage.completion_tokens_details.reasoning_tokens missing");
+    // One engine token per push: at least one push carried reasoning text,
+    // and no push may be double-counted.
+    assert!(
+        (1..=3).contains(&reasoning_tokens),
+        "unexpected reasoning_tokens: {reasoning_tokens}"
+    );
+}
+
+#[test]
+fn test_chat_sse_driver_content_only_reports_zero_reasoning_tokens() {
+    let parser = OutputStreamParser::new(ParserFamily::Qwen, false, false, false);
+    let mut driver = ChatSseDriver::new(
+        "chatcmpl-test".to_string(),
+        "qwen4".to_string(),
+        1_700_000_000,
+        true,
+        12,
+        parser,
+    );
+
+    let mut payloads = Vec::new();
+    payloads.extend(driver.push_token("Just content.", Some(FinishReason::Stop), 12, 2));
+
+    let chunks: Vec<Value> = payloads
+        .iter()
+        .map(|p| serde_json::from_str::<Value>(p).unwrap())
+        .collect();
+    let usage_chunk = chunks.last().unwrap();
+    assert_eq!(
+        usage_chunk["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64(),
+        Some(0)
+    );
+}
+
+#[test]
 fn test_chat_sse_driver_qwen4_implicit_think_split() {
     let parser = OutputStreamParser::new(ParserFamily::Qwen, true, true, false);
     let mut driver = ChatSseDriver::new(

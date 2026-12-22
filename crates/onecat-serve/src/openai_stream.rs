@@ -58,6 +58,7 @@ pub struct ChatSseDriver {
     prompt_tokens: usize,
     cached_tokens: usize,
     completion_tokens: usize,
+    reasoning_tokens: usize,
     pending_logprobs: Vec<Value>,
     pending_token_ids: Vec<i32>,
     output_preview: String,
@@ -90,6 +91,7 @@ impl ChatSseDriver {
             prompt_tokens,
             cached_tokens: 0,
             completion_tokens: 0,
+            reasoning_tokens: 0,
             pending_logprobs: Vec::new(),
             pending_token_ids: Vec::new(),
             output_preview: String::new(),
@@ -217,8 +219,20 @@ impl ChatSseDriver {
         }
         let mut frames = Vec::new();
 
+        // Each push carries exactly one engine token. Attribute the token to
+        // the reasoning channel when the parser classifies any part of its
+        // delta as thinking; boundary tokens carrying both reasoning and
+        // content text count once (as reasoning). Buffered text that only
+        // becomes classifiable on a later push (or at the finish flush) is
+        // counted there, so the total tracks classified tokens rather than
+        // arrival order.
+        let mut delta_was_reasoning = false;
         for ev in self.parser.push(text_delta) {
+            delta_was_reasoning |= matches!(ev, ParsedEvent::Reasoning(_));
             self.emit_parsed_event(ev, &mut frames);
+        }
+        if delta_was_reasoning {
+            self.reasoning_tokens += 1;
         }
 
         if let Some(fr) = finish_reason {
@@ -226,8 +240,13 @@ impl ChatSseDriver {
                 frames.extend(self.finish_error(err_type, err_msg));
                 return frames;
             }
+            let mut flush_was_reasoning = false;
             for ev in self.parser.finish_with_stop(fr, matched_stop) {
+                flush_was_reasoning |= matches!(ev, ParsedEvent::Reasoning(_));
                 self.emit_parsed_event(ev, &mut frames);
+            }
+            if flush_was_reasoning {
+                self.reasoning_tokens += 1;
             }
             if self.parser.invalid_tool_call(fr, matched_stop) {
                 self.invalid_tool_call = true;
@@ -307,6 +326,7 @@ impl ChatSseDriver {
         .with_context(self.max_context.map(|max| {
             crate::openai_types::ContextUsage::new(self.prompt_tokens, self.completion_tokens, max)
         }))
+        .with_reasoning_tokens(self.reasoning_tokens)
     }
 
     fn final_metrics(&self) -> Option<ResponseMetrics> {
