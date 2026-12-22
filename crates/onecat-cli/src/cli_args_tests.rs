@@ -484,3 +484,23 @@ fn pd_disaggregation_serve_and_router_flags_parse_cleanly() {
     assert_eq!(decode, vec!["http://127.0.0.1:18002".to_string()]);
     assert_eq!(port, 18000);
 }
+
+#[test]
+fn mmproj_flag_parses_on_every_packing_subcommand() {
+    let mm = || Some(PathBuf::from("/m/mmproj-F16.gguf"));
+    let parse = |sub: &str, extra: &[&str]| {
+        let mut args = vec!["onecat", sub, "--model", "/m/q.gguf"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--mmproj", "/m/mmproj-F16.gguf"]);
+        Cli::try_parse_from(args).unwrap().command
+    };
+    assert!(matches!(parse("serve", &[]), Commands::Serve { mmproj, .. } if mmproj == mm()));
+    assert!(matches!(parse("bench", &[]), Commands::Bench { mmproj, .. } if mmproj == mm()));
+    assert!(matches!(parse("plan", &[]), Commands::Plan { mmproj, .. } if mmproj == mm()));
+    assert!(matches!(
+        parse("pack", &["--out", "/p"]),
+        Commands::Pack { mmproj, .. } if mmproj == mm()
+    ));
+    let none = Cli::try_parse_from(["onecat", "serve", "--model", "/m/q.gguf"]).unwrap();
+    assert!(matches!(none.command, Commands::Serve { mmproj: None, .. }));
+}

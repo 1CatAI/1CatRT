@@ -143,6 +143,9 @@ pub(crate) enum Commands {
         dspark_dir: Option<PathBuf>,
         #[arg(long)]
         embed_from: Option<PathBuf>,
+        /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF `--model` (image input).
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
         /// Tensor parallel size (default: auto-detected from .1cw pack, --devices, or visible SM70 GPUs).
         #[arg(long)]
         tp: Option<usize>,
@@ -218,6 +221,9 @@ pub(crate) enum Commands {
         dspark_dir: Option<PathBuf>,
         #[arg(long)]
         embed_from: Option<PathBuf>,
+        /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF `--model` (image input).
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
         #[arg(long)]
         qpn2: bool,
         #[arg(long)]
@@ -321,6 +327,9 @@ pub(crate) enum Commands {
         dspark_dir: Option<PathBuf>,
         #[arg(long)]
         embed_from: Option<PathBuf>,
+        /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF `--model` (image input).
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
         #[arg(long)]
         model: PathBuf,
         #[arg(long)]
@@ -402,6 +411,9 @@ pub(crate) enum Commands {
         dspark_dir: Option<PathBuf>,
         #[arg(long)]
         embed_from: Option<PathBuf>,
+        /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF `--model` (image input).
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
         #[arg(long)]
         model: PathBuf,
         #[arg(long, alias = "served-model-name")]
