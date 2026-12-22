@@ -16,6 +16,12 @@
 
 #include "dense_tiled_hmma.cuh"
 #include "onecat/ops_gemm.h"
+#ifdef ONECAT_SM86_MARLIN
+namespace onecat::sm86 {
+OnecatStatus project(OnecatSession sess, const OnecatDenseLinearExDesc& d,
+                     int device, cudaStream_t stream);
+}
+#endif
 
 namespace {
 
@@ -610,6 +616,15 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
   if (desc->weight_dtype == ONECAT_DTYPE_FP8_E4M3) {
     const int32_t bn = (desc->block_n > 0) ? desc->block_n : 128;
     const int32_t bk = (desc->block_k > 0) ? desc->block_k : 128;
+#ifdef ONECAT_SM86_MARLIN
+    if (desc->layout == ONECAT_LAYOUT_FP8_MARLIN && a_aligned16 &&
+        num_w > 1 && num_o == num_w && !fuse_silu && !push_world && !out_k16) {
+      const auto st = onecat::sm86::project(
+          sess, *desc, onecat::sm70::resolve_device(sess, stream), cu_stream);
+      if (st != ONECAT_OK) return st;
+      return launch_ba_tail(sess, desc, stream);
+    }
+#endif
     if (desc->layout == ONECAT_LAYOUT_FP8_QPN8 && m <= 512 &&
         ((k % 128) == 0 || ((k % 32) == 0 && m <= 48)) && all_w_mod32 &&
         all_o_mod32 && (bn % 32) == 0 && (bk % 16) == 0) {

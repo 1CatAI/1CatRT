@@ -6,6 +6,9 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv. Zero local-memory spill (lmem == 0).
 
 #include "paged_attn_common.cuh"
+#ifdef ONECAT_SM86_MARLIN
+#include "paged_prefill_sm86.cuh"
+#endif
 
 #include <cublasLt.h>
 
@@ -1406,6 +1409,24 @@ OnecatStatus try_launch_paged_prefill_d256_impl(OnecatSession sess,
                                                 cudaStream_t cu_stream,
                                                 bool& handled) {
   handled = false;
+#ifdef ONECAT_SM86_MARLIN
+  if constexpr (kCodec == ONECAT_KV_FP16) {
+    if (desc->num_seqs == 1 && desc->is_causal && desc->sliding_window <= 0 &&
+        desc->block_size == 16 && desc->num_tokens >= 64 &&
+        desc->max_q_len == desc->num_tokens && desc->num_tokens <= 65536 &&
+        desc->max_kv_len >= desc->num_tokens && desc->max_blocks_per_seq <= 1 << 22 &&
+        desc->num_q_heads <= 65535 &&
+        ((uintptr_t(desc->k_cache) | uintptr_t(desc->v_cache) | uintptr_t(desc->q)) & 15) == 0) {
+      using namespace onecat::sm86::paged;
+      auto err = prepare(cur_dev);
+      if (err != cudaSuccess) return onecat::detail::check_cuda(err, "SM86 prefill shared memory");
+      const dim3 grid((desc->num_tokens + kRows - 1) / kRows, desc->num_q_heads);
+      causal_d256<<<grid, 256, kSmem, cu_stream>>>(*desc);
+      handled = true;
+      return onecat::detail::check_cuda(cudaGetLastError(), "SM86 causal D256 prefill");
+    }
+  }
+#endif
   bool ran_v37 = false;
   OnecatStatus vst = onecat::paged_attn_detail::try_launch_v37_prefill_d256(
       desc, cu_stream, ran_v37);

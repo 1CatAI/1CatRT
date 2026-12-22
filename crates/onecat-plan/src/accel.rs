@@ -64,6 +64,7 @@ impl<T> AccelDecision<T> {
 pub enum GemmAccelPolicy {
     Nvfp4Qpn2DirectPush,
     Fp8Qpn8,
+    Fp8Marlin,
     Wna16QpnHmma,
     GgufDp4a,
     Fp16M8,
@@ -75,6 +76,7 @@ impl GemmAccelPolicy {
         match self {
             Self::Nvfp4Qpn2DirectPush => "nvfp4_qpn2_direct_push",
             Self::Fp8Qpn8 => "fp8_qpn8",
+            Self::Fp8Marlin => "fp8_marlin",
             Self::Wna16QpnHmma => "wna16_qpn_hmma",
             Self::GgufDp4a => "gguf_dp4a",
             Self::Fp16M8 => "fp16_m8",
@@ -241,9 +243,13 @@ pub struct AccelerationProfile {
 impl AccelerationProfile {
     /// Formats a compact, auditable Acceleration Matrix table for `onecat plan` and boot logs.
     pub fn format_matrix(&self) -> String {
+        self.format_matrix_for("SM70")
+    }
+
+    pub(crate) fn format_matrix_for(&self, arch: &str) -> String {
         let tag = |active: bool| if active { "ACTIVE  " } else { "FALLBACK" };
         format!(
-            "--- SM70 Acceleration Matrix ---\n\
+            "--- {arch} Acceleration Matrix ---\n\
              [A1] GEMM      : {:<24} [{}] ({})\n\
              [A2] MoE       : {:<24} [{}] ({})\n\
              [A3] LM-Head   : {:<24} [{}] ({})\n\

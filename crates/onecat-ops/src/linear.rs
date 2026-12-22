@@ -53,6 +53,35 @@ pub fn gemm_nvfp4(sess: &Session, desc: &OnecatGemmNvfp4Desc, stream: OnecatStre
     Ok(())
 }
 
+pub const SM86_MARLIN: bool = cfg!(feature = "sm86-marlin");
+
+/// Convert aligned E4M3 shards at startup. Ineligible shapes retain QPN8.
+pub fn try_fp8_marlin_pack(
+    src: DevicePtr,
+    dst: DeviceMutPtr,
+    n: i32,
+    k: i32,
+    stream: OnecatStream,
+) -> Result<bool> {
+    #[cfg(feature = "sm86-marlin")]
+    if n > 0
+        && k > 0
+        && n <= 65536
+        && k <= 65536
+        && n % 128 == 0
+        && k % 128 == 0
+        && n.checked_mul(k).is_some()
+    {
+        check(unsafe {
+            ffi::onecat_fp8_marlin_pack(src.as_ptr(), dst.as_mut_ptr(), n, k, stream)
+        })?;
+        return Ok(true);
+    }
+    #[cfg(not(feature = "sm86-marlin"))]
+    let _ = (src, dst, n, k, stream);
+    Ok(false)
+}
+
 #[inline]
 pub fn gemm_fp8(sess: &Session, desc: &OnecatGemmFp8Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp8(sess.raw(), desc, stream) })?;

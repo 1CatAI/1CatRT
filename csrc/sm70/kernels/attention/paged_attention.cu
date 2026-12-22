@@ -8,6 +8,9 @@
 // lookups. Zero local-memory stack spills (LOCAL == 0, STACK == 0) on SM70.
 
 #include "paged_attn_common.cuh"
+#ifdef ONECAT_SM86_MARLIN
+#include "paged_decode_sm86.cuh"
+#endif
 
 namespace {
 
@@ -1062,6 +1065,14 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
                                            bool& gate_applied,
                                            cudaStream_t cu_stream) {
   gate_applied = (gate == nullptr);
+#ifdef ONECAT_SM86_MARLIN
+  if constexpr (kHeadDim == 256 && kCodec == ONECAT_KV_FP16) {
+    if (onecat::sm86::decode::eligible(*desc)) {
+      gate_applied = true;
+      return onecat::sm86::decode::launch(*desc, gate, cu_stream);
+    }
+  }
+#endif
   const int32_t gqa_ratio = desc->num_q_heads / desc->num_kv_heads;
   const int64_t max_group_queries64 =
       static_cast<int64_t>(desc->max_q_len) * gqa_ratio;

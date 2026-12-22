@@ -150,7 +150,7 @@ impl OnecatEngine {
             plan.prefill_lane.apply_driver_support(all_supported);
         }
         plan.print_manifest();
-        info!(abi_version = abi, "verified lib1cat_sm70.so ABI");
+        info!(abi_version = abi, "verified native backend ABI");
 
         if let Some(msg) = onecat_weights::detect_stale_gguf_tokenizer_pack(&config.pack_dir) {
             warn!("{msg}");

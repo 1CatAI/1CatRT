@@ -15,7 +15,6 @@ use onecat_weights::WeightArena;
 use tracing::warn;
 
 use crate::LinearWeight;
-use crate::blocks::dense_ops::prepack_fp8_qpn8_in_place;
 use crate::blocks::dflash2::has_dflash2_weights;
 use crate::blocks::{DenseMlpWeights, resolve_dense_mlp, resolve_linear_lm_head};
 
@@ -442,15 +441,23 @@ pub(super) fn quantize_mtp_layer_weights(
     }))
 }
 
+fn prepack_fp8_in_place(
+    w: &mut LinearWeight,
+    ws: &DeviceBuffer,
+    stream: OnecatStream,
+) -> Result<bool> {
+    crate::blocks::dense_ops::prepack_fp8_in_place::<true>(w, ws, stream)
+}
+
 fn prepack_kv_fp8(kv: &mut KvProj, ws: &DeviceBuffer, stream: OnecatStream) -> Result<usize> {
     let mut n = 0usize;
     match kv {
         KvProj::Fused(w) => {
-            n += usize::from(prepack_fp8_qpn8_in_place(w, ws, stream)?);
+            n += usize::from(prepack_fp8_in_place(w, ws, stream)?);
         }
         KvProj::Separate { k_proj, v_proj } => {
-            n += usize::from(prepack_fp8_qpn8_in_place(k_proj, ws, stream)?);
-            n += usize::from(prepack_fp8_qpn8_in_place(v_proj, ws, stream)?);
+            n += usize::from(prepack_fp8_in_place(k_proj, ws, stream)?);
+            n += usize::from(prepack_fp8_in_place(v_proj, ws, stream)?);
         }
     }
     Ok(n)
@@ -464,10 +471,10 @@ fn prepack_full_attn_qkv_fp8(
     let mut n = 0usize;
     match qkv {
         FullAttnQkvProj::FusedAll { qkv_gate, .. } => {
-            n += usize::from(prepack_fp8_qpn8_in_place(qkv_gate, ws, stream)?);
+            n += usize::from(prepack_fp8_in_place(qkv_gate, ws, stream)?);
         }
         FullAttnQkvProj::FusedQGate { q_qgate, kv } => {
-            n += usize::from(prepack_fp8_qpn8_in_place(q_qgate, ws, stream)?);
+            n += usize::from(prepack_fp8_in_place(q_qgate, ws, stream)?);
             n += prepack_kv_fp8(kv, ws, stream)?;
         }
         FullAttnQkvProj::Separate {
@@ -475,9 +482,9 @@ fn prepack_full_attn_qkv_fp8(
             q_gate_proj,
             kv,
         } => {
-            n += usize::from(prepack_fp8_qpn8_in_place(q_proj, ws, stream)?);
+            n += usize::from(prepack_fp8_in_place(q_proj, ws, stream)?);
             if let Some(g) = q_gate_proj {
-                n += usize::from(prepack_fp8_qpn8_in_place(g, ws, stream)?);
+                n += usize::from(prepack_fp8_in_place(g, ws, stream)?);
             }
             n += prepack_kv_fp8(kv, ws, stream)?;
         }
@@ -485,7 +492,7 @@ fn prepack_full_attn_qkv_fp8(
     Ok(n)
 }
 
-/// Boot-time in-place FP8 -> SM70 QPN8 prepack for all decoder layers + MTP layer
+/// Boot-time in-place FP8 prepack for all decoder layers + MTP layer
 /// (zero extra persistent VRAM; reuses `d_workspace` scratch).
 pub(super) fn prepack_qwen35_fp8_weights_in_place(
     layers: &mut [DecoderLayerWeights],
@@ -499,21 +506,21 @@ pub(super) fn prepack_qwen35_fp8_weights_in_place(
             AttnBlockWeights::Gdn(gdn) => {
                 match &mut gdn.in_proj_qkvz {
                     GdnQkvzProj::Fused(w) => {
-                        count += usize::from(prepack_fp8_qpn8_in_place(w, ws, stream)?);
+                        count += usize::from(prepack_fp8_in_place(w, ws, stream)?);
                     }
                     GdnQkvzProj::Separate {
                         in_proj_qkv,
                         in_proj_z,
                     } => {
-                        count += usize::from(prepack_fp8_qpn8_in_place(in_proj_qkv, ws, stream)?);
-                        count += usize::from(prepack_fp8_qpn8_in_place(in_proj_z, ws, stream)?);
+                        count += usize::from(prepack_fp8_in_place(in_proj_qkv, ws, stream)?);
+                        count += usize::from(prepack_fp8_in_place(in_proj_z, ws, stream)?);
                     }
                 }
-                count += usize::from(prepack_fp8_qpn8_in_place(&mut gdn.out_proj, ws, stream)?);
+                count += usize::from(prepack_fp8_in_place(&mut gdn.out_proj, ws, stream)?);
             }
             AttnBlockWeights::Full(attn) => {
                 count += prepack_full_attn_qkv_fp8(&mut attn.qkv, ws, stream)?;
-                count += usize::from(prepack_fp8_qpn8_in_place(&mut attn.o_proj, ws, stream)?);
+                count += usize::from(prepack_fp8_in_place(&mut attn.o_proj, ws, stream)?);
             }
         }
         match &mut layer.mlp {
@@ -522,8 +529,8 @@ pub(super) fn prepack_qwen35_fp8_weights_in_place(
                 down_proj,
                 ..
             } => {
-                count += usize::from(prepack_fp8_qpn8_in_place(gate_up_proj, ws, stream)?);
-                count += usize::from(prepack_fp8_qpn8_in_place(down_proj, ws, stream)?);
+                count += usize::from(prepack_fp8_in_place(gate_up_proj, ws, stream)?);
+                count += usize::from(prepack_fp8_in_place(down_proj, ws, stream)?);
             }
             DenseMlpWeights::Separate {
                 gate_proj,
@@ -531,18 +538,18 @@ pub(super) fn prepack_qwen35_fp8_weights_in_place(
                 down_proj,
                 ..
             } => {
-                count += usize::from(prepack_fp8_qpn8_in_place(gate_proj, ws, stream)?);
-                count += usize::from(prepack_fp8_qpn8_in_place(up_proj, ws, stream)?);
-                count += usize::from(prepack_fp8_qpn8_in_place(down_proj, ws, stream)?);
+                count += usize::from(prepack_fp8_in_place(gate_proj, ws, stream)?);
+                count += usize::from(prepack_fp8_in_place(up_proj, ws, stream)?);
+                count += usize::from(prepack_fp8_in_place(down_proj, ws, stream)?);
             }
         }
     }
     if let Some(mtp) = mtp_weights {
-        count += usize::from(prepack_fp8_qpn8_in_place(&mut mtp.fc, ws, stream)?);
+        count += usize::from(prepack_fp8_in_place(&mut mtp.fc, ws, stream)?);
         count += prepack_full_attn_qkv_fp8(&mut mtp.attn_qkv, ws, stream)?;
-        count += usize::from(prepack_fp8_qpn8_in_place(&mut mtp.attn_o, ws, stream)?);
-        count += usize::from(prepack_fp8_qpn8_in_place(&mut mtp.mlp_gate_up, ws, stream)?);
-        count += usize::from(prepack_fp8_qpn8_in_place(&mut mtp.mlp_down, ws, stream)?);
+        count += usize::from(prepack_fp8_in_place(&mut mtp.attn_o, ws, stream)?);
+        count += usize::from(prepack_fp8_in_place(&mut mtp.mlp_gate_up, ws, stream)?);
+        count += usize::from(prepack_fp8_in_place(&mut mtp.mlp_down, ws, stream)?);
     }
     if count > 0 {
         ops_mem::stream_sync(stream)?;

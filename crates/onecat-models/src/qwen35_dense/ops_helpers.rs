@@ -511,7 +511,15 @@ impl Qwen35ExecView<'_> {
                 q_gate_proj,
                 kv,
             } => {
-                if num_tokens <= 256 {
+                let marlin_group = cfg!(feature = "sm86-marlin")
+                    && matches!(
+                        q_proj,
+                        LinearWeight::Fp8 {
+                            layout: onecat_ops::OnecatQuantLayout::ONECAT_LAYOUT_FP8_MARLIN,
+                            ..
+                        }
+                    );
+                if num_tokens <= 256 || marlin_group {
                     let ran = match (q_gate_proj, kv) {
                         (Some(q_gate), KvProj::Separate { k_proj, v_proj }) => {
                             let ws = [q_proj, q_gate, k_proj, v_proj];

@@ -486,6 +486,15 @@ pub fn prepack_fp8_qpn8_in_place(
     ws: &DeviceBuffer,
     stream: OnecatStream,
 ) -> Result<bool> {
+    prepack_fp8_in_place::<false>(w, ws, stream)
+}
+
+/// Prepack eligible block weights only at load time. The on-disk format is unchanged.
+pub fn prepack_fp8_in_place<const MARLIN: bool>(
+    w: &mut LinearWeight,
+    ws: &DeviceBuffer,
+    stream: OnecatStream,
+) -> Result<bool> {
     let LinearWeight::Fp8 {
         codes,
         layout,
@@ -498,10 +507,14 @@ pub fn prepack_fp8_qpn8_in_place(
     else {
         return Ok(false);
     };
-    if !matches!(
-        *layout,
-        OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR | OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32
-    ) || *block_n <= 0
+    if *n <= 0
+        || *k <= 0
+        || !matches!(
+            *layout,
+            OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR
+                | OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32
+        )
+        || *block_n <= 0
         || (*block_n % 32) != 0
         || *block_k <= 0
         || (*block_k % 16) != 0
@@ -514,14 +527,23 @@ pub fn prepack_fp8_qpn8_in_place(
     if nbytes == 0 || nbytes > ws.len() {
         return Ok(false);
     }
-    ops_moe::moe_fp8_qpn8_prepack(*codes, DeviceMutPtr::from_buf(ws), 1, *n, *k, stream)?;
+    let packed = if MARLIN
+        && ops_linear::SM86_MARLIN
+        && (*block_n, *block_k) == (128, 128)
+        && ops_linear::try_fp8_marlin_pack(*codes, DeviceMutPtr::from_buf(ws), *n, *k, stream)?
+    {
+        OnecatQuantLayout::ONECAT_LAYOUT_FP8_MARLIN
+    } else {
+        ops_moe::moe_fp8_qpn8_prepack(*codes, DeviceMutPtr::from_buf(ws), 1, *n, *k, stream)?;
+        OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8
+    };
     ops_mem::memcpy_d2d_async(
         DeviceMutPtr::from_raw_u64(codes.as_u64()),
         DevicePtr::from_buf(ws),
         nbytes,
         stream,
     )?;
-    *layout = OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8;
+    *layout = packed;
     Ok(true)
 }
 

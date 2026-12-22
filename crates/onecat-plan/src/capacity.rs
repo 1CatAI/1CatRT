@@ -298,7 +298,7 @@ impl SM70ExecutionPlan {
         );
         let ver = env!("CARGO_PKG_VERSION");
         format!(
-            "=== 1Cat-vLLM {ver} SM70 Execution Plan ===\n\
+            "=== 1Cat-vLLM {ver} {} Execution Plan ===\n\
              [1] Model      : {} ({}, quant={})\n\
              [2] Hardware   : {}x {} ({}, min_sm_clk={} MHz, nvlink_mesh={})\n\
              [3] Parallel   : TP={} PP={}{dcp_str} devices={:?}\n\
@@ -311,6 +311,7 @@ impl SM70ExecutionPlan {
              [10] Graphs    : buckets=[{buckets_str}] | Spec: {spec_str} | Sampler: {}\n\
              [11] Mini-PD   : {}\n\
              {}",
+            self.sm_version,
             self.architecture,
             self.model_family.as_str(),
             self.quant_scheme.as_str(),
@@ -337,7 +338,7 @@ impl SM70ExecutionPlan {
             self.enable_prefix_cache,
             k.sampler,
             self.prefill_lane.summary_line(),
-            self.accel.format_matrix(),
+            self.accel.format_matrix_for(&self.sm_version),
         )
     }
 

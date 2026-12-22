@@ -63,7 +63,7 @@ pub enum OnecatError {
         detail: String,
     },
     #[error(
-        "ABI version mismatch: expected {expected}, lib1cat_sm70.so reported {actual}. Install onecat and lib1cat_sm70.so from the same build"
+        "ABI version mismatch: expected {expected}, backend reported {actual}. Install onecat and the backend from the same build"
     )]
     AbiVersionMismatch { expected: u32, actual: u32 },
     #[error("invalid argument: {0}")]
@@ -93,6 +93,9 @@ pub fn check(status: OnecatStatus) -> Result<()> {
     }
 }
 
+/// Opt-in link target. This never depends on the host GPU during compilation.
+pub const EXPERIMENTAL_SM86: bool = cfg!(feature = "experimental-sm86");
+
 pub fn abi_version() -> u32 {
     unsafe { ffi::onecat_abi_version() }
 }
@@ -104,6 +107,23 @@ pub fn verify_abi_version() -> Result<u32> {
             expected: ONECAT_ABI_VERSION,
             actual,
         });
+    }
+    if EXPERIMENTAL_SM86 {
+        let backend = query_backend_info()?;
+        let library = if cfg!(feature = "sm86-marlin") {
+            "lib1cat_sm86_marlin.so"
+        } else {
+            "lib1cat_sm86.so"
+        };
+        if (backend.min_sm, backend.max_sm) != (86, 86)
+            || backend.backend_lib != library
+            || backend.arch_name != "sm86"
+            || !backend.has_cap(OnecatBackendCaps::ONECAT_CAP_NVLINK_P2P_LL)
+        {
+            return Err(OnecatError::InvalidArg(
+                "expected the experimental SM86 backend with NVLink P2P support".into(),
+            ));
+        }
     }
     Ok(actual)
 }
@@ -160,7 +180,13 @@ pub fn probe_all_devices() -> Result<Vec<DeviceInfo>> {
     let n = device_count()?;
     let mut out = Vec::with_capacity(n.max(0) as usize);
     for id in 0..n {
-        out.push(device_query(id)?);
+        let device = device_query(id)?;
+        if EXPERIMENTAL_SM86 && (device.sm_major, device.sm_minor) != (8, 6) {
+            return Err(OnecatError::InvalidArg(format!(
+                "GPU {id} is not SM86; select an SM86 device with CUDA_VISIBLE_DEVICES"
+            )));
+        }
+        out.push(device);
     }
     Ok(out)
 }

@@ -62,6 +62,9 @@ fn qwen35_dense_cfg() -> ModelConfig {
     .unwrap()
 }
 
+#[path = "plan_sm86_tests.rs"]
+mod sm86;
+
 fn qwen4_moe_cfg() -> ModelConfig {
     let mut cfg = ModelConfig::from_json_value(&json!({
         "architectures": ["Qwen4MoeForConditionalGeneration"],
