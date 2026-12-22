@@ -283,7 +283,7 @@ pub struct TokenizeResponse {
 }
 
 pub use crate::openai::openai_prompt::{
-    PromptTokensDetails, ResponseMetrics, SpeculativeDecodingMetrics, UsageTimings,
+    ContextUsage, PromptTokensDetails, ResponseMetrics, SpeculativeDecodingMetrics, UsageTimings,
 };
 pub(crate) use crate::openai::openai_prompt::{openai_error, openai_stream_eof_error};
 
@@ -304,6 +304,10 @@ pub struct Usage {
     /// decimals like v1's `usage.prefix_cache_hit_rate`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_cache_hit_rate: Option<f64>,
+    /// Context occupancy for this request against the engine-resolved context
+    /// limit (the same value `/v1/models` advertises as `max_model_len`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<UsageTimings>,
 }
@@ -329,12 +333,18 @@ impl Usage {
             } else {
                 0.0
             }),
+            context: None,
             timings: None,
         }
     }
 
     pub fn with_timings(mut self, timings: Option<UsageTimings>) -> Self {
         self.timings = timings;
+        self
+    }
+
+    pub fn with_context(mut self, context: Option<ContextUsage>) -> Self {
+        self.context = context;
         self
     }
 }

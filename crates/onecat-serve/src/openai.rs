@@ -245,7 +245,8 @@ pub async fn chat_completions_handler(
             let driver =
                 ChatSseDriver::new(req_id, model, created, include_usage, prompt_len, parser)
                     .with_return_token_ids(return_token_ids)
-                    .with_continuous_usage_stats(continuous_usage_stats);
+                    .with_continuous_usage_stats(continuous_usage_stats)
+                    .with_max_context(state.engine.plan().max_context);
             return stream_chat_sse(
                 handles.remove(0),
                 guard,
@@ -413,11 +414,17 @@ pub async fn chat_completions_handler(
     }
 
     finish_nonstream_metrics(&guard, &span, t_submit, timing, prompt_len, comp_tokens);
-    let usage = Usage::with_cache(prompt_len, max_cached_tokens, comp_tokens).with_timings(
-        single_telemetry
-            .as_ref()
-            .and_then(crate::openai_types::UsageTimings::from_telemetry),
-    );
+    let usage = Usage::with_cache(prompt_len, max_cached_tokens, comp_tokens)
+        .with_timings(
+            single_telemetry
+                .as_ref()
+                .and_then(crate::openai_types::UsageTimings::from_telemetry),
+        )
+        .with_context(Some(crate::openai_types::ContextUsage::new(
+            prompt_len,
+            comp_tokens,
+            state.engine.plan().max_context,
+        )));
     let metrics = single_telemetry
         .as_ref()
         .and_then(crate::openai_types::ResponseMetrics::from_telemetry);

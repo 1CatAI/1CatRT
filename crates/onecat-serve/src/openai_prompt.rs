@@ -216,6 +216,36 @@ impl UsageTimings {
     }
 }
 
+/// Per-request context occupancy reported in single-choice OpenAI `usage.context`.
+///
+/// `max_context_tokens` is the same engine-resolved KV limit that `/v1/models`
+/// advertises as `max_model_len`, so clients can render context utilization
+/// straight from a completion without a second request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ContextUsage {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub max_context_tokens: usize,
+    /// `(prompt_tokens + completion_tokens) / max_context_tokens`, clamped to `[0, 1]`.
+    pub utilization: f64,
+}
+
+impl ContextUsage {
+    pub fn new(prompt_tokens: usize, completion_tokens: usize, max_context_tokens: usize) -> Self {
+        let utilization = if max_context_tokens > 0 {
+            ((prompt_tokens + completion_tokens) as f64 / max_context_tokens as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            max_context_tokens,
+            utilization,
+        }
+    }
+}
+
 /// Per-request speculative decoding counters included in `metrics.speculative_decoding` (#1944).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SpeculativeDecodingMetrics {

@@ -62,6 +62,7 @@ pub struct ChatSseDriver {
     pending_token_ids: Vec<i32>,
     output_preview: String,
     request_telemetry: Option<RequestTelemetry>,
+    max_context: Option<usize>,
 }
 
 impl ChatSseDriver {
@@ -93,6 +94,7 @@ impl ChatSseDriver {
             pending_token_ids: Vec::new(),
             output_preview: String::new(),
             request_telemetry: None,
+            max_context: None,
         }
     }
 
@@ -108,6 +110,13 @@ impl ChatSseDriver {
 
     pub fn with_continuous_usage_stats(mut self, enabled: bool) -> Self {
         self.continuous_usage_stats = enabled;
+        self
+    }
+
+    /// Sets the engine-resolved context limit so terminal usage frames can report
+    /// `usage.context` utilization (same value `/v1/models` advertises).
+    pub fn with_max_context(mut self, max_context: usize) -> Self {
+        self.max_context = Some(max_context);
         self
     }
 
@@ -295,6 +304,9 @@ impl ChatSseDriver {
             self.completion_tokens,
         )
         .with_timings(timings)
+        .with_context(self.max_context.map(|max| {
+            crate::openai_types::ContextUsage::new(self.prompt_tokens, self.completion_tokens, max)
+        }))
     }
 
     fn final_metrics(&self) -> Option<ResponseMetrics> {
