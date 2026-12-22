@@ -16,6 +16,18 @@
 #include <cstdint>
 #include <math.h>
 
+namespace onecat::sm86::qsa_detail {
+OnecatStatus try_launch_qsa_index_score_prefill_tc16_sm86(
+    const OnecatQsaScorerDesc* desc, int32_t min_sparse_cblocks,
+    int32_t shard_rank, int32_t shard_count, cudaStream_t stream,
+    bool* launched);
+}  // namespace onecat::sm86::qsa_detail
+
+namespace onecat::sm86::attn_detail {
+OnecatStatus launch_qsa_dense_decode_gqa_splitk_sm86(
+    const OnecatQsaDenseDecodeDesc* desc, cudaStream_t cu_stream);
+}  // namespace onecat::sm86::attn_detail
+
 namespace {
 
 using onecat::sm70::ceil_div;
@@ -648,16 +660,23 @@ OnecatStatus launch_qsa_score_common(OnecatSession sess,
   const int32_t global_tiles = ceil_div(total_cols, 32);
   const int32_t local_tiles =
       (shard_count > 1) ? ceil_div(global_tiles, shard_count) : global_tiles;
-  const dim3 grid(static_cast<unsigned>(local_tiles),
-                  static_cast<unsigned>(desc->num_rows));
-  qsa_index_score_sm86_kernel<<<grid, 128, 0, cu_stream>>>(
-      static_cast<const half*>(desc->q_idx),
-      static_cast<const half*>(desc->k_idx_cache), desc->block_table,
-      desc->token_to_seq, desc->seq_lens, desc->out_scores, desc->num_rows,
-      desc->idx_heads, desc->idx_dim, desc->page_size, desc->max_pages,
-      min_sparse_cblocks, shard_rank, shard_count);
-  OnecatStatus st = check_kernel_launch("qsa_index_score_sm86");
+  bool ran_tc16 = false;
+  OnecatStatus st = onecat::sm86::qsa_detail::try_launch_qsa_index_score_prefill_tc16_sm86(
+      desc, min_sparse_cblocks, shard_rank, shard_count, cu_stream, &ran_tc16);
   if (st != ONECAT_OK) return st;
+  if (!ran_tc16) {
+    const dim3 grid(static_cast<unsigned>(local_tiles),
+                    static_cast<unsigned>(desc->num_rows));
+    qsa_index_score_sm86_kernel<<<grid, 128, 0, cu_stream>>>(
+        static_cast<const half*>(desc->q_idx),
+        static_cast<const half*>(desc->k_idx_cache), desc->block_table,
+        desc->token_to_seq, desc->seq_lens, desc->out_scores, desc->num_rows,
+        desc->idx_heads, desc->idx_dim, desc->page_size, desc->max_pages,
+        min_sparse_cblocks, shard_rank, shard_count);
+    st = check_kernel_launch("qsa_index_score_sm86");
+    if (st != ONECAT_OK) return st;
+  }
+
   if (desc->topk > 0 && desc->out_topk_indices != nullptr && shard_count <= 1) {
     qsa_score_topk_sm86_kernel<<<static_cast<unsigned>(desc->num_rows), 256, 0,
                                  cu_stream>>>(
@@ -824,9 +843,25 @@ extern "C" OnecatStatus onecat_qsa_sparse_decode_gated(
   return launch_qsa_sparse_common(sess, desc, q_gate, min_sparse_kv_len, stream);
 }
 
+namespace onecat::sm86::qsa_detail {
+OnecatStatus launch_qsa_sparse_prefill_union_d256_sm86(
+    const OnecatQsaSparseAttnDesc* d, const void* q_gate, int target_dev,
+    cudaStream_t stream);
+}
+
 extern "C" OnecatStatus onecat_qsa_sparse_prefill_union_d256_fp16(
     OnecatSession sess, const OnecatQsaSparseAttnDesc* desc, const void* q_gate,
     OnecatStream stream) {
+  if (!desc || desc->num_tokens < 0) return ONECAT_ERR_INVALID_ARG;
+  if (desc->num_tokens == 0) return ONECAT_OK;
+  const int target_dev = resolve_device(sess, stream);
+  onecat::detail::ScopedDevice dg(target_dev);
+  if (dg.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dg.err, "onecat_qsa_sparse_prefill_union_d256_fp16");
+  }
+  OnecatStatus st = onecat::sm86::qsa_detail::launch_qsa_sparse_prefill_union_d256_sm86(
+      desc, q_gate, target_dev, onecat::detail::unwrap_stream(stream));
+  if (st != ONECAT_ERR_UNSUPPORTED) return st;
   return launch_qsa_sparse_common(sess, desc, q_gate, 0, stream);
 }
 
@@ -843,10 +878,14 @@ extern "C" OnecatStatus onecat_qsa_dense_decode_g4_m8_fp16(
     return onecat::detail::check_cuda(dg.err,
                                       "onecat_qsa_dense_decode_g4_m8_fp16");
   }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  OnecatStatus gqa_st =
+      onecat::sm86::attn_detail::launch_qsa_dense_decode_gqa_splitk_sm86(
+          desc, cu_stream);
+  if (gqa_st != ONECAT_ERR_UNSUPPORTED) return gqa_st;
   const dim3 grid(static_cast<unsigned>(desc->num_tokens),
                   static_cast<unsigned>(desc->num_q_heads));
-  qsa_dense_decode_d256_sm86_kernel<<<grid, 256, 0,
-                                      onecat::detail::unwrap_stream(stream)>>>(
+  qsa_dense_decode_d256_sm86_kernel<<<grid, 256, 0, cu_stream>>>(
       static_cast<const half*>(desc->q), static_cast<const half*>(desc->k_cache),
       static_cast<const half*>(desc->v_cache), desc->block_table,
       desc->token_to_seq, desc->seq_lens, desc->query_positions,

@@ -16,6 +16,15 @@
 #include <cstdint>
 #include <math.h>
 
+namespace onecat::sm86::attn_detail {
+OnecatStatus launch_flash_prefill_fa2_sm86(const OnecatPagedAttnDesc* desc,
+                                           const void* gate,
+                                           cudaStream_t cu_stream);
+OnecatStatus launch_gqa_paged_decode_fp16_sm86(const OnecatPagedAttnDesc* desc,
+                                               const void* gate,
+                                               cudaStream_t cu_stream);
+}  // namespace onecat::sm86::attn_detail
+
 namespace {
 
 using onecat::sm70::ceil_div;
@@ -780,6 +789,10 @@ OnecatStatus dispatch_paged_attn_sm86(OnecatSession sess,
       (desc->head_dim == 64 || desc->head_dim == 128 || desc->head_dim == 256);
 
   if (desc->max_q_len > 16 && is_std_d) {
+    OnecatStatus fa2_st =
+        onecat::sm86::attn_detail::launch_flash_prefill_fa2_sm86(desc, gate,
+                                                                 cu_stream);
+    if (fa2_st != ONECAT_ERR_UNSUPPORTED) return fa2_st;
     const dim3 grid(static_cast<unsigned>(ceil_div(desc->max_q_len, 16)),
                     static_cast<unsigned>(desc->num_q_heads),
                     static_cast<unsigned>(desc->num_seqs));
@@ -818,6 +831,10 @@ OnecatStatus dispatch_paged_attn_sm86(OnecatSession sess,
   }
 
   if (is_std_d) {
+    OnecatStatus gqa_st =
+        onecat::sm86::attn_detail::launch_gqa_paged_decode_fp16_sm86(
+            desc, gate, cu_stream);
+    if (gqa_st != ONECAT_ERR_UNSUPPORTED) return gqa_st;
     const int32_t total_rows = desc->num_tokens * desc->num_q_heads;
     int32_t max_sp = 1;
     if (desc->workspace != nullptr && desc->max_kv_len > 128 &&

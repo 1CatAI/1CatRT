@@ -15,6 +15,11 @@
 #include <cstdint>
 #include <math.h>
 
+namespace onecat::sm86::moe_detail {
+OnecatStatus launch_moe_skinny_fp8_prefill_tc(
+    const OnecatMoeSkinnyPrefillDesc* desc, cudaStream_t cu_stream);
+}  // namespace onecat::sm86::moe_detail
+
 namespace {
 
 using onecat::sm70::ceil_div;
@@ -880,6 +885,11 @@ extern "C" OnecatStatus onecat_moe_skinny_fp8_prefill(
     return onecat::detail::check_cuda(dg.err, "moe_skinny_fp8_prefill");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  if (desc->num_tokens > 8) {
+    OnecatStatus tc_st =
+        onecat::sm86::moe_detail::launch_moe_skinny_fp8_prefill_tc(desc, cu_stream);
+    if (tc_st != ONECAT_ERR_UNSUPPORTED) return tc_st;
+  }
   const int32_t S = desc->num_tokens * desc->top_k;
   const int32_t H = desc->hidden_size;
   const int32_t I = desc->inter_size;

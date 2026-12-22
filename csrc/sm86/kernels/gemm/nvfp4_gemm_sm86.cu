@@ -1039,7 +1039,7 @@ OnecatStatus launch_qpn2_gemm_internal(
                       mb.slot0[0] != nullptr && mb.push_gen != nullptr;
   const bool has_k16 = (out_k16 != nullptr);
 
-  if ((m <= 256 || sess == nullptr) && (n_out % 32) == 0 && (k % 16) == 0 &&
+  if ((m <= 32 || sess == nullptr) && (n_out % 32) == 0 && (k % 16) == 0 &&
       ((reinterpret_cast<uintptr_t>(a_fp16) & 15u) == 0u)) {
     const int32_t n_tiles = n_out >> 5;
     // Use Split-K when grid is under-occupied (<164 tiles on 82 SMs) and no DP

@@ -15,6 +15,12 @@
 #include <cstdint>
 #include <math.h>
 
+namespace onecat::sm86::moe_detail {
+OnecatStatus launch_moe_mxfp4_latent_prefill_tc(
+    const OnecatMoeMxfp4LatentDesc* desc, const int32_t* ids, const float* wts,
+    cudaStream_t cu_stream);
+}  // namespace onecat::sm86::moe_detail
+
 namespace {
 
 using onecat::sm70::align_up_size;
@@ -950,6 +956,12 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
     return onecat::detail::check_cuda(dg.err, "moe_mxfp4_qpn_latent_forward");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  if (desc->num_tokens > 8 && !desc->defer_route_sum) {
+    OnecatStatus tc_st =
+        onecat::sm86::moe_detail::launch_moe_mxfp4_latent_prefill_tc(
+            desc, ids, wts, cu_stream);
+    if (tc_st != ONECAT_ERR_UNSUPPORTED) return tc_st;
+  }
   const int32_t S = desc->num_tokens * desc->top_k;
   const size_t inter_bytes =
       static_cast<size_t>(S) * desc->intermediate_size * sizeof(half);

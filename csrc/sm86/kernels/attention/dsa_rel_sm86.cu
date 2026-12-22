@@ -1115,6 +1115,12 @@ __global__ void kv_block_transfer_bytes_sm86_kernel(
 // Public C ABI Exports
 // ============================================================================
 
+namespace onecat::sm86::dsa_detail {
+OnecatStatus try_launch_dcp_mqa_prefill_tc16_d256_sm86(
+    const OnecatDcpTokenSparseMqaDesc* desc, int32_t dcp_size, int32_t n_sub,
+    int32_t tk_stride, cudaStream_t cu_stream, bool* launched);
+}
+
 extern "C" OnecatStatus onecat_attn_dcp_token_sparse_mqa(
     const OnecatDcpTokenSparseMqaDesc* desc, OnecatStream stream) {
   if (!desc || !desc->q || !desc->k_cache || !desc->v_cache ||
@@ -1141,6 +1147,12 @@ extern "C" OnecatStatus onecat_attn_dcp_token_sparse_mqa(
                   static_cast<unsigned>(desc->num_q_heads),
                   static_cast<unsigned>(n_sub));
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  {
+    bool ran_tc16 = false;
+    OnecatStatus tc_st = onecat::sm86::dsa_detail::try_launch_dcp_mqa_prefill_tc16_d256_sm86(
+        desc, dcp_size, n_sub, tk_stride, cu_stream, &ran_tc16);
+    if (ran_tc16) return tc_st;
+  }
   const bool bs_pow2 =
       (desc->block_size > 0) && ((desc->block_size & (desc->block_size - 1)) == 0);
   if (desc->head_dim == 256 && desc->num_q_heads == 8 && desc->num_kv_heads == 1 &&

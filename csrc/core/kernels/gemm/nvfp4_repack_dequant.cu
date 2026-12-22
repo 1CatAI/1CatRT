@@ -972,7 +972,19 @@ extern "C" OnecatStatus onecat_gemm_nvfp4(OnecatSession sess,
       (desc->layout == ONECAT_LAYOUT_NVFP4_QPN2) && (desc->bias == nullptr) &&
       (desc->global_scale == nullptr) && ((n_out_check % 32) == 0) &&
       ((desc->k % 128) == 0);
-  const int direct_m_limit = tiled_qpn2_ok ? 256 : (direct_hmma_ok ? 40 : 16);
+  int dev_cc_major = 7;
+  {
+    static int s_cc_major[16] = {0};
+    int cached = s_cc_major[dev_id & 15];
+    if (cached == 0) {
+      if (cudaDeviceGetAttribute(&cached, cudaDevAttrComputeCapabilityMajor, dev_id) != cudaSuccess) cached = 7;
+      s_cc_major[dev_id & 15] = cached;
+    }
+    dev_cc_major = cached;
+  }
+  const int direct_m_limit = (dev_cc_major >= 8)
+                                 ? (direct_hmma_ok ? 32 : 16)
+                                 : (tiled_qpn2_ok ? 256 : (direct_hmma_ok ? 40 : 16));
   if (desc->m <= direct_m_limit || desc->workspace == nullptr ||
       desc->workspace_bytes == 0) {
     return launch_nvfp4_direct_kernel(desc, cu_stream);
@@ -989,7 +1001,7 @@ extern "C" OnecatStatus onecat_gemm_nvfp4(OnecatSession sess,
   const bool qpn_align = (desc->layout != ONECAT_LAYOUT_NVFP4_RAW);
   const int n_align = qpn_align ? 32 : 1;
   const auto* gs_dev = static_cast<const float*>(desc->global_scale);
-  const bool use_lt_nn = qpn_align && (gs_dev == nullptr);
+  const bool use_lt_nn = (dev_cc_major == 7) && qpn_align && (gs_dev == nullptr);
 
   cublasHandle_t cublas = nullptr;
   OnecatStatus st = ONECAT_OK;

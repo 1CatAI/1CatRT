@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Shared Per-Device Cached cuBLASLt(OP_N, OP_N, FP32-accum)
-// Volta SM70 Prefill GEMM Engine (shared by NVFP4 QPN2 & FP8 QPN8 prefill).
+// Prefill GEMM Engine (shared by NVFP4 QPN2 & FP8 QPN8 prefill on SM70/SM86+).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 #pragma once
 
@@ -50,14 +50,16 @@ struct LtNnPlan {
 
 struct LtNnDevState {
   std::mutex mu;
+  int cc_major = 0;
   std::unordered_map<LtNnKey, LtNnPlan, LtNnKeyHash> plans;
 };
 
 inline LtNnDevState g_lt_nn_devs[16];
 
 inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, size_t ws_bytes,
-                                 int32_t m_lt, int32_t n_lt, int32_t k_lt,
-                                 int32_t lda, int32_t ldb, int32_t ldc) {
+                                 int cc_major, int32_t m_lt, int32_t n_lt,
+                                 int32_t k_lt, int32_t lda, int32_t ldb,
+                                 int32_t ldc) {
   LtNnPlan plan{};
   cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
   const cublasOperation_t op_n = CUBLAS_OP_N;
@@ -75,45 +77,45 @@ inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, size_t ws_bytes,
                              static_cast<uint64_t>(m_lt),
                              static_cast<uint64_t>(n_lt), ldc);
 
-  // Deterministically construct Volta's fastest batch-invariant FP32-accum NN
-  // kernel (s884gemm id=21, splitK=1, red=NONE). Never allow
-  // CUBLASLT_REDUCTION_SCHEME_INPLACE: on TP4 shapes (e.g. N=4096/3584, K=5120
-  // or o_proj N=5120, K=1536, M=1072), unmasked cuBLASLt heuristics pick
-  // splitK=2..3 with INPLACE FP16 reduction, rounding every K-slice to FP16
-  // before non-associative accumulation (~100x worse relL2 vs FP32 accum).
-  static constexpr int kTilesBig[4] = {24, 20, 18, 17};
-  static constexpr int kTilesMid[4] = {20, 17, 18, 24};
-  static constexpr int kTilesSmall[4] = {18, 17, 20, 24};
-  const int* tile_order =
-      (m_lt >= 256 && n_lt >= 128)
-          ? kTilesBig
-          : ((n_lt >= 128) ? kTilesMid : kTilesSmall);
-  for (int ti = 0; ti < 4; ++ti) {
-    const int tile_id = tile_order[ti];
-    cublasLtMatmulAlgo_t cand{};
-    if (cublasLtMatmulAlgoInit(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16F,
-                               CUDA_R_16F, CUDA_R_16F, CUDA_R_16F, 21,
-                               &cand) != CUBLAS_STATUS_SUCCESS) {
-      continue;
-    }
-    const uint32_t tile_u32 = static_cast<uint32_t>(tile_id);
-    const int32_t sk_one = 1;
-    const uint32_t red_none = CUBLASLT_REDUCTION_SCHEME_NONE;
-    cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_TILE_ID,
-                                         &tile_u32, sizeof(tile_u32));
-    cublasLtMatmulAlgoConfigSetAttribute(
-        &cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk_one, sizeof(sk_one));
-    cublasLtMatmulAlgoConfigSetAttribute(
-        &cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red_none,
-        sizeof(red_none));
-    cublasLtMatmulHeuristicResult_t chk{};
-    if (cublasLtMatmulAlgoCheck(lt, plan.op_desc, plan.lay_a, plan.lay_b,
-                                plan.lay_c, plan.lay_c, &cand, &chk) ==
-            CUBLAS_STATUS_SUCCESS &&
-        chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ws_bytes) {
-      plan.algo = cand;
-      plan.has_algo = true;
-      break;
+  // On Volta SM70 (cc_major == 7), deterministically construct s884gemm id=21
+  // with splitK=1, red=NONE. On Ampere+ (cc_major >= 8), NEVER force id=21
+  // because id=21 maps to single-stage s1688_128x128_stages_32x1 instead of
+  // 3-stage s16816_256x128_32x3.
+  if (cc_major == 7) {
+    static constexpr int kTilesBig[4] = {24, 20, 18, 17};
+    static constexpr int kTilesMid[4] = {20, 17, 18, 24};
+    static constexpr int kTilesSmall[4] = {18, 17, 20, 24};
+    const int* tile_order =
+        (m_lt >= 256 && n_lt >= 128)
+            ? kTilesBig
+            : ((n_lt >= 128) ? kTilesMid : kTilesSmall);
+    for (int ti = 0; ti < 4; ++ti) {
+      const int tile_id = tile_order[ti];
+      cublasLtMatmulAlgo_t cand{};
+      if (cublasLtMatmulAlgoInit(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16F,
+                                 CUDA_R_16F, CUDA_R_16F, CUDA_R_16F, 21,
+                                 &cand) != CUBLAS_STATUS_SUCCESS) {
+        continue;
+      }
+      const uint32_t tile_u32 = static_cast<uint32_t>(tile_id);
+      const int32_t sk_one = 1;
+      const uint32_t red_none = CUBLASLT_REDUCTION_SCHEME_NONE;
+      cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_TILE_ID,
+                                           &tile_u32, sizeof(tile_u32));
+      cublasLtMatmulAlgoConfigSetAttribute(
+          &cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk_one, sizeof(sk_one));
+      cublasLtMatmulAlgoConfigSetAttribute(
+          &cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red_none,
+          sizeof(red_none));
+      cublasLtMatmulHeuristicResult_t chk{};
+      if (cublasLtMatmulAlgoCheck(lt, plan.op_desc, plan.lay_a, plan.lay_b,
+                                  plan.lay_c, plan.lay_c, &cand, &chk) ==
+              CUBLAS_STATUS_SUCCESS &&
+          chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ws_bytes) {
+        plan.algo = cand;
+        plan.has_algo = true;
+        break;
+      }
     }
   }
   if (!plan.has_algo) {
@@ -164,12 +166,22 @@ inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, size_t ws_bytes,
         cublasLtMatmulAlgoConfigGetAttribute(
             &heur[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split_k,
             sizeof(split_k), &sz);
-        if (algo_id == 21 && tile_id == 24 && split_k < best_splitk) {
-          best_idx = i;
-          best_splitk = split_k;
-        } else if (algo_id == 21 && tile_id == 20 && split_k < alt_splitk) {
-          alt_idx = i;
-          alt_splitk = split_k;
+        if (cc_major == 7) {
+          if (algo_id == 21 && tile_id == 24 && split_k < best_splitk) {
+            best_idx = i;
+            best_splitk = split_k;
+          } else if (algo_id == 21 && tile_id == 20 && split_k < alt_splitk) {
+            alt_idx = i;
+            alt_splitk = split_k;
+          }
+        } else {
+          // Ampere+: prefer top-ranked heuristic with split_k == 1 (exact
+          // FP32 accumulation, s16816 multi-stage pipeline).
+          if (split_k == 1) {
+            best_idx = i;
+            break;
+          }
+          if (alt_idx < 0) alt_idx = i;
         }
       }
       if (best_idx < 0) best_idx = alt_idx;
@@ -212,26 +224,39 @@ inline OnecatStatus cublaslt_nn_f16_f32acc(
     return ONECAT_ERR_CUDA;
   }
   const size_t ws_bytes =
-      std::min<size_t>(raw_ws_bytes, 8ULL * 1024ULL * 1024ULL);
+      std::min<size_t>(raw_ws_bytes, 32ULL * 1024ULL * 1024ULL);
 
   auto& st = g_lt_nn_devs[dev & 15];
   LtNnPlan plan{};
   bool transient = false;
+  int cc_major = 0;
   const LtNnKey key{m_lt, n_lt, k_lt, lda, ldb, ldc};
   {
     std::lock_guard<std::mutex> lk(st.mu);
+    if (st.cc_major == 0) {
+      int maj = 7;
+      if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor,
+                                 dev) == cudaSuccess) {
+        st.cc_major = maj;
+      } else {
+        st.cc_major = 7;
+      }
+    }
+    cc_major = st.cc_major;
     auto it = st.plans.find(key);
     if (it != st.plans.end()) {
       plan = it->second;
     } else if (st.plans.size() < 512u) {
-      plan = build_lt_nn_plan(lt, ws_bytes, m_lt, n_lt, k_lt, lda, ldb, ldc);
+      plan = build_lt_nn_plan(lt, ws_bytes, cc_major, m_lt, n_lt, k_lt, lda,
+                              ldb, ldc);
       st.plans.emplace(key, plan);
     } else {
       transient = true;
     }
   }
   if (transient) {
-    plan = build_lt_nn_plan(lt, ws_bytes, m_lt, n_lt, k_lt, lda, ldb, ldc);
+    plan = build_lt_nn_plan(lt, ws_bytes, cc_major, m_lt, n_lt, k_lt, lda, ldb,
+                            ldc);
   }
 
   const float beta = 0.0f;

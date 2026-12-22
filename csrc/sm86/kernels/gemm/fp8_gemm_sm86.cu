@@ -598,10 +598,11 @@ __global__ __launch_bounds__(256, 4) void fp8_prepacked_dequant_slice_kernel(
       scales + static_cast<size_t>(col_global / block_n) * k_blocks;
   half* out_row = dst_fp16 + static_cast<size_t>(col_local) * k + k_base;
 
+const float sc_tile = (block_k >= 64) ? (__ldg(s_row + (k_base / block_k)) * 256.0f) : 0.0f;
 #pragma unroll
   for (int s = 0; s < 4; ++s) {
     const int32_t ko = s * 16 + t * 2;
-    const float sc = __ldg(s_row + (k_base + s * 16) / block_k) * 256.0f;
+    const float sc = (block_k >= 64) ? sc_tile : (__ldg(s_row + (k_base + s * 16) / block_k) * 256.0f);
     uint32_t h0, h1;
     fp8x4_to_h2x2_unscaled(wq[s], h0, h1);
     const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h0));

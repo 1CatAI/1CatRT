@@ -9,6 +9,7 @@
 #include "onecat/ops_attention_mla.h"
 
 #include "kernels/common/core_common.cuh"
+#include "kernels/common/sm86_mma.cuh"
 #include "runtime/internal.hpp"
 
 #include <algorithm>
@@ -237,6 +238,294 @@ __global__ void mla_ring_commit_sm86_kernel(
 // ============================================================================
 // 3. DCP-Sharded INT8 MLA Indexer, Attention & Combine+InvRoPE
 // ============================================================================
+
+// Native Ampere SM86 TC16 Prefill MLA INT8 DCP Indexer Scorer (BM=32, BN=64, D=128).
+// Loads K_i8[64][128] once per CTA (exact INT8->FP16 in [-128,127] via int8x4_to_h2x2),
+// double-buffers Q[32][128] across idx_heads via cp.async.cg, runs mma.m16n8k16 on
+// d=0..63 and d=64..127 separately so FP32 scales ks0/ks1 apply with full FP32 range,
+// and skips upper-triangle causal tiles immediately.
+__global__ __launch_bounds__(128, 2) void mla_index_score_int8_dcp_prefill_tc16_sm86_kernel(
+    const half* __restrict__ q_idx, const int8_t* __restrict__ k_i8,
+    const float* __restrict__ k_scales, const float* __restrict__ q_weights,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ token_to_seq,
+    const int32_t* __restrict__ positions, half* __restrict__ out_scores,
+    int32_t num_rows, int32_t idx_heads, int32_t page_size_comp,
+    int32_t max_blocks_per_seq, int32_t ratio, int32_t max_comp_len,
+    int32_t score_stride, int32_t dcp_size, int32_t dcp_rank,
+    int32_t v_dummy, int32_t p_dummy) {
+  using onecat::sm86::cp_async16_cg_zfill;
+  using onecat::sm86::cp_async_commit;
+  using onecat::sm86::cp_async_wait;
+  using onecat::sm86::int8x4_to_h2x2;
+  using onecat::sm86::ldmatrix_x4;
+  using onecat::sm86::mma_m16n8k16_f16;
+  using onecat::sm86::smem_u32_addr;
+
+  const int32_t row0 = static_cast<int32_t>(blockIdx.y) * 32;
+  const int32_t col0 = static_cast<int32_t>(blockIdx.x) * 64;
+  if (row0 >= num_rows || col0 >= score_stride) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t wm = warp >> 1;   // 0..1 (16 rows each)
+  const int32_t wn = warp & 1;    // 0..1 (32 cols each)
+  const int32_t g = lane >> 2;    // 0..7
+  const int32_t t = lane & 3;     // 0..3
+
+  const int32_t row_cnt = min(32, num_rows - row0);
+  const int32_t col_cnt = min(64, score_stride - col0);
+  const int32_t dcp_step = max(1, dcp_size);
+  const int32_t dcp_shift = __ffs(dcp_step) - 1;
+  const int32_t phys_bs = max(1, page_size_comp >> dcp_shift);
+  const int32_t ratio_safe = max(1, ratio);
+  const int32_t cpos0 = col0 * dcp_step + dcp_rank;
+
+  alignas(16) __shared__ half s_k[64][128];
+  alignas(16) __shared__ half s_q[2][32][128];
+  __shared__ float s_ks0[64];
+  __shared__ float s_ks1[64];
+  __shared__ int32_t s_k_slot[64];
+  __shared__ int32_t s_row_seq[32];
+  __shared__ int32_t s_row_vis[32];
+
+  if (tid < 32) {
+    if (tid < row_cnt) {
+      const int32_t r = row0 + tid;
+      s_row_seq[tid] = __ldg(token_to_seq + r);
+      const int32_t pos = __ldg(positions + r);
+      s_row_vis[tid] = min(max_comp_len, (pos + 1) / ratio_safe);
+    } else {
+      s_row_seq[tid] = -1;
+      s_row_vis[tid] = 0;
+    }
+  }
+  __syncthreads();
+
+  int32_t tile_max_vis = 0;
+#pragma unroll 1
+  for (int i = 0; i < row_cnt; ++i) {
+    tile_max_vis = max(tile_max_vis, s_row_vis[i]);
+  }
+  if (cpos0 >= tile_max_vis) {
+    const half neg_inf = __float2half(-65504.0f);
+    const int32_t total_elems = row_cnt * col_cnt;
+#pragma unroll 1
+    for (int idx = tid; idx < total_elems; idx += 128) {
+      const int32_t rr = idx / col_cnt;
+      const int32_t cc = idx - rr * col_cnt;
+      out_scores[static_cast<size_t>(row0 + rr) * score_stride + (col0 + cc)] =
+          neg_inf;
+    }
+    return;
+  }
+
+  uint32_t pending =
+      (row_cnt >= 32) ? 0xFFFFFFFFu : ((1u << static_cast<unsigned>(row_cnt)) - 1u);
+  while (pending != 0u) {
+    const int first_r = __ffs(pending) - 1;
+    const int32_t cur_seq = s_row_seq[first_r];
+    uint32_t cur_mask = 0u;
+    int32_t cur_max_vis = 0;
+#pragma unroll 1
+    for (int i = 0; i < row_cnt; ++i) {
+      if (((pending >> i) & 1u) != 0u && s_row_seq[i] == cur_seq) {
+        cur_mask |= (1u << i);
+        cur_max_vis = max(cur_max_vis, s_row_vis[i]);
+      }
+    }
+    pending &= ~cur_mask;
+
+    if (cpos0 >= cur_max_vis || cur_seq < 0) {
+      const half neg_inf = __float2half(-65504.0f);
+      const int32_t total_elems = row_cnt * col_cnt;
+#pragma unroll 1
+      for (int idx = tid; idx < total_elems; idx += 128) {
+        const int32_t rr = idx / col_cnt;
+        if (((cur_mask >> rr) & 1u) != 0u) {
+          const int32_t cc = idx - rr * col_cnt;
+          out_scores[static_cast<size_t>(row0 + rr) * score_stride +
+                     (col0 + cc)] = neg_inf;
+        }
+      }
+      continue;
+    }
+
+    if (tid < 64) {
+      const int32_t c_global = col0 + tid;
+      const int32_t cpos = c_global * dcp_step + dcp_rank;
+      int32_t slot = -1;
+      float ks0 = 0.0f;
+      float ks1 = 0.0f;
+      if (c_global < score_stride && cpos >= 0 && cpos < cur_max_vis) {
+        const int32_t lblk = cpos / page_size_comp;
+        const int32_t vblk =
+            __ldg(block_table +
+                  static_cast<size_t>(cur_seq) * max_blocks_per_seq + lblk);
+        if (vblk >= 0) {
+          const int32_t pblk = (v_dummy > 0 && vblk == v_dummy) ? p_dummy : vblk;
+          const int32_t boff = (cpos % page_size_comp) >> dcp_shift;
+          slot = pblk * phys_bs + boff;
+          ks0 = __ldg(k_scales + static_cast<size_t>(slot) * 2u + 0u);
+          ks1 = __ldg(k_scales + static_cast<size_t>(slot) * 2u + 1u);
+        }
+      }
+      s_k_slot[tid] = slot;
+      s_ks0[tid] = ks0;
+      s_ks1[tid] = ks1;
+    }
+    __syncthreads();
+
+#pragma unroll 1
+    for (int idx = tid; idx < 64 * 16; idx += 128) {
+      const int kr = idx >> 4;
+      const int c8 = idx & 15;
+      const int32_t slot = s_k_slot[kr];
+      uint4 val = make_uint4(0u, 0u, 0u, 0u);
+      if (slot >= 0) {
+        const uint2 q8 = *reinterpret_cast<const uint2*>(
+            k_i8 + static_cast<size_t>(slot) * 128u +
+            static_cast<size_t>(c8) * 8u);
+        int8x4_to_h2x2(q8.x, val.x, val.y);
+        int8x4_to_h2x2(q8.y, val.z, val.w);
+      }
+      *reinterpret_cast<uint4*>(&s_k[kr][(c8 ^ (kr & 7)) * 8]) = val;
+    }
+
+    auto issue_q_head = [&](int buf, int h) {
+#pragma unroll 1
+      for (int idx = tid; idx < 32 * 16; idx += 128) {
+        const int qr = idx >> 4;
+        const int c8 = idx & 15;
+        const bool valid = ((cur_mask >> qr) & 1u) != 0u;
+        const int32_t safe_r = valid ? (row0 + qr) : row0;
+        const half* src =
+            q_idx + (static_cast<size_t>(safe_r) * idx_heads + h) * 128u +
+            static_cast<size_t>(c8) * 8u;
+        cp_async16_cg_zfill(&s_q[buf][qr][(c8 ^ (qr & 7)) * 8], src, valid);
+      }
+      cp_async_commit();
+    };
+
+    issue_q_head(0, 0);
+
+    float tot[4][4] = {{0.0f}};
+    const int r_lo = wm * 16 + g;
+    const int r_hi = r_lo + 8;
+    const bool r_lo_ok = ((cur_mask >> r_lo) & 1u) != 0u;
+    const bool r_hi_ok = ((cur_mask >> r_hi) & 1u) != 0u;
+
+    for (int h = 0; h < idx_heads; ++h) {
+      const int buf = h & 1;
+      if (h + 1 < idx_heads) {
+        issue_q_head(buf ^ 1, h + 1);
+        cp_async_wait<1>();
+      } else {
+        cp_async_wait<0>();
+      }
+      __syncthreads();
+
+      float d0[4][4] = {{0.0f}};
+      float d1[4][4] = {{0.0f}};
+
+#pragma unroll 1
+      for (int ki = 0; ki < 4; ++ki) {
+        const int k_c8 = ki * 2;
+        const int a_r = wm * 16 + (lane & 15);
+        const int a_c8 = k_c8 + (lane >> 4);
+        const uint4 qa = ldmatrix_x4<false>(
+            smem_u32_addr(&s_q[buf][a_r][(a_c8 ^ (a_r & 7)) * 8]));
+#pragma unroll
+        for (int nb = 0; nb < 4; nb += 2) {
+          const int b_r = wn * 32 + nb * 8 + ((lane >> 4) * 8) + (lane & 7);
+          const int b_c8 = k_c8 + ((lane >> 3) & 1);
+          const uint4 kb = ldmatrix_x4<false>(
+              smem_u32_addr(&s_k[b_r][(b_c8 ^ (b_r & 7)) * 8]));
+          mma_m16n8k16_f16(d0[nb][0], d0[nb][1], d0[nb][2], d0[nb][3], qa.x,
+                           qa.y, qa.z, qa.w, kb.x, kb.y);
+          mma_m16n8k16_f16(d0[nb + 1][0], d0[nb + 1][1], d0[nb + 1][2],
+                           d0[nb + 1][3], qa.x, qa.y, qa.z, qa.w, kb.z, kb.w);
+        }
+      }
+
+#pragma unroll 1
+      for (int ki = 0; ki < 4; ++ki) {
+        const int k_c8 = 8 + ki * 2;
+        const int a_r = wm * 16 + (lane & 15);
+        const int a_c8 = k_c8 + (lane >> 4);
+        const uint4 qa = ldmatrix_x4<false>(
+            smem_u32_addr(&s_q[buf][a_r][(a_c8 ^ (a_r & 7)) * 8]));
+#pragma unroll
+        for (int nb = 0; nb < 4; nb += 2) {
+          const int b_r = wn * 32 + nb * 8 + ((lane >> 4) * 8) + (lane & 7);
+          const int b_c8 = k_c8 + ((lane >> 3) & 1);
+          const uint4 kb = ldmatrix_x4<false>(
+              smem_u32_addr(&s_k[b_r][(b_c8 ^ (b_r & 7)) * 8]));
+          mma_m16n8k16_f16(d1[nb][0], d1[nb][1], d1[nb][2], d1[nb][3], qa.x,
+                           qa.y, qa.z, qa.w, kb.x, kb.y);
+          mma_m16n8k16_f16(d1[nb + 1][0], d1[nb + 1][1], d1[nb + 1][2],
+                           d1[nb + 1][3], qa.x, qa.y, qa.z, qa.w, kb.z, kb.w);
+        }
+      }
+
+      const float w_lo =
+          (q_weights != nullptr && r_lo_ok)
+              ? __ldg(q_weights + static_cast<size_t>(row0 + r_lo) * idx_heads +
+                      h)
+              : 1.0f;
+      const float w_hi =
+          (q_weights != nullptr && r_hi_ok)
+              ? __ldg(q_weights + static_cast<size_t>(row0 + r_hi) * idx_heads +
+                      h)
+              : 1.0f;
+#pragma unroll
+      for (int nb = 0; nb < 4; ++nb) {
+        const int ce = wn * 32 + nb * 8 + 2 * t;
+        const float ks0e = s_ks0[ce];
+        const float ks0o = s_ks0[ce + 1];
+        const float ks1e = s_ks1[ce];
+        const float ks1o = s_ks1[ce + 1];
+        tot[nb][0] = fmaf(fmaxf(fmaf(d0[nb][0], ks0e, d1[nb][0] * ks1e), 0.0f),
+                          w_lo, tot[nb][0]);
+        tot[nb][1] = fmaf(fmaxf(fmaf(d0[nb][1], ks0o, d1[nb][1] * ks1o), 0.0f),
+                          w_lo, tot[nb][1]);
+        tot[nb][2] = fmaf(fmaxf(fmaf(d0[nb][2], ks0e, d1[nb][2] * ks1e), 0.0f),
+                          w_hi, tot[nb][2]);
+        tot[nb][3] = fmaf(fmaxf(fmaf(d0[nb][3], ks0o, d1[nb][3] * ks1o), 0.0f),
+                          w_hi, tot[nb][3]);
+      }
+      __syncthreads();
+    }
+
+    auto store_row = [&](int r_local, int sub_off) {
+      if (((cur_mask >> r_local) & 1u) == 0u) return;
+      const int32_t r_global = row0 + r_local;
+      const int32_t vis = s_row_vis[r_local];
+      half* out_row =
+          out_scores + static_cast<size_t>(r_global) * score_stride;
+#pragma unroll
+      for (int nb = 0; nb < 4; ++nb) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int c_local = wn * 32 + nb * 8 + 2 * t + e;
+          const int32_t c_global = col0 + c_local;
+          if (c_global < score_stride) {
+            const int32_t cpos = c_global * dcp_step + dcp_rank;
+            if (cpos < 0 || cpos >= vis) {
+              out_row[c_global] = __float2half(-65504.0f);
+            } else if (s_k_slot[c_local] >= 0) {
+              out_row[c_global] = __float2half(tot[nb][sub_off + e]);
+            }
+          }
+        }
+      }
+    };
+    store_row(r_lo, 0);
+    store_row(r_hi, 2);
+    __syncthreads();
+  }
+}
 
 __global__ __launch_bounds__(128, 4) void mla_index_score_int8_dcp_sm86_kernel(
     const half* __restrict__ q_idx, const int8_t* __restrict__ k_i8,
@@ -687,6 +976,25 @@ extern "C" OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   if (!desc || desc->num_rows <= 0) return ONECAT_OK;
   onecat::detail::ScopedDevice dg(resolve_device(sess, stream));
   if (dg.err != cudaSuccess) return onecat::detail::check_cuda(dg.err, "mi8");
+    if (desc->num_rows >= 16 && desc->num_cand_blocks == 0 &&
+      desc->cand_blocks == nullptr && desc->out_blk_max_fp16 == nullptr &&
+      desc->idx_heads > 0 && desc->score_stride > 0 &&
+      ((reinterpret_cast<uintptr_t>(desc->q_idx_fp16) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(desc->k_idx_cache_i8) & 7u) == 0u)) {
+    const dim3 tc_grid(static_cast<unsigned>(ceil_div(desc->score_stride, 64)),
+                       static_cast<unsigned>(ceil_div(desc->num_rows, 32)));
+    mla_index_score_int8_dcp_prefill_tc16_sm86_kernel<<<
+        tc_grid, 128, 0, onecat::detail::unwrap_stream(stream)>>>(
+        static_cast<const half*>(desc->q_idx_fp16),
+        static_cast<const int8_t*>(desc->k_idx_cache_i8),
+        desc->k_idx_scales_fp32, desc->q_weights_fp32, desc->block_table,
+        desc->token_to_seq, desc->positions,
+        static_cast<half*>(desc->out_scores_fp16), desc->num_rows,
+        desc->idx_heads, desc->page_size_comp, desc->max_blocks_per_seq,
+        desc->ratio, desc->max_comp_len, desc->score_stride, desc->dcp_size,
+        desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block);
+    return check_kernel_launch("mla_index_score_int8_dcp_prefill_tc16_sm86");
+  }
   const dim3 grid(static_cast<unsigned>(ceil_div(desc->score_stride, 4)),
                   static_cast<unsigned>(desc->num_rows));
   mla_index_score_int8_dcp_sm86_kernel<<<
