@@ -1427,3 +1427,7 @@ mod prefix_share_tests;
 #[cfg(test)]
 #[path = "state_tier_tests.rs"]
 mod state_tier_tests;
+
+#[cfg(test)]
+#[path = "ignore_eos_tests.rs"]
+mod ignore_eos_tests;
