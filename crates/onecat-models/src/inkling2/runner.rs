@@ -447,11 +447,7 @@ impl ModelRunner for Inkling2Rank {
             crate::blocks::dflash2::discrete_spec_capture_widths(self.mtp_steps())
         } else {
             let k = self.mtp_steps();
-            if k > 0 {
-                vec![k]
-            } else {
-                Vec::new()
-            }
+            if k > 0 { vec![k] } else { Vec::new() }
         }
     }
 

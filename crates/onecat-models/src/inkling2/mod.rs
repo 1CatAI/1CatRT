@@ -5,6 +5,7 @@
 
 mod attn_res;
 mod dspark;
+mod dspark_graph;
 mod dspark_load;
 mod dspark_markov;
 mod forward;
