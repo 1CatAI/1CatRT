@@ -456,7 +456,7 @@ impl Qwen4MoeRank {
                 local_kv_heads,
                 head_dim,
                 block_size,
-                plan.kv_codec,
+                tiered_kv::mtp_kv_codec(plan.kv_codec, plan.dcp_size, tiered_kv.is_some()),
                 total_virtual_blocks + 1,
                 qsa_page_size_idx,
                 qsa_indexer_dim,
