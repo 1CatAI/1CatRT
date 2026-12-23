@@ -707,6 +707,7 @@ fn compact_lane_preserves_wider_restricted_chunks_and_explicit_small_caps() {
     let policy = crate::lane_policy::LanePolicy {
         nvlink_full_mesh: true,
         compact: true,
+        off: false,
     };
     let plan = policy.resolve(&cfg, gpu, &model, 4096, 16 * GIB);
     assert!(plan.enabled);
@@ -714,4 +715,40 @@ fn compact_lane_preserves_wider_restricted_chunks_and_explicit_small_caps() {
     let small = policy.resolve(&cfg, gpu, &model, 512, 16 * GIB);
     assert_eq!((small.chunk_full, small.chunk_restricted), (512, 512));
     assert!(!small.prefer_main_when_idle);
+}
+
+#[test]
+fn no_prefill_lane_gives_its_reserve_to_the_kv_pool() {
+    // 108 SMs leave room for a lane beside the 64-SM Main Decode partition.
+    let mut hw = v100_ecc_on_32gb(4);
+    for d in &mut hw {
+        d.sm_count = 108;
+    }
+    let model = flash_next_model_cfg();
+    let cfg = EngineConfig {
+        tp_size: 4,
+        max_concurrency: 8,
+        max_context: 32768,
+        kv_codec: KvCodecKind::Int8PerTokenHead,
+        ..EngineConfig::default()
+    };
+    for compact_prefill_lane in [false, true] {
+        let resolve = |no_prefill_lane| {
+            let scheduler = crate::SchedulerPolicyConfig {
+                compact_prefill_lane,
+                no_prefill_lane,
+                ..Default::default()
+            };
+            SM70ExecutionPlan::resolve_with_scheduler_config(&cfg, &hw, &model, true, scheduler)
+                .unwrap()
+        };
+        let (on, off) = (resolve(false), resolve(true));
+        assert!(on.prefill_lane.enabled);
+        assert!(!off.prefill_lane.enabled);
+        assert_eq!(off.prefill_lane.estimated_vram_reserve_bytes, 0);
+        let reason = off.prefill_lane.disabled_reason.unwrap();
+        assert!(reason.contains("--no-prefill-lane"), "{reason}");
+        assert_eq!(off.prefill_chunk, on.prefill_chunk);
+        assert!(off.vram.num_kv_blocks > on.vram.num_kv_blocks);
+    }
 }

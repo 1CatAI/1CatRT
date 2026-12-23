@@ -45,6 +45,8 @@ onecat plan --model /path/to/models/Qwen3.8-27B-QUASAR-NVFP4 --tp 4 --json
 
 如果执行计划已启用同卡 Mini-PD，可在 `onecat plan`、`onecat bench` 和 `onecat serve` 中加上 `--compact-prefill-lane`。该选项默认关闭。它将独立预填区的全卡分块上限设为 1024 token 与受限分块中的较大值，保留原有硬件要求和 SM 分配。若分块因此缩小，单独到达的长请求会先用主路径的大分块，出现短请求竞争时可在分块边界转入独立预填区。多条长请求同时到达时，较小的分块可能延长预填时间。
 
+`--no-prefill-lane` 则关闭同卡 Mini-PD：所有提示都在主路径上分块预填，为独立预填区预留的显存归 KV 池使用。
+
 比较开关前后的 Mini-PD 分块、预留显存和实际 KV 容量。无论是否开启此选项，若任一卡在 CUDA Graph 捕获后的空闲显存低于独立预填区的预算，启动时会跳过该分区并记录原因。已分配的 KV 池保持原大小。
 
 ### 2. Qwen3.8-27B-NVFP4（内置 MTP-4，4×V100）
