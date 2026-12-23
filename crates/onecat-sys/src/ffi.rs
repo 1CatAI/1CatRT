@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20305;
+pub const ONECAT_ABI_VERSION: u32 = 20311;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -2966,6 +2966,52 @@ impl Default for OnecatMlaAttnDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaLatentInt8Desc {
+    pub q_fp16: *const c_void,
+    pub comp_cache_i8: *const c_void,
+    pub comp_scales_fp32: *const f32,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub topk_indices: *const i32,
+    pub out_fp16: *mut c_void,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub num_tokens: i32,
+    pub num_q_heads: i32,
+    pub head_dim: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub topk: i32,
+    pub softmax_scale: f32,
+}
+
+impl Default for OnecatMlaLatentInt8Desc {
+    fn default() -> Self {
+        Self {
+            q_fp16: std::ptr::null(),
+            comp_cache_i8: std::ptr::null(),
+            comp_scales_fp32: std::ptr::null(),
+            block_table: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            positions: std::ptr::null(),
+            topk_indices: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            num_tokens: 0,
+            num_q_heads: 0,
+            head_dim: 512,
+            max_blocks_per_seq: 0,
+            block_size: 16,
+            topk: 0,
+            softmax_scale: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatMlaPrepDesc {
     pub q_inout: *mut c_void,
     pub kv_raw_fp16: *const c_void,
@@ -3674,6 +3720,11 @@ impl Default for OnecatMoeNvfp4PrepackDesc {
     }
 }
 
+/// `scale_format` of the NVFP4 MoE descriptors: FP8 E4M3 raster (default).
+pub const ONECAT_NVFP4_SCALES_FP8: i32 = 0;
+/// `scale_format`: six-bit scale planes in the card order.
+pub const ONECAT_NVFP4_SCALES_S6_PLANES: i32 = 1;
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatMoeSkinnyNvfp4W13Desc {
@@ -3693,6 +3744,7 @@ pub struct OnecatMoeSkinnyNvfp4W13Desc {
     pub top_k: i32,
     pub swiglu_limit: f32,
     pub vec4_interleaved: bool,
+    pub scale_format: i32,
 }
 
 impl Default for OnecatMoeSkinnyNvfp4W13Desc {
@@ -3714,6 +3766,7 @@ impl Default for OnecatMoeSkinnyNvfp4W13Desc {
             top_k: 0,
             swiglu_limit: 0.0,
             vec4_interleaved: false,
+            scale_format: ONECAT_NVFP4_SCALES_FP8,
         }
     }
 }
@@ -3744,6 +3797,7 @@ pub struct OnecatMoeSkinnyNvfp4W2Desc {
     pub top_k: i32,
     pub num_experts: i32,
     pub vec4_packed: bool,
+    pub scale_format: i32,
 }
 
 impl Default for OnecatMoeSkinnyNvfp4W2Desc {
@@ -3772,6 +3826,7 @@ impl Default for OnecatMoeSkinnyNvfp4W2Desc {
             top_k: 0,
             num_experts: 0,
             vec4_packed: false,
+            scale_format: ONECAT_NVFP4_SCALES_FP8,
         }
     }
 }
@@ -3805,6 +3860,7 @@ pub struct OnecatMoeNvfp4GroupedDesc {
     pub vec4_interleaved: bool,
     pub per_expert_scale: *const f32,
     pub activation: OnecatMoeActivation,
+    pub scale_format: i32,
 }
 
 impl Default for OnecatMoeNvfp4GroupedDesc {
@@ -3836,6 +3892,7 @@ impl Default for OnecatMoeNvfp4GroupedDesc {
             vec4_interleaved: false,
             per_expert_scale: std::ptr::null(),
             activation: OnecatMoeActivation::ONECAT_MOE_ACT_SWIGLU,
+            scale_format: ONECAT_NVFP4_SCALES_FP8,
         }
     }
 }
@@ -4018,6 +4075,112 @@ impl Default for OnecatSconvStepDesc {
             channels: 0,
             kernel_size: 0,
             apply_silu: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatGemmFp16HeadBatchedDesc {
+    pub x: *const c_void,
+    pub w: *const c_void,
+    pub out: *mut c_void,
+    pub m: i32,
+    pub heads: i32,
+    pub k: i32,
+    pub n: i32,
+}
+
+impl Default for OnecatGemmFp16HeadBatchedDesc {
+    fn default() -> Self {
+        Self {
+            x: std::ptr::null(),
+            w: std::ptr::null(),
+            out: std::ptr::null_mut(),
+            m: 0,
+            heads: 0,
+            k: 0,
+            n: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatHadamard128Desc {
+    pub input_fp16: *const c_void,
+    pub output_fp16: *mut c_void,
+    pub num_rows: i32,
+    pub scale: f32,
+}
+
+impl Default for OnecatHadamard128Desc {
+    fn default() -> Self {
+        Self {
+            input_fp16: std::ptr::null(),
+            output_fp16: std::ptr::null_mut(),
+            num_rows: 0,
+            scale: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatPooledKeyDesc {
+    pub k_fp16: *const c_void,
+    pub gate_fp16: *const c_void,
+    pub ape_fp16: *const c_void,
+    pub positions: *const i32,
+    pub token_to_seq: *const i32,
+    pub state_slots: *const i32,
+    pub ring_k_fp16: *mut c_void,
+    pub ring_gate_fp16: *mut c_void,
+    pub pooled_fp16: *mut c_void,
+    pub num_tokens: i32,
+    pub pool_size: i32,
+    pub ring_size: i32,
+}
+
+impl Default for OnecatPooledKeyDesc {
+    fn default() -> Self {
+        Self {
+            k_fp16: std::ptr::null(),
+            gate_fp16: std::ptr::null(),
+            ape_fp16: std::ptr::null(),
+            positions: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            state_slots: std::ptr::null(),
+            ring_k_fp16: std::ptr::null_mut(),
+            ring_gate_fp16: std::ptr::null_mut(),
+            pooled_fp16: std::ptr::null_mut(),
+            num_tokens: 0,
+            pool_size: 0,
+            ring_size: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatPooledKeyExpandDesc {
+    pub pool_topk: *const i32,
+    pub positions: *const i32,
+    pub out_topk: *mut i32,
+    pub num_rows: i32,
+    pub topk_pools: i32,
+    pub pool_size: i32,
+}
+
+impl Default for OnecatPooledKeyExpandDesc {
+    fn default() -> Self {
+        Self {
+            pool_topk: std::ptr::null(),
+            positions: std::ptr::null(),
+            out_topk: std::ptr::null_mut(),
+            num_rows: 0,
+            topk_pools: 0,
+            pool_size: 0,
         }
     }
 }
@@ -6174,6 +6337,52 @@ impl Default for OnecatSpecRnnMarkovDesc {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatKdaRecurrentDesc {
+    pub qkv: *const c_void,
+    pub g_raw: *const c_void,
+    pub beta_raw: *const c_void,
+    pub a_log: *const c_void,
+    pub dt_bias: *const c_void,
+    pub ssm_state: *mut c_void,
+    pub state_slots: *const i32,
+    pub query_start_loc: *const i32,
+    pub output: *mut c_void,
+    pub num_seqs: i32,
+    pub num_tokens: i32,
+    pub num_heads: i32,
+    pub head_dim: i32,
+    pub qkv_row_stride: i32,
+    pub beta_row_stride: i32,
+    pub lower_bound: f32,
+    pub scale: f32,
+}
+
+impl Default for OnecatKdaRecurrentDesc {
+    fn default() -> Self {
+        Self {
+            qkv: std::ptr::null(),
+            g_raw: std::ptr::null(),
+            beta_raw: std::ptr::null(),
+            a_log: std::ptr::null(),
+            dt_bias: std::ptr::null(),
+            ssm_state: std::ptr::null_mut(),
+            state_slots: std::ptr::null(),
+            query_start_loc: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            num_seqs: 0,
+            num_tokens: 0,
+            num_heads: 0,
+            head_dim: 0,
+            qkv_row_stride: 0,
+            beta_row_stride: 0,
+            lower_bound: 0.0,
+            scale: 0.0,
+        }
+    }
+}
+
 // ============================================================================
 // C ABI Functions (1:1 exact match with csrc/core/include/onecat/*.h)
 // ============================================================================
@@ -6505,6 +6714,23 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_gemm_fp16(
         sess: OnecatSession,
         desc: *const OnecatGemmFp16Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gemm_fp16_head_batched(
+        sess: OnecatSession,
+        desc: *const OnecatGemmFp16HeadBatchedDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_hadamard128_fp16(
+        desc: *const OnecatHadamard128Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_pooled_key_update_fp16(
+        desc: *const OnecatPooledKeyDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_pooled_key_expand_topk(
+        desc: *const OnecatPooledKeyExpandDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_gemm_nvfp4(
@@ -7384,6 +7610,11 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatMlaAttnDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_attn_mla_latent_int8(
+        sess: OnecatSession,
+        desc: *const OnecatMlaLatentInt8Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_attn_mla_index_score_partial_fp16(
         sess: OnecatSession,
         desc: *const OnecatMlaIndexPartialDesc,
@@ -8165,6 +8396,10 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatVisionSdpaDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_vision_varlen_sdpa_tc_fp16(
+        desc: *const OnecatVisionSdpaDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_vision_spatial_merge_fp16(
         desc: *const OnecatVisionSpatialMergeDesc,
         stream: OnecatStream,
@@ -8208,6 +8443,19 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_tracer_flush_json(tracer: OnecatTracer, path: *const c_char) -> OnecatStatus;
     pub fn onecat_tracer_reset(tracer: OnecatTracer);
+    pub fn onecat_kda_recurrent_forward(
+        desc: *const OnecatKdaRecurrentDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_kda_gated_rmsnorm(
+        x_fp32: *const c_void,
+        gate: *const c_void,
+        weight: *const c_void,
+        out: *mut c_void,
+        num_rows: i32,
+        eps: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
 }
 
 #[repr(C)]
