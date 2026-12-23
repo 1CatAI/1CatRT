@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — Full `tool_choice` & `parallel_tool_calls` llguidance Lark/JSON-Schema compiler.
 
 use std::fmt::Write as _;
@@ -244,6 +245,9 @@ pub fn compile_tool_grammar(
     if let Some(c) = &mut constraint {
         c.qwen4_tool_tokens = matches!(opts.family, ParserFamily::Qwen4 | ParserFamily::Mistral5);
     }
+    if opts.family == ParserFamily::Mistral5 && opts.allow_optional_think {
+        constraint = constraint.map(|c| c.with_optional_thinking(opts.family));
+    }
     Ok(constraint)
 }
 
@@ -266,6 +270,7 @@ pub fn build_tool_lark(
         ParserFamily::Inkling2 => Ok(build_inkling2_lark(tools, require_call, opts)),
         ParserFamily::Gemma4 => Ok(build_gemma4_lark(tools, require_call, opts)),
         ParserFamily::Mistral5 => Ok(build_mistral5_lark(tools, require_call, opts)),
+        ParserFamily::MuseGlimmer => Ok(build_hermes_qwen_lark(tools, require_call, opts)),
     }
 }
 
@@ -301,11 +306,13 @@ pub fn build_json_with_optional_thinking_lark(schema: &Value, family: ParserFami
             let _ = writeln!(g, "start: think_block? WS? body");
             let _ = writeln!(g, "body: %json {schema_str}");
             append_mistral_think_rules(&mut g);
+            g.push_str("WS: /[ \\t\\r\\n]+/\n");
         }
         ParserFamily::Qwen
         | ParserFamily::Qwen4
         | ParserFamily::DeepSeekV41
         | ParserFamily::DeepSeekV32
+        | ParserFamily::MuseGlimmer
         | ParserFamily::Generic => {
             let _ = writeln!(g, "start: think_block? WS? body");
             let _ = writeln!(g, "body: %json {schema_str}");
@@ -507,6 +514,8 @@ fn build_inkling2_lark(
     g
 }
 
+pub(super) const MISTRAL_OPEN: &str = "mistral_open: \"[TOOL_CALLS]\"\n";
+
 fn build_mistral5_lark(
     tools: &[ToolDefinition],
     require_call: bool,
@@ -533,10 +542,10 @@ fn build_mistral5_lark(
         for (i, tool) in tools.iter().enumerate() {
             let schema_str =
                 serde_json::to_string(&tool.parameters).unwrap_or_else(|_| "{}".to_string());
-            let head = lark_literal(&format!("[TOOL_CALLS]{}", tool.name));
+            let head = lark_literal(&tool.name);
             let _ = writeln!(
                 g,
-                "call_{i}: {head} call_id_opt? \"[ARGS]\" args_{i}\nargs_{i}: %json {schema_str}"
+                "call_{i}: mistral_open {head} call_id_opt? \"[ARGS]\" args_{i}\nargs_{i}: %json {schema_str}"
             );
         }
     } else {
@@ -560,14 +569,18 @@ fn build_mistral5_lark(
     if opts.allow_optional_think {
         append_mistral_think_rules(&mut g);
     }
+    if require_call {
+        g.push_str(MISTRAL_OPEN);
+    }
     g
 }
 
 fn append_mistral_think_rules(g: &mut String) {
     let end_esc = escape_lark_regex_literal("[/THINK]");
-    g.push_str("think_block: \"[THINK]\" mistral_think_close WS?\n");
+    // A required call must start immediately. Whitespace here could consume the
+    // entire token budget after reasoning. The JSON rule owns its own separator.
+    g.push_str("think_block: \"[THINK]\" mistral_think_close\n");
     let _ = writeln!(g, "mistral_think_close[lazy]: /(.|\\n)*{end_esc}/");
-    g.push_str("WS: /[ \\t\\r\\n]+/\n");
 }
 
 pub(super) fn append_think_tag_rules(g: &mut String) {

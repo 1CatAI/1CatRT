@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Qwen4-MoE target layer loop orchestrator (safe Rust).
 
 use anyhow::Result;
@@ -106,6 +107,7 @@ impl Qwen4ExecView<'_> {
         };
 
         let mut sp_hc_active = false;
+        let mut ran_qsa = false;
         let mut hc_norm_done = false;
         let mut hc_inj_done = false;
         let mut hc_mix_done = false;
@@ -295,25 +297,28 @@ impl Qwen4ExecView<'_> {
                     ws_bytes,
                     stream,
                 )?,
-                Qwen4AttnBlock::FullOrQsa(attn) => self.run_qsa_or_full_attn_block(
-                    sess,
-                    comm,
-                    attn,
-                    attn_in_ptr,
-                    attn_out_dst,
-                    ptrs,
-                    num_seqs,
-                    num_tokens,
-                    max_q_len,
-                    max_kv_len,
-                    max_blocks_per_seq,
-                    softmax_scale,
-                    q_dim_local,
-                    can_hcx_after_attn,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )?,
+                Qwen4AttnBlock::FullOrQsa(attn) => {
+                    ran_qsa = true;
+                    self.run_qsa_or_full_attn_block(
+                        sess,
+                        comm,
+                        attn,
+                        attn_in_ptr,
+                        attn_out_dst,
+                        ptrs,
+                        num_seqs,
+                        num_tokens,
+                        max_q_len,
+                        max_kv_len,
+                        max_blocks_per_seq,
+                        softmax_scale,
+                        q_dim_local,
+                        can_hcx_after_attn,
+                        ws_ptr,
+                        ws_bytes,
+                        stream,
+                    )?
+                }
             };
 
             let mut mlp_in_ptr = DevicePtr::from_buf(&sc.d_hidden);
@@ -517,10 +522,7 @@ impl Qwen4ExecView<'_> {
             }
         }
 
-        // Standalone HC-MTP reads full `[num_tokens, hyper_dim]` from `sc.d_hyper` after target
-        // layers finish (prefill KV sync, prefill lane, and speculative verify). One in-place
-        // AllGather restores bit-identical `d_hyper` on every TP rank while keeping all interior
-        // HC steps 4x sequence-parallel.
+        // Standalone HC-MTP reads full `[num_tokens, hyper_dim]` from `sc.d_hyper`.
         if sp_hc_active && mtp_needs_hyper {
             let hyper_row_bytes = (sh.hyper_dim as usize) * 2;
             ops_comm::all_gather(
@@ -532,7 +534,9 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         }
-
+        if ran_qsa {
+            self.tiered_join_write_behind(stream)?;
+        }
         Ok(true)
     }
 

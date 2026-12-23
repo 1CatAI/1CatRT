@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Same-GPU Mini-PD `PrefillLaneRunner` for `Mistral5Rank` (NemoChonk).
 //
 // Shares read-only weights (incl. `OnceLock<DownProjRepCache>`), `HybridGdnPool`, DCP-DSA KV
@@ -195,7 +196,7 @@ impl PrefillLaneRunner for Mistral5PrefillLaneRunner {
         let dims = step.forward_dims();
         let _ = self
             .exec_view()
-            .forward_backbone(sess, comm, dims, None, None, stream)?;
+            .forward_backbone(sess, comm, dims, None, None, None, stream)?;
 
         // 5. Populate shared FP16 MTP3 KV + INT8 indexer cache for intermediate prefill chunks.
         if let Some(ref mtp_sc) = self.mtp_scratch

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Exact-FP16 M8-Packed HMMA884 Decode/Verify Weight Packer & Dispatch for
 // Mistral 5 (NemoChonk). Zero quantization, zero output distribution shift, 800-835 GB/s HBM2.
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).
@@ -27,10 +28,12 @@ use super::types::{
 const GIB: usize = 1024 * 1024 * 1024;
 /// Minimum free VRAM headroom preserved for KV cache + scratch + GDP state after static M8 packing.
 pub(super) const MIN_FREE_AFTER_STATIC_M8: usize = 5 * GIB;
-/// Maximum decode/verify token batch served by exact-FP16 M8-packed HMMA884 kernels (`1..=32`).
+/// Maximum decode/verify token batch served by exact-FP16 M8/M16/M32 packed HMMA884 kernels (`1..=32`).
+/// Above `32` tokens (`C=12/16`, `M=48/64`), SMEM-tiled cuBLASLt HMMA884 outperforms register-only
+/// wide packed kernels while `M <= 32` (`C=1..8`) gets single-pass packed weight reads.
 pub(super) const M8_PACKED_MAX_TOKENS: i32 = 32;
 
-/// Pre-packed exact-FP16 `[N/tile, K/16, tile, 16]` decode weight for `1 <= M <= 32`.
+/// Pre-packed exact-FP16 `[N/tile, K/16, tile, 16]` decode weight for `1 <= M <= 64`.
 pub(super) struct PackedFp16M8 {
     pub(super) buf: DeviceBuffer,
     pub(super) n: i32,

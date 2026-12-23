@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-Rust bounded-FD Safetensors reader supporting F8_E8M0, FP8, BF16, FP16, FP32, and INT dtypes.
 
 use std::collections::{BTreeSet, HashMap};
@@ -15,7 +16,7 @@ const MAX_ST_HEADER_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_OPEN_SHARDS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RawStDtype {
+pub enum RawStDtype {
     F16,
     Bf16,
     F32,
@@ -83,10 +84,10 @@ impl RawStDtype {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RawStMeta {
-    pub(crate) dtype: RawStDtype,
-    pub(crate) shape: Vec<usize>,
-    pub(crate) byte_len: usize,
+pub struct RawStMeta {
+    pub dtype: RawStDtype,
+    pub shape: Vec<usize>,
+    pub byte_len: usize,
 }
 
 struct RawStEntry {
@@ -101,7 +102,7 @@ struct IndexJson {
 }
 
 /// Safe, thread-safe, bounded-FD Safetensors reader supporting `F8_E8M0` and huge sharded checkpoints.
-pub(crate) struct RawSafetensorsStore {
+pub struct RawSafetensorsStore {
     shard_paths: Vec<PathBuf>,
     entries: HashMap<String, RawStEntry>,
     keys: Vec<String>,
@@ -109,7 +110,7 @@ pub(crate) struct RawSafetensorsStore {
 }
 
 impl RawSafetensorsStore {
-    pub(crate) fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path) -> Result<Self> {
         if !path.exists() {
             bail!("safetensors path '{}' does not exist", path.display());
         }
@@ -231,7 +232,7 @@ impl RawSafetensorsStore {
         self.entries.contains_key(key)
     }
 
-    pub(crate) fn meta(&self, key: &str) -> Option<&RawStMeta> {
+    pub fn meta(&self, key: &str) -> Option<&RawStMeta> {
         self.entries.get(key).map(|e| &e.meta)
     }
 
@@ -246,7 +247,7 @@ impl RawSafetensorsStore {
             .map(|&k| k.to_string())
     }
 
-    pub(crate) fn read_tensor(&self, key: &str) -> Result<Vec<u8>> {
+    pub fn read_tensor(&self, key: &str) -> Result<Vec<u8>> {
         let e = self
             .entries
             .get(key)
@@ -260,12 +261,7 @@ impl RawSafetensorsStore {
         Ok(buf)
     }
 
-    pub(crate) fn read_row_slice(
-        &self,
-        key: &str,
-        row_start: usize,
-        row_count: usize,
-    ) -> Result<Vec<u8>> {
+    pub fn read_row_slice(&self, key: &str, row_start: usize, row_count: usize) -> Result<Vec<u8>> {
         let e = self
             .entries
             .get(key)

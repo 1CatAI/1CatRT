@@ -1,19 +1,25 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Model `generation_config.json` default sampling resolver,
 // Anthropic `document` block extractor, and `thinking.budget_tokens` TokenMaskProvider.
-
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64::Engine as _;
-use onecat_engine::request::TokenMaskProvider;
 use onecat_engine::{MAX_TOP_LOGPROBS, SamplingParams};
 use serde_json::Value;
 
 use crate::parsers::ParserFamily;
+#[cfg(test)]
+use crate::thinking_budget::single_token_bitmask;
+pub use crate::thinking_budget::{
+    ThinkingBudgetMask, resolve_openai_thinking_controls, wrap_thinking_budget,
+};
+#[cfg(test)]
+use onecat_engine::request::TokenMaskProvider;
+#[cfg(test)]
+use std::sync::Arc;
 
 /// Maximum supported candidate choices (`n`) per OpenAI request.
 pub const MAX_CHOICES_N: usize = 16;
@@ -320,22 +326,25 @@ impl DefaultSamplingConfig {
     /// (DeepSeek-V4.1: T=1.0, top_p=1.0; Mistral 5: T=1.0, top_p=1.0, min_p=0.005).
     pub fn family_fallback(arch_hint: &str) -> Self {
         let low = arch_hint.to_ascii_lowercase();
-        if low.contains("deepseek_v4") || low.contains("deepseek-v4") || low.contains("deepseekv4")
-        {
+        let has = |keys: &[&str]| keys.iter().any(|k| low.contains(k));
+        if has(&["deepseek_v4", "deepseek-v4", "deepseekv4"]) {
             Self {
                 temperature: Some(1.0),
                 top_p: Some(1.0),
                 ..Self::default()
             }
-        } else if low.contains("mistral5")
-            || low.contains("mistral-5")
-            || low.contains("mistral_5")
-            || low.contains("nemochonk")
-        {
+        } else if has(&["mistral5", "mistral-5", "mistral_5", "nemochonk"]) {
             Self {
                 temperature: Some(1.0),
                 top_p: Some(1.0),
                 min_p: Some(0.005),
+                ..Self::default()
+            }
+        } else if crate::parsers::muse_glimmer::is_muse_glimmer_ident(&low) {
+            Self {
+                temperature: Some(1.0),
+                top_p: Some(0.95),
+                top_k: Some(64),
                 ..Self::default()
             }
         } else {
@@ -520,270 +529,6 @@ pub fn find_open_think_token_for_family(
 /// Finds the model's closing reasoning tag token ID (`</think>`, `<|/content_thinking|>`, `<channel|>`).
 pub fn find_close_think_token(vocab_pieces: &[String]) -> Option<(i32, &'static str)> {
     find_close_think_token_for_family(vocab_pieces, ParserFamily::Generic)
-}
-
-fn single_token_bitmask(token_id: i32, vocab_size: usize) -> Vec<u32> {
-    let mut bits = vec![0u32; vocab_size.div_ceil(32)];
-    if token_id >= 0 && (token_id as usize) < vocab_size {
-        let idx = token_id as usize;
-        bits[idx >> 5] |= 1u32 << (idx & 31);
-    }
-    bits
-}
-
-/// Enforces Anthropic `thinking.budget_tokens` by forcing the model's closing reasoning tag
-/// (`</think>` / `<|end_message|>` / `<channel|>`) once thinking steps reach the budget,
-/// allowing an optional step-0 opening reasoning token when `!implicit_thinking`, and
-/// delegating seamlessly to any inner grammar/tool constraint after thinking closes.
-pub struct ThinkingBudgetMask {
-    budget_tokens: usize,
-    close_token_id: i32,
-    close_tag: &'static str,
-    open_token_id: Option<i32>,
-    implicit_thinking: bool,
-    inner: Option<Arc<dyn TokenMaskProvider>>,
-    thinking_steps: AtomicUsize,
-}
-
-impl ThinkingBudgetMask {
-    pub fn new(
-        budget_tokens: usize,
-        close_token_id: i32,
-        close_tag: &'static str,
-        implicit_thinking: bool,
-        inner: Option<Arc<dyn TokenMaskProvider>>,
-    ) -> Self {
-        Self {
-            budget_tokens: budget_tokens.max(1),
-            close_token_id,
-            close_tag,
-            open_token_id: None,
-            implicit_thinking,
-            inner,
-            thinking_steps: AtomicUsize::new(0),
-        }
-    }
-
-    pub fn with_open_think_token(mut self, open_token_id: Option<i32>) -> Self {
-        self.open_token_id = open_token_id;
-        self
-    }
-
-    fn is_in_thinking(&self, prefix: &str) -> bool {
-        if prefix.contains(self.close_tag) {
-            return false;
-        }
-        let trimmed = prefix.trim_start();
-        self.implicit_thinking
-            || trimmed.starts_with("<think>")
-            || trimmed.starts_with("[THINK]")
-            || trimmed.starts_with("<|content_thinking|>")
-            || trimmed.starts_with("<|message_model|><|content_thinking|>")
-            || trimmed.starts_with("<|channel>thought")
-            || trimmed.starts_with("<|channel>")
-    }
-
-    fn should_allow_open_think(&self, prefix: &str) -> bool {
-        !self.implicit_thinking
-            && prefix.is_empty()
-            && self.thinking_steps.load(Ordering::Relaxed) == 0
-    }
-
-    fn build_thinking_spec_masks(
-        &self,
-        closed_prefix: &str,
-        draft_tokens: &[i32],
-        base_step: usize,
-        vocab_size: usize,
-    ) -> Vec<Option<Vec<u32>>> {
-        let mut masks: Vec<Option<Vec<u32>>> = Vec::with_capacity(draft_tokens.len() + 1);
-        for j in 0..=draft_tokens.len() {
-            if j > 0 && draft_tokens[j - 1] == self.close_token_id {
-                if let Some(ref inner) = self.inner
-                    && let Some(tail) =
-                        inner.spec_verify_bitmasks(closed_prefix, &draft_tokens[j..], vocab_size)
-                {
-                    masks.extend(tail);
-                } else {
-                    masks.resize_with(draft_tokens.len() + 1, || None);
-                }
-                return masks;
-            }
-            if base_step + j >= self.budget_tokens {
-                masks.push(Some(single_token_bitmask(self.close_token_id, vocab_size)));
-            } else {
-                masks.push(None);
-            }
-        }
-        masks
-    }
-}
-
-impl TokenMaskProvider for ThinkingBudgetMask {
-    fn allowed_token_mask(&self, prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
-        if self.is_in_thinking(prefix) {
-            let step = self.thinking_steps.fetch_add(1, Ordering::Relaxed);
-            if step >= self.budget_tokens {
-                let mut mask = vec![0u8; vocab_size];
-                if self.close_token_id >= 0 && (self.close_token_id as usize) < vocab_size {
-                    mask[self.close_token_id as usize] = 1;
-                }
-                return Some(mask);
-            }
-            return None;
-        }
-        let mut mask = self
-            .inner
-            .as_ref()
-            .and_then(|m| m.allowed_token_mask(prefix, vocab_size))?;
-        if self.should_allow_open_think(prefix)
-            && let Some(open_id) = self.open_token_id
-            && open_id >= 0
-            && (open_id as usize) < mask.len()
-        {
-            mask[open_id as usize] = 1;
-        }
-        Some(mask)
-    }
-
-    fn allowed_token_bitmask(&self, prefix: &str, vocab_size: usize) -> Option<Vec<u32>> {
-        if self.is_in_thinking(prefix) {
-            let step = self.thinking_steps.fetch_add(1, Ordering::Relaxed);
-            if step >= self.budget_tokens {
-                return Some(single_token_bitmask(self.close_token_id, vocab_size));
-            }
-            return None;
-        }
-        let mut bits = self
-            .inner
-            .as_ref()
-            .and_then(|m| m.allowed_token_bitmask(prefix, vocab_size))?;
-        if self.should_allow_open_think(prefix)
-            && let Some(open_id) = self.open_token_id
-            && open_id >= 0
-            && (open_id as usize) < vocab_size
-        {
-            let idx = open_id as usize;
-            bits[idx >> 5] |= 1u32 << (idx & 31);
-        }
-        Some(bits)
-    }
-
-    fn forced_tokens(&self, prefix: &str, vocab_size: usize) -> Vec<i32> {
-        if self.is_in_thinking(prefix) {
-            if self.thinking_steps.load(Ordering::Relaxed) >= self.budget_tokens {
-                return vec![self.close_token_id];
-            }
-            return Vec::new();
-        }
-        if self.should_allow_open_think(prefix) && self.open_token_id.is_some() {
-            return Vec::new();
-        }
-        self.inner
-            .as_ref()
-            .map_or_else(Vec::new, |m| m.forced_tokens(prefix, vocab_size))
-    }
-
-    fn spec_verify_bitmasks(
-        &self,
-        prefix: &str,
-        draft_tokens: &[i32],
-        vocab_size: usize,
-    ) -> Option<Vec<Option<Vec<u32>>>> {
-        if self.is_in_thinking(prefix) {
-            let base_step = self.thinking_steps.load(Ordering::Relaxed);
-            let closed_prefix = format!("{prefix}{}", self.close_tag);
-            let masks =
-                self.build_thinking_spec_masks(&closed_prefix, draft_tokens, base_step, vocab_size);
-            return masks.iter().any(Option::is_some).then_some(masks);
-        }
-        let mut masks = self
-            .inner
-            .as_ref()
-            .and_then(|m| m.spec_verify_bitmasks(prefix, draft_tokens, vocab_size))?;
-        if self.should_allow_open_think(prefix)
-            && let Some(open_id) = self.open_token_id
-        {
-            if let Some(Some(bits)) = masks.first_mut()
-                && open_id >= 0
-                && (open_id as usize) < vocab_size
-            {
-                let idx = open_id as usize;
-                bits[idx >> 5] |= 1u32 << (idx & 31);
-            }
-            if draft_tokens.first().copied() == Some(open_id) {
-                let open_tag = if self.close_tag == "[/THINK]" {
-                    "[THINK]"
-                } else {
-                    "<think>"
-                };
-                let closed_prefix = format!("{open_tag}{}", self.close_tag);
-                let tail = self.build_thinking_spec_masks(
-                    &closed_prefix,
-                    &draft_tokens[1..],
-                    0,
-                    vocab_size,
-                );
-                masks.truncate(1);
-                masks.extend(tail);
-            }
-        }
-        Some(masks)
-    }
-
-    fn supports_spec_verify(&self, prefix: &str) -> bool {
-        if self.is_in_thinking(prefix) {
-            return false;
-        }
-        if self.should_allow_open_think(prefix) && self.open_token_id.is_some() {
-            return false;
-        }
-        self.inner
-            .as_ref()
-            .is_none_or(|m| m.supports_spec_verify(prefix))
-    }
-}
-
-/// Resolves `(enable_thinking, thinking_budget)` for OpenAI `/v1/chat/completions`, honoring
-/// `enable_thinking`, `thinking_token_budget` (aliases `thinking_budget` / `max_thinking_tokens`),
-/// and optional Anthropic-style `thinking: { type, budget_tokens }` (#1862).
-pub fn resolve_openai_thinking_controls(
-    enable_thinking: Option<bool>,
-    thinking_token_budget: Option<usize>,
-    thinking: Option<&crate::anthropic_types::AnthropicThinkingConfig>,
-) -> (Option<bool>, Option<usize>) {
-    let eff_enable = enable_thinking
-        .or_else(|| thinking.map(|th| !th.kind.eq_ignore_ascii_case("disabled")))
-        .or_else(|| (thinking_token_budget == Some(0)).then_some(false));
-    if eff_enable == Some(false) {
-        return (Some(false), None);
-    }
-    let budget = thinking_token_budget.filter(|&b| b > 0).or_else(|| {
-        thinking
-            .filter(|th| !th.kind.eq_ignore_ascii_case("disabled"))
-            .and_then(|th| th.budget_tokens)
-            .filter(|&b| b > 0)
-    });
-    (eff_enable, budget)
-}
-
-/// Wraps an optional base token mask with [`ThinkingBudgetMask`] when a positive budget and
-/// model closing-reasoning token are both present.
-pub fn wrap_thinking_budget(
-    base_mask: Option<Arc<dyn TokenMaskProvider>>,
-    budget: Option<usize>,
-    close_think_token: Option<(i32, &'static str)>,
-    open_think_token: Option<i32>,
-    implicit_thinking: bool,
-) -> Option<Arc<dyn TokenMaskProvider>> {
-    if let (Some(b), Some((close_id, close_tag))) = (budget.filter(|&n| n > 0), close_think_token) {
-        Some(Arc::new(
-            ThinkingBudgetMask::new(b, close_id, close_tag, implicit_thinking, base_mask)
-                .with_open_think_token(open_think_token),
-        ))
-    } else {
-        base_mask
-    }
 }
 
 #[cfg(test)]

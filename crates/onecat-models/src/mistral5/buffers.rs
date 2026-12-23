@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Mistral 5 (NemoChonk) runtime scratch, GDP pool, DCP-DSA KV & MTP3 allocator.
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).
 
@@ -12,7 +13,7 @@ use onecat_ops::{
 use onecat_plan::{KvCodecKind, ModelConfig, SM70ExecutionPlan, VramBudget};
 use tracing::{info, warn};
 
-use crate::blocks::gdn_pool::compute_dynamic_prefix_gdn_slots_with_kv_floor;
+use crate::blocks::gdn_pool::prefix_slots_with_ratio;
 use crate::blocks::{
     GdnPoolConfig, HybridGdnPool, LmHeadConfig, StepDeviceStaging, StepStagingConfig,
     UnifiedLmHead, resolve_max_batch,
@@ -23,6 +24,7 @@ use super::types::{
     Mistral5DsaKvLayer, Mistral5DsaKvPool, Mistral5MtpState, Mistral5RuntimeAlloc, Mistral5Scratch,
     Mistral5ScratchCfg, Mistral5Weights,
 };
+use super::vision::MISTRAL5_VISION_SCRATCH_RESERVE_BYTES;
 use super::{compute_warmup_vram_reserve, qpn8_qpn4_bytes};
 
 pub(super) const MIB: usize = 1024 * 1024;
@@ -490,6 +492,8 @@ fn alloc_mtp_state(
         bt_shadow: vec![Vec::new(); bt_rows],
         bt_shadow_valid: vec![false; bt_rows],
         last_t2s_key: None,
+        stochastic: None,
+        last_draft_dist: None,
     })
 }
 
@@ -501,6 +505,7 @@ pub(super) fn alloc_mistral5_runtime(
     weights: &Mistral5Weights,
     num_gdp_layers: usize,
     num_dsa_layers: usize,
+    has_vision: bool,
     rank: usize,
     stream: OnecatStream,
 ) -> Result<Mistral5RuntimeAlloc> {
@@ -644,7 +649,7 @@ pub(super) fn alloc_mistral5_runtime(
     let free_after = pre_kv_free.saturating_sub(
         base_gdn_b + mtp_res + step_io_res + prefill_lane_res + warmup_res + KV_SAFETY_MARGIN_BYTES,
     );
-    let (_, prefix_budget_bytes) = compute_dynamic_prefix_gdn_slots_with_kv_floor(
+    let (_, prefix_budget_bytes) = prefix_slots_with_ratio(
         plan.enable_prefix_cache,
         num_gdp_layers,
         conv_sb,
@@ -652,6 +657,7 @@ pub(super) fn alloc_mistral5_runtime(
         free_after,
         max_batch,
         min_kv_b,
+        plan.scheduler.prefix_state_vram_ratio,
     );
     let gdn_pool = HybridGdnPool::alloc_with_conv_dim(
         sess,
@@ -676,13 +682,15 @@ pub(super) fn alloc_mistral5_runtime(
     let h_gdn_state_slots = PinnedBuf::filled(max_batch, gdn_pool.phys_dummy_slot)?;
     let d_verify_out_gdn_slots = sess.alloc_zeroed(verify_out_cap * 4, stream)?;
 
+    let vision_res = usize::from(has_vision) * MISTRAL5_VISION_SCRATCH_RESERVE_BYTES;
     let kv_layout = compute_dsa_kv_block_layout(DsaKvLayoutArgs {
         free_vram_bytes: device_query(sess.device_id())?.free_vram_bytes as usize,
         safety_margin_bytes: KV_SAFETY_MARGIN_BYTES
             + step_io_res
             + mtp_res
             + warmup_res
-            + prefill_lane_res,
+            + prefill_lane_res
+            + vision_res,
         kv_codec_kind: plan.kv_codec,
         num_dsa_layers,
         has_mtp,
@@ -738,18 +746,16 @@ pub(super) fn alloc_mistral5_runtime(
     let mtp_kv_layer = has_mtp
         .then(|| alloc_dsa_kv_layer(sess, &kv_layout, true, stream))
         .transpose()?;
+    let mtp_dims = [
+        hidden,
+        max_step_tokens,
+        usable_gdn,
+        mtp_steps,
+        mtp_mb,
+        max_batch,
+    ];
     let mtp = has_mtp
-        .then(|| {
-            let dims = [
-                hidden,
-                max_step_tokens,
-                usable_gdn,
-                mtp_steps,
-                mtp_mb,
-                max_batch,
-            ];
-            alloc_mtp_state(sess, dims, stream)
-        })
+        .then(|| alloc_mtp_state(sess, mtp_dims, stream))
         .transpose()?;
 
     ops_mem::stream_sync(stream)?;

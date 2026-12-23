@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — `ModelRunner` Implementation for `Gemma4Rank` (CUDA Graph Capture/Replay,
 // Dual-Arena HiCache KV DMA, Q-Only MTP / N-gram Speculation, and Real GPU Embeddings).
 //
@@ -429,6 +430,66 @@ impl ModelRunner for Gemma4Rank {
             )?;
         }
         Ok(off)
+    }
+
+    fn init_hicache_packer(&mut self, sess: &Session, stream: OnecatStream) -> Result<()> {
+        if let Some(ref s) = self.bufs.sliding_kv_arena {
+            s.init_page_first_packer(sess, stream)?;
+        }
+        if let Some(ref f) = self.bufs.full_kv_arena {
+            f.init_page_first_packer(sess, stream)?;
+        }
+        Ok(())
+    }
+
+    fn evict_kv_blocks_batch_to_host_async(
+        &self,
+        ops: &[(usize, HostMutPtr)],
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        let s_bytes = self
+            .bufs
+            .sliding_kv_arena
+            .as_ref()
+            .map_or(0, |a| a.host_bytes_per_block());
+        let mut total = 0usize;
+        if let Some(ref s) = self.bufs.sliding_kv_arena {
+            total += s.evict_blocks_batch_to_host_async(ops, dma_stream, done_event)?;
+        }
+        if let Some(ref f) = self.bufs.full_kv_arena {
+            let shifted: Vec<(usize, HostMutPtr)> = ops
+                .iter()
+                .map(|&(id, p)| (id, p.byte_add(s_bytes)))
+                .collect();
+            total += f.evict_blocks_batch_to_host_async(&shifted, dma_stream, done_event)?;
+        }
+        Ok(total)
+    }
+
+    fn prefetch_kv_blocks_batch_from_host_async(
+        &self,
+        ops: &[(HostPtr, usize)],
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        let s_bytes = self
+            .bufs
+            .sliding_kv_arena
+            .as_ref()
+            .map_or(0, |a| a.host_bytes_per_block());
+        let mut total = 0usize;
+        if let Some(ref s) = self.bufs.sliding_kv_arena {
+            total += s.prefetch_blocks_batch_from_host_async(ops, dma_stream, done_event)?;
+        }
+        if let Some(ref f) = self.bufs.full_kv_arena {
+            let shifted: Vec<(HostPtr, usize)> = ops
+                .iter()
+                .map(|&(p, id)| (p.byte_add(s_bytes), id))
+                .collect();
+            total += f.prefetch_blocks_batch_from_host_async(&shifted, dma_stream, done_event)?;
+        }
+        Ok(total)
     }
 
     fn prefetch_kv_block_from_host_async(

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unified streaming tool-call parser facade & comprehensive unit tests.
 
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use super::dsml::{DsmlStreamParser, InklingToolStreamParser};
 use super::gemma4::Gemma4ToolStreamParser;
 use super::hermes::HermesQwenStreamParser;
 use super::mistral_tools::MistralToolStreamParser;
+use super::muse_glimmer::MuseGlimmerAtemStreamParser;
 use super::tool_schema::ToolParamSchemaIndex;
 
 /// Supported model-family tool call wire formats.
@@ -21,6 +23,7 @@ pub enum ToolParserKind {
     Inkling2,
     Gemma4,
     Mistral,
+    MuseGlimmer,
 }
 
 /// Incremental tool-call or visible text event emitted while streaming.
@@ -102,6 +105,7 @@ enum ParserInner {
     Inkling(InklingToolStreamParser),
     Gemma4(Gemma4ToolStreamParser),
     Mistral(MistralToolStreamParser),
+    MuseGlimmer(MuseGlimmerAtemStreamParser),
 }
 
 impl ToolCallStreamParser {
@@ -130,7 +134,12 @@ impl ToolCallStreamParser {
             ))),
             ToolParserKind::Inkling2 => ParserInner::Inkling(InklingToolStreamParser::new(true)),
             ToolParserKind::Gemma4 => ParserInner::Gemma4(Gemma4ToolStreamParser::new()),
-            ToolParserKind::Mistral => ParserInner::Mistral(MistralToolStreamParser::new()),
+            ToolParserKind::Mistral => {
+                ParserInner::Mistral(MistralToolStreamParser::new(tool_schemas))
+            }
+            ToolParserKind::MuseGlimmer => {
+                ParserInner::MuseGlimmer(MuseGlimmerAtemStreamParser::new(true, tool_schemas))
+            }
         };
         Self { inner }
     }
@@ -139,6 +148,16 @@ impl ToolCallStreamParser {
         Self {
             inner: ParserInner::Inkling(InklingToolStreamParser::new(false)),
         }
+    }
+
+    pub(crate) fn new_muse_glimmer_text_only() -> Self {
+        Self {
+            inner: ParserInner::MuseGlimmer(MuseGlimmerAtemStreamParser::new(false, None)),
+        }
+    }
+
+    pub(crate) fn lost_all_calls(&self) -> bool {
+        matches!(&self.inner, ParserInner::Mistral(parser) if parser.lost_all_calls())
     }
 
     pub(crate) fn has_in_flight_tool_call(&self) -> bool {
@@ -152,6 +171,7 @@ impl ToolCallStreamParser {
             ParserInner::Inkling(p) => p.has_in_flight_tool_call(),
             ParserInner::Gemma4(p) => p.has_in_flight_tool_call(),
             ParserInner::Mistral(p) => p.has_in_flight_tool_call(),
+            ParserInner::MuseGlimmer(p) => p.has_in_flight_tool_call(),
         }
     }
 
@@ -180,6 +200,7 @@ impl ToolCallStreamParser {
             ParserInner::Inkling(p) => p.push(delta),
             ParserInner::Gemma4(p) => p.push(delta),
             ParserInner::Mistral(p) => p.push(delta),
+            ParserInner::MuseGlimmer(p) => p.push(delta),
         };
         coalesce_tool_deltas(raw)
     }
@@ -209,6 +230,7 @@ impl ToolCallStreamParser {
             ParserInner::Inkling(p) => p.finish(),
             ParserInner::Gemma4(p) => p.finish(),
             ParserInner::Mistral(p) => p.finish(),
+            ParserInner::MuseGlimmer(p) => p.finish(),
         };
         coalesce_tool_deltas(raw)
     }
@@ -238,6 +260,7 @@ impl ToolCallStreamParser {
             ParserInner::Inkling(p) => p.finish_truncated(),
             ParserInner::Gemma4(p) => p.finish_truncated(),
             ParserInner::Mistral(p) => p.finish_truncated(),
+            ParserInner::MuseGlimmer(p) => p.finish_truncated(),
         };
         coalesce_tool_deltas(raw)
     }
@@ -444,14 +467,14 @@ mod tests {
         assert_eq!(t_det, "<tool_call>   ");
         assert!(c_det.is_empty());
 
-        // 3. Truncated unclosed stringified arguments MUST be discarded (RSI-0014),
+        // 3. Truncated unclosed stringified arguments MUST never complete (RSI-0014),
         //    while complete valid stringified JSON arguments decode and complete cleanly.
         let (t_trunc, c_trunc) = run_tool_stream(
             ToolParserKind::HermesQwen,
             &["<tool_call>{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\""],
         );
         assert!(t_trunc.is_empty());
-        assert!(c_trunc.is_empty());
+        assert!(c_trunc.iter().all(|c| !c.completed));
 
         let (t_str_ok, c_str_ok) = run_tool_stream(
             ToolParserKind::HermesQwen,

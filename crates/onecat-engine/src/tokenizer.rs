@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unified Tokenizer abstraction (HuggingFace tokenizer.json + Mistral Tekken v15).
 
 use std::collections::HashMap;
@@ -468,9 +469,24 @@ impl OnecatTokenizer {
         if path.file_name().and_then(|n| n.to_str()) == Some("tekken.json") {
             return Ok(Self::from_tekken(TekkenTokenizer::from_file(path)?));
         }
-        let hf = tokenizers::Tokenizer::from_file(path)
+        Ok(Self::from_hf(Self::load_hf_for_inference(path)?))
+    }
+
+    /// The engine checks the complete prompt against the execution plan.
+    /// Training-time truncation and padding must not change request IDs or usage.
+    pub fn load_hf_for_inference(path: &Path) -> Result<tokenizers::Tokenizer> {
+        let mut hf = tokenizers::Tokenizer::from_file(path)
             .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", path.display()))?;
-        Ok(Self::from_hf(hf))
+        if let Some(params) = hf.get_truncation() {
+            tracing::warn!(
+                max_length = params.max_length,
+                "ignoring tokenizer truncation; the engine validates the full prompt"
+            );
+            hf.with_truncation(None)
+                .map_err(|e| anyhow::anyhow!("failed to clear tokenizer truncation: {e}"))?;
+        }
+        hf.with_padding(None);
+        Ok(hf)
     }
 
     /// Resolves and loads `tokenizer.json` (preferred) or `tekken.json` from `model_path` or `pack_dir`.

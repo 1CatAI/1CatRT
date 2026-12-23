@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Strict multimodal content-block parsing & validation for OpenAI Chat,
 // OpenAI Responses, and Anthropic Messages (fail-closed on missing or wrong-type media fields).
 
@@ -313,6 +314,22 @@ pub fn parse_video_part(part: &Value) -> Option<(Vec<ImagePart>, VisionPixelBoun
     try_parse_video_part(part, 0).ok()
 }
 
+fn parse_video_frame_url(url: &str) -> Result<ImagePart, String> {
+    let path = url.trim().split(['?', '#']).next().unwrap_or_default();
+    if path
+        .get(..11)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:video/"))
+        || path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("mp4"))
+    {
+        return Err(
+            "unsupported video container; supply a frames array of individual images".into(),
+        );
+    }
+    try_parse_image_url(url)
+}
+
 /// Strictly parses a `video_url`, `input_video`, or `video` JSON content block.
 pub fn try_parse_video_part(
     part: &Value,
@@ -373,11 +390,11 @@ pub fn try_parse_video_part(
                 "invalid content[{idx}] video block: URL must not be empty"
             ));
         }
-        return Ok((vec![try_parse_image_url(url)?], bounds));
+        return Ok((vec![parse_video_frame_url(url)?], bounds));
     }
     if let Some(url_val) = part.get("url") {
         let url = require_non_empty_str(url_val, &format!("content[{idx}] video url"))?;
-        return Ok((vec![try_parse_image_url(url)?], bounds));
+        return Ok((vec![parse_video_frame_url(url)?], bounds));
     }
     Err(format!(
         "invalid content[{idx}] video block: missing required video URL, 'frames', or 'source'"

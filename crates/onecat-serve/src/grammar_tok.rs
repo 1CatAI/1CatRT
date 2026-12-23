@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — llguidance TokTrie / ParserFactory construction & compact u32 bitmask helpers.
 
 use std::path::Path;
@@ -599,6 +600,7 @@ mod tests {
         };
         let start = allowed("");
         assert_eq!(start[128], 1); // [TOOL_CALLS] allowed
+        assert_eq!(start[usize::from(b'[')], 0);
         assert_eq!(start[131], 0); // </s> blocked
         let after_name = allowed("[TOOL_CALLS]lookup");
         assert_eq!(after_name[129], 1); // [ARGS] allowed directly

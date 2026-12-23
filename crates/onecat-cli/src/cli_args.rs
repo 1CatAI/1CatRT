@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Clap CLI Argument Definitions (`onecat` subcommands).
 
 use std::path::PathBuf;
@@ -24,16 +25,37 @@ pub(crate) struct SchedulerCliArgs {
     /// Admission KV watermark conservativeness multiplier in [0.0, 4.0] (default: 1.0).
     #[arg(long, default_value_t = DEFAULT_SCHEDULE_CONSERVATIVENESS)]
     pub(crate) schedule_conservativeness: f32,
-    /// Share of post-headroom free VRAM allocated to hybrid/SWA prefix state snapshots in [0.05, 0.55] (default: 0.50).
+    /// Upper bound on post-headroom VRAM for hybrid/SWA prefix snapshots [0.05, 0.55] (default: 0.50).
+    /// GDN also reserves at least 75% for KV and respects context and slot limits.
     #[arg(long, default_value_t = DEFAULT_PREFIX_STATE_VRAM_RATIO)]
     pub(crate) prefix_state_vram_ratio: f32,
     /// Disaggregated Prefill/Decode cluster role: `colocated` (default), `prefill`, or `decode`.
     #[arg(long, default_value = "colocated")]
     pub(crate) pd_role: String,
+    /// Reduce private Mini-PD scratch and start a lone long prompt on the main stream.
+    /// Keeps the existing hardware requirements and restricted chunk size.
+    #[arg(long)]
+    pub(crate) compact_prefill_lane: bool,
 }
 
 impl SchedulerCliArgs {
+    #[cfg(test)]
     pub(crate) fn into_policy_config(self) -> anyhow::Result<SchedulerPolicyConfig> {
+        self.into_policy_config_with_hicache(None)
+    }
+
+    pub(crate) fn into_policy_config_with_hicache(
+        self,
+        hicache_gb: Option<f32>,
+    ) -> anyhow::Result<SchedulerPolicyConfig> {
+        if let Some(v) = hicache_gb
+            && (!v.is_finite() || v < 0.0)
+        {
+            anyhow::bail!("--hicache-gb must be a finite non-negative value, got {v}");
+        }
+        // Omitting `--hicache-gb` keeps lazy-pinned State-Only L2 auto-enabled; passing
+        // `--hicache-gb 0` explicitly disables ALL L2 offload (both KV and prefix state).
+        let auto_l2_state_pool = !matches!(hicache_gb, Some(v) if v <= 0.0);
         let cfg = SchedulerPolicyConfig {
             schedule_policy: SchedulePolicyKind::parse_str(&self.schedule_policy)?,
             radix_eviction_policy: RadixEvictionPolicyKind::parse_str(&self.radix_eviction_policy)?,
@@ -43,6 +65,8 @@ impl SchedulerCliArgs {
             schedule_conservativeness: self.schedule_conservativeness,
             prefix_state_vram_ratio: self.prefix_state_vram_ratio,
             pd_role: PdRole::parse_str(&self.pd_role)?,
+            compact_prefill_lane: self.compact_prefill_lane,
+            auto_l2_state_pool,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -94,6 +118,8 @@ impl BenchPrefixMode {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum Commands {
+    /// Render MiniMax-H3-Image INT8 or NVFP4 prompts as PNG files on V100 GPUs.
+    Image(crate::image::ImageArgs),
     /// Probe all V100 GPUs, verify C ABI, SM clocks, ECC, and NVLink full-mesh topology.
     Doctor {
         #[arg(long, default_value_t = 1200)]
@@ -142,9 +168,9 @@ pub(crate) enum Commands {
         /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
-        /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
-        #[arg(long, default_value_t = 0.0)]
-        hicache_gb: f32,
+        /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
+        #[arg(long)]
+        hicache_gb: Option<f32>,
         /// Disable adaptive dynamic speculative width (force fixed-K draft steps).
         #[arg(long)]
         no_spec_dynamic: bool,
@@ -228,6 +254,8 @@ pub(crate) enum Commands {
         artifact: PathBuf,
         #[arg(long)]
         strict: bool,
+        #[arg(long, default_value = "auto")]
+        arch: String,
         #[arg(long, default_value_t = 128)]
         max_regs: u64,
         #[arg(long, default_value_t = 0)]
@@ -331,9 +359,9 @@ pub(crate) enum Commands {
         /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
-        /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
-        #[arg(long, default_value_t = 0.0)]
-        hicache_gb: f32,
+        /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
+        #[arg(long)]
+        hicache_gb: Option<f32>,
         /// Disable adaptive dynamic speculative width (force fixed-K for regression benchmarks).
         #[arg(long)]
         no_spec_dynamic: bool,
@@ -414,12 +442,15 @@ pub(crate) enum Commands {
         /// Force greedy sampling (temperature=0.0) when clients omit sampling params, ignoring generation_config.json.
         #[arg(long)]
         default_greedy: bool,
+        /// Optional default JSON object merged under per-request `chat_template_kwargs` (request wins), e.g. `{"enable_thinking":true,"reasoning_effort":"medium"}`.
+        #[arg(long, value_name = "JSON")]
+        default_chat_template_kwargs: Option<String>,
         /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
-        /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
-        #[arg(long, default_value_t = 0.0)]
-        hicache_gb: f32,
+        /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
+        #[arg(long)]
+        hicache_gb: Option<f32>,
         /// Disable adaptive dynamic speculative width (default: enabled for serve).
         #[arg(long)]
         no_spec_dynamic: bool,
@@ -456,8 +487,8 @@ pub(crate) enum Commands {
         /// Maximum concurrent in-flight/queued requests before HTTP 429 rejection (default: 256).
         #[arg(long, default_value_t = 256)]
         max_queue_depth: usize,
-        /// Per-request generation timeout in seconds before HTTP 504 cancellation (default: 600).
-        #[arg(long, default_value_t = 600)]
+        /// Per-request generation timeout in seconds before HTTP 504 cancellation (default: 3000).
+        #[arg(long, default_value_t = 3000)]
         request_timeout_s: u64,
         /// Preload one or more LoRA adapters at startup (`NAME=PATH`, repeatable).
         #[arg(long = "lora", value_name = "NAME=PATH")]
@@ -502,10 +533,27 @@ pub(crate) enum Commands {
         /// Maximum HTTP request body size in MiB (default: 32).
         #[arg(long, default_value_t = 32)]
         max_body_mb: usize,
-        /// Upstream proxy request timeout in seconds (default: 600).
-        #[arg(long, default_value_t = 600)]
+        /// Upstream proxy request timeout in seconds (default: 3000).
+        #[arg(long, default_value_t = 3000)]
         request_timeout_s: u64,
     },
+}
+
+/// Parse a `--default-chat-template-kwargs <JSON>` CLI flag into a JSON object map.
+pub(crate) fn parse_default_chat_template_kwargs(
+    raw: &str,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let val: serde_json::Value = serde_json::from_str(raw).map_err(|err| {
+        anyhow::anyhow!(
+            "invalid --default-chat-template-kwargs JSON '{raw}': {err} (expected a JSON object, e.g. '{{\"reasoning_effort\":\"medium\"}}')"
+        )
+    })?;
+    match val {
+        serde_json::Value::Object(map) => Ok(map),
+        _ => anyhow::bail!(
+            "invalid --default-chat-template-kwargs '{raw}': expected a JSON object, e.g. '{{\"reasoning_effort\":\"medium\"}}'"
+        ),
+    }
 }
 
 /// Parse a `--lora NAME=PATH` CLI specification into `(adapter_name, adapter_dir)`.

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Deterministic RSI-0011 lifecycle & fatal worker fault tests:
 // fatal worker/scheduler exit immediately marks engine dead, terminates all in-flight/waiting
 // requests without fabricating FinishReason::Stop, clears running/waiting/KV stats, and fast-rejects
@@ -38,6 +39,7 @@ fn lifecycle_sched_cfg(tp_size: usize, max_concurrency: usize) -> SchedulerRebui
         model_family: ModelFamily::Qwen35Dense,
         hicache_cpu_gb: 0.0,
         spec_dynamic: false,
+        configured_mtp_steps: 0,
         uses_ngram_drafter: false,
         tp_size,
         dcp_size: 1,

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unit tests for RSI-0019 speculative accepted vs verified token accounting
 // across max_tokens, EOS, stop_token_ids, stop_strings, max_context, bonus-only, PP spec, and non-MTP.
 
@@ -283,11 +284,16 @@ fn rsi_0019_pp_spec_commit_and_non_spec_decode_counts_are_exact() {
     let ScheduledWork::Standard(d) = sched_pp.schedule_next().unwrap() else {
         panic!();
     };
-    let cs_pp = sched_pp.commit_pp_spec_step(&d, &[vec![20, 21, 23, 24, 25]], None, true, &tok);
+    let cs_pp = sched_pp.commit_pp_spec_step(&d, &[vec![20, 21, 23, 24, 25]], None, &[6], &tok);
     assert_eq!(cs_pp.mtp_rounds, 1);
     assert_eq!(cs_pp.mtp_verified_tokens, 5);
     assert_eq!(cs_pp.mtp_accepted_tokens, 2);
     assert_eq!(cs_pp.decode_tokens, 2);
+    // The PP scheduler has no draft slots (mtp_steps == 0): the draft counters follow the verify
+    // round of 6 positions (5 draft tokens), 4 of them accepted, 2 delivered before max_tokens.
+    assert_eq!(cs_pp.mtp_draft_proposed, 5);
+    assert_eq!(cs_pp.mtp_draft_accepted, 4);
+    assert_eq!(cs_pp.mtp_draft_delivered, 2);
 
     // 2. Non-speculative decode (mtp_steps=0): zero speculative rounds and zero accepted tokens.
     let (req_plain, _rx_plain) = make_mtp_req(2, vec![1, 2, 3, 4], 3);
@@ -531,4 +537,222 @@ fn mtp_commit_tracks_rolled_back_kv_blocks_and_freed_gdn_slots() {
     assert_eq!(cs5.finished_seqs, 0);
     assert!(cs5.rolled_back_kv_blocks);
     assert!(cs5.freed_gdn_slots);
+}
+
+#[test]
+fn issue_1944_scheduler_attaches_per_request_spec_and_timing_telemetry_on_eos() {
+    let tok = mtp_test_tokenizer();
+    let kv = PagedKvPool::new(32, 4, false);
+    let mut sched = ContinuousScheduler::new(kv, 32, 4, 32, 128, false, 3, 3, vec![127])
+        .with_model_family(ModelFamily::Qwen4Moe)
+        .with_spec_dynamic(false);
+
+    let (req, mut rx) = make_mtp_req(202, vec![1, 2, 3], 32);
+    sched.enqueue(req);
+    let ScheduledWork::Standard(p1) = sched.schedule_next().unwrap() else {
+        panic!("expected prefill");
+    };
+    sched.commit_step(&p1, &[10], &tok);
+    let t0 = rx.try_recv().unwrap();
+    assert!(t0.telemetry.is_none());
+
+    // Round 1: propose 3 drafts, accept 2 (tokens [20, 21] + bonus 22).
+    let ScheduledWork::MtpRound(r1) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 1");
+    };
+    let (_, _, def1) = sched.commit_mtp_round_fast(&r1, &[20, 21, 23], &[20, 21, 22, 24], Some(1));
+    sched.flush_emissions(def1, &tok);
+    for _ in 0..3 {
+        assert!(rx.try_recv().unwrap().telemetry.is_none());
+    }
+
+    // Round 2: propose 3 drafts ([25, 127, 26]), accept 2 drafts ([25, 127]) hitting EOS at pos 1.
+    let ScheduledWork::MtpRound(r2) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 2");
+    };
+    let (_, _, def2) =
+        sched.commit_mtp_round_fast(&r2, &[25, 127, 26], &[25, 127, 27, 28], Some(1));
+    sched.flush_emissions(def2, &tok);
+    assert!(rx.try_recv().unwrap().telemetry.is_none());
+    let last = rx.try_recv().unwrap();
+    assert_eq!(last.finish_reason, Some(FinishReason::Stop));
+    let tel = last.telemetry.expect("terminal token must carry telemetry");
+    assert_eq!(tel.num_spec_steps, 2);
+    assert_eq!(tel.num_draft_tokens, 6);
+    assert_eq!(tel.num_accepted_draft_tokens, 4);
+    assert!(tel.prefill_s >= 0.0 && tel.decode_s >= 0.0 && tel.ttft_s >= tel.prefill_s);
+}
+
+#[test]
+fn pp_spec_commit_counts_each_sequence_by_its_own_verify_round() {
+    let tok = mtp_test_tokenizer();
+    let mut sched = ContinuousScheduler::new(
+        PagedKvPool::new(64, 16, false),
+        8,
+        4,
+        32,
+        128,
+        false,
+        0,
+        0,
+        vec![127],
+    );
+    let mut receivers = Vec::new();
+    for id in [1, 2, 3] {
+        let (req, rx) = make_mtp_req(id, vec![1, 2, 3, 4], 32);
+        receivers.push(rx);
+        sched.enqueue(req);
+    }
+    let ScheduledWork::Standard(p) = sched.schedule_next().unwrap() else {
+        panic!();
+    };
+    sched.commit_step(&p, &[10, 10, 10], &tok);
+    let ScheduledWork::Standard(d) = sched.schedule_next().unwrap() else {
+        panic!();
+    };
+    // Sequence 0: verify round of 7 positions, 3 drafts accepted. Sequence 1: a round of 3
+    // positions, no draft accepted. Sequence 2: decoded without a round (one token, length 0).
+    let accepted = [vec![20, 21, 22, 23], vec![30], vec![40]];
+    let cs = sched.commit_pp_spec_step(&d, &accepted, None, &[7, 3, 0], &tok);
+    assert_eq!(cs.mtp_rounds, 2);
+    assert_eq!(cs.mtp_draft_proposed, 6 + 2);
+    assert_eq!(cs.mtp_draft_accepted, 3);
+    assert_eq!(cs.mtp_draft_delivered, 3);
+    assert_eq!(cs.mtp_verified_tokens, 4 + 1);
+    assert_eq!(cs.mtp_accepted_tokens, 4 + 1);
+    assert_eq!(cs.decode_tokens, 4 + 1 + 1);
+}
+
+#[test]
+fn commit_driven_thinking_budget_keeps_mtp_fast_path_before_and_after_boundary() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::request::TokenMaskProvider;
+
+    struct CommitDrivenBudgetMask {
+        budget: usize,
+        close_tok: i32,
+        steps: AtomicUsize,
+        closed: AtomicBool,
+    }
+
+    impl TokenMaskProvider for CommitDrivenBudgetMask {
+        fn on_token_committed(&self, token_id: i32) {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            if token_id == self.close_tok {
+                self.closed.store(true, Ordering::Release);
+            } else {
+                self.steps.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        fn is_unconstrained_for_next(&self, _prefix: &str, num_positions: usize) -> bool {
+            self.closed.load(Ordering::Acquire)
+                || self.steps.load(Ordering::Acquire) + num_positions <= self.budget
+        }
+
+        fn supports_spec_verify(&self, _prefix: &str) -> bool {
+            true
+        }
+
+        fn allowed_token_mask(&self, _prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
+            if !self.closed.load(Ordering::Acquire)
+                && self.steps.load(Ordering::Acquire) >= self.budget
+            {
+                let mut m = vec![0u8; vocab_size];
+                m[self.close_tok as usize] = 1;
+                Some(m)
+            } else {
+                None
+            }
+        }
+
+        fn spec_verify_bitmasks(
+            &self,
+            _prefix: &str,
+            draft_tokens: &[i32],
+            vocab_size: usize,
+        ) -> Option<Vec<Option<Vec<u32>>>> {
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            let base = self.steps.load(Ordering::Acquire);
+            let words = vocab_size.div_ceil(32);
+            let mut out = Vec::with_capacity(draft_tokens.len() + 1);
+            for j in 0..=draft_tokens.len() {
+                if j > 0 && draft_tokens[j - 1] == self.close_tok {
+                    out.resize_with(draft_tokens.len() + 1, || None);
+                    break;
+                }
+                if base + j >= self.budget {
+                    let mut bits = vec![0u32; words];
+                    bits[(self.close_tok as usize) >> 5] |=
+                        1u32 << ((self.close_tok as usize) & 31);
+                    out.push(Some(bits));
+                } else {
+                    out.push(None);
+                }
+            }
+            out.iter().any(Option::is_some).then_some(out)
+        }
+    }
+
+    let tok = mtp_test_tokenizer();
+    let mask = Arc::new(CommitDrivenBudgetMask {
+        budget: 8,
+        close_tok: 99,
+        steps: AtomicUsize::new(0),
+        closed: AtomicBool::new(false),
+    });
+    let kv = PagedKvPool::new(64, 4, false);
+    let mut sched = ContinuousScheduler::new(kv, 32, 4, 32, 128, false, 4, 4, vec![127]);
+    let (mut req, _rx) = make_mtp_req(1, vec![1, 2, 3], 32);
+    req.token_mask = Some(Arc::clone(&mask) as Arc<dyn TokenMaskProvider>);
+    sched.enqueue(req);
+
+    // 1. Prefill (step 0 < 8): stays on unconstrained fast path (no token_mask, no sync detok).
+    let ScheduledWork::Standard(p) = sched.schedule_next().unwrap() else {
+        panic!("expected prefill");
+    };
+    assert!(p.seqs[0].token_mask.is_none());
+    assert!(!p.needs_sync_detok());
+    let _ = sched.commit_step_fast(&p, &[10]);
+    assert_eq!(mask.steps.load(Ordering::Acquire), 1);
+
+    // 2. MTP round 1 (1 + 5 = 6 <= 8): pure greedy fast path, zero bitmask overhead!
+    let ScheduledWork::MtpRound(r1) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 1");
+    };
+    assert!(r1.all_pure_greedy);
+    assert!(r1.token_masks.is_empty());
+    assert!(!r1.has_stop_strings);
+    let _ = sched.commit_mtp_round_fast(&r1, &[11, 12, 13, 14], &[11, 12, 13, 14, 15], Some(1));
+    assert_eq!(mask.steps.load(Ordering::Acquire), 6);
+
+    // 3. MTP round 2 (6 + 5 = 11 > 8, boundary round): activates spec_verify_bitmasks!
+    let ScheduledWork::MtpRound(r2) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 2");
+    };
+    assert!(!r2.all_pure_greedy);
+    assert_eq!(r2.token_masks.len(), 1);
+    let (prov, pfx) = r2.token_masks[0].as_ref().unwrap();
+    let per_pos = prov
+        .spec_verify_bitmasks(pfx, &[16, 17, 18, 19], 128)
+        .unwrap();
+    assert!(per_pos[0].is_none());
+    assert!(per_pos[1].is_none());
+    assert!(per_pos[2].is_some());
+    let _ = sched.commit_mtp_round(&r2, &[16, 17, 18, 19], &[16, 17, 99, 0, 0], Some(1), &tok);
+    assert!(mask.closed.load(Ordering::Acquire));
+
+    // 4. MTP round 3 (post-</think> answer): immediately returns to pure greedy fast path!
+    let ScheduledWork::MtpRound(r3) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 3");
+    };
+    assert!(r3.all_pure_greedy);
+    assert!(r3.token_masks.is_empty());
+    assert!(!r3.has_stop_strings);
 }

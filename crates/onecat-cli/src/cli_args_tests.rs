@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unit tests for Clap CLI argument definitions and concurrency/context resolvers.
 
 use std::path::PathBuf;
@@ -35,12 +36,14 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             no_spec_dynamic,
             otel_endpoint,
             max_concurrency,
+            request_timeout_s,
             ..
         } => {
-            assert_eq!(hicache_gb, 0.0);
+            assert_eq!(hicache_gb, None);
             assert!(!no_spec_dynamic);
             assert!(otel_endpoint.is_none());
             assert_eq!(max_concurrency, None);
+            assert_eq!(request_timeout_s, 3000);
         }
         other => panic!("expected Serve, got {other:?}"),
     }
@@ -69,7 +72,7 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             max_concurrency,
             ..
         } => {
-            assert_eq!(hicache_gb, 32.5);
+            assert_eq!(hicache_gb, Some(32.5));
             assert!(no_spec_dynamic);
             assert!(no_prefill_lane);
             assert_eq!(
@@ -97,7 +100,7 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             no_spec_dynamic,
             ..
         } => {
-            assert_eq!(hicache_gb, 16.0);
+            assert_eq!(hicache_gb, Some(16.0));
             assert!(no_spec_dynamic);
         }
         other => panic!("expected Bench, got {other:?}"),
@@ -113,11 +116,16 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
     ])
     .unwrap();
     match router.command {
-        Commands::Router { tokenizer, .. } => {
+        Commands::Router {
+            tokenizer,
+            request_timeout_s,
+            ..
+        } => {
             assert_eq!(
                 tokenizer,
                 Some(PathBuf::from("/models/qwen/tokenizer.json"))
             );
+            assert_eq!(request_timeout_s, 3000);
         }
         other => panic!("expected Router, got {other:?}"),
     }

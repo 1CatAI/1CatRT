@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unit tests for HybridPrefixCache, SparseCheckpointPolicy, and CheckpointTier.
 
 use super::*;
@@ -340,6 +341,43 @@ fn sglang_superseded_parent_demotion_and_fork_auto_promotion() {
 }
 
 #[test]
+fn interior_restore_survives_endpoint_churn_only_with_headroom() {
+    for (slots, concurrency, reserve) in [(8, 4, 1), (17, 16, 0), (4, 4, 0), (64, 4, 8)] {
+        let mut cache = HybridPrefixCache::new_gdn(10, slots).with_endpoint_capacity(concurrency);
+        assert_eq!(cache.periodic_reserve(), reserve);
+        cache.set_checkpoint_level(HybridCheckpointLevel::Minimal);
+        assert_eq!(cache.periodic_reserve(), 0);
+        cache.set_checkpoint_level(HybridCheckpointLevel::ForkEndpoint);
+        assert_eq!(cache.periodic_reserve(), reserve);
+        // Start full to exercise admission as well as retention.
+        for hash in 1..=slots as u64 {
+            let s = cache.alloc_checkpoint_slot().unwrap();
+            cache.insert_checkpoint(hash, 544, HybridStateKind::GdnSlot(s));
+        }
+        let tier = CheckpointTier::Periodic;
+        let slot = cache.alloc_checkpoint_slot_with_tier(tier);
+        assert_eq!(slot.is_some(), reserve > 0);
+        if let Some(s) = slot {
+            cache.insert_checkpoint_with_meta(
+                0xdead,
+                262144,
+                HybridStateKind::GdnSlot(s),
+                tier,
+                false,
+                262144,
+            );
+        }
+        for hash in 100..160 {
+            let s = cache.alloc_checkpoint_slot().unwrap();
+            cache.insert_checkpoint(hash, 544, HybridStateKind::GdnSlot(s));
+        }
+        assert_eq!(cache.contains(0xdead), reserve > 0);
+        assert_eq!(cache.len(), slots);
+        assert!(cache.len() - cache.periodic_count() >= concurrency);
+    }
+}
+
+#[test]
 fn sglang_flashstates_state_cost_protects_long_endpoint_and_periodic_reserve() {
     // Production-scale 64-slot pool reserves 8 slots (`64 / 8`) for Periodic mid-prompt fallback.
     let mut cache = HybridPrefixCache::new_gdn(10, 64);
@@ -586,4 +624,23 @@ fn paged_kv_pool_and_hybrid_cache_unit_eviction_reclaims_exclusive_kv_and_offloa
     // Confirm p3 registers cleanly with zero orphan KV remaining.
     pool.register_sequence(3, &p3, true).unwrap();
     pool.free_sequence(3);
+}
+
+#[test]
+fn issue_1937_pinned_gdn_checkpoint_not_overwritten_by_duplicate_insert() {
+    let mut hc = HybridPrefixCache::new_gdn(10, 4);
+    let slot_a = hc.alloc_checkpoint_slot().unwrap();
+    let slot_b = hc.alloc_checkpoint_slot().unwrap();
+    hc.insert_checkpoint(0xBEEF, 64, HybridStateKind::GdnSlot(slot_a));
+    assert!(hc.pin(0xBEEF));
+
+    // Re-inserting a new GDN slot for the same pinned block hash must keep `slot_a` intact
+    // (preventing in-flight restore UAF) and recycle the redundant `slot_b`.
+    hc.insert_checkpoint(0xBEEF, 64, HybridStateKind::GdnSlot(slot_b));
+    assert_eq!(
+        hc.get(0xBEEF).unwrap().state,
+        HybridStateKind::GdnSlot(slot_a)
+    );
+    assert_eq!(hc.free_gdn_slots(), 3);
+    hc.unpin(0xBEEF);
 }

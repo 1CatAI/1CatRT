@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unit tests for RSI-0041: Prefill Lane GPU step & active-job visibility in
 // `EngineStats` (`gpu_step_in_flight`, `gpu_step_tokens`, `prefill_lane_step_tokens`,
 // `running_reqs`) across LaneOnly, DualDisjoint overlap, cancel, and error fallback.
@@ -42,6 +43,7 @@ fn test_sched_cfg(tp_size: usize, plan: PrefillLanePlan) -> SchedulerRebuildConf
         model_family: ModelFamily::Qwen35Dense,
         hicache_cpu_gb: 0.0,
         spec_dynamic: false,
+        configured_mtp_steps: 0,
         uses_ngram_drafter: false,
         tp_size,
         dcp_size: 1,
@@ -156,7 +158,7 @@ fn spawn_mock_main_workers(
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
                     WorkerCmd::Shutdown => break,
-                    WorkerCmd::DrainPrimary | WorkerCmd::MtpSync { .. } => {
+                    WorkerCmd::DrainPrimary(_) | WorkerCmd::MtpSync { .. } => {
                         if done_tx.send(Ok(WorkerResult::Synced)).is_err() {
                             break;
                         }

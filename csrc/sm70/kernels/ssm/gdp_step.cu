@@ -1,11 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 SSM / Gated DeltaProduct (GDP, Rank-R Householder
 // Linear Attention + Causal Conv1D + Gated RMSNorm).
 // 100% Pure AOT SM70 CUDA — ZERO Triton JIT, ZERO Torch/Python, ZERO getenv.
 // Compile-time silicon invariants: max_lmem == 0B, regs <= 128, CUDA-Graph safe.
 
 #include "gdp_chunk_prefill.cuh"
-#include "gdn_common.cuh"
+#include "kernels/ssm/gdn_common.cuh"
 
 #include <climits>
 #include <cmath>

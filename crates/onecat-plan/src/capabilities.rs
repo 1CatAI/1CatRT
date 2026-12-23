@@ -1,15 +1,19 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Declarative model-family execution capabilities and prompt helpers.
 
 use std::borrow::Cow;
 
 use anyhow::{Result, bail};
 
+use crate::accel::{AccelerationProfile, SpecAccelPolicy};
 use crate::config::KvCodecKind;
 use crate::model_config::{ModelConfig, ModelFamily};
+use crate::state_pool_budget::PrefixStateKind;
 
 const DEEPSEEK_EXTRA_EOS: &[i32] = &[1, 128805];
 const MISTRAL5_EXTRA_EOS: &[i32] = &[2];
+const MUSE_GLIMMER_EXTRA_EOS: &[i32] = &[200_001, 200_008];
 
 /// Declarative execution capabilities and policy invariants for a [`ModelFamily`].
 ///
@@ -28,8 +32,8 @@ pub struct ModelCapabilities {
     pub supports_decode_graph_with_rope_deltas: bool,
     /// Whether multi-node Pipeline Parallel (`pp_size > 1`) stage workers support this family.
     pub supports_pipeline_parallel: bool,
-    /// Whether this family maintains non-GDN recurrent prefix state (e.g. SConv) when
-    /// `num_gdn_prefix_slots > 0`.
+    /// Whether this family maintains non-GDN recurrent prefix state (e.g. SConv), which prefix
+    /// reuse can only restore from snapshot slots.
     pub has_non_gdn_recurrent_prefix_state: bool,
     /// Additional EOS token IDs required beyond `config.json` / `generation_config.json`.
     pub extra_eos_token_ids: &'static [i32],
@@ -45,6 +49,8 @@ pub struct ModelCapabilities {
     /// Whether the family's rank runner implements the L2 pinned-host HiCache KV block (and
     /// recurrent-state) DMA paths that `--hicache-gb` budgets.
     pub supports_l2_hicache: bool,
+    /// Whether the family supports decoupled L2 CPU pinned prefix-state offload (`HostStateSlab`).
+    pub supports_l2_state_offload: bool,
 }
 
 impl ModelFamily {
@@ -64,6 +70,7 @@ impl ModelFamily {
                 bos_prefix: None,
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_l2_state_offload: true,
             },
             Self::Gemma4 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -77,6 +84,7 @@ impl ModelFamily {
                 bos_prefix: Some("<bos>"),
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_l2_state_offload: false,
             },
             Self::Qwen4Moe => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -90,6 +98,7 @@ impl ModelFamily {
                 bos_prefix: None,
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_l2_state_offload: true,
             },
             Self::DeepseekV41 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -104,6 +113,7 @@ impl ModelFamily {
                 // MLA compressed KV is always stored INT8 (`flash_v100_mla_dcp_int8_sm70`).
                 fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
                 supports_l2_hicache: false,
+                supports_l2_state_offload: true,
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -117,6 +127,7 @@ impl ModelFamily {
                 bos_prefix: None,
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_l2_state_offload: true,
             },
             Self::Mistral5 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -130,6 +141,23 @@ impl ModelFamily {
                 bos_prefix: Some("<s>"),
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_l2_state_offload: true,
+            },
+            Self::MuseGlimmer => ModelCapabilities {
+                supports_dynamic_k: true,
+                supports_decode_lookahead: true,
+                uses_physical_kv_positions: false,
+                supports_decode_graph_with_rope_deltas: true,
+                supports_pipeline_parallel: false,
+                // Its sliding layers keep a ring of their last window (`SwaRingManager`), so a
+                // prefix hit also needs that tail restored from a snapshot slot.
+                has_non_gdn_recurrent_prefix_state: true,
+                extra_eos_token_ids: MUSE_GLIMMER_EXTRA_EOS,
+                uses_deepseek_prompt_format: false,
+                bos_prefix: Some("<|begin_of_text|>"),
+                fixed_kv_codec: None,
+                supports_l2_hicache: true,
+                supports_l2_state_offload: true,
             },
         }
     }
@@ -160,6 +188,12 @@ impl ModelFamily {
     }
 
     #[inline]
+    /// Whether the prefix state is only a sliding-window tail that can still be copied after the
+    /// step that wrote it, so a finished answer can become a prefix checkpoint.
+    pub const fn snapshots_window_at_request_end(self) -> bool {
+        matches!(self, Self::MuseGlimmer)
+    }
+
     pub const fn has_non_gdn_recurrent_prefix_state(self) -> bool {
         self.capabilities().has_non_gdn_recurrent_prefix_state
     }
@@ -175,10 +209,25 @@ impl ModelFamily {
         self.capabilities().fixed_kv_codec
     }
 
+    /// Whether to key hybrid prefixes by the next token and snapshot after MTP prefill.
+    /// Qwen4's standalone MTP uses shifted-token KV and recurrent QSA state on target block IDs.
+    pub fn uses_shifted_mtp_prefix(self, accel: Option<&AccelerationProfile>) -> bool {
+        matches!(self, Self::Qwen4Moe)
+            && accel.is_some_and(|a| {
+                a.spec.active && a.spec.policy == SpecAccelPolicy::MtpAutoregressive
+            })
+    }
+
     /// Whether a requested `--hicache-gb` budget can take effect for this family.
     #[inline]
     pub const fn supports_l2_hicache(self) -> bool {
         self.capabilities().supports_l2_hicache
+    }
+
+    /// Whether the family supports decoupled L2 CPU pinned prefix-state offload (`HostStateSlab`).
+    #[inline]
+    pub const fn supports_l2_state_offload(self) -> bool {
+        self.capabilities().supports_l2_state_offload
     }
 
     /// Resolves the KV codec this family will actually store for a requested `--kv-codec`.
@@ -238,12 +287,30 @@ impl ModelFamily {
 }
 
 impl ModelConfig {
-    /// Returns `true` when this model maintains recurrent prefix-cache snapshot state
-    /// (GDN linear-attention layers or family-declared non-GDN recurrent state such as SConv).
+    /// Declarative semantic classification of this model's non-KV prefix state.
     #[inline]
-    pub fn has_recurrent_prefix_state(&self, num_gdn_prefix_slots: usize) -> bool {
-        self.num_gdn_layers() > 0
-            || (self.family.has_non_gdn_recurrent_prefix_state() && num_gdn_prefix_slots > 0)
+    pub fn prefix_state_kind(&self) -> PrefixStateKind {
+        match self.family {
+            ModelFamily::Gemma4 => PrefixStateKind::None,
+            ModelFamily::Qwen35Dense | ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => {
+                if self.num_gdn_layers() > 0 {
+                    PrefixStateKind::Recurrent
+                } else {
+                    PrefixStateKind::None
+                }
+            }
+            ModelFamily::DeepseekV41 => PrefixStateKind::Recurrent,
+            ModelFamily::MuseGlimmer => PrefixStateKind::SlidingWindow,
+            ModelFamily::Inkling2 => PrefixStateKind::HybridRecurrentAndSwa,
+        }
+    }
+
+    /// Returns `true` when this model keeps per-sequence state outside the KV blocks (GDN
+    /// linear-attention layers or family-declared non-GDN state such as SConv), so a reused prefix
+    /// must restore that state from a snapshot slot. This holds whatever the snapshot slot count.
+    #[inline]
+    pub fn has_recurrent_prefix_state(&self) -> bool {
+        self.num_gdn_layers() > 0 || self.family.has_non_gdn_recurrent_prefix_state()
     }
 }
 

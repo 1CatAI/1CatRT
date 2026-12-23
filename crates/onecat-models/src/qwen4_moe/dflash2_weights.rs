@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DFlash2 weight/buffer initialization and FR-Spec hot draft head (safe Rust).
 
 use std::sync::Arc;
@@ -397,13 +398,13 @@ pub(super) fn init_dflash2_state(
     Ok(DFlash2State {
         ring: layout
             .map(|l| {
-                let head_count = block_size as usize * df_local_kv as usize;
-                let data = head_count * df_head_dim as usize * kv_codec.bytes_per_elem_x2() / 2;
-                let scale = if kv_codec.has_scales() {
-                    head_count * 4
-                } else {
-                    0
-                };
+                // The ring stores the drafter's codec, INT8 under a TQ4-NC main KV.
+                let (data, scale) = super::dflash2_ring::df_block_bytes(
+                    block_size as usize,
+                    df_local_kv as usize,
+                    df_head_dim as usize,
+                    kv_codec,
+                );
                 super::dflash2_ring::Ring::alloc(
                     sess,
                     l,
@@ -439,6 +440,10 @@ pub(super) fn init_dflash2_state(
         d_draft_residual: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 4)?,
         d_draft_embed_fp16: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
         d_draft_row_scales: sess.alloc_zeroed(max_df_toks * 4, stream)?,
+        d_draft_silu_scratch: sess.alloc_buffer(ops_spec::silu_mul_scratch_bytes(
+            i32::try_from(max_df_toks)?,
+            df_inter_local,
+        ))?,
         d_draft_hidden: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
         d_draft_conv_delta: sess.alloc_buffer(max_df_toks * df_conv_delta_cols * 2)?,
         d_draft_conv_out: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,

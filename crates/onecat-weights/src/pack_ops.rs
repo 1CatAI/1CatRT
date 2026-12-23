@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-Rust FP8 E4M3FN / NVFP4 E2M1 / QPN2 packing math,
 // row/head de-interleaving helpers, and HuggingFace metadata file propagation.
 
@@ -234,6 +235,20 @@ pub fn bytes_to_fp16(dtype: SourceDtype, raw: &[u8]) -> Result<Vec<u8>> {
         SourceDtype::F32 => f32_to_fp16_vec(raw),
         other => bail!("cannot convert dtype {:?} directly to FP16", other),
     }
+}
+
+/// Converts raw F16/BF16/F32 bytes to FP16 while folding a positive FP32 scalar `scale`.
+pub fn bytes_to_fp16_scaled(dtype: SourceDtype, raw: &[u8], scale: f32) -> Result<Vec<u8>> {
+    if (scale - 1.0).abs() <= 1e-6 || scale <= 0.0 {
+        return bytes_to_fp16(dtype, raw);
+    }
+    let f32_bytes = bytes_to_f32(dtype, raw)?;
+    let mut out = Vec::with_capacity(f32_bytes.len() / 2);
+    for c in f32_bytes.as_chunks::<4>().0 {
+        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * scale;
+        out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+    }
+    Ok(out)
 }
 
 /// Converts raw bytes of F32, BF16, or F16 into little-endian IEEE 754 FP32 bytes.

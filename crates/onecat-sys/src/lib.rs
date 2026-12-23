@@ -1,7 +1,9 @@
-// SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Safe RAII wrappers around lib1cat_sm70.so C ABI.
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+// 1CatRT V2 — Safe RAII wrappers around native lib1cat_<arch>.so C ABI.
 
 pub mod ffi;
+pub(crate) mod loader;
 pub mod os;
 
 use std::ffi::{CStr, CString, c_void};
@@ -10,44 +12,46 @@ use std::ptr;
 pub use ffi::{
     ONECAT_ABI_VERSION, ONECAT_NCCL_ID_BYTES, OnecatAbiLayoutEntry, OnecatAttnResStackDesc,
     OnecatBackendCaps, OnecatBackendInfo, OnecatBoundedLmHeadDesc, OnecatC2PoolNormDesc,
-    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommRmsNormDesc, OnecatCommWideResDesc,
-    OnecatConcat5WayDesc, OnecatDcpLseCombineDesc, OnecatDcpMqaKvWriteDesc, OnecatDcpPagedLseDesc,
-    OnecatDcpSlotMapDesc, OnecatDcpTokenSparseMqaDesc, OnecatDecodeRingAdvanceDesc,
-    OnecatDenseLinearExDesc, OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatDeviceInfo,
-    OnecatDsaIndexerPrepDesc, OnecatDtype, OnecatGdnSplitDesc, OnecatGdnStepDesc,
-    OnecatGdnVerify3In1Desc, OnecatGdpStepDesc, OnecatGemmBf16Desc, OnecatGemmFp8Desc,
-    OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
-    OnecatGemmFp16MultiDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc,
-    OnecatGemmWna16Desc, OnecatGgmlType, OnecatHc1HopDesc, OnecatHcCollapseExpandDesc,
-    OnecatHcCombineDesc, OnecatHcMixesDesc, OnecatHcNormDesc, OnecatHcPack1HopDesc,
-    OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc,
-    OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatLayerNormDesc, OnecatLmHeadQpnDesc,
-    OnecatLocalTopkDesc, OnecatLogitSoftcapDesc, OnecatLoopControllerDesc, OnecatLoraBgmvDesc,
-    OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc,
-    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc,
-    OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
-    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc,
-    OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4LatentDesc,
-    OnecatMoeMxfp4PrepackDesc, OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc,
-    OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc, OnecatMoeRouterPlanDesc,
-    OnecatMoeRouterSqrtSpDesc, OnecatMoeSigmoidTopkDesc, OnecatMoeSkinnyNvfp4W2Desc,
-    OnecatMoeSkinnyNvfp4W13Desc, OnecatMoeSkinnyPrefillDesc, OnecatMoeSkinnyW2Desc,
-    OnecatMoeSkinnyW13Desc, OnecatMoeWna16Desc, OnecatMtpAdvanceDesc, OnecatMtpCommitSyncDesc,
-    OnecatMtpPrepRoundDesc, OnecatNgramDilatedConvDesc, OnecatNgramGateDesc,
-    OnecatNvfp4ArgmaxRemapDesc, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc,
-    OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatP2pArConvRmsNormDesc,
-    OnecatPagedAttnDesc, OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc,
-    OnecatPenaltyMaskDesc, OnecatQkNormMropeKvDesc, OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc,
-    OnecatQsaDenseDecodeDesc, OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc,
-    OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatQuantLayout, OnecatQuantizeNvfp4Desc,
-    OnecatRelPagedAttnDesc, OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatSampleDesc,
-    OnecatSconvDynamicDesc, OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatSliceCopyDesc,
-    OnecatSmPartitionInfo, OnecatSpecConvPrepareDesc, OnecatSpecCtxKvWriteDesc,
-    OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc, OnecatSpecGateUpSiluDesc,
-    OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc,
-    OnecatSpecMixRmsNormDesc, OnecatSpecPagedGqaDesc, OnecatSpecRejectionTopkDesc,
-    OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSplit4WayDesc,
-    OnecatStatus, OnecatStream, OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc,
+    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommRmsNormDesc, OnecatCommSandwichNormDesc,
+    OnecatCommSegmentRmsDesc, OnecatCommWideResDesc, OnecatConcat5WayDesc, OnecatDcpLseCombineDesc,
+    OnecatDcpMqaKvWriteDesc, OnecatDcpPagedLseDesc, OnecatDcpSlotMapDesc,
+    OnecatDcpTokenSparseMqaDesc, OnecatDecodeRingAdvanceDesc, OnecatDenseLinearExDesc,
+    OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatDeviceInfo, OnecatDsaIndexerPrepDesc,
+    OnecatDtype, OnecatGdnSplitDesc, OnecatGdnStepDesc, OnecatGdnVerify3In1Desc, OnecatGdpStepDesc,
+    OnecatGemmBf16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc,
+    OnecatGemmFp16M8PackedDesc, OnecatGemmFp16MultiDesc, OnecatGemmGgufDesc,
+    OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType,
+    OnecatHc1HopDesc, OnecatHcCollapseExpandDesc, OnecatHcCombineDesc, OnecatHcMixesDesc,
+    OnecatHcNormDesc, OnecatHcPack1HopDesc, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc,
+    OnecatHcTransitionDesc, OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatLayerNormDesc,
+    OnecatLmHeadQpnDesc, OnecatLocalTopkDesc, OnecatLogitSoftcapDesc, OnecatLoopControllerDesc,
+    OnecatLoraBgmvDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc,
+    OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc,
+    OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
+    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatMoeActivation, OnecatMoeDenseDesc,
+    OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc,
+    OnecatMoeMxfp4LatentDesc, OnecatMoeMxfp4PrepackDesc, OnecatMoeNvfp4GroupedDesc,
+    OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc,
+    OnecatMoeRouterPlanDesc, OnecatMoeRouterSqrtSpDesc, OnecatMoeSigmoidTopkDesc,
+    OnecatMoeSkinnyNvfp4W2Desc, OnecatMoeSkinnyNvfp4W13Desc, OnecatMoeSkinnyPrefillDesc,
+    OnecatMoeSkinnyW2Desc, OnecatMoeSkinnyW13Desc, OnecatMoeWna16Desc, OnecatMtpAdvanceDesc,
+    OnecatMtpCommitSyncDesc, OnecatMtpPrepRoundDesc, OnecatNgramDilatedConvDesc,
+    OnecatNgramGateDesc, OnecatNvfp4ArgmaxRemapDesc, OnecatNvfp4DirectPushDesc,
+    OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc,
+    OnecatP2pArConvRmsNormDesc, OnecatPagedAttnDesc, OnecatPagedLatentInt8WriteDesc,
+    OnecatPagedLatentWriteDesc, OnecatPenaltyMaskDesc, OnecatQkNormMropeKvDesc,
+    OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc,
+    OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc,
+    OnecatQsaTopkPagesDesc, OnecatQuantLayout, OnecatQuantizeNvfp4Desc, OnecatRelPagedAttnDesc,
+    OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatSampleDesc, OnecatSconvDynamicDesc,
+    OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatSliceCopyDesc, OnecatSmPartitionInfo,
+    OnecatSpecConvPrepareDesc, OnecatSpecCtxKvWriteDesc, OnecatSpecDraftAttnDesc,
+    OnecatSpecDraftPrepDesc, OnecatSpecGateUpSiluDesc, OnecatSpecGemmWmmaDesc,
+    OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc, OnecatSpecMixRmsNormDesc,
+    OnecatSpecPagedGqaDesc, OnecatSpecRejectionTopkDesc, OnecatSpecRmsNormResDesc,
+    OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSplit4WayDesc, OnecatStatus,
+    OnecatStream, OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc,
+    OnecatTieredKvWriteDesc, OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc,
     OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc, OnecatVisionSdpaDesc,
     OnecatVisionSpatialMergeDesc, OnecatVramPoolStats, OnecatWideResDesc,
 };
@@ -60,7 +64,7 @@ pub enum OnecatError {
         detail: String,
     },
     #[error(
-        "ABI version mismatch: expected {expected}, lib1cat_sm70.so reported {actual}. Install onecat and lib1cat_sm70.so from the same build"
+        "ABI version mismatch: expected {expected}, backend plugin reported {actual}. Install onecat and lib1cat_<arch>.so from the same build"
     )]
     AbiVersionMismatch { expected: u32, actual: u32 },
     #[error("invalid argument: {0}")]
@@ -70,6 +74,11 @@ pub enum OnecatError {
 pub type Result<T> = std::result::Result<T, OnecatError>;
 
 pub fn last_error_message() -> String {
+    if let Some(ptr) = loader::take_missing_error_ptr() {
+        return unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+    }
     unsafe {
         let ptr = ffi::onecat_last_error();
         if ptr.is_null() {
@@ -96,6 +105,14 @@ pub fn abi_version() -> u32 {
 
 pub fn verify_abi_version() -> Result<u32> {
     let actual = abi_version();
+    if actual == 0
+        && let Some(err) = loader::backend_load_error()
+    {
+        return Err(OnecatError::Abi {
+            status: OnecatStatus::ONECAT_ERR_UNSUPPORTED,
+            detail: err.to_string(),
+        });
+    }
     if actual != ONECAT_ABI_VERSION {
         return Err(OnecatError::AbiVersionMismatch {
             expected: ONECAT_ABI_VERSION,
@@ -254,10 +271,12 @@ impl Session {
         check(unsafe { ffi::onecat_session_sync(self.raw) })
     }
 
+    #[track_caller]
     pub fn alloc_buffer(&self, nbytes: usize) -> Result<DeviceBuffer> {
         DeviceBuffer::alloc(self, nbytes)
     }
 
+    #[track_caller]
     pub fn alloc_zeroed(&self, nbytes: usize, stream: ffi::OnecatStream) -> Result<DeviceBuffer> {
         let buf = DeviceBuffer::alloc(self, nbytes)?;
         if nbytes > 0 {
@@ -293,7 +312,35 @@ unsafe impl Send for DeviceBuffer {}
 // explicitly via CUDA streams and events.
 unsafe impl Sync for DeviceBuffer {}
 
+// Keep the ABI status and CUDA diagnostic. The common cudaMalloc line alone
+// cannot distinguish a workspace resize from a sampler or checkpoint allocation.
+fn append_allocation_site(
+    detail: &mut String,
+    device: i32,
+    bytes: usize,
+    site: &std::panic::Location<'_>,
+) {
+    use std::fmt::Write;
+    let file = site.file().rsplit(['/', '\\']).next().unwrap_or("unknown");
+    let _ = write!(
+        detail,
+        " (device={device}, requested_bytes={bytes}, caller={file}:{})",
+        site.line()
+    );
+}
+
+#[test]
+fn oom_context_identifies_request_without_build_directory() {
+    let mut detail = String::from("cudaMalloc failed");
+    append_allocation_site(&mut detail, 2, 4097, std::panic::Location::caller());
+    assert!(
+        detail.starts_with("cudaMalloc failed (device=2, requested_bytes=4097, caller=lib.rs:")
+    );
+    assert!(!detail.contains('/'));
+}
+
 impl DeviceBuffer {
+    #[track_caller]
     pub fn alloc(sess: &Session, nbytes: usize) -> Result<Self> {
         if nbytes == 0 {
             return Ok(Self {
@@ -303,7 +350,23 @@ impl DeviceBuffer {
             });
         }
         let mut ptr: *mut c_void = ptr::null_mut();
-        check(unsafe { ffi::onecat_vram_alloc(sess.raw(), nbytes, &mut ptr) })?;
+        if let Err(mut error) =
+            check(unsafe { ffi::onecat_vram_alloc(sess.raw(), nbytes, &mut ptr) })
+        {
+            if let OnecatError::Abi {
+                status: OnecatStatus::ONECAT_ERR_OOM,
+                detail,
+            } = &mut error
+            {
+                append_allocation_site(
+                    detail,
+                    sess.device_id(),
+                    nbytes,
+                    std::panic::Location::caller(),
+                );
+            }
+            return Err(error);
+        }
         Ok(Self {
             sess_raw: sess.raw(),
             ptr,
@@ -1008,6 +1071,14 @@ impl Comm {
         check(unsafe {
             ffi::onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(self.raw, desc, stream)
         })
+    }
+
+    pub fn push_1stage_sandwich_norm_fp16(
+        &self,
+        desc: &OnecatCommSandwichNormDesc,
+        stream: ffi::OnecatStream,
+    ) -> Result<()> {
+        check(unsafe { ffi::onecat_comm_1stage_push_sandwich_norm_fp16(self.raw, desc, stream) })
     }
 
     pub fn push_1stage_wide_res_rmsnorm_fp16(

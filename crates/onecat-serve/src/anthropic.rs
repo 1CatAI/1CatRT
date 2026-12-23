@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Anthropic Messages API (/v1/messages) HTTP handler.
 
 use std::sync::Arc;
@@ -26,7 +27,9 @@ use crate::grammar::{
 };
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
-use crate::openai::openai_prompt::{finish_reason_error_spec, validate_kv_capacity};
+use crate::openai::openai_prompt::{
+    ReasoningParse, finish_reason_error_spec, resolve_reasoning_parse, validate_kv_capacity,
+};
 use crate::openai::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
     validate_sampling_input,
@@ -151,19 +154,20 @@ pub(crate) fn prepare_anthropic_prompt(
         inject_constraint_instruction(&mut tmpl_msgs, &inst);
     }
 
-    let (enable_thinking, reasoning_effort) = resolve_anthropic_thinking(
+    let (mut enable_thinking, reasoning_effort) = resolve_anthropic_thinking(
         input.thinking.as_ref(),
         input
             .output_config
             .as_ref()
             .and_then(|c| c.effort.as_deref()),
     );
-    let parse_reasoning = enable_thinking != Some(false)
-        || matches!(
-            parser_family,
-            ParserFamily::Gemma4 | ParserFamily::Inkling2 | ParserFamily::Mistral5
-        );
-
+    if enable_thinking.is_none() {
+        enable_thinking = input
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|m| m.get("enable_thinking"))
+            .and_then(Value::as_bool);
+    }
     let rendered = chat_renderer.render(
         &tmpl_msgs,
         &RenderOptions {
@@ -174,8 +178,10 @@ pub(crate) fn prepare_anthropic_prompt(
             extra_kwargs: input.chat_template_kwargs.as_ref(),
         },
     );
-    let implicit_thinking = enable_thinking != Some(false)
-        && (rendered.implicit_thinking || rendered.text.trim_end().ends_with("<think>"));
+    let ReasoningParse {
+        parse_reasoning,
+        implicit_thinking,
+    } = resolve_reasoning_parse(enable_thinking, parser_family, &rendered);
     let constraint = constraint.map(|c| {
         if parse_reasoning && !implicit_thinking && c.kind.is_json() {
             c.with_optional_thinking(parser_family)
@@ -245,6 +251,12 @@ pub async fn anthropic_messages_handler(
         .filter(|th| !th.kind.eq_ignore_ascii_case("disabled"))
         .and_then(|th| th.budget_tokens)
         .filter(|&b| b > 0);
+    let has_thinking = req.thinking.is_some();
+    let has_effort = req
+        .output_config
+        .as_ref()
+        .and_then(|c| c.effort.as_deref())
+        .is_some();
     let prepared = match prepare_anthropic_prompt(
         &state.chat_renderer,
         state.parser_family,
@@ -256,7 +268,12 @@ pub async fn anthropic_messages_handler(
             parallel_tool_calls: req.parallel_tool_calls,
             thinking: req.thinking,
             output_config: req.output_config,
-            chat_template_kwargs: req.chat_template_kwargs,
+            chat_template_kwargs: crate::openai::openai_prompt::merge_chat_template_kwargs(
+                state.ops.config.default_chat_template_kwargs.as_ref(),
+                req.chat_template_kwargs,
+                has_thinking,
+                has_effort,
+            ),
             min_pixels: req.min_pixels,
             max_pixels: req.max_pixels,
         },

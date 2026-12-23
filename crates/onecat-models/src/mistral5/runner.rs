@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — ModelRunner trait implementation for Mistral5Rank (NemoChonk).
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).
 
@@ -29,7 +30,8 @@ use super::m8_pack::{
 };
 use super::prefill_lane::Mistral5PrefillLaneRunner;
 use super::types::{
-    DownProjRepCache, Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5Rank, StaticM8Dims,
+    DownProjRepCache, Mistral5ExecView, Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5Rank,
+    StaticM8Dims,
 };
 use super::{comm_sync_vram_bounds, qpn8_qpn4_bytes};
 
@@ -41,6 +43,8 @@ impl ModelRunner for Mistral5Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
+        self.vision
+            .stage_prefill(input.is_pure_decode, &input.vision_inputs)?;
         self.shared
             .gdn_pool
             .zero_slots_shared(&input.reset_state_slots, stream)?;
@@ -93,9 +97,23 @@ impl ModelRunner for Mistral5Rank {
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<ForwardOutcome> {
-        let completed = self
-            .exec_view()
-            .forward_backbone(sess, comm, dims, None, cancel, stream)?;
+        let ev = Mistral5ExecView {
+            shared: &self.shared,
+            scratch: &self.scratch,
+            step_io: &self.step_io,
+            d_gdn_state_slots: &self.d_gdn_state_slots,
+            d_embed_local_ids: None,
+            allow_fused_1stage_ar: true,
+        };
+        let completed = ev.forward_backbone(
+            sess,
+            comm,
+            dims,
+            None,
+            Some(&mut self.vision),
+            cancel,
+            stream,
+        )?;
         if !completed {
             return Ok(ForwardOutcome::Aborted);
         }
@@ -313,6 +331,7 @@ impl ModelRunner for Mistral5Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.vision.clear_pending();
         self.prepare_mtp_draft_capture_impl(sess, bucket_size, stream)
     }
 
@@ -332,6 +351,7 @@ impl ModelRunner for Mistral5Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.vision.clear_pending();
         self.prepare_mtp_verify_capture_impl(sess, bucket_size, stream)
     }
 
@@ -351,6 +371,7 @@ impl ModelRunner for Mistral5Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.vision.clear_pending();
         self.prepare_mtp_sync_capture_impl(sess, bucket_size, stream)
     }
 
@@ -401,6 +422,10 @@ impl ModelRunner for Mistral5Rank {
     #[inline]
     fn mtp_sync_launched_in_round(&self) -> bool {
         self.mtp.as_ref().is_some_and(|m| m.sync_launched_in_round)
+    }
+
+    fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
+        self.mtp.as_mut().and_then(|m| m.last_draft_dist.take())
     }
 
     fn set_spec_gpu_timing(&mut self, enabled: bool) {
@@ -482,6 +507,11 @@ impl ModelRunner for Mistral5Rank {
     }
 
     #[inline]
+    fn has_vision_tower(&self) -> bool {
+        self.vision.has_vision()
+    }
+
+    #[inline]
     fn supports_embeddings(&self) -> bool {
         true
     }
@@ -495,8 +525,15 @@ impl ModelRunner for Mistral5Rank {
     ) -> Result<Option<Vec<f32>>> {
         self.prepare_step(sess, step, stream)?;
         let dims = step.forward_dims();
-        self.exec_view()
-            .forward_backbone(sess, comm, dims, None, None, stream)?;
+        let ev = Mistral5ExecView {
+            shared: &self.shared,
+            scratch: &self.scratch,
+            step_io: &self.step_io,
+            d_gdn_state_slots: &self.d_gdn_state_slots,
+            d_embed_local_ids: None,
+            allow_fused_1stage_ar: true,
+        };
+        ev.forward_backbone(sess, comm, dims, None, Some(&mut self.vision), None, stream)?;
         let hidden = read_fp16_hidden_f32(
             &self.scratch.d_hidden,
             dims.num_tokens as usize,

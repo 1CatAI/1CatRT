@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unit tests for LPM admission, sparse GDN checkpoints, preemption & cancellation.
 
 use std::sync::Arc;
@@ -342,6 +343,10 @@ fn kv_oom_preemption_cancellation_and_async_fast_commit() {
 fn constrained_request_runs_mtp_round_with_spec_masks() {
     struct AllowAllSpec;
     impl TokenMaskProvider for AllowAllSpec {
+        fn supports_spec_verify(&self, _prefix: &str) -> bool {
+            true
+        }
+
         fn allowed_token_mask(&self, _prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
             Some(vec![1u8; vocab_size])
         }
@@ -384,6 +389,10 @@ fn constrained_request_runs_mtp_round_with_spec_masks() {
 fn jump_forward_batches_forced_tokens_and_preserves_pure_phase_and_mtp() {
     struct ForcedPrefixMask;
     impl TokenMaskProvider for ForcedPrefixMask {
+        fn supports_spec_verify(&self, _prefix: &str) -> bool {
+            true
+        }
+
         fn allowed_token_mask(&self, _prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
             Some(vec![1u8; vocab_size])
         }

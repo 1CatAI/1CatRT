@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Unit tests for exact Qwen4/Flash-Next VRAM budgeting, VRAM-aware default
 // concurrency (`RSI-0094`), explicit override preservation, and actionable capacity warnings.
 
@@ -602,4 +603,115 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
     assert_eq!(plan_ring.vram.kv_block_bytes, 37_632);
     assert!(plan_ring.vram.num_kv_blocks > 100_000);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn issue_1930_4x16gb_pcie_plan_fits_and_occupied_vram_oom_reports_free_breakdown() {
+    let mut hw_pcie16 = v100_16gb(4);
+    for d in &mut hw_pcie16 {
+        d.nvlink_peers_mask = 0;
+    }
+    let cfg = EngineConfig {
+        tp_size: 4,
+        max_context: 32_768,
+        max_concurrency: 4,
+        kv_codec: KvCodecKind::Fp8E4m3,
+        mtp_steps: 4,
+        ..EngineConfig::default()
+    };
+    let plan = SM70ExecutionPlan::resolve(&cfg, &hw_pcie16, &qwen4_35b_cfg(true)).unwrap();
+    assert!(plan.vram.num_kv_blocks >= 4096);
+    assert!(plan.vram.kv_capacity_tokens >= 32_768);
+
+    // When another process occupies most of a 16GB GPU, the OOM error must report total/free VRAM
+    // and warn about external occupancy rather than blaming weights alone.
+    let mut hw_busy = hw_pcie16;
+    for d in &mut hw_busy {
+        d.free_vram_bytes = 6 * GIB;
+    }
+    let err = SM70ExecutionPlan::resolve(&cfg, &hw_busy, &qwen4_35b_cfg(true))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("insufficient VRAM for KV cache"), "{err}");
+    assert!(err.contains("free"), "{err}");
+    assert!(err.contains("another process"), "{err}");
+
+    // #1951: 4x16GB NVLink ECC-ON (16,150 MiB total) at --gpu-memory-util 0.90 must cap
+    // usable_vram_bytes below raw 0.90*total to reserve CUDA ctx + post-KV m8 packs + 1 GiB
+    // runtime safety headroom, while still holding >= 3x 196K INT8 KV context.
+    let mut hw_nv16 = v100_16gb(4);
+    for d in &mut hw_nv16 {
+        d.total_vram_bytes = 16_150 * MIB;
+        d.free_vram_bytes = 15_850 * MIB;
+    }
+    let nv16_cfg = EngineConfig {
+        tp_size: 4,
+        max_context: 196_608,
+        max_concurrency: 4,
+        kv_codec: KvCodecKind::Int8PerTokenHead,
+        mtp_steps: 4,
+        ..EngineConfig::default()
+    };
+    let nv16_plan = SM70ExecutionPlan::resolve(&nv16_cfg, &hw_nv16, &qwen4_35b_cfg(true)).unwrap();
+    assert!(
+        nv16_plan.vram.usable_vram_bytes <= 14_150 * MIB,
+        "16GB NVLink usable budget must reserve >=1.7 GiB physical headroom, got {} MiB",
+        nv16_plan.vram.usable_vram_bytes / MIB
+    );
+    assert!(nv16_plan.vram.kv_capacity_tokens >= 3 * 196_608);
+}
+
+#[test]
+fn compact_lane_reclaims_kv_without_changing_main_chunk_or_topology() {
+    let mut hw = v100_ecc_on_32gb(4);
+    let model = flash_next_model_cfg();
+    let cfg = EngineConfig {
+        tp_size: 4,
+        max_concurrency: 8,
+        max_context: 32768,
+        gpu_memory_util: 0.956,
+        kv_codec: KvCodecKind::Int8PerTokenHead,
+        ..EngineConfig::default()
+    };
+    let resolve = |hw: &[DeviceInfo], compact_prefill_lane| {
+        let scheduler = crate::SchedulerPolicyConfig {
+            compact_prefill_lane,
+            ..Default::default()
+        };
+        SM70ExecutionPlan::resolve_with_scheduler_config(&cfg, hw, &model, true, scheduler).unwrap()
+    };
+    let base = resolve(&hw, false);
+    let compact = resolve(&hw, true);
+    assert_eq!(base.prefill_lane.chunk_full, 4096);
+    assert_eq!(compact.prefill_chunk, base.prefill_chunk);
+    assert_eq!(compact.prefill_lane.chunk_full, 1024);
+    assert_eq!(compact.prefill_lane.chunk_restricted, 512);
+    assert_eq!(compact.prefill_lane.decode_reserved_sms(), 64);
+    assert!(compact.prefill_lane.prefer_main_when_idle);
+    assert!(compact.vram.num_kv_blocks > base.vram.num_kv_blocks);
+
+    hw[1].nvlink_peers_mask = 0;
+    let fallback = resolve(&hw, true);
+    assert!(!fallback.prefill_lane.enabled);
+    assert_eq!(fallback.prefill_lane, resolve(&hw, false).prefill_lane);
+}
+
+#[test]
+fn compact_lane_preserves_wider_restricted_chunks_and_explicit_small_caps() {
+    let gpu = &v100_ecc_on_32gb(1)[0];
+    let model = qwen35_27b_nvfp4_cfg();
+    let cfg = EngineConfig {
+        tp_size: 1,
+        ..Default::default()
+    };
+    let policy = crate::lane_policy::LanePolicy {
+        nvlink_full_mesh: true,
+        compact: true,
+    };
+    let plan = policy.resolve(&cfg, gpu, &model, 4096, 16 * GIB);
+    assert!(plan.enabled);
+    assert_eq!((plan.chunk_full, plan.chunk_restricted), (2048, 2048));
+    let small = policy.resolve(&cfg, gpu, &model, 512, 16 * GIB);
+    assert_eq!((small.chunk_full, small.chunk_restricted), (512, 512));
+    assert!(!small.prefer_main_when_idle);
 }

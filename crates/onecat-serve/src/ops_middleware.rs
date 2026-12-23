@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Production ops middleware (Bearer/x-api-key auth, body limit, 429 backpressure,
 // request timeout helpers, /ready graceful SIGTERM drain, X-Request-Id & structured tracing).
 
@@ -36,8 +37,8 @@ static X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 pub const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Default maximum concurrent in-flight/queued requests before HTTP 429 rejection.
 pub const DEFAULT_MAX_QUEUE_DEPTH: usize = 256;
-/// Default per-request generation timeout (10 minutes).
-pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 600;
+/// Default per-request generation timeout (3000 seconds / 50 minutes, accommodating 700K+ prefills).
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 3000;
 /// Default graceful drain timeout on SIGTERM/SIGINT (30 seconds).
 pub const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 30;
 
@@ -54,6 +55,8 @@ pub struct ServeOpsConfig {
     pub default_max_tokens: Option<usize>,
     /// When `true`, force greedy sampling (`temperature=0.0`) when clients omit sampling params instead of reading `generation_config.json`.
     pub default_greedy: bool,
+    /// Optional default Jinja chat-template kwargs merged under per-request `chat_template_kwargs` (request wins).
+    pub default_chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
     /// Value for `Access-Control-Allow-Origin` (`Some("*")` by default; `None` disables CORS headers).
     pub cors_allow_origin: Option<String>,
     /// SSRF & `file://` allowlist policy for multimodal media inputs.
@@ -75,6 +78,7 @@ impl Default for ServeOpsConfig {
             otel_endpoint: None,
             default_max_tokens: None,
             default_greedy: false,
+            default_chat_template_kwargs: None,
             cors_allow_origin: Some("*".to_string()),
             media_policy: MediaSecurityPolicy::default(),
             pd_prefill_peers: Vec::new(),
@@ -139,6 +143,14 @@ impl OpsState {
     pub fn is_engine_alive(&self) -> bool {
         !self.engine_unavailable.load(Ordering::Acquire)
             && self.engine_alive_probe.as_ref().is_none_or(|probe| probe())
+    }
+
+    /// Only the coordinator probe is terminal. A manual admission gate, sleep, or
+    /// queue pressure must never cause an otherwise healthy server to exit.
+    pub(crate) async fn wait_for_engine_exit(&self) {
+        while self.engine_alive_probe.as_ref().is_none_or(|probe| probe()) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 
     pub fn subscribe_force_shutdown(&self) -> watch::Receiver<bool> {

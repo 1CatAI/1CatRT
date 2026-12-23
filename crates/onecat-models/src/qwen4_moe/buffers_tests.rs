@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unit tests for Qwen4-MoE KV/GDN budgeting and Mini-PD VRAM reservation.
 
 use onecat_plan::KvCodecKind;
@@ -10,6 +11,8 @@ fn exact_qwen4_budget_credits_dcp_and_decoupled_gdn_directly_into_kv_blocks() {
     let gib = 1024 * 1024 * 1024usize;
     let base = Qwen4KvBudgetArgs {
         usable_vram_bytes: (32 * gib * 9) / 10,
+        total_vram_bytes: 32 * gib,
+        nvlink_full_mesh: true,
         arena_bytes: 10_500 * 1024 * 1024,
         tp_size: 4,
         dcp_size: 1,
@@ -34,6 +37,7 @@ fn exact_qwen4_budget_credits_dcp_and_decoupled_gdn_directly_into_kv_blocks() {
         gdn_conv_kernel: 4,
         phys_gdn_slots: 100,
         enable_prefix_cache: true,
+        prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
         max_step_tokens: 4096,
         max_batch: 16,
         spec_steps: 4,
@@ -71,6 +75,8 @@ fn flash_next_nvfp4_prepack_workspace_and_dynamic_gdn_prefix_decoupled_from_pref
     for prefill_chunk in [512usize, 1024, 4096] {
         let args = Qwen4KvBudgetArgs {
             usable_vram_bytes: (32 * gib * 9) / 10,
+            total_vram_bytes: 32 * gib,
+            nvlink_full_mesh: true,
             arena_bytes: 13_500 * mib,
             tp_size: 4,
             dcp_size: 2,
@@ -95,6 +101,7 @@ fn flash_next_nvfp4_prepack_workspace_and_dynamic_gdn_prefix_decoupled_from_pref
             gdn_conv_kernel: 4,
             phys_gdn_slots: 36,
             enable_prefix_cache: true,
+            prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
             max_step_tokens: prefill_chunk,
             max_batch: 32,
             spec_steps: 4,
@@ -129,6 +136,8 @@ fn flash_next_nvfp4_prepack_workspace_and_dynamic_gdn_prefix_decoupled_from_pref
     // Tight 16GB GPU gracefully scales down GDN prefix slots without starving KV blocks.
     let tight = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
         usable_vram_bytes: (16 * gib * 9) / 10,
+        total_vram_bytes: 16 * gib,
+        nvlink_full_mesh: true,
         arena_bytes: 10_500 * mib,
         tp_size: 4,
         dcp_size: 2,
@@ -153,6 +162,7 @@ fn flash_next_nvfp4_prepack_workspace_and_dynamic_gdn_prefix_decoupled_from_pref
         gdn_conv_kernel: 4,
         phys_gdn_slots: 20,
         enable_prefix_cache: true,
+        prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
         max_step_tokens: 512,
         max_batch: 16,
         spec_steps: 4,
@@ -175,6 +185,8 @@ fn qwen4_prefill_lane_vram_reserve_reduces_kv_blocks_without_underflow() {
     let mib = 1024 * 1024usize;
     let disabled_args = Qwen4KvBudgetArgs {
         usable_vram_bytes: (32 * gib * 9) / 10,
+        total_vram_bytes: 32 * gib,
+        nvlink_full_mesh: true,
         arena_bytes: 10_500 * mib,
         tp_size: 4,
         dcp_size: 2,
@@ -199,6 +211,7 @@ fn qwen4_prefill_lane_vram_reserve_reduces_kv_blocks_without_underflow() {
         gdn_conv_kernel: 4,
         phys_gdn_slots: 20,
         enable_prefix_cache: false,
+        prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
         max_step_tokens: 2048,
         max_batch: 16,
         spec_steps: 7,
@@ -265,6 +278,8 @@ fn flash_next_df7_32gb_c4_int8_fits_4x128k_and_c1_fp16_fits_262k() {
     // Exact Flash-Next NVFP4 + DFlash2 rank0 geometry (31.73 GiB V100, 90% usable = 29,243 MiB).
     let base = Qwen4KvBudgetArgs {
         usable_vram_bytes: 29_243 * mib,
+        total_vram_bytes: 32 * 1024 * mib,
+        nvlink_full_mesh: true,
         arena_bytes: 21_782 * mib,
         tp_size: 4,
         dcp_size: 2,
@@ -289,6 +304,7 @@ fn flash_next_df7_32gb_c4_int8_fits_4x128k_and_c1_fp16_fits_262k() {
         gdn_conv_kernel: 4,
         phys_gdn_slots: 12,
         enable_prefix_cache: true,
+        prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
         max_step_tokens: 4096,
         max_batch: 4,
         spec_steps: 7,
@@ -324,4 +340,167 @@ fn flash_next_df7_32gb_c4_int8_fits_4x128k_and_c1_fp16_fits_262k() {
         "Flash-Next DF7 C2 FP16 must fit 262K max_context, got {c2_tokens}"
     );
     assert!(c2_fp16.prefix_gdn_slots >= 8);
+}
+
+#[test]
+fn issue_1930_tp4_16gb_pcie_skips_hc_m8_and_budgets_kv_cleanly() {
+    let gib = 1024 * 1024 * 1024usize;
+    let mib = 1024 * 1024usize;
+    // 4x V100-16GB PCIe (`nvlink_full_mesh = false`) running Qwen4-35B-A3B NVFP4 (~7.14 GiB arena).
+    let pcie16 = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
+        usable_vram_bytes: (16 * gib * 9) / 10,
+        total_vram_bytes: 16 * gib,
+        nvlink_full_mesh: false,
+        arena_bytes: 7311 * mib,
+        tp_size: 4,
+        dcp_size: 2,
+        vocab_size: 248_320,
+        hidden_size: 2048,
+        local_q_heads: 4,
+        local_kv_heads: 1,
+        head_dim: 256,
+        block_size: 16,
+        kv_codec: KvCodecKind::Fp8E4m3,
+        top_k: 8,
+        use_hc: true,
+        num_kv_layers: 10,
+        num_gdn_layers: 30,
+        has_qsa_indexer: true,
+        qsa_page_size_idx: 4,
+        qsa_indexer_dim: 128,
+        gdn_k_heads_local: 4,
+        gdn_v_heads_local: 8,
+        gdn_k_head_dim: 128,
+        gdn_v_head_dim: 128,
+        gdn_conv_kernel: 4,
+        phys_gdn_slots: 12,
+        enable_prefix_cache: true,
+        prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
+        max_step_tokens: 2048,
+        max_batch: 8,
+        spec_steps: 4,
+        spec_rbuf_nmax: 8,
+        df_kv_per_block: 0,
+        has_dflash2: false,
+        mtp_kv_layers: 1,
+        min_prepack_workspace_bytes: 64 * mib,
+        prefill_lane_reserve_bytes: 0,
+        min_kv_tokens_for_ctx: 32_768,
+    });
+    assert!(
+        pcie16.total_kv_blocks >= 4096,
+        "4x16GB PCIe Qwen4-35B NVFP4 must retain ample KV blocks, got {}",
+        pcie16.total_kv_blocks
+    );
+    // Skipping optional 658 MiB HC M8 on <24 GiB PCIe leaves strictly more KV than 32 GiB PCIe's
+    // HC M8 charge at the same usable_vram_bytes.
+    let pcie32_charge = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
+        usable_vram_bytes: (16 * gib * 9) / 10,
+        total_vram_bytes: 32 * gib,
+        nvlink_full_mesh: false,
+        arena_bytes: 7311 * mib,
+        tp_size: 4,
+        dcp_size: 2,
+        vocab_size: 248_320,
+        hidden_size: 2048,
+        local_q_heads: 4,
+        local_kv_heads: 1,
+        head_dim: 256,
+        block_size: 16,
+        kv_codec: KvCodecKind::Fp8E4m3,
+        top_k: 8,
+        use_hc: true,
+        num_kv_layers: 10,
+        num_gdn_layers: 30,
+        has_qsa_indexer: true,
+        qsa_page_size_idx: 4,
+        qsa_indexer_dim: 128,
+        gdn_k_heads_local: 4,
+        gdn_v_heads_local: 8,
+        gdn_k_head_dim: 128,
+        gdn_v_head_dim: 128,
+        gdn_conv_kernel: 4,
+        phys_gdn_slots: 12,
+        enable_prefix_cache: true,
+        prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
+        max_step_tokens: 2048,
+        max_batch: 8,
+        spec_steps: 4,
+        spec_rbuf_nmax: 8,
+        df_kv_per_block: 0,
+        has_dflash2: false,
+        mtp_kv_layers: 1,
+        min_prepack_workspace_bytes: 64 * mib,
+        prefill_lane_reserve_bytes: 0,
+        min_kv_tokens_for_ctx: 32_768,
+    });
+    assert!(
+        pcie16.runtime_and_scratch_bytes + 512 * mib <= pcie32_charge.runtime_and_scratch_bytes
+    );
+}
+
+#[test]
+fn issue_1951_16gb_nvlink_reserves_post_kv_m8_and_runtime_safety_margin() {
+    let mib = 1024 * 1024usize;
+    let total_16gb_ecc = 16_150 * mib;
+    let arena = 8_274 * mib;
+    let mut args = Qwen4KvBudgetArgs {
+        usable_vram_bytes: (total_16gb_ecc * 9) / 10,
+        total_vram_bytes: total_16gb_ecc,
+        nvlink_full_mesh: true,
+        arena_bytes: arena,
+        tp_size: 4,
+        dcp_size: 2,
+        vocab_size: 248_320,
+        hidden_size: 2048,
+        local_q_heads: 4,
+        local_kv_heads: 1,
+        head_dim: 256,
+        block_size: 16,
+        kv_codec: KvCodecKind::Int8PerTokenHead,
+        top_k: 8,
+        use_hc: true,
+        num_kv_layers: 10,
+        num_gdn_layers: 30,
+        has_qsa_indexer: true,
+        qsa_page_size_idx: 4,
+        qsa_indexer_dim: 128,
+        gdn_k_heads_local: 4,
+        gdn_v_heads_local: 8,
+        gdn_k_head_dim: 128,
+        gdn_v_head_dim: 128,
+        gdn_conv_kernel: 4,
+        phys_gdn_slots: 12,
+        enable_prefix_cache: true,
+        prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
+        max_step_tokens: 2048,
+        max_batch: 4,
+        spec_steps: 4,
+        spec_rbuf_nmax: 4,
+        df_kv_per_block: 0,
+        has_dflash2: false,
+        mtp_kv_layers: 1,
+        min_prepack_workspace_bytes: 64 * mib,
+        prefill_lane_reserve_bytes: 710 * mib,
+        min_kv_tokens_for_ctx: 196_608,
+    };
+    let headroom = super::post_kv_physical_headroom_bytes(&args);
+    // Must cover ~325 MiB attn/GDN m8 packs + 40 MiB sw_packed + 280 MiB sampler/comm + 768 MiB margin.
+    assert!(
+        headroom >= 1380 * mib && headroom <= 1550 * mib,
+        "got {} MiB",
+        headroom / mib
+    );
+    // Simulate post-load free VRAM on 16GB ECC-ON card after ~600 MiB CUDA/Comm ctx + arena.
+    let free_after_load = total_16gb_ecc - arena - 600 * mib;
+    let live_cap = arena + free_after_load.saturating_sub(headroom);
+    assert!(live_cap < args.usable_vram_bytes);
+    args.usable_vram_bytes = args.usable_vram_bytes.min(live_cap);
+    let res = compute_qwen4_kv_budget(&args);
+    let kv_tokens = res.total_kv_blocks.saturating_sub(1) * 16;
+    assert!(
+        kv_tokens >= 3 * 196_608,
+        "4x16GB NVLink INT8 must still hold >=3x 196K context after safety headroom, got {kv_tokens}"
+    );
+    assert!(res.prefix_gdn_slots >= 8);
 }

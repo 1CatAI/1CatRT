@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Regression tests for Track 2 scheduler hardening (P0-1, P0-3, P0-5, P0-6,
 // P1-9, P1-10, P1-11, P1-13, P1-15, P1-16).
 
@@ -419,6 +420,10 @@ fn p1_9_non_spec_mask_disables_mtp_while_thinking_spec_mask_keeps_mtp() {
 
     struct ThinkingAwareSpecMask;
     impl TokenMaskProvider for ThinkingAwareSpecMask {
+        fn supports_spec_verify(&self, _prefix: &str) -> bool {
+            true
+        }
+
         fn allowed_token_mask(&self, prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
             prefix.contains("</think>").then(|| vec![1u8; vocab_size])
         }
@@ -693,7 +698,7 @@ fn p1_15_commit_pp_spec_step_handles_kv_oom_cleanly_for_sole_and_concurrent_seqs
         panic!("expected decode");
     };
     // d1 allocated slot 4 (block 1, kv_len == 5). Accepting 5 tokens requires slots 5..9 (block 2 -> OOM!).
-    let cs = sched.commit_pp_spec_step(&d1, &[vec![11, 12, 13, 14, 15]], None, true, &tok);
+    let cs = sched.commit_pp_spec_step(&d1, &[vec![11, 12, 13, 14, 15]], None, &[5], &tok);
     assert_eq!(cs.finished_seqs, 1);
     assert_eq!(sched.running_count(), 0);
     assert_eq!(sched.kv_blocks_free(), 2);
@@ -739,8 +744,13 @@ fn p1_15_commit_pp_spec_step_handles_kv_oom_cleanly_for_sole_and_concurrent_seqs
     assert_eq!(db.seqs.len(), 2);
     assert_eq!(sched2.kv_blocks_free(), 0);
     // Seq 10 accepts 1 token (no extra block); Seq 11 accepts 5 tokens (needs extra block -> preempted!).
-    let _ =
-        sched2.commit_pp_spec_step(&db, &[vec![30], vec![31, 32, 33, 34, 35]], None, true, &tok);
+    let _ = sched2.commit_pp_spec_step(
+        &db,
+        &[vec![30], vec![31, 32, 33, 34, 35]],
+        None,
+        &[5, 5],
+        &tok,
+    );
     assert_eq!(sched2.running_count(), 1);
     assert_eq!(sched2.waiting_count(), 1);
     assert_eq!(sched2.active_generated_len(10), Some(2));

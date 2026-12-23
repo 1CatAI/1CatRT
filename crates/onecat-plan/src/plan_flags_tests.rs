@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Planner tests for `--kv-codec` / `--hicache-gb` on a fixed-layout family.
 
 use onecat_ops::DeviceInfo;
@@ -281,4 +282,176 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
         !int8_err.contains("switch --kv-codec int8"),
         "got: {int8_err}"
     );
+}
+
+#[test]
+fn yarn_parses_original_max_position_embeddings_independently_of_max_context() {
+    let flash_next = ModelConfig::from_json_value(&json!({
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "vocab_size": 248320,
+            "hidden_size": 2560,
+            "num_hidden_layers": 48,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "max_position_embeddings": 1048576,
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "factor": 4.0,
+                "original_max_position_embeddings": 262144,
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25
+            }
+        }
+    }))
+    .unwrap();
+    assert!((flash_next.yarn_factor - 4.0).abs() < 1e-9);
+    assert_eq!(flash_next.yarn_original_max_position_embeddings, 262_144);
+    assert_eq!(flash_next.rotary_dim, 64);
+
+    let rope_scaling = ModelConfig::from_json_value(&json!({
+        "architectures": ["Qwen2ForCausalLM"],
+        "model_type": "qwen2",
+        "vocab_size": 152064,
+        "hidden_size": 3584,
+        "intermediate_size": 18944,
+        "num_hidden_layers": 28,
+        "num_attention_heads": 28,
+        "num_key_value_heads": 4,
+        "max_position_embeddings": 131072,
+        "rope_scaling": {
+            "type": "yarn",
+            "factor": 4.0,
+            "original_max_position_embeddings": 32768
+        }
+    }))
+    .unwrap();
+    assert!((rope_scaling.yarn_factor - 4.0).abs() < 1e-9);
+    assert_eq!(rope_scaling.yarn_original_max_position_embeddings, 32_768);
+}
+
+#[test]
+fn muse_glimmer_plan_resolves_nvfp4_and_bf16_defaults() {
+    use crate::{CommAccelPolicy, ModelFamily, QuantScheme, SpecAccelPolicy};
+
+    let hw4 = full_mesh_v100s(4);
+    let mut nvfp4 = ModelConfig::from_json_value(&json!({
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "model_type": "muse_glimmer",
+        "quantization_config": {"quant_algo": "MIXED_PRECISION", "producer": "modelopt",
+            "quantized_layers": {"model.layers.0.self_attn.q_proj": {"quant_algo": "W4A16_NVFP4"}}},
+        "text_config": {
+            "model_type": "muse_glimmer_text",
+            "vocab_size": 202048,
+            "hidden_size": 6656,
+            "intermediate_size": 19968,
+            "num_hidden_layers": 52,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128
+        }
+    }))
+    .unwrap();
+    assert_eq!(nvfp4.family, ModelFamily::MuseGlimmer);
+    assert_eq!(nvfp4.quant_scheme, QuantScheme::Nvfp4);
+    assert_eq!(
+        (nvfp4.unpadded_vocab_size, nvfp4.vocab_size),
+        (202048, 202240)
+    );
+    assert!(nvfp4.attn_output_gate && nvfp4.gemma_rms_norm);
+    assert_eq!(crate::capacity::extra_mtp_kv_layers(&nvfp4, 7, 4, None), 10);
+    assert_eq!(crate::capacity::extra_mtp_kv_layers(&nvfp4, 0, 4, None), 0);
+
+    nvfp4.has_dflash2 = true;
+    let cfg = EngineConfig {
+        tp_size: 4,
+        mtp_steps: 7,
+        ..EngineConfig::default()
+    };
+    let plan = SM70ExecutionPlan::resolve(&cfg, &hw4, &nvfp4).unwrap();
+    assert_eq!(plan.dcp_size, 1);
+    assert_eq!(plan.accel.comm.policy, CommAccelPolicy::DirectPushArRmsNorm);
+    assert_eq!(plan.accel.spec.policy, SpecAccelPolicy::DFlash2Parallel);
+    assert_eq!(plan.mtp_steps, 7);
+
+    let bad_kv = EngineConfig {
+        kv_codec: KvCodecKind::Tq4Nc,
+        ..cfg.clone()
+    };
+    assert!(SM70ExecutionPlan::resolve(&bad_kv, &hw4, &nvfp4).is_err());
+
+    let bf16 = ModelConfig::from_json_value(&json!({
+        "architectures": ["MuseGlimmerForCausalLM"],
+        "model_type": "muse_glimmer",
+        "vocab_size": 202048,
+        "hidden_size": 6656,
+        "intermediate_size": 19968,
+        "num_hidden_layers": 52,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 2,
+        "head_dim": 128
+    }))
+    .unwrap();
+    assert_eq!(bf16.quant_scheme, QuantScheme::Fp16);
+    let plan_bf16 = SM70ExecutionPlan::resolve(&cfg, &hw4, &bf16).unwrap();
+    assert_eq!(
+        plan_bf16.accel.comm.policy,
+        CommAccelPolicy::DirectPushArRmsNorm
+    );
+    assert_eq!(plan_bf16.accel.spec.policy, SpecAccelPolicy::None);
+    assert_eq!(plan_bf16.dcp_size, 1);
+}
+#[test]
+fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
+    use crate::{CommAccelPolicy, GemmAccelPolicy, QuantScheme};
+
+    let hw2: Vec<DeviceInfo> = (0..2)
+        .map(|id| DeviceInfo {
+            device_id: id,
+            sm_major: 8,
+            sm_minor: 6,
+            sm_count: 82,
+            sm_clock_mhz: 1695,
+            mem_clock_mhz: 9751,
+            total_vram_bytes: 48 * GIB,
+            free_vram_bytes: 47 * GIB,
+            nvlink_peers_mask: 0b11 & !(1u32 << id),
+            ecc_uncorrected: 0,
+            name: "NVIDIA GeForce RTX 3090".to_string(),
+        })
+        .collect();
+
+    let model = ModelConfig::from_json_value(&json!({
+        "architectures": ["Qwen3_5ForCausalLM"],
+        "model_type": "qwen3_5_text",
+        "vocab_size": 248320,
+        "hidden_size": 5120,
+        "intermediate_size": 17408,
+        "num_hidden_layers": 64,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    }))
+    .unwrap();
+    assert_eq!(model.quant_scheme, QuantScheme::Fp8Block);
+
+    let cfg = EngineConfig {
+        tp_size: 2,
+        strict_plan: true,
+        ..EngineConfig::default()
+    };
+    let plan = SM70ExecutionPlan::resolve(&cfg, &hw2, &model).unwrap();
+    assert_eq!(plan.sm_version, "SM86");
+    assert!(plan.kernels.gemm.contains("sm86"));
+    assert_eq!(plan.accel.gemm.policy, GemmAccelPolicy::Fp8Qpn8);
+    assert_eq!(plan.accel.comm.policy, CommAccelPolicy::P2pLl1Rtt);
+
+    // Mixed SM70 + SM86 device group must fail strictly.
+    let mut mixed = hw2;
+    mixed[1].sm_major = 7;
+    mixed[1].sm_minor = 0;
+    assert!(SM70ExecutionPlan::resolve(&cfg, &mixed, &model).is_err());
 }

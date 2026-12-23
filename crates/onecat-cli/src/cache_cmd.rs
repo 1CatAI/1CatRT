@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-Rust `onecat pack` and `onecat cache ls|clear` CLI subcommands.
 
 use std::fs::{self, File};
@@ -55,11 +56,11 @@ pub(crate) fn resolve_auto_tp(
         }
     }
     if let Ok(gpus) = onecat_ops::probe_all_devices() {
-        let sm70 = gpus
+        let native = gpus
             .iter()
-            .filter(|g| g.sm_major == 7 && g.sm_minor == 0)
+            .filter(|g| matches!((g.sm_major, g.sm_minor), (7, 0) | (8, 6)))
             .count();
-        let count = if sm70 > 0 { sm70 } else { gpus.len() };
+        let count = if native > 0 { native } else { gpus.len() };
         for &tp in &[8usize, 4, 2, 1] {
             if count >= tp {
                 return tp;
@@ -112,6 +113,15 @@ pub(crate) fn resolve_model_and_pack(
     };
     let resolved_pack =
         resolve_or_prepare_pack_dir_with_options(model, explicit_pack_dir, cache_dir, &opts)?;
+    {
+        use onecat_weights::pack_muse_glimmer_vision as mgv;
+        if pp <= 1 && mgv::vision_switched_on() && mgv::muse_glimmer_has_vision(model) {
+            // A failure here only leaves pictures off; the text model still starts.
+            if let Err(e) = mgv::ensure_muse_glimmer_vision_pack(model, &resolved_pack, tp.max(1)) {
+                tracing::warn!(error = %e, "Muse-Glimmer vision sidecar could not be packed; pictures are refused");
+            }
+        }
+    }
     let effective_model_dir = if model.is_dir() && model.join("config.json").is_file() {
         model.to_path_buf()
     } else if resolved_pack.join("config.json").is_file() {

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unit tests for ops middleware (auth, 429 backpressure, graceful drain).
 
 use axum::routing::{get, post};
@@ -762,4 +763,10 @@ async fn force_shutdown_terminates_hung_sse_and_empty_api_key_disables_auth() {
     .unwrap();
     assert!(body.is_empty());
     assert_eq!(ops.inflight(), 0);
+}
+
+#[test]
+fn default_request_timeout_accommodates_long_context_prefill() {
+    assert_eq!(DEFAULT_REQUEST_TIMEOUT_SECS, 3000);
+    assert_eq!(ServeOpsConfig::default().request_timeout_secs, 3000);
 }

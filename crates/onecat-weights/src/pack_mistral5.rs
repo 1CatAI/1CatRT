@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Pure-Rust parallel streaming `.1cw` v1 packer for Mistral 5 (NemoChonk):
 // MXFP4/NVFP4 LatentMoE (512E), 32L GDP linear attention, 8L DSA sparse attention, 4L Dense FFN,
 // 3-stream Wide Residual, 1L depth=3 built-in MTP, optional DFlash2, and params.json normalization.
@@ -22,6 +23,9 @@ use crate::pack_mistral5_layers::{
     prepare_sharded_linear_fp16,
 };
 use crate::pack_mistral5_moe::{detect_params_quant_tag, set_quant_config};
+use crate::pack_mistral5_vision::{
+    detect_mistral5_vision, emit_mistral5_vision_replicated, emit_mistral5_vision_sharded,
+};
 use crate::pack_qwen4_aux::{packer_threads, run_ordered_pipeline};
 use crate::st_reader::{RawSafetensorsStore, RawStDtype};
 use crate::stream_writer::{StreamingOnecwWriter, copy_support_files_with_compat};
@@ -195,11 +199,23 @@ pub fn pack_mistral5_to_onecw(
         || mtp_layers > 0;
     let pack_embedded_mtp = !opts.skip_embedded_mtp && has_embedded_mtp;
 
-    let skipped_vision = count_skipped_vision_tensors(&store);
-    if skipped_vision > 0 {
+    let vision_plan = detect_mistral5_vision(&store);
+    let skipped_vision = if vision_plan.has_vision() {
+        0
+    } else {
+        vision_plan.source_tensors
+    };
+    if vision_plan.has_vision() {
+        info!(
+            vision_layers = vision_plan.num_layers,
+            vision_source_tensors = vision_plan.source_tensors,
+            tp,
+            "packing Mistral 5 Pixtral vision encoder + spatial merger into .1cw"
+        );
+    } else if skipped_vision > 0 {
         info!(
             skipped_vision_tensors = skipped_vision,
-            "skipping Mistral 5 vision encoder tensors (wired in Stage 3)"
+            "skipping incomplete Mistral 5 vision tensors (no transformer layers detected)"
         );
     }
 
@@ -304,6 +320,9 @@ pub fn pack_mistral5_to_onecw(
     if pack_embedded_mtp {
         emit_embedded_mtp_replicated(&mut writers, &store, mtp_pref, mtp_layers, opts.checksum)?;
     }
+    if vision_plan.has_vision() {
+        emit_mistral5_vision_replicated(&mut writers, &store, vision_plan, opts.checksum)?;
+    }
     for w in &mut writers {
         w.finish_replicated_phase()?;
     }
@@ -333,6 +352,9 @@ pub fn pack_mistral5_to_onecw(
     {
         emit_sharded_vocab(&mut writers, &store, hk, "lm_head", opts.checksum)?;
     }
+    if vision_plan.has_vision() {
+        emit_mistral5_vision_sharded(&mut writers, &store, vision_plan, opts.checksum)?;
+    }
 
     let stats = finalize_and_verify(writers, opts.skip_verify)?;
     let copied = copy_support_files_with_compat(model_dir, out_dir)?;
@@ -355,7 +377,9 @@ pub fn pack_mistral5_to_onecw(
         "dedup_replicated": opts.dedup_replicated && tp > 1,
         "shard_embed_tokens": shard_embed, "lm_head_sharded": shard_lm_head && tp > 1,
         "expert_quant": expert_quant.as_str(), "has_mtp": pack_embedded_mtp,
-        "has_dflash2": has_dflash2, "skipped_vision_tensors": skipped_vision,
+        "has_dflash2": has_dflash2, "has_vision": vision_plan.has_vision(),
+        "vision_layers": vision_plan.num_layers,
+        "skipped_vision_tensors": skipped_vision,
         "copied_files": copied, "total_disk_bytes": total_disk_bytes,
         "elapsed_s": (elapsed_s * 1000.0).round() / 1000.0,
     });
@@ -479,20 +503,6 @@ fn detect_mtp_layers(store: &RawSafetensorsStore) -> (&'static str, usize) {
             (n > 0).then_some((pref, n))
         })
         .unwrap_or(("mtp_layers", 0))
-}
-
-fn count_skipped_vision_tensors(store: &RawSafetensorsStore) -> usize {
-    const P: &[&str] = &[
-        "vision_encoder.",
-        "patch_merger.",
-        "pre_mm_projector_norm.",
-        "vision_language_adapter.",
-    ];
-    store
-        .keys()
-        .iter()
-        .filter(|k| P.iter().any(|p| k.starts_with(p)))
-        .count()
 }
 
 fn detect_store_expert_quant(
@@ -660,6 +670,9 @@ pub(crate) fn parse_from_params_json(root: &Value) -> Result<Mistral5Spec> {
     if let (Some(dst), Some(src)) = (cfg.as_object_mut(), extra.as_object()) {
         for (k, v) in src {
             dst.insert(k.clone(), v.clone());
+        }
+        if let Some(ve) = root.get("vision_encoder").filter(|v| v.is_object()) {
+            dst.insert("vision_encoder".into(), ve.clone());
         }
     }
     set_quant_config(&mut cfg, detect_params_quant_tag(root));

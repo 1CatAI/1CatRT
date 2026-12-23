@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Mistral 5 (NemoChonk) Built-in 1-Layer Sequential MTP3 (depth=3)
 // Prefill Sync, K-Step Draft + Target Verify Round, Post-Verify Sync & CUDA Graph Capture.
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).
@@ -466,7 +467,7 @@ impl Mistral5Rank {
         };
         let out_ss = Some(DevicePtr::from_buf(&self.d_verify_out_gdn_slots));
         self.exec_view()
-            .forward_backbone(sess, comm, dims, out_ss, None, stream)?;
+            .forward_backbone(sess, comm, dims, out_ss, None, None, stream)?;
         ops_mem::memcpy_d2d_async(
             DeviceMutPtr::from_buf(&self.mtp_ref()?.d_verify_hidden),
             DevicePtr::from_buf(&self.scratch.d_hidden),

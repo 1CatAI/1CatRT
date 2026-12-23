@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Qwen3.5 / Qwen3.8 Dense MTP boot-time buffer allocation.
 
 use std::sync::Arc;
@@ -202,6 +203,7 @@ pub(super) fn compute_qwen35_gdn_and_prefix_budget(
     enable_prefix_cache: bool,
     plan_kv_cache_bytes: u64,
     plan_gdn_state_bytes: u64,
+    prefix_ratio: f32,
     extra_non_gdn_reserved_bytes: usize,
 ) -> (usize, usize, usize) {
     if num_gdn_layers == 0 {
@@ -231,15 +233,16 @@ pub(super) fn compute_qwen35_gdn_and_prefix_budget(
         .saturating_add(plan_gdn_state_bytes as usize)
         .saturating_sub(extra_non_gdn_reserved_bytes);
     let free_vram_after_base = total_kv_and_gdn_avail.saturating_sub(base_pool_bytes);
-    let (prefix_slots, prefix_budget_bytes) =
-        crate::blocks::gdn_pool::compute_dynamic_prefix_gdn_slots(
-            enable_prefix_cache,
-            num_gdn_layers,
-            conv_slot_bytes,
-            ssm_slot_bytes,
-            free_vram_after_base,
-            max_batch,
-        );
+    let (prefix_slots, prefix_budget_bytes) = crate::blocks::gdn_pool::prefix_slots_with_ratio(
+        enable_prefix_cache,
+        num_gdn_layers,
+        conv_slot_bytes,
+        ssm_slot_bytes,
+        free_vram_after_base,
+        max_batch,
+        0,
+        prefix_ratio,
+    );
     let total_gdn_bytes = base_pool_bytes.saturating_add(prefix_budget_bytes);
     let extra_gdn_vram_bytes = total_gdn_bytes.saturating_sub(plan_gdn_state_bytes as usize);
     (extra_gdn_vram_bytes, prefix_slots, prefix_budget_bytes)

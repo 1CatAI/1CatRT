@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Regression tests for P0-09 (Sleep pending-ack drain & CoordinatorExitGuard)
 // and P0-01 (GPU hidden-state ControlCmd::Embed isolation & unsupported error mapping).
 
@@ -35,6 +36,7 @@ fn control_test_sched_cfg() -> SchedulerRebuildConfig {
         model_family: ModelFamily::Qwen35Dense,
         hicache_cpu_gb: 0.0,
         spec_dynamic: false,
+        configured_mtp_steps: 0,
         uses_ngram_drafter: false,
         tp_size: 2,
         dcp_size: 1,

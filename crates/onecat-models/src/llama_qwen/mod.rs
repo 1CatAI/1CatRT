@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Generic Llama 3 / Qwen2.5 / Qwen3 / Qwen3.6 / Mistral Dense GQA Rank Runner.
 //
 // Built on shared `blocks::{PagedKvArena, StepDeviceStaging, UnifiedLmHead, NgramLookupDrafter}`:
@@ -14,10 +15,7 @@ use std::ffi::c_void;
 use anyhow::{Result, bail};
 use onecat_ops::attention as ops_attention;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr,
-    OnecatStream, Session,
-};
+use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, GraphCache, OnecatStream, Session};
 use onecat_plan::{AccelerationProfile, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
 use onecat_vision::resolve_mrope_config;
 use onecat_weights::WeightArena;
@@ -122,12 +120,13 @@ impl LlamaQwenRank {
         let max_pos = plan.max_context.max(1024);
         let cos_sin_cache =
             sess.alloc_buffer(max_pos * (rotary_dim as usize) * std::mem::size_of::<f32>())?;
-        ops_attention::rope_init_fp64_cache(
+        ops_attention::rope_init_fp64_cache_ex(
             DeviceMutPtr::from_buf(&cos_sin_cache),
             max_pos as i32,
             rotary_dim,
             model_cfg.rope_theta,
             model_cfg.yarn_factor,
+            model_cfg.yarn_original_max_position_embeddings as i32,
             stream,
         )?;
 
@@ -688,32 +687,7 @@ impl ModelRunner for LlamaQwenRank {
         self.execute_ngram_sync_impl(sync)
     }
 
-    #[inline]
-    fn kv_host_bytes_per_block(&self) -> usize {
-        self.kv_arena.host_bytes_per_block()
-    }
-
-    fn evict_kv_block_to_host_async(
-        &self,
-        block_id: usize,
-        dst_host_buf: HostMutPtr,
-        dma_stream: OnecatStream,
-        done_event: &Event,
-    ) -> Result<usize> {
-        self.kv_arena
-            .evict_block_to_host_async(block_id, dst_host_buf, dma_stream, done_event)
-    }
-
-    fn prefetch_kv_block_from_host_async(
-        &self,
-        src_host_buf: HostPtr,
-        block_id: usize,
-        dma_stream: OnecatStream,
-        done_event: &Event,
-    ) -> Result<usize> {
-        self.kv_arena
-            .prefetch_block_from_host_async(src_host_buf, block_id, dma_stream, done_event)
-    }
+    crate::delegate_kv_arena_hicache!(kv_arena);
 
     #[inline]
     fn supports_embeddings(&self) -> bool {

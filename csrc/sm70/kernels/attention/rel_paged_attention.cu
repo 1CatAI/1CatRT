@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — SM70 Relative-Bias Paged Attention, Log-Scaling Tau,
 // Per-Head L2-Clip (Q/R/K), Param-Free V-Norm, and Gate+Sink Epilogue.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero env lookups.
@@ -697,7 +698,7 @@ __global__ __launch_bounds__(128, 2) void rel_paged_attn_combine_d128_kernel(
   output[static_cast<int64_t>(th) * 128LL + d] = __float2half_rn(val);
 }
 
-#include "rel_paged_attn_tq8.cuh"
+#include "kernels/attention/rel_paged_attn_tq8.cuh"
 
 // ============================================================================
 // 5. Volta SM70 HMMA884 TensorCore Prefill Kernel for D=128 (max_q_len >= 16)

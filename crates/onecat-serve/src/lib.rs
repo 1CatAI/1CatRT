@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Production Axum HTTP/SSE server (OpenAI, Responses, Anthropic, Tokenize, Prometheus, Router).
 
 pub mod anthropic;
@@ -36,6 +37,7 @@ pub mod router_pd;
 mod router_proxy;
 pub mod sampling_defaults;
 pub mod status;
+pub mod thinking_budget;
 pub mod vision_input;
 
 use std::sync::{Arc, OnceLock};
@@ -371,9 +373,29 @@ pub async fn serve_http_with_ops(
         ),
         addr, served_name
     );
+    serve_listener(listener, app, ops).await
+}
+
+async fn serve_listener(listener: TcpListener, app: Router, ops: Arc<OpsState>) -> Result<()> {
+    // Capture the cause before Axum drops its router (and the last strong engine
+    // reference). Probing the weak handle after a normal SIGTERM would look fatal.
+    let (failed, mut failure) = tokio::sync::oneshot::channel();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal_with_drain(ops))
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = shutdown_signal_with_drain(Arc::clone(&ops)) => {}
+                _ = ops.wait_for_engine_exit() => {
+                    tracing::error!("inference coordinator exited unexpectedly; draining for supervisor restart");
+                    let _ = failed.send(());
+                    ops.begin_drain();
+                    ops.wait_for_drain().await;
+                }
+            }
+        })
         .await?;
+    if failure.try_recv().is_ok() {
+        anyhow::bail!("inference coordinator exited unexpectedly");
+    }
     Ok(())
 }
 
@@ -504,6 +526,11 @@ async fn sleep_status_handler(State(state): State<ServeState>) -> Response {
 async fn models_handler(State(state): State<ServeState>) -> Json<ModelListResponse> {
     let max_model_len = state.engine.plan().max_context;
     let adapters = state.engine.list_lora_adapters();
+    let input_modalities = if state.engine.has_vision_tower() {
+        vec!["text", "image"]
+    } else {
+        vec!["text"]
+    };
     let mut data = Vec::with_capacity(1 + adapters.len());
     data.push(ModelCard {
         id: state.served_name.clone(),
@@ -511,6 +538,7 @@ async fn models_handler(State(state): State<ServeState>) -> Json<ModelListRespon
         created: state.created_unix,
         owned_by: "1cat-vllm",
         max_model_len,
+        input_modalities: input_modalities.clone(),
     });
     for adapter in adapters {
         data.push(ModelCard {
@@ -519,6 +547,7 @@ async fn models_handler(State(state): State<ServeState>) -> Json<ModelListRespon
             created: state.created_unix,
             owned_by: "1cat-lora",
             max_model_len,
+            input_modalities: input_modalities.clone(),
         });
     }
     Json(ModelListResponse {

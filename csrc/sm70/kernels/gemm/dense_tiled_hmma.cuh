@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unified SMEM-Staged Volta HMMA884 Dense Engine (v2).
 //
 // Accelerates ALL dense linear quantizations (NVFP4 QPN2, FP8 QPN8, INT8 QPN8,
@@ -15,7 +16,7 @@
 #pragma once
 
 #include "../common/sm70_weight_loaders.cuh"
-#include "nvfp4_common.cuh"
+#include "kernels/gemm/nvfp4_common.cuh"
 
 namespace onecat::sm70::dense_detail {
 
@@ -1358,7 +1359,9 @@ inline int select_tiled_splitk(int32_t gx, int32_t gy, int32_t m,
   if (direct_push) {
     if (base_ctas <= 40 && num_k64 >= 32) {
       sk = 4;
-    } else if (base_ctas <= 40 && num_k64 >= 16) {
+    } else if (base_ctas <= 56 && num_k64 >= 24) {
+      sk = 3;
+    } else if (base_ctas <= 80 && num_k64 >= 16) {
       sk = 2;
     }
   } else {
@@ -1366,6 +1369,8 @@ inline int select_tiled_splitk(int32_t gx, int32_t gy, int32_t m,
       sk = 8;
     } else if (base_ctas <= 40 && num_k64 >= 16) {
       sk = 4;
+    } else if (base_ctas <= 56 && num_k64 >= 24) {
+      sk = 3;
     } else if (base_ctas <= 80 && num_k64 >= 16) {
       sk = 2;
     } else if (base_ctas <= 40 && num_k64 >= 8) {
@@ -1376,7 +1381,7 @@ inline int select_tiled_splitk(int32_t gx, int32_t gy, int32_t m,
     const size_t need = static_cast<size_t>(sk) * static_cast<size_t>(m) *
                         static_cast<size_t>(n_partials) * sizeof(float);
     if (need <= workspace_bytes) break;
-    sk >>= 1;
+    sk = (sk == 3) ? 2 : (sk >> 1);
   }
   return sk;
 }

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Post-load resident KV capacity summary (RSI-0048), per-tier speculative vs
 // regular decode accounting, active batch-width histograms, and optional GPU stage timing (RSI-0049).
 
@@ -9,6 +10,7 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, format_tight_cap
 use serde::Serialize;
 use tracing::{info, warn};
 
+use super::host_kv_slab::prefix_state_restore_note;
 use super::types::RankInitReport;
 
 /// Summary of RadixCache / HiCache block residency exposed on `GET /v1/radix_digest`.
@@ -40,6 +42,8 @@ pub struct StartupBreakdown {
     pub mtp_captured_buckets: Vec<usize>,
     /// Post-load resident KV cache capacity reconciled across all ranks (RSI-0048).
     pub kv_resident: ResidentKvSummary,
+    /// Active per-rank Premix L2 CPU prefix-state slot ceiling (`0` when disabled).
+    pub l2_state_slots: usize,
     /// Post-load reconciled LM-head policy name and detail (RSI-0083).
     pub lm_head_policy: String,
     pub lm_head_reason: String,
@@ -204,6 +208,7 @@ pub(super) fn build_single_node_startup(
         Vec::new()
     };
     let per_rank_usable_kv: Vec<usize> = reports.iter().map(|r| r.usable_kv_blocks).collect();
+    let l2_state_slots = reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0);
     StartupBreakdown {
         boot_s,
         pread_h2d_s,
@@ -224,6 +229,7 @@ pub(super) fn build_single_node_startup(
             usable_gdn_slots,
             num_gdn_prefix_slots,
         ),
+        l2_state_slots,
         lm_head_policy: plan.accel.lm_head.policy.as_str().to_string(),
         lm_head_reason: plan.accel.lm_head.reason.clone(),
     }
@@ -254,8 +260,13 @@ pub(super) fn print_ready_and_kv_banner(
 ) {
     let ver = env!("CARGO_PKG_VERSION");
     println!("[1Cat-vLLM {ver} READY] {}", startup.summary_line());
+    let l2_s = if startup.l2_state_slots > 0 {
+        format!(" | l2_state_slots={}", startup.l2_state_slots)
+    } else {
+        String::new()
+    };
     println!(
-        "[1Cat-vLLM {ver} KV] {}",
+        "[1Cat-vLLM {ver} KV] {}{l2_s}",
         startup.kv_resident.summary_line()
     );
     if !startup.lm_head_policy.is_empty() {
@@ -290,6 +301,9 @@ pub(super) fn print_ready_and_kv_banner(
         plan.kv_codec,
     ) {
         warn!("{msg}");
+    }
+    if let Some(note) = prefix_state_restore_note(model_cfg, plan, kv.prefix_gdn_slots) {
+        warn!("{note}");
     }
 }
 

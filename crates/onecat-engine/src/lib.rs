@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Continuous Batching TP Engine crate.
 
 pub mod engine;
@@ -16,6 +17,7 @@ pub use engine::{
     EngineStats, OnecatEngine, ResidentKvSummary, SpecGpuTimingSample, SpecGpuTimingSummary,
     SpecRoundSample, SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
 };
+pub use onecat_kv::L2StateMetrics;
 pub use onecat_models::{PleWarmupSnapshot, ple_warmup_status};
 pub use onecat_plan::{PdRole, SchedulerPolicyConfig};
 pub use pd_disagg::PdOrchestrator;
@@ -26,7 +28,7 @@ pub use pd_wire::{
 };
 pub use request::{
     CancellationToken, FinishReason, GenerateRequest, GenerationHandle, MAX_TOP_LOGPROBS,
-    SamplingParams, TokenLogprobInfo, TokenOutput, VisionImageInput,
+    RequestTelemetry, SamplingParams, TokenLogprobInfo, TokenOutput, VisionImageInput,
 };
 pub use scheduler::{
     ContinuousScheduler, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,

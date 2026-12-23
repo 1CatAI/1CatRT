@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Coordinator Control-Plane Handlers (RAII Exit Guard, Sleep/Wake & GPU Embeddings).
 
 use std::collections::{HashMap, VecDeque};
@@ -37,8 +38,15 @@ pub(super) fn requeue_unexecuted_step_ops(
     step: &mut ScheduledStep,
 ) -> bool {
     let had_ops = !step.released_gdn_slots.is_empty()
+        || !step.tail_saves.is_empty()
         || !step.hicache_evict_ops.is_empty()
-        || !step.hicache_prefetch_ops.is_empty();
+        || !step.hicache_prefetch_ops.is_empty()
+        || !step.state_l2_demote_ops.is_empty()
+        || !step.state_l2_promote_ops.is_empty();
+    if !step.tail_saves.is_empty() {
+        scheduler.requeue_tail_saves(&step.tail_saves);
+        step.tail_saves.clear();
+    }
     if !step.released_gdn_slots.is_empty() {
         scheduler.requeue_released_gdn_slots(&step.released_gdn_slots);
         step.released_gdn_slots.clear();
@@ -47,6 +55,11 @@ pub(super) fn requeue_unexecuted_step_ops(
         scheduler.requeue_hicache_ops(&step.hicache_evict_ops, &step.hicache_prefetch_ops);
         step.hicache_evict_ops.clear();
         step.hicache_prefetch_ops.clear();
+    }
+    if !step.state_l2_demote_ops.is_empty() || !step.state_l2_promote_ops.is_empty() {
+        scheduler.requeue_state_l2_ops(&step.state_l2_demote_ops, &step.state_l2_promote_ops);
+        step.state_l2_demote_ops.clear();
+        step.state_l2_promote_ops.clear();
     }
     had_ops
 }
@@ -336,7 +349,8 @@ pub(super) fn apply_wake_reports(
         return;
     };
     *graph_buckets = r0.lazy_buckets.clone();
-    let active_mtp = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
+    let reported_mtp = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
+    let active_mtp = sched_cfg.clamp_mtp_steps(reported_mtp);
     let active_mtp_mb = reports.iter().map(|r| r.mtp_max_batch).min().unwrap_or(0);
     *mtp_steps = active_mtp;
     *mtp_graph_buckets = if active_mtp > 0 {
@@ -354,6 +368,12 @@ pub(super) fn apply_wake_reports(
         .map(|r| r.usable_kv_blocks)
         .min()
         .unwrap_or(scheduler.kv_blocks_total());
+    let l1_hot_blocks = reports
+        .iter()
+        .map(|r| r.l1_hot_kv_blocks)
+        .min()
+        .unwrap_or(kv_blocks)
+        .min(kv_blocks);
     let gdn_slots = reports
         .iter()
         .map(|r| r.usable_gdn_slots)
@@ -378,9 +398,19 @@ pub(super) fn apply_wake_reports(
     let uses_ngram = r0.accel.as_ref().map_or(sched_cfg.uses_ngram_drafter, |a| {
         a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active
     });
+    let prefix_hicache_bytes = reports
+        .iter()
+        .map(|r| r.prefix_hicache_bytes_per_rank)
+        .min()
+        .unwrap_or_else(|| {
+            super::host_kv_slab::hicache_per_rank_bytes(sched_cfg.hicache_cpu_gb, sched_cfg.tp_size)
+        });
+    let l2_state_slots = reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0);
     *scheduler = sched_cfg
-        .build(
+        .build_tiered(
             kv_blocks,
+            l1_hot_blocks,
+            prefix_hicache_bytes,
             gdn_slots,
             gdn_pfx,
             r0.gdn_prefix_slot_start,
@@ -389,7 +419,13 @@ pub(super) fn apply_wake_reports(
             kv_host_bpb,
             gdn_host_bps,
         )
+        .with_l2_state_cache(l2_state_slots)
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
+        .with_mtp_prefix_next(
+            sched_cfg
+                .model_family
+                .uses_shifted_mtp_prefix(r0.accel.as_ref()),
+        )
         .with_captured_spec_ks(captured_spec_ks);
 }
 

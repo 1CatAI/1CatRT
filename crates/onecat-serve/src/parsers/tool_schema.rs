@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Schema-aware parameter type indexing, union branch resolution & lossless XML formatting.
 
 use std::collections::{HashMap, HashSet};
@@ -77,6 +78,7 @@ struct ToolSchemaEntry {
 #[derive(Debug, Clone, Default)]
 pub struct ToolParamSchemaIndex {
     tools: HashMap<String, ToolSchemaEntry>,
+    tool_names: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -129,11 +131,10 @@ impl ParamAccum {
 }
 
 impl ToolParamSchemaIndex {
-    /// Builds a parameter-type index from OpenAI Chat, Responses, or Anthropic tool definitions.
-    /// Returns `None` when no tool schemas with declared parameters or object unions are present.
+    /// Builds a parameter-type index; `None` when no named tools. Parameterless tools stay name-indexed.
     pub fn from_raw_tools(tools: Option<&[Value]>) -> Option<Arc<Self>> {
         let tools = tools?;
-        let mut indexed: HashMap<String, ToolSchemaEntry> = HashMap::new();
+        let mut index = Self::default();
         for tool in tools {
             let fn_obj = tool.get("function").unwrap_or(tool);
             let Some(name) = fn_obj
@@ -144,6 +145,7 @@ impl ToolParamSchemaIndex {
             else {
                 continue;
             };
+            index.tool_names.insert(name.to_string());
             let Some(root_schema) = fn_obj
                 .get("parameters")
                 .or_else(|| fn_obj.get("input_schema"))
@@ -182,7 +184,7 @@ impl ToolParamSchemaIndex {
             } else {
                 None
             };
-            indexed.insert(
+            index.tools.insert(
                 name.to_string(),
                 ToolSchemaEntry {
                     flat_hints,
@@ -194,11 +196,20 @@ impl ToolParamSchemaIndex {
             );
         }
 
-        if indexed.is_empty() {
-            None
-        } else {
-            Some(Arc::new(Self { tools: indexed }))
+        if index.tool_names.is_empty() {
+            return None;
         }
+        Some(Arc::new(index))
+    }
+
+    /// Returns `true` when `tool_name` was declared in the request's tool list.
+    pub fn contains_tool(&self, tool_name: &str) -> bool {
+        self.tool_names.contains(tool_name)
+    }
+
+    pub(crate) fn declared_param_names(&self, tool_name: &str) -> Option<Vec<String>> {
+        let entry = self.tools.get(tool_name)?;
+        Some(entry.flat_hints.keys().cloned().collect())
     }
 
     /// Looks up the declared [`ParamTypeHint`] for `(tool_name, param_name)` with zero allocations.
@@ -217,6 +228,14 @@ impl ToolParamSchemaIndex {
             .get(tool_name)
             .and_then(|entry| entry.closed_params.as_ref())
             .is_none_or(|allowed| allowed.contains(param_name))
+    }
+
+    /// Returns `true` when `tool_name` can stream XML parameters incrementally without full-call
+    /// union branch selection or strict whole-object rejection.
+    pub(crate) fn can_stream_xml_tool(&self, tool_name: &str) -> bool {
+        self.tools
+            .get(tool_name)
+            .is_none_or(|entry| entry.union.is_none() && !entry.strict)
     }
 
     /// Formats a completed Qwen4 XML tool call's raw `(name, value)` parameters into a JSON
@@ -776,7 +795,6 @@ fn collect_type_flags(schema: &Value, root: &Value, depth: usize) -> TypeFlags {
 #[cfg(test)]
 #[path = "tool_schema_tests.rs"]
 mod tests;
-
 #[cfg(test)]
 #[path = "tool_schema_union_tests.rs"]
 mod union_tests;

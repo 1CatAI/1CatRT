@@ -1,27 +1,23 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Single-Node GPU Rank Worker Loop, Step/MTP Execution, Embeddings & Sleep/Wake.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 
 use anyhow::Result;
 use onecat_kv::HiCacheEvictOp;
 use onecat_models::blocks::step_io;
-use onecat_models::{
-    ForwardOutcome, MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE,
-    StepCancelContext, StepInput, spec_graph_key,
-};
+use onecat_models::{ForwardOutcome, StepCancelContext, StepInput};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
-use tracing::info;
+use tracing::{error, info};
 
 use crate::request::TokenLogprobInfo;
 
-use super::rank_worker_init::{
-    ActiveRankState, RankCtx, capture_decode_bucket_lockstep, capture_mtp_bucket_lockstep,
-    query_used_vram, rank_worker_init,
-};
+use super::host_kv_slab::SharedHostKvRegistry;
+use super::rank_worker_init::{ActiveRankState, RankCtx, query_used_vram, rank_worker_init};
 use super::sampler::{
     execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked, sample_standard_step,
 };
@@ -31,7 +27,11 @@ use super::types::{
 
 #[path = "rank_worker_aux.rs"]
 mod rank_worker_aux;
-use rank_worker_aux::run_mtp_prefill_sync;
+use rank_worker_aux::{
+    execute_hicache_lockstep, execute_state_l2_demotes_lockstep,
+    execute_state_l2_promotes_lockstep, prepare_step_lockstep, resolve_decode_graph_key,
+    resolve_mtp_graph_bucket, run_mtp_prefill_sync, sync_tiered_kv_lockstep,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rank_worker_main(
@@ -47,6 +47,8 @@ pub(super) fn rank_worker_main(
     spec_batch_limit: Arc<AtomicUsize>,
     graph_abort: Arc<AtomicBool>,
     mtp_graph_abort: Arc<AtomicBool>,
+    lockstep_failed_gen: Arc<AtomicU64>,
+    shared_host_kv: Arc<SharedHostKvRegistry>,
     init_tx: std_mpsc::Sender<Result<RankInitReport>>,
     cmd_rx: std_mpsc::Receiver<WorkerCmd>,
     done_tx: std_mpsc::Sender<Result<WorkerResult>>,
@@ -64,6 +66,8 @@ pub(super) fn rank_worker_main(
         spec_batch_limit,
         graph_abort,
         mtp_graph_abort,
+        lockstep_failed_gen,
+        shared_host_kv,
     };
 
     let (mut active, report) = match rank_worker_init(&ctx) {
@@ -145,15 +149,38 @@ pub(super) fn rank_worker_main(
                 last_restricted = false;
                 main_restricted = part;
             }
-            WorkerCmd::DrainPrimary => {
-                let res = stream_sync(primary_stream)
-                    .and_then(|()| {
-                        if let Some(ref p) = main_restricted {
-                            p.sync()?;
-                        }
-                        Ok(WorkerResult::Synced)
-                    })
-                    .map_err(anyhow::Error::from);
+            WorkerCmd::DrainPrimary(slots) => {
+                let res = rank_worker_aux::drain_before_lane(
+                    primary_stream,
+                    main_restricted.as_ref(),
+                    active.as_mut(),
+                    &slots,
+                );
+                if done_tx.send(res).is_err() {
+                    break;
+                }
+            }
+            WorkerCmd::SyncTieredKv {
+                dirty_generations,
+                overflow_active,
+            } => {
+                let res = (|| -> Result<WorkerResult> {
+                    stream_sync(primary_stream)?;
+                    if let Some(ref p) = main_restricted {
+                        p.sync()?;
+                    }
+                    if let Some(st) = active.as_mut() {
+                        sync_tiered_kv_lockstep(
+                            &ctx,
+                            st,
+                            &dirty_generations,
+                            overflow_active,
+                            primary_stream,
+                        )?;
+                        stream_sync(primary_stream)?;
+                    }
+                    Ok(WorkerResult::Synced)
+                })();
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -190,6 +217,9 @@ pub(super) fn rank_worker_main(
                 }
                 let _ = ctx.sess.sync();
                 active = None;
+                if ctx.rank == 0 {
+                    ctx.shared_host_kv.clear();
+                }
                 let _ = ctx.sess.sync();
                 ctx.graph_barrier.wait();
                 let remaining_vram_bytes = query_used_vram(ctx.sess.device_id());
@@ -237,6 +267,9 @@ pub(super) fn rank_worker_main(
                     Some(st) => execute_rank_step(&ctx, st, &step, vocab_size, stream),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
+                if let Err(ref e) = res {
+                    error!(rank = ctx.rank, error = %e, "rank worker step failed");
+                }
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -279,8 +312,10 @@ pub(super) fn rank_worker_main(
                     ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
-                // Drop `Arc<MtpRoundDispatch>` before waking coordinator so the final rank
-                // recycles the 32-512 KiB `block_table` buffer strictly before next `schedule_next()`.
+                // Drop `Arc<MtpRoundDispatch>` before waking coordinator to recycle `block_table`.
+                if let Err(ref e) = res {
+                    error!(rank = ctx.rank, error = %e, "rank worker mtp round failed");
+                }
                 drop(dispatch);
                 if done_tx.send(res).is_err() {
                     break;
@@ -341,9 +376,7 @@ fn execute_rank_embed_chunk(
     if st.overlap.in_flight_slot.is_some() {
         st.overlap.drain_streams(stream)?;
     }
-    if let Some(ref mut hc) = st.hicache_host {
-        hc.execute_ops(st.runner.as_ref(), hicache_evict_ops, &[], stream)?;
-    }
+    execute_hicache_lockstep(ctx, st, hicache_evict_ops, &[], stream)?;
     let hidden = st
         .runner
         .embed_step(&ctx.sess, ctx.comm.as_ref(), step, stream)?;
@@ -371,56 +404,31 @@ fn execute_rank_mtp_round(
             stream,
         )?;
     }
+    execute_state_l2_demotes_lockstep(ctx, st, &dispatch.state_l2_demote_ops, stream)?;
+    if !dispatch.tail_saves.is_empty() {
+        st.runner.save_state_tails(&dispatch.tail_saves, stream)?;
+    }
     if !dispatch.released_gdn_slots.is_empty() {
         st.runner.release_gdn_slots(&dispatch.released_gdn_slots);
     }
-    if let Some(ref mut hc) = st.hicache_host {
-        hc.execute_ops(
-            st.runner.as_ref(),
-            &dispatch.hicache_evict_ops,
-            &dispatch.hicache_prefetch_ops,
-            stream,
-        )?;
-    }
-
+    sync_tiered_kv_lockstep(
+        ctx,
+        st,
+        &dispatch.dirty_kv_generations,
+        dispatch.kv_overflow_active,
+        stream,
+    )?;
+    execute_hicache_lockstep(
+        ctx,
+        st,
+        &dispatch.hicache_evict_ops,
+        &dispatch.hicache_prefetch_ops,
+        stream,
+    )?;
+    execute_state_l2_promotes_lockstep(ctx, st, &dispatch.state_l2_promote_ops, stream)?;
     let k = dispatch.round.mtp_steps as usize;
     let max_k = st.runner.mtp_steps();
-    let k_graph_eligible = (1..=max_k).contains(&k) && st.spec_capture_widths.contains(&k);
-    if k_graph_eligible
-        && let Some(bucket) = dispatch.bucket
-        && ctx.plan.enable_cudagraph
-        && !st.captured_mtp_tiers.contains(&(bucket, k))
-        && !st.failed_mtp_tiers.contains(&(bucket, k))
-    {
-        let ok = capture_mtp_bucket_lockstep(
-            ctx,
-            st.runner.as_mut(),
-            &st.graph_cache,
-            bucket,
-            k,
-            max_k,
-            false,
-            stream,
-        )?;
-        if ok {
-            st.captured_mtp_tiers.insert((bucket, k));
-        } else {
-            st.failed_mtp_tiers.insert((bucket, k));
-        }
-    }
-    let effective_bucket = dispatch.bucket.filter(|&bucket| {
-        k_graph_eligible
-            && st.captured_mtp_tiers.contains(&(bucket, k))
-            && st
-                .graph_cache
-                .has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, bucket, k, max_k))
-            && st
-                .graph_cache
-                .has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, k, max_k))
-            && st
-                .graph_cache
-                .has(spec_graph_key(MTP_SYNC_GRAPH_BASE, bucket, k, max_k))
-    });
+    let effective_bucket = resolve_mtp_graph_bucket(ctx, st, dispatch.bucket, k, max_k, stream)?;
     let want_timing = ctx.rank == 0 && dispatch.record_gpu_timing;
     st.runner.set_spec_gpu_timing(want_timing);
     if want_timing {
@@ -450,6 +458,7 @@ fn execute_rank_mtp_round(
             sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),
         });
     }
+    let draft_dist = st.runner.take_last_draft_dist();
     let (logits, sharded) = (st.runner.logits_ptr(), st.runner.lm_head_is_sharded());
     let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
     let (counts, accepted_tokens, logprobs) = if dispatch.token_masks.is_empty() {
@@ -462,6 +471,7 @@ fn execute_rank_mtp_round(
             sharded,
             &st.sampler_bufs,
             &drafts,
+            draft_dist.as_ref(),
             &dispatch.sampling,
             dispatch.penalty_csr.as_deref(),
             n_seqs,
@@ -480,6 +490,7 @@ fn execute_rank_mtp_round(
             sharded,
             &st.sampler_bufs,
             &drafts,
+            draft_dist.as_ref(),
             &dispatch.sampling,
             dispatch.penalty_csr.as_deref(),
             &dispatch.token_masks,
@@ -516,67 +527,51 @@ fn execute_rank_step(
     if st.overlap.in_flight_slot.is_some() {
         st.overlap.drain_streams(stream)?;
     }
+    execute_state_l2_demotes_lockstep(ctx, st, &step.state_l2_demote_ops, stream)?;
+    if !step.tail_saves.is_empty() {
+        st.runner.save_state_tails(&step.tail_saves, stream)?;
+    }
     if !step.released_gdn_slots.is_empty() {
         st.runner.release_gdn_slots(&step.released_gdn_slots);
     }
-    if let Some(ref mut hc) = st.hicache_host {
-        hc.execute_ops(
-            st.runner.as_ref(),
-            &step.hicache_evict_ops,
-            &step.hicache_prefetch_ops,
-            stream,
-        )?;
-    }
+    sync_tiered_kv_lockstep(
+        ctx,
+        st,
+        &step.dirty_kv_generations,
+        step.kv_overflow_active,
+        stream,
+    )?;
+    execute_hicache_lockstep(
+        ctx,
+        st,
+        &step.hicache_evict_ops,
+        &step.hicache_prefetch_ops,
+        stream,
+    )?;
+    execute_state_l2_promotes_lockstep(ctx, st, &step.state_l2_promote_ops, stream)?;
     if !step.restore_gdn_copies.is_empty() {
         st.runner
             .restore_gdn_states(&step.restore_gdn_copies, stream)?;
     }
-
     let allow_decode_graph = ctx
         .model_cfg
         .family
         .supports_decode_graph_with_rope_deltas()
         || step.input.rope_pos_deltas.is_empty();
 
-    if allow_decode_graph
-        && let Some(bucket) = step.graph_bucket
-        && ctx.plan.enable_cudagraph
-        && !ctx.graph_abort.load(Ordering::Acquire)
-        && !st.captured_decode_buckets.contains(&bucket)
-        && !st.failed_decode_buckets.contains(&bucket)
-    {
-        let ok = capture_decode_bucket_lockstep(
-            ctx,
-            st.runner.as_mut(),
-            &st.graph_cache,
-            bucket,
-            false,
-            stream,
-        )?;
-        if ok {
-            st.captured_decode_buckets.insert(bucket);
-        } else {
-            st.failed_decode_buckets.insert(bucket);
-        }
-    }
-
-    let replay_bucket = if allow_decode_graph {
-        step.graph_bucket
-            .filter(|&b| st.captured_decode_buckets.contains(&b) && st.graph_cache.has(b as u64))
-    } else {
-        None
-    };
+    let replay_graph =
+        resolve_decode_graph_key(ctx, st, allow_decode_graph, step.graph_bucket, stream)?;
 
     let skip_logits = !step.input.is_pure_decode && step.input.logit_token_indices.is_empty();
 
-    match replay_bucket {
-        Some(bucket) => {
+    match replay_graph {
+        Some((bucket, graph_key)) => {
             st.runner
                 .prepare_graph_replay(&ctx.sess, &step.input, bucket, stream)?;
-            st.graph_cache.launch(bucket as u64, stream)?;
+            st.graph_cache.launch(graph_key, stream)?;
         }
         None => {
-            st.runner.prepare_step(&ctx.sess, &step.input, stream)?;
+            prepare_step_lockstep(ctx, st, &step.input, stream)?;
             let caps = ctx.model_cfg.family.capabilities();
             let runner_accepts_empty_logits = ctx.model_cfg.num_gdn_layers() > 0
                 || caps.uses_physical_kv_positions
@@ -618,17 +613,23 @@ fn execute_rank_step(
         }
     };
 
-    if !step.save_gdn_copies.is_empty() {
-        st.runner.save_gdn_states(&step.save_gdn_copies, stream)?;
-    }
-
     let b = step.input.num_seqs;
     let needs_mtp_prefill_sync = st.runner.has_mtp() && !step.input.is_pure_decode;
+    // Like Lane, save native-MTP checkpoints only after prefill updates the draft QSA ring.
+    let save_after_mtp = !step.save_gdn_copies.is_empty()
+        && needs_mtp_prefill_sync
+        && ctx
+            .model_cfg
+            .family
+            .uses_shifted_mtp_prefix(st.runner.accel_profile());
+    if !step.save_gdn_copies.is_empty() && !save_after_mtp {
+        st.runner.save_gdn_states(&step.save_gdn_copies, stream)?;
+    }
 
     if skip_logits {
         let dummy_tokens = vec![0i32; b as usize];
         if needs_mtp_prefill_sync {
-            run_mtp_prefill_sync(ctx, st, step, &dummy_tokens, stream)?;
+            run_mtp_prefill_sync(ctx, st, step, &dummy_tokens, save_after_mtp, stream)?;
         }
         stream_sync(stream)?;
         return Ok(WorkerResult::Tokens {
@@ -746,7 +747,7 @@ fn execute_rank_step(
             .copy_to_host_slice(&mut host_tokens, stream)?;
         stream_sync(stream)?;
         if needs_mtp_prefill_sync {
-            run_mtp_prefill_sync(ctx, st, step, &host_tokens, stream)?;
+            run_mtp_prefill_sync(ctx, st, step, &host_tokens, save_after_mtp, stream)?;
             stream_sync(stream)?;
         }
         if ctx.rank == 0 {

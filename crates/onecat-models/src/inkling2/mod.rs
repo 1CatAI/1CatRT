@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Inkling-2 & Inkling-2-Mini Rank Runner
 // (Loop Transformer + SConv + RelAttn + Block AttnRes + Softcap MoE + Vision + DSpark-7 + Prefix Cache).
 
@@ -13,8 +14,8 @@ mod moe;
 mod rel_attn;
 mod runner;
 mod sconv;
-mod swa_ring;
-mod swa_ring_ops;
+pub(crate) mod swa_ring;
+pub(crate) mod swa_ring_ops;
 mod types;
 mod weights;
 mod weights_helpers;
@@ -178,12 +179,13 @@ impl Inkling2Rank {
         let cos_sin_cache = if needs_rope_cache {
             let buf =
                 sess.alloc_buffer(max_pos * (rotary_dim as usize) * std::mem::size_of::<f32>())?;
-            ops_attention::rope_init_fp64_cache(
+            ops_attention::rope_init_fp64_cache_ex(
                 DeviceMutPtr::from_buf(&buf),
                 max_pos as i32,
                 rotary_dim,
                 model_cfg.rope_theta,
                 model_cfg.yarn_factor,
+                model_cfg.yarn_original_max_position_embeddings as i32,
                 stream,
             )?;
             buf
@@ -203,7 +205,11 @@ impl Inkling2Rank {
         let num_prefix_state_slots = if plan.enable_prefix_cache
             && (!resolved.sconv_specs.is_empty() || num_swa_kv_layers > 0)
         {
-            16usize
+            if plan.prefix_state.l1_gpu_slots > 0 {
+                plan.prefix_state.l1_gpu_slots.clamp(1, 256)
+            } else {
+                max_batch.saturating_mul(4).clamp(48, 128)
+            }
         } else {
             0usize
         };

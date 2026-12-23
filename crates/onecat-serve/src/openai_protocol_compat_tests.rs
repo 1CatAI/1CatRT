@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Regression tests for OpenAI protocol & streaming compatibility
 // (RSI-0086 candidate/logprobs/vocab bounds, RSI-0087 single-choice Chat SSE usage frame,
 // RSI-0088 Completions echo/suffix/best_of, RSI-0089 Chat logprobs raw pre-UTF-8 bytes).
@@ -300,6 +301,7 @@ async fn rsi0088_completions_echo_offset_and_suffix_best_of_validation() {
             top_logprobs: vec![(10, -0.05)],
         }),
         matched_stop: None,
+        telemetry: None,
     })
     .unwrap();
     tx.send(TokenOutput {
@@ -314,6 +316,7 @@ async fn rsi0088_completions_echo_offset_and_suffix_best_of_validation() {
             top_logprobs: vec![(11, -0.02)],
         }),
         matched_stop: None,
+        telemetry: None,
     })
     .unwrap();
     drop(tx);
@@ -415,6 +418,7 @@ fn rsi0089_chat_logprobs_raw_bytes_reconstruct_split_utf8_and_distinguish_specia
                     top_logprobs: vec![(tid, -0.01), (alt_id, -1.5), (eos_id, -5.0)],
                 }),
                 matched_stop: None,
+                telemetry: None,
             };
             let entry = format_chat_token_logprob_with(&out, |id| {
                 decode_token_with_raw_bytes(&tok, id as u32)

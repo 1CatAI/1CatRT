@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Unit tests for OpenAI Responses API input coalescing, reasoning items & incomplete responses.
 
 use super::*;
@@ -600,6 +601,7 @@ async fn test_rsi0011_responses_nonstream_eof_503_stop_ok_and_client_cancel() {
         completion_tokens: ct,
         logprob_info: None,
         matched_stop: None,
+        telemetry: None,
     };
     let span = ActiveRequestSpan::disabled();
     let timeout = (Duration::from_secs(5), 5);

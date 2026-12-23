@@ -1,8 +1,9 @@
+# Modified by 1CatAI for the 1CatRT distribution. See LICENSE and NOTICE.
 [package]
 name = "onecat-weights"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 anyhow.workspace = true
@@ -11,3 +12,4 @@ serde_json.workspace = true
 libc.workspace = true
 tracing.workspace = true
 onecat-ops.workspace = true
+onecat-plan.workspace = true

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Lightweight zero-BPE-distortion SingleToolStopMask for
 // `tool_choice: "auto"` + `parallel_tool_calls: false`.
 
@@ -9,7 +10,7 @@ use onecat_engine::request::TokenMaskProvider;
 use crate::grammar_tok::{active_structured_prefix, unpack_bitmask_u32};
 use crate::parsers::{
     ParserFamily, find_gemma4_close_tag, find_hermes_close_tag, find_json_close_tag,
-    has_mistral_closed_call,
+    has_mistral_closed_call, has_muse_glimmer_closed_call,
 };
 
 /// Lightweight, lock-free `TokenMaskProvider` enforcing `parallel_tool_calls: false` under
@@ -206,6 +207,7 @@ fn family_has_closed_tool_call(family: ParserFamily, active: &str) -> bool {
         ParserFamily::Gemma4 => has_gemma4_closed_call(active),
         ParserFamily::Inkling2 => has_inkling_closed_call(active),
         ParserFamily::Mistral5 => has_mistral_closed_call(active),
+        ParserFamily::MuseGlimmer => has_muse_glimmer_closed_call(active),
     }
 }
 

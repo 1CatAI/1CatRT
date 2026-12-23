@@ -1,17 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // onecat-loc-exempt: Cohesive LPM/FCFS prefix admission, sparse multi-scale checkpoint planner, and FlashStates Unit Eviction sync
 // 1Cat-vLLM 2.3.1 — LPM/FCFS Radix Admission, AdmissionWatermark & Sparse Hybrid Checkpoint Coordination.
 
 use anyhow::Result;
 use onecat_kv::{
     CheckpointTier, HiCachePrefetchOp, HybridCacheTierMetrics, HybridCheckpointLevel,
-    HybridPrefixCache, HybridStateKind, PrefixKey, PrefixL2Match, PrefixMatch, RadixEvictionPolicy,
+    HybridPrefixCache, HybridStateKind, PrefixL2Match, PrefixMatch, RadixEvictionPolicy,
     SparseCheckpointPolicy,
 };
 
 use crate::request::{GenerateRequest, VisionImageInput};
 
-use super::vision_prefix::{common_multimodal_prefix_len, image_spans, last_block_hash_for_prefix};
+use super::vision_prefix::common_multimodal_prefix_len;
 use super::{ContinuousScheduler, SchedulePolicy};
 
 /// Default base periodic checkpoint stride for long hybrid/SWA prefills.
@@ -22,8 +23,8 @@ use super::{ContinuousScheduler, SchedulePolicy};
 /// `prefix_state_slots` pool without self-eviction or chunk chopping.
 pub(crate) const DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS: usize = 8_192;
 
-/// Hard upper bound on total state checkpoint slots (periodic + replay) per single prompt so
-/// multiple long documents remain co-resident in the finite prefix-state pool.
+/// Hard upper bound on total state checkpoint slots (periodic + replay) per single prompt
+/// (prevents a single multi-hundred-K prompt from consuming the entire pool).
 const MAX_CHECKPOINT_SLOTS_PER_PROMPT: usize = 16;
 
 /// Minimum distance (in tokens) between a periodic checkpoint and `cached_tokens`, `replay`,
@@ -234,7 +235,10 @@ impl ContinuousScheduler {
     pub fn with_hybrid_prefix_cache(mut self, slot_start: i32, num_prefix_slots: usize) -> Self {
         if self.allow_prefix_reuse && num_prefix_slots > 0 {
             self.kv_pool.enable_state_unit_eviction();
-            self.hybrid_cache = Some(HybridPrefixCache::new_gdn(slot_start, num_prefix_slots));
+            self.hybrid_cache = Some(
+                HybridPrefixCache::new_gdn(slot_start, num_prefix_slots)
+                    .with_endpoint_capacity(self.max_concurrency),
+            );
         }
         self
     }
@@ -301,14 +305,44 @@ impl ContinuousScheduler {
         self.prefix_cache_lookups
     }
 
-    /// Drains detached state-checkpoint evictions from `HybridPrefixCache` and executes FlashStates
-    /// Unit Eviction in `PagedKvPool` to immediately reclaim exclusive unpinned KV tails.
+    /// Drains detached state-checkpoint evictions from `HybridPrefixCache`:
+    /// - When decoupled Premix L2 State Tier (`l2_state_cache`) is active, demotes GPU L1 slots
+    ///   into CPU L2 (`pending_state_l2_demotes`) while keeping ALL GPU L1 KV blocks warm in
+    ///   `UnifiedRadixCache` (zero KV eviction, zero KV PCIe traffic). Only if L2 itself evicts
+    ///   an unmirrored cold entry does `PagedKvPool` execute FlashStates Unit Eviction on it.
+    /// - When L2 State Tier is disabled (`--hicache-gb 0`), immediately executes FlashStates Unit
+    ///   Eviction in `PagedKvPool`.
     pub(super) fn sync_state_unit_evictions(&mut self, allow_l2_offload: bool) {
         let detached = match self.hybrid_cache.as_mut() {
             Some(hc) => hc.drain_detached_evictions(),
             None => return,
         };
         for ev in detached {
+            if allow_l2_offload
+                && let Some(ref mut l2_st) = self.l2_state_cache
+                && let HybridStateKind::GdnSlot(slot) = ev.state
+                && slot >= 0
+            {
+                let (demote_op, truly_evicted_hash) = l2_st.record_demote(
+                    ev.block_hash,
+                    ev.token_count,
+                    ev.rebuild_tokens,
+                    ev.is_fork,
+                    slot as usize,
+                    &self.pending_state_l2_promotes,
+                );
+                if let Some(op) = demote_op {
+                    self.pending_state_l2_demotes.push(op);
+                }
+                if let Some(evicted_l2_hash) = truly_evicted_hash {
+                    self.kv_pool.reclaim_unit_evicted_state(
+                        evicted_l2_hash,
+                        &HybridStateKind::GdnSlot(-1),
+                        false,
+                    );
+                }
+                continue;
+            }
             self.kv_pool
                 .reclaim_unit_evicted_state(ev.block_hash, &ev.state, allow_l2_offload);
         }
@@ -321,7 +355,7 @@ impl ContinuousScheduler {
         }
         let has_l2 = self.kv_pool.has_hicache();
         if let Some(ref mut hc) = self.hybrid_cache {
-            for h in evicted {
+            for &h in &evicted {
                 if let Some(removed) = hc.invalidate_hash(h)
                     && has_l2
                 {
@@ -336,6 +370,11 @@ impl ContinuousScheduler {
                         _ => {}
                     }
                 }
+            }
+        }
+        if !has_l2 && let Some(ref mut l2_st) = self.l2_state_cache {
+            for &h in &evicted {
+                l2_st.invalidate(h);
             }
         }
         self.sync_state_unit_evictions(true);
@@ -353,23 +392,12 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> PrefixL2Match {
-        if images.is_empty() {
+        if images.is_empty() && !self.mtp_prefix_next {
             return self
                 .kv_pool
                 .peek_prefix_with_l2_for_lora(prompt_tokens, tenant);
         }
-        let bs = self.kv_pool.block_size();
-        if bs == 0 || prompt_tokens.len() <= bs {
-            return PrefixL2Match::default();
-        }
-        let max_match = (prompt_tokens.len() - 1) / bs;
-        let spans = image_spans(images);
-        let key = PrefixKey::from_tokens_with_images_for_lora(
-            &prompt_tokens[..max_match * bs],
-            &spans,
-            bs,
-            tenant,
-        );
+        let key = self.admission_prefix_key(prompt_tokens, images, tenant, usize::MAX);
         self.kv_pool.peek_prefix_keys_with_l2(key.as_slice())
     }
 
@@ -385,32 +413,12 @@ impl ContinuousScheduler {
     where
         F: FnMut(u64) -> Option<usize>,
     {
-        let bs = self.kv_pool.block_size();
-        let max_match = if max_blocks > 0 && prompt_tokens.len() > bs {
-            ((prompt_tokens.len() - 1) / bs).min(max_blocks)
-        } else {
-            0
-        };
-        let key = if max_match > 0 {
-            if images.is_empty() {
-                PrefixKey::from_tokens_for_lora(&prompt_tokens[..max_match * bs], bs, tenant)
-            } else {
-                let spans = image_spans(images);
-                PrefixKey::from_tokens_with_images_for_lora(
-                    &prompt_tokens[..max_match * bs],
-                    &spans,
-                    bs,
-                    tenant,
-                )
-            }
-        } else {
-            PrefixKey::default()
-        };
+        let key = self.admission_prefix_key(prompt_tokens, images, tenant, max_blocks);
         self.kv_pool.register_sequence_with_l2_key_for_lora(
             seq_id,
             &key,
             prompt_tokens.len(),
-            max_match,
+            key.len(),
             tenant,
             gdn_dst_slot_for_hash,
         )
@@ -421,8 +429,10 @@ impl ContinuousScheduler {
             return 0;
         }
         if let Some(ref hc) = self.hybrid_cache {
+            let l2_st = self.l2_state_cache.as_ref();
             for m in (1..=resident.len()).rev() {
-                if hc.contains(resident[m - 1]) {
+                let h = resident[m - 1];
+                if hc.contains(h) || l2_st.is_some_and(|st| st.contains(h)) {
                     return m;
                 }
             }
@@ -430,6 +440,18 @@ impl ContinuousScheduler {
         } else {
             resident.len()
         }
+    }
+
+    /// The longest prefix that reaches into HiCache and has its state on the host as well:
+    /// `(blocks, hash)`. The state left the GPU either with its KV block (attached to the HiCache
+    /// entry) or before it (`L2StateCache`).
+    fn host_state_boundary(&self, m: &PrefixL2Match) -> Option<(usize, u64)> {
+        let l2 = self.kv_pool.hicache()?;
+        let states = self.l2_state_cache.as_ref();
+        (m.l1_blocks + 1..=m.total_blocks())
+            .rev()
+            .map(|blocks| (blocks, m.hashes[blocks - 1]))
+            .find(|&(_, h)| l2.has_gdn_snapshot(h) || states.is_some_and(|st| st.contains(h)))
     }
 
     /// Returns `(l1_reusable, l2_reusable, total_kv_match)` for SGLang LPM sorting:
@@ -443,16 +465,9 @@ impl ContinuousScheduler {
                 self.peek_resident_with_l2(&req.prompt_tokens, &req.vision_images, req.lora_hash());
             if self.hybrid_cache.is_some() {
                 let l1_reuse = self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks]);
-                let l2_reuse = if m.l2_blocks > 0
-                    && let Some(l2) = self.kv_pool.hicache()
-                {
-                    (m.l1_blocks + 1..=m.total_blocks())
-                        .rev()
-                        .find(|&blocks| l2.has_gdn_snapshot(m.hashes[blocks - 1]))
-                        .map_or(0, |blocks| blocks.saturating_sub(m.l1_blocks))
-                } else {
-                    0
-                };
+                let l2_reuse = self
+                    .host_state_boundary(&m)
+                    .map_or(0, |(blocks, _)| blocks - m.l1_blocks);
                 return (l1_reuse, l2_reuse, m.total_blocks());
             }
             return (m.l1_blocks, m.l2_blocks, m.total_blocks());
@@ -582,6 +597,15 @@ impl ContinuousScheduler {
         best.map(|b| b.idx)
     }
 
+    /// Whether the next schedule can start a waiting request. If Main is idle and it cannot, only
+    /// the Lane frees blocks. The unified tier starts nothing but a `Full` chunk near its GPU
+    /// limit, so its Lane must not hold back for such a request.
+    pub(crate) fn can_admit_waiting(&self) -> bool {
+        self.running.len() + self.lane_active_jobs() < self.max_concurrency
+            && !self.free_gdn_slots.is_empty()
+            && self.select_next_waiting_idx().is_some()
+    }
+
     /// Total unallocated KV blocks still required to finish remaining prompts of already-admitted
     /// `running` prefilling sequences.
     pub(super) fn pending_running_prefill_blocks(&self) -> usize {
@@ -652,16 +676,8 @@ impl ContinuousScheduler {
                 .kv_pool
                 .count_unpinned_prefix_blocks(&m.hashes[..l1_matched]);
             let l2_matched = if self.hybrid_cache.is_some() {
-                if m.l2_blocks > 0
-                    && let Some(l2) = self.kv_pool.hicache()
-                {
-                    (m.l1_blocks + 1..=m.total_blocks())
-                        .rev()
-                        .find(|&blocks| l2.has_gdn_snapshot(m.hashes[blocks - 1]))
-                        .map_or(0, |blocks| blocks.saturating_sub(m.l1_blocks))
-                } else {
-                    0
-                }
+                self.host_state_boundary(&m)
+                    .map_or(0, |(blocks, _)| blocks - m.l1_blocks)
             } else {
                 m.l2_blocks
             };
@@ -718,6 +734,7 @@ impl ContinuousScheduler {
             }
         }
         let has_hybrid = self.hybrid_cache.is_some();
+        let next = usize::from(self.mtp_prefix_next);
         for peer in &mut self.running {
             let peer_prompt = &peer.req.prompt_tokens;
             if peer.req.lora_hash() != tenant || peer_prompt.len() <= bs {
@@ -729,7 +746,11 @@ impl ContinuousScheduler {
                 prompt_tokens,
                 images,
             );
-            let aligned = (common_toks.min(prompt_tokens.len() - 1) / bs) * bs;
+            let aligned = (common_toks
+                .saturating_sub(next)
+                .min(prompt_tokens.len() - 1)
+                / bs)
+                * bs;
             if aligned >= bs.saturating_mul(2) {
                 splits.push(aligned);
                 if has_hybrid && peer.prompt_processed < aligned && aligned < peer_prompt.len() {
@@ -792,18 +813,18 @@ impl ContinuousScheduler {
                 }
             };
 
-            let l2_gdn_hit = if l2_peek.l2_blocks > 0
-                && let Some(l2) = self.kv_pool.hicache()
-            {
-                (l2_peek.l1_blocks + 1..=l2_peek.total_blocks())
-                    .rev()
-                    .find(|&blocks| l2.has_gdn_snapshot(l2_peek.hashes[blocks - 1]))
-                    .map(|blocks| (blocks, l2_peek.hashes[blocks - 1]))
-            } else {
-                None
-            };
+            let l2_gdn_hit = self.host_state_boundary(&l2_peek);
             let mut l2_attempted = false;
             if let Some((l2_total_blocks, boundary_hash)) = l2_gdn_hit {
+                // Which tier holds the state: HiCache restores it with the KV blocks, the state
+                // tier promotes it beside them.
+                let with_kv = self
+                    .kv_pool
+                    .hicache()
+                    .is_some_and(|l2| l2.has_gdn_snapshot(boundary_hash));
+                if !with_kv && let Some(ref mut st) = self.l2_state_cache {
+                    st.set_protected_hash(Some(boundary_hash));
+                }
                 let newly_pinned = self
                     .kv_pool
                     .count_unpinned_prefix_blocks(&l2_peek.hashes[..l2_peek.l1_blocks]);
@@ -822,11 +843,23 @@ impl ContinuousScheduler {
                         images,
                         tenant,
                         l2_total_blocks,
-                        |h| (h == boundary_hash).then_some(dst_slot as usize),
+                        |h| (with_kv && h == boundary_hash).then_some(dst_slot as usize),
                     )?;
                     let _ = self.kv_pool.take_prefetch_ops();
                     self.sync_hybrid_evictions();
-                    if m.cached_blocks == l2_total_blocks && m.cached_tokens > 0 {
+                    let restored = m.cached_blocks == l2_total_blocks && m.cached_tokens > 0;
+                    let promote_op = if restored && !with_kv {
+                        self.l2_state_cache
+                            .as_mut()
+                            .and_then(|st| st.plan_promote(boundary_hash, dst_slot as usize))
+                    } else {
+                        None
+                    };
+                    if restored && (with_kv || promote_op.is_some()) {
+                        if let Some(ref mut st) = self.l2_state_cache {
+                            st.set_protected_hash(None);
+                        }
+                        self.pending_state_l2_promotes.extend(promote_op);
                         self.pending_hicache_prefetch.extend(prefetch_ops);
                         let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
                             prompt_tokens.len(),
@@ -865,6 +898,9 @@ impl ContinuousScheduler {
                     }
                     self.kv_pool.free_sequence(seq_id);
                 }
+                if let Some(ref mut st) = self.l2_state_cache {
+                    st.set_protected_hash(None);
+                }
             }
 
             let fresh_l1;
@@ -883,6 +919,78 @@ impl ContinuousScheduler {
                         _ => None,
                     })
             });
+            let l1_matched_blocks = hit.map_or(0, |(b, _, _)| b);
+            // Premix L2-State lookup: KV blocks are ALREADY warm in GPU L1, while the state
+            // snapshot was demoted to CPU L2. If L2 state beats L1 GPU state, promote the state
+            // slot via `StateL2PromoteOp` (0.2-7 ms H2D, 0 KV copies) and skip full prefill!
+            let l2_state_hit = self
+                .l2_state_cache
+                .as_ref()
+                .and_then(|st| st.lookup_longest_prefix(resident, bs))
+                .filter(|&(mb, _, _)| mb > l1_matched_blocks);
+            if let Some((l2_blocks, l2_hash, l2_entry)) = l2_state_hit {
+                if let Some(ref mut l2_st) = self.l2_state_cache {
+                    l2_st.set_protected_hash(Some(l2_hash));
+                }
+                let dst_slot_opt = self
+                    .hybrid_cache
+                    .as_mut()
+                    .and_then(HybridPrefixCache::alloc_checkpoint_slot);
+                if let Some(dst_slot) = dst_slot_opt {
+                    self.sync_state_unit_evictions(true);
+                    let m =
+                        self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, l2_blocks)?;
+                    let promote_op = if m.cached_blocks == l2_blocks && m.cached_tokens > 0 {
+                        self.l2_state_cache
+                            .as_mut()
+                            .and_then(|st| st.plan_promote(l2_hash, dst_slot as usize))
+                    } else {
+                        None
+                    };
+                    if let Some(ref mut l2_st) = self.l2_state_cache {
+                        l2_st.set_protected_hash(None);
+                    }
+                    if let Some(promote_op) = promote_op {
+                        self.pending_state_l2_promotes.push(promote_op);
+                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
+                            prompt_tokens.len(),
+                            bs,
+                            m.cached_tokens,
+                            &split_boundaries,
+                        );
+                        if let Some(ref mut hc) = self.hybrid_cache {
+                            touch_resident_ancestors(hc, resident, l2_blocks, bs);
+                            hc.insert_checkpoint_with_meta(
+                                l2_hash,
+                                m.cached_tokens,
+                                HybridStateKind::GdnSlot(dst_slot),
+                                onecat_kv::CheckpointTier::Endpoint,
+                                l2_entry.is_fork,
+                                l2_entry.rebuild_tokens,
+                            );
+                            hc.pin(l2_hash);
+                        }
+                        self.kv_pool.attach_state_anchor(l2_hash);
+                        self.sync_state_unit_evictions(true);
+                        self.prefix_cache_hits += 1;
+                        self.prefix_cache_hit_tokens += m.cached_tokens as u64;
+                        return Ok(AdmittedPrefixPlan {
+                            cached_tokens: m.cached_tokens,
+                            needs_gdn_reset: false,
+                            pending_gdn_restore: Some((dst_slot, l2_hash)),
+                            checkpoint_targets: targets,
+                            periodic_checkpoints: periodic,
+                            split_checkpoints: splits,
+                        });
+                    }
+                    if let Some(ref mut hc) = self.hybrid_cache {
+                        hc.recycle_gdn_slot(dst_slot);
+                    }
+                    self.kv_pool.free_sequence(seq_id);
+                } else if let Some(ref mut l2_st) = self.l2_state_cache {
+                    l2_st.set_protected_hash(None);
+                }
+            }
             if let Some((matched_blocks, src_slot, boundary_hash)) = hit {
                 let m =
                     self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, matched_blocks)?;
@@ -1059,7 +1167,9 @@ impl ContinuousScheduler {
         let Some(ref hc) = self.hybrid_cache else {
             return chunk;
         };
-        let bs = self.kv_pool.block_size();
+        if self.tail_snapshots {
+            return chunk;
+        }
         let seq = &self.running[seq_idx];
         let start = seq.prompt_processed;
         let planned_end = start + chunk;
@@ -1071,12 +1181,8 @@ impl ContinuousScheduler {
             if target >= planned_end {
                 break;
             }
-            if let Some(h) = last_block_hash_for_prefix(
-                &seq.req.prompt_tokens[..target],
-                &seq.req.vision_images,
-                seq.req.lora_hash(),
-                bs,
-            ) && !hc.contains(h)
+            if let Some(h) = self.checkpoint_hash(&seq.req, target)
+                && !hc.contains(h)
             {
                 chunk = target - start;
                 break;
@@ -1116,12 +1222,7 @@ impl ContinuousScheduler {
         };
         let seq_id = self.running[seq_idx].req.id;
         let src_gdn_slot = self.running[seq_idx].gdn_slot;
-        let Some(boundary_hash) = last_block_hash_for_prefix(
-            &self.running[seq_idx].req.prompt_tokens[..end_len],
-            &self.running[seq_idx].req.vision_images,
-            self.running[seq_idx].req.lora_hash(),
-            bs,
-        ) else {
+        let Some(boundary_hash) = self.checkpoint_hash(&self.running[seq_idx].req, end_len) else {
             return;
         };
         if pending_gdn_saves

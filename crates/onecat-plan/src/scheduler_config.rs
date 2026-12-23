@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Strongly-Typed SGLang-Aligned Scheduler & Prefix-Cache Policy Configuration.
 //
 // Keeps `EngineConfig` within its strict <= 25-field structural ceiling while exposing first-class
@@ -166,6 +167,14 @@ pub struct SchedulerPolicyConfig {
     pub prefix_state_vram_ratio: f32,
     #[serde(default)]
     pub pd_role: PdRole,
+    /// Cap private lane scratch while keeping the main prefill chunk unchanged.
+    #[serde(default)]
+    pub compact_prefill_lane: bool,
+    /// Auto-enable lazy-pinned L2 CPU warm prefix-state pool when `--hicache-gb` is omitted
+    /// (zero startup pinning, strictly bounded by container/PLE-safe available host RAM;
+    /// explicitly disabled when the user passes `--hicache-gb 0`).
+    #[serde(default = "default_auto_l2_state_pool")]
+    pub auto_l2_state_pool: bool,
 }
 
 fn default_schedule_conservativeness() -> f32 {
@@ -174,6 +183,10 @@ fn default_schedule_conservativeness() -> f32 {
 
 fn default_prefix_state_vram_ratio() -> f32 {
     DEFAULT_PREFIX_STATE_VRAM_RATIO
+}
+
+fn default_auto_l2_state_pool() -> bool {
+    true
 }
 
 impl Default for SchedulerPolicyConfig {
@@ -185,6 +198,8 @@ impl Default for SchedulerPolicyConfig {
             schedule_conservativeness: DEFAULT_SCHEDULE_CONSERVATIVENESS,
             prefix_state_vram_ratio: DEFAULT_PREFIX_STATE_VRAM_RATIO,
             pd_role: PdRole::Colocated,
+            compact_prefill_lane: false,
+            auto_l2_state_pool: true,
         }
     }
 }

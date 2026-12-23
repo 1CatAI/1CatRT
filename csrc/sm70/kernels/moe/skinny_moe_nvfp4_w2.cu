@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.1.0 — L2 Native NVFP4 Skinny W2 & Grouped MoE Forward (SM70).
 // Covers:
 //   - M <= 8 flagship (H=2048, I=128, K=8) & Flash-Next (H=2560, I=160, K=10)
@@ -10,6 +11,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
 #include "skinny_moe_nvfp4_common.cuh"
+#include "skinny_moe_nvfp4_plan.cuh"
 
 extern "C" OnecatStatus onecat_p2p_ll_get_bufs(void* handle, void* out_bufs);
 
@@ -36,6 +38,8 @@ using onecat::sm70::nvfp4_moe_detail::qpn2_lane_from_col;
 using onecat::sm70::nvfp4_moe_detail::silu_f32;
 using onecat::sm70::nvfp4_moe_detail::warp_reduce_sum;
 using onecat::sm70::skinny_moe_detail::align256;
+using onecat::sm70::skinny_moe_detail::kPlanThreads;
+using onecat::sm70::skinny_moe_detail::moe_nvfp4_compact_plan_kernel;
 using onecat::sm70::skinny_moe_detail::launch_skinny_moe_w2_ws_reduce;
 using onecat::sm70::skinny_moe_detail::skinny_moe_w2_shared_expert_ws_block;
 using onecat::sm70::skinny_moe_detail::w2_add_h2_u4;
@@ -190,6 +194,7 @@ void skinny_moe_nvfp4_w2_fused_m8_kernel(
         w2_st_cg_u4(&g_nvfp4_w2_m8_y[tile][out_sl][c8],
                     *reinterpret_cast<const uint4*>(&s_y[warp][out_r][c8]));
       }
+      __syncwarp();
       my_inc += static_cast<unsigned>(cnt);
     }
     if (my_inc == 0u) return;
@@ -388,6 +393,7 @@ void skinny_moe_nvfp4_w2_ws_kernel(
                       local_tile * 32 + c8,
                   *reinterpret_cast<const uint4*>(&s_y[warp][out_r][c8]));
     }
+    __syncwarp();
   };
 
   if (cnt <= 8) {
@@ -575,44 +581,6 @@ __global__ __launch_bounds__(256, 4) void skinny_moe_nvfp4_w2_generic_kernel(
 // 4. Route Planner & Direct NVFP4_RAW Fallback Kernels
 //    (High-throughput BM64xBN128 SMEM prefill lives in skinny_moe_nvfp4_prefill.cu)
 // ============================================================================
-
-__global__ __launch_bounds__(256, 2) void moe_nvfp4_compact_plan_kernel(
-    const int32_t* __restrict__ expert_ids, int32_t* __restrict__ counts,
-    int32_t* __restrict__ perm, int32_t* __restrict__ gids,
-    int32_t* __restrict__ goff, int S, int E, int max_groups) {
-  const int tid = static_cast<int>(threadIdx.x);
-  for (int e = tid; e < E; e += 256) counts[e] = 0;
-  __syncthreads();
-  for (int i = tid; i < S; i += 256) {
-    const int e = __ldg(expert_ids + i);
-    if (e >= 0 && e < E) atomicAdd(counts + e, 1);
-  }
-  __syncthreads();
-  if (tid == 0) {
-    int grp = 0, off = 0;
-    for (int e = 0; e < E; ++e) {
-      const int c = counts[e];
-      if (c > 0 && grp < max_groups) {
-        gids[grp] = e;
-        goff[grp] = off;
-        counts[e] = off;
-        off += c;
-        ++grp;
-      } else {
-        counts[e] = -1;
-      }
-    }
-    for (int g = grp; g <= max_groups; ++g) {
-      goff[g] = off;
-      if (g < max_groups) gids[g] = 0;
-    }
-  }
-  __syncthreads();
-  for (int i = tid; i < S; i += 256) {
-    const int e = __ldg(expert_ids + i);
-    if (e >= 0 && e < E && counts[e] >= 0) perm[atomicAdd(counts + e, 1)] = i;
-  }
-}
 
 __global__ __launch_bounds__(256, 4) void moe_nvfp4_add_shared_kernel(
     half* __restrict__ output, const half* __restrict__ shared_out,
@@ -985,7 +953,7 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
     void* w2_ws = ws + off;
     const size_t w2_ws_bytes = d->workspace_bytes - off;
 
-    moe_nvfp4_compact_plan_kernel<<<1, 256, 0, cs>>>(
+    moe_nvfp4_compact_plan_kernel<<<1, kPlanThreads, 0, cs>>>(
         d->expert_ids, counts, perm, gids, goff, S, E, mg);
     OnecatStatus st = check_kernel_launch("moe_nvfp4_compact_plan_kernel");
     if (st != ONECAT_OK) return st;

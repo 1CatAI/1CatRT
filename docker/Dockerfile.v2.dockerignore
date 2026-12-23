@@ -1,11 +1,16 @@
+# Modified by 1CatAI for the 1CatRT distribution. See LICENSE and NOTICE.
 # Only send V2 build inputs to the builder.
 **
 !rust-toolchain.toml
 !LICENSE
 !NOTICE
+!LICENSES/
+!LICENSES/Apache-2.0.txt
 !crates/
 !crates/**
 !csrc/
+!csrc/core/
+!csrc/core/**
 !csrc/sm70/
 !csrc/sm70/**
 !tools/

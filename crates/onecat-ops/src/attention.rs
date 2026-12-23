@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Safe wrappers for RoPE, KV-write, Paged Attention, QSA Sparse/Dense, and Spec GQA.
 
 use anyhow::Result;
@@ -8,7 +9,8 @@ use onecat_sys::ffi::{
     OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc,
     OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc,
     OnecatQsaTopkPagesDesc, OnecatRelPagedAttnDesc, OnecatSpecCtxKvWriteDesc,
-    OnecatSpecPagedGqaDesc, OnecatStream,
+    OnecatSpecPagedGqaDesc, OnecatStream, OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc,
+    OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -30,13 +32,35 @@ pub fn rope_init_fp64_cache(
     yarn_factor: f64,
     stream: OnecatStream,
 ) -> Result<()> {
+    rope_init_fp64_cache_ex(
+        cos_sin_cache_fp32,
+        max_position,
+        rotary_dim,
+        rope_theta,
+        yarn_factor,
+        0,
+        stream,
+    )
+}
+
+#[inline]
+pub fn rope_init_fp64_cache_ex(
+    cos_sin_cache_fp32: DeviceMutPtr,
+    max_position: i32,
+    rotary_dim: i32,
+    rope_theta: f64,
+    yarn_factor: f64,
+    yarn_original_max_position: i32,
+    stream: OnecatStream,
+) -> Result<()> {
     check(unsafe {
-        ffi::onecat_rope_init_fp64_cache(
+        ffi::onecat_rope_init_fp64_cache_ex(
             cos_sin_cache_fp32.as_mut_ptr(),
             max_position,
             rotary_dim,
             rope_theta,
             yarn_factor,
+            yarn_original_max_position,
             stream,
         )
     })?;
@@ -367,5 +391,69 @@ pub fn attn_dcp_token_sparse_mqa(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_dcp_token_sparse_mqa(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn tiered_kv_pack_blocks(desc: &OnecatTieredKvPackDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_tiered_kv_pack_blocks(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn tiered_kv_init_directory(
+    layer: &OnecatTieredKvLayerDesc,
+    identity_seed_pages: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_tiered_kv_init_directory(layer, identity_seed_pages, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn tiered_kv_prepare_writes(
+    layer: &OnecatTieredKvLayerDesc,
+    write_desc: &OnecatTieredKvWriteDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_tiered_kv_prepare_writes(layer, write_desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn tiered_kv_flush_writes(
+    layer: &OnecatTieredKvLayerDesc,
+    write_desc: &OnecatTieredKvWriteDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_tiered_kv_flush_writes(layer, write_desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn tiered_kv_resolve_read(
+    layer: &OnecatTieredKvLayerDesc,
+    resolve_desc: &OnecatTieredKvResolveDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_tiered_kv_resolve_read(layer, resolve_desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn tiered_kv_invalidate_pages(
+    layer: &OnecatTieredKvLayerDesc,
+    virtual_block_ids: DevicePtr,
+    num_blocks: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_tiered_kv_invalidate_pages(
+            layer,
+            virtual_block_ids.as_typed_ptr::<i32>(),
+            num_blocks,
+            stream,
+        )
+    })?;
     Ok(())
 }

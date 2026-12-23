@@ -1,12 +1,17 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
 // and Full MTP k=1..4 Speculative Decoding.
 
+mod host_kv_slab;
+mod host_state_slab;
 mod lane_boot;
 mod lane_worker;
 mod lora;
 mod pd_api;
 mod pp_loop;
+#[cfg(test)]
+mod prefix_state_reuse_tests;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
@@ -18,14 +23,16 @@ mod single_node_dispatch;
 pub mod telemetry;
 pub(crate) mod types;
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_models::PoolingStrategy;
-use onecat_ops::{Comm, Session, SmPartition, probe_all_devices, verify_abi_version};
+use onecat_ops::{
+    Comm, Session, SmPartition, probe_all_devices, query_backend_info, verify_abi_version,
+};
 use onecat_plan::{
     EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
 };
@@ -40,6 +47,7 @@ use crate::request::{
 use crate::scheduler::ContinuousScheduler;
 use crate::tokenizer::OnecatTokenizer;
 
+use self::host_kv_slab::{SharedHostKvRegistry, effective_prefix_hicache_bytes};
 use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
@@ -124,6 +132,19 @@ impl OnecatEngine {
             model_cfg.dcp_enabled,
             scheduler_policy,
         )?;
+        if plan.hicache_cpu_gb > 0.0
+            && let Some(avail_ram) = onecat_ops::host::available_host_ram_bytes()
+        {
+            let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
+                config.pack_dir.as_path()
+            } else {
+                model_cfg.sources.pack_dir.as_path()
+            };
+            if let Some(msg) = plan.clamp_host_kv_to_available_ram(&model_cfg, pack_dir, avail_ram)
+            {
+                warn!("{msg}");
+            }
+        }
         if plan.prefill_lane.enabled {
             let all_supported = plan.devices.iter().all(|&dev| {
                 SmPartition::supported(dev)
@@ -133,7 +154,29 @@ impl OnecatEngine {
             plan.prefill_lane.apply_driver_support(all_supported);
         }
         plan.print_manifest();
-        info!(abi_version = abi, "verified lib1cat_sm70.so ABI");
+        let backend_info = query_backend_info()?;
+        for &dev in &plan.devices {
+            if let Some(hw) = hw_infos.iter().find(|h| h.device_id == dev) {
+                let sm = (hw.sm_major.max(0) as u32) * 10 + (hw.sm_minor.max(0) as u32);
+                if sm < backend_info.min_sm || sm > backend_info.max_sm {
+                    bail!(
+                        "GPU {} ({}) is SM{}, outside loaded backend {} range SM{}..=SM{}",
+                        hw.device_id,
+                        hw.name,
+                        sm,
+                        backend_info.backend_lib,
+                        backend_info.min_sm,
+                        backend_info.max_sm
+                    );
+                }
+            }
+        }
+        info!(
+            abi_version = abi,
+            backend = %backend_info.backend_lib,
+            arch = %backend_info.arch_name,
+            "verified native backend ABI"
+        );
 
         if let Some(msg) = onecat_weights::detect_stale_gguf_tokenizer_pack(&config.pack_dir) {
             warn!("{msg}");
@@ -197,6 +240,8 @@ impl OnecatEngine {
         let spec_batch_limit = Arc::new(AtomicUsize::new(usize::MAX));
         let graph_abort = Arc::new(AtomicBool::new(false));
         let mtp_graph_abort = Arc::new(AtomicBool::new(false));
+        let lockstep_failed_gen = Arc::new(AtomicU64::new(0));
+        let shared_host_kv = SharedHostKvRegistry::new();
         let (init_tx, init_rx) = std_mpsc::channel::<Result<RankInitReport>>();
         let mut starting = StartingRanks::default();
         let mut worker_done_rxs = Vec::with_capacity(world_size);
@@ -223,6 +268,8 @@ impl OnecatEngine {
             let limit_clone = Arc::clone(&spec_batch_limit);
             let abort_clone = Arc::clone(&graph_abort);
             let mtp_abort_clone = Arc::clone(&mtp_graph_abort);
+            let lockstep_failed_gen_clone = Arc::clone(&lockstep_failed_gen);
+            let shared_host_kv_clone = Arc::clone(&shared_host_kv);
             let init_tx_clone = init_tx.clone();
 
             let handle = thread::Builder::new()
@@ -244,6 +291,8 @@ impl OnecatEngine {
                         limit_clone,
                         abort_clone,
                         mtp_abort_clone,
+                        lockstep_failed_gen_clone,
+                        shared_host_kv_clone,
                         init_tx_clone,
                         cmd_rx,
                         done_tx,
@@ -267,7 +316,17 @@ impl OnecatEngine {
         reports.sort_by_key(|r| r.rank);
         let total_ready_s = t_total.elapsed().as_secs_f64();
         let lazy_buckets = reports[0].lazy_buckets.clone();
-        let active_mtp_steps = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
+        let reported_mtp_steps = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
+        // Worker-reported mtp_steps is the pack-native draft width (`max_spec_steps`).
+        // Clamp to the configured `--mtp-steps` (`plan.mtp_steps`, pre-overwrite) when
+        // non-zero so CLI widths below pack-native are honored; default configs
+        // (`configured >= reported` or `0`) remain unchanged.
+        let configured_mtp_steps = plan.mtp_steps;
+        let active_mtp_steps = if configured_mtp_steps > 0 {
+            reported_mtp_steps.min(configured_mtp_steps)
+        } else {
+            reported_mtp_steps
+        };
         if let Some(accel) = &reports[0].accel {
             plan.accel = accel.clone();
         }
@@ -285,6 +344,13 @@ impl OnecatEngine {
             .min_by_key(|r| r.usable_kv_blocks)
             .map(|r| (r.rank, r.usable_kv_blocks))
             .unwrap_or((0, plan.vram.num_kv_blocks));
+        let l1_hot_kv_blocks = reports
+            .iter()
+            .map(|r| r.l1_hot_kv_blocks)
+            .min()
+            .unwrap_or(usable_kv_blocks)
+            .min(usable_kv_blocks);
+        let prefix_hicache_bytes = effective_prefix_hicache_bytes(&plan, world_size);
         plan.reconcile_context(&config, usable_kv_blocks)?;
         let usable_gdn_slots = reports
             .iter()
@@ -314,9 +380,21 @@ impl OnecatEngine {
             .map(|r| r.gdn_host_bytes_per_slot)
             .min()
             .unwrap_or(0);
+        let l2_state_slots = reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0);
         let _supports_embeddings = reports.iter().all(|r| r.supports_embeddings);
         let has_vision_tower = reports.iter().all(|r| r.has_vision_tower);
 
+        // The lane is optional. Do not start allocating a second communicator and
+        // private scratch if graph capture consumed the planned reserve on any rank.
+        if plan.prefill_lane.enabled
+            && let Some(rank) = reports.iter().min_by_key(|r| r.free_after_capture)
+        {
+            plan.prefill_lane
+                .apply_capture_budget(rank.rank, rank.free_after_capture);
+            if let Some(reason) = &plan.prefill_lane.disabled_reason {
+                warn!(%reason, "Skipping Prefill Lane");
+            }
+        }
         let startup = build_single_node_startup(
             &reports,
             &plan,
@@ -340,9 +418,9 @@ impl OnecatEngine {
             ..EngineStats::default()
         }));
 
-        // Enable bit-exact RadixAttention prefix caching for pure-attention, DeepSeek-V4.1, and
-        // hybrid GDN/SConv models when dedicated recurrent prefix-snapshot slots are available.
-        let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_gdn_prefix_slots);
+        // Enable bit-exact RadixAttention prefix caching for pure-attention models, and for
+        // DeepSeek-V4.1 and hybrid GDN/SConv models only when dedicated prefix-snapshot slots exist.
+        let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state();
         let uses_ngram_drafter =
             plan.accel.spec.policy == SpecAccelPolicy::NgramLookup && plan.accel.spec.active;
         let sched_cfg = SchedulerRebuildConfig {
@@ -357,6 +435,9 @@ impl OnecatEngine {
             model_family: model_cfg.family,
             hicache_cpu_gb: plan.hicache_cpu_gb,
             spec_dynamic: plan.spec_dynamic,
+            // Configured width captured before clamping `plan.mtp_steps`; mirrored
+            // on the wake path via `min(worker_reported, configured_mtp_steps)`.
+            configured_mtp_steps,
             uses_ngram_drafter,
             tp_size: world_size,
             dcp_size: plan.dcp_size,
@@ -365,8 +446,10 @@ impl OnecatEngine {
             scheduler_policy: plan.scheduler,
         };
         let scheduler = sched_cfg
-            .build(
+            .build_tiered(
                 usable_kv_blocks,
+                l1_hot_kv_blocks,
+                prefix_hicache_bytes,
                 usable_gdn_slots,
                 num_gdn_prefix_slots,
                 gdn_prefix_slot_start,
@@ -375,6 +458,8 @@ impl OnecatEngine {
                 kv_host_bytes_per_block,
                 gdn_host_bytes_per_slot,
             )
+            .with_l2_state_cache(l2_state_slots)
+            .with_mtp_prefix_next(model_cfg.family.uses_shifted_mtp_prefix(Some(&plan.accel)))
             .with_captured_spec_ks(captured_spec_ks);
 
         let coord_shared = Arc::clone(&shared);

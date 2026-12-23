@@ -1,11 +1,14 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — O(1) Sliding-Window Incremental Detokenizer & Deferred SSE Emission.
 
+use std::time::Instant;
 #[cfg(test)]
 use tokenizers::Tokenizer;
+
 use tokio::sync::mpsc;
 
-use crate::request::{FinishReason, TokenLogprobInfo, TokenOutput};
+use crate::request::{FinishReason, RequestTelemetry, TokenLogprobInfo, TokenOutput};
 use crate::tokenizer::TokenizerDecode;
 
 /// Per-sequence incremental detokenizer state & SSE channel sender.
@@ -32,15 +35,27 @@ pub(crate) struct SeqDetokState {
     pub(super) cached_tokens: usize,
     pub(super) stop_strings: Vec<String>,
     pub(super) tx: mpsc::UnboundedSender<TokenOutput>,
+    pub(super) queued_at: Instant,
+    pub(super) scheduled_at: Instant,
+    pub(super) first_token_at: Option<Instant>,
+    pub(super) spec_steps: usize,
+    pub(super) draft_tokens: usize,
+    pub(super) accepted_draft_tokens: usize,
 }
 
 impl SeqDetokState {
+    pub(super) fn mask_prefix(&self, provider: &dyn crate::request::TokenMaskProvider) -> &str {
+        provider.set_pending_tokens(&self.generated_u32[self.read_offset..]);
+        &self.decoded_text
+    }
+
     pub(super) fn new(
         prompt_len: usize,
         cached_tokens: usize,
         stop_strings: Vec<String>,
         tx: mpsc::UnboundedSender<TokenOutput>,
     ) -> Self {
+        let now = Instant::now();
         Self {
             generated_u32: Vec::new(),
             prefix_offset: 0,
@@ -53,7 +68,25 @@ impl SeqDetokState {
             cached_tokens,
             stop_strings,
             tx,
+            queued_at: now,
+            scheduled_at: now,
+            first_token_at: None,
+            spec_steps: 0,
+            draft_tokens: 0,
+            accepted_draft_tokens: 0,
         }
+    }
+
+    pub(super) fn with_queued_at(mut self, queued_at: Instant) -> Self {
+        self.queued_at = queued_at;
+        self
+    }
+
+    #[inline]
+    pub(super) fn record_spec_round(&mut self, proposed: usize, accepted: usize) {
+        self.spec_steps += 1;
+        self.draft_tokens += proposed;
+        self.accepted_draft_tokens += accepted;
     }
 }
 
@@ -105,7 +138,10 @@ fn preserved_structural_tag<T: TokenizerDecode + ?Sized>(
         | "[/THINK]"
         | "[TOOL_CALLS]"
         | "[ARGS]"
-        | "[CALL_ID]" => Some(piece),
+        | "[CALL_ID]"
+        | "<|start|>"
+        | "<|message|>"
+        | "<|eom|>" => Some(piece),
         _ => None,
     }
 }
@@ -461,6 +497,28 @@ pub(super) fn emit_deferred_token<T: TokenizerDecode + ?Sized>(
         }
     };
 
+    let now = Instant::now();
+    let first = *detok.first_token_at.get_or_insert(now);
+    let telemetry = finish_reason.is_some().then(|| {
+        let sched = detok.scheduled_at.max(detok.queued_at);
+        let first = first.max(sched);
+        let last = now.max(first);
+        Box::new(RequestTelemetry {
+            queue_s: sched
+                .saturating_duration_since(detok.queued_at)
+                .as_secs_f64(),
+            prefill_s: first.saturating_duration_since(sched).as_secs_f64(),
+            decode_s: last.saturating_duration_since(first).as_secs_f64(),
+            inference_s: last.saturating_duration_since(sched).as_secs_f64(),
+            ttft_s: first
+                .saturating_duration_since(detok.queued_at)
+                .as_secs_f64(),
+            num_spec_steps: detok.spec_steps,
+            num_draft_tokens: detok.draft_tokens,
+            num_accepted_draft_tokens: detok.accepted_draft_tokens,
+        })
+    });
+
     let _ = detok.tx.send(TokenOutput {
         token_id: next_tok,
         text_delta: delta,
@@ -470,6 +528,7 @@ pub(super) fn emit_deferred_token<T: TokenizerDecode + ?Sized>(
         completion_tokens: item.completion_tokens,
         logprob_info: item.logprob_info.clone(),
         matched_stop,
+        telemetry,
     });
 
     finish_reason.is_some()

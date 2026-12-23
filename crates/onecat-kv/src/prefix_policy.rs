@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Hybrid Prefix Cache Types, Sparse Checkpoint Policy & FlashStates Cost Model.
 
 /// Eviction ranking policy for hybrid/stateful prefix checkpoints (SGLang `--radix-eviction-policy`).
@@ -68,11 +69,14 @@ impl HybridCheckpointLevel {
     }
 }
 
-/// Evicted state checkpoint queued for FlashStates Unit Eviction in `UnifiedRadixCache`.
+/// Evicted state checkpoint queued for Premix L2 demotion or FlashStates Unit Eviction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetachedStateEviction {
     pub block_hash: u64,
     pub state: HybridStateKind,
+    pub token_count: usize,
+    pub rebuild_tokens: usize,
+    pub is_fork: bool,
 }
 
 /// Snapshot of state-checkpoint tier occupancy, policy settings, and FlashStates eviction metrics.
@@ -122,6 +126,8 @@ pub struct HybridPrefixEntry {
     pub token_count: usize,
     pub lru_tick: u64,
     pub ref_count: u32,
+    /// Those of `ref_count` that wait for this checkpoint's own copy to run. They are no readers.
+    pub save_pins: u32,
     pub tier: CheckpointTier,
     /// True when this checkpoint is a shared-prefix fork/split boundary (never demoted to `Superseded`).
     pub is_fork: bool,
@@ -133,8 +139,18 @@ pub struct HybridPrefixEntry {
     pub cost_priority: f64,
     /// First child hash observed extending this checkpoint; a second distinct child proves a true fork.
     pub last_child_hash: Option<u64>,
+    /// The other checkpoint of the same turn (end of its prompt, end of its answer). The next turn
+    /// continues one of the two; the other is then obsolete as well.
+    pub twin: Option<u64>,
     /// Optional logical session identifier for session-aware soft retention (`--enable-session-radix-cache`).
     pub session_id: Option<u64>,
+}
+
+impl HybridPrefixEntry {
+    /// Requests that are restoring this checkpoint now.
+    pub fn readers(&self) -> u32 {
+        self.ref_count.saturating_sub(self.save_pins)
+    }
 }
 
 /// Telemetry snapshot for [`crate::HybridPrefixCache`].

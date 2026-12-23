@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Compact Binary TCP Wire Framing, Protocol Payloads & Socket Helpers.
 
 use std::collections::HashMap;
@@ -12,8 +13,8 @@ use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
 
 pub(crate) use super::wire_codec::{PpStepWire, PrefixControlDelta};
 pub(super) use super::wire_codec::{PpWireFrame, StageStepReply, WireReader, WireWriter};
-pub(crate) use super::wire_ext::PpStepResult;
 pub(super) use super::wire_ext::StageReadyReport;
+pub(crate) use super::wire_ext::{PpStepResult, widest_draft_count};
 
 pub(super) const TAG_HELLO: u8 = 1;
 pub(super) const TAG_NCCL_INIT: u8 = 2;
@@ -34,7 +35,7 @@ pub(super) const REPLY_STATUS_PREFILL_DSPARK: u8 = 2;
 pub(super) const REPLY_STATUS_VERIFY6_DSPARK: u8 = 3;
 
 pub(super) const VERIFY_GRAPH_KEY_BASE: u64 = 10_000;
-pub(super) const VERIFY_BATCH_BUCKETS: [usize; 5] = [1, 2, 4, 8, 16];
+pub(super) const VERIFY_BATCH_BUCKETS: [usize; 8] = [1, 2, 3, 4, 5, 6, 8, 16];
 /// Hard upper bound on a single PP TCP frame payload (256 MiB) so malformed peers fail closed
 /// instead of triggering an unbounded OOM allocation.
 pub(super) const MAX_PP_FRAME_BYTES: usize = 256 * 1024 * 1024;

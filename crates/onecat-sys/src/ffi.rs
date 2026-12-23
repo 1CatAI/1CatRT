@@ -1,11 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Exact C ABI FFI bindings matching csrc/sm70/include/onecat/*.h.
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+// 1Cat-vLLM 2.0.0 — Exact C ABI FFI bindings matching csrc/core/include/onecat/*.h.
 
 #![allow(non_camel_case_types, dead_code)]
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20303;
+pub const ONECAT_ABI_VERSION: u32 = 20305;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -316,6 +317,74 @@ impl Default for OnecatCommRmsNormDesc {
             hidden_size: 0,
             eps: 0.0,
             gemma_style: false,
+            recv_only: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatCommSegmentRmsDesc {
+    pub hidden_inout: *mut c_void,
+    pub residual_inout: *mut c_void,
+    pub gate: *const c_void,
+    pub norm_weight: *const c_void,
+    pub modulation: *const c_void,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub prefix: i32,
+    pub eps: f32,
+    pub sp_residual: bool,
+}
+
+impl Default for OnecatCommSegmentRmsDesc {
+    fn default() -> Self {
+        Self {
+            hidden_inout: std::ptr::null_mut(),
+            residual_inout: std::ptr::null_mut(),
+            gate: std::ptr::null(),
+            norm_weight: std::ptr::null(),
+            modulation: std::ptr::null(),
+            num_tokens: 0,
+            hidden_size: 0,
+            prefix: 0,
+            eps: 0.0,
+            sp_residual: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatCommSandwichNormDesc {
+    pub hidden_inout: *mut c_void,
+    pub residual_inout: *mut c_void,
+    pub post_norm_weight: *const c_void,
+    pub next_norm_weight: *const c_void,
+    pub k16_output: *mut c_void,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub post_eps: f32,
+    pub next_eps: f32,
+    pub post_gemma_style: bool,
+    pub next_gemma_style: bool,
+    pub recv_only: bool,
+}
+
+impl Default for OnecatCommSandwichNormDesc {
+    fn default() -> Self {
+        Self {
+            hidden_inout: std::ptr::null_mut(),
+            residual_inout: std::ptr::null_mut(),
+            post_norm_weight: std::ptr::null(),
+            next_norm_weight: std::ptr::null(),
+            k16_output: std::ptr::null_mut(),
+            num_tokens: 0,
+            hidden_size: 0,
+            post_eps: 0.0,
+            next_eps: 0.0,
+            post_gemma_style: false,
+            next_gemma_style: false,
             recv_only: false,
         }
     }
@@ -6106,10 +6175,10 @@ impl Default for OnecatSpecRnnMarkovDesc {
 }
 
 // ============================================================================
-// C ABI Functions (1:1 exact match with csrc/sm70/include/onecat/*.h)
+// C ABI Functions (1:1 exact match with csrc/core/include/onecat/*.h)
 // ============================================================================
 
-unsafe extern "C" {
+crate::onecat_ffi_dispatch! {
 
     // --- types.h ---
     pub fn onecat_abi_version() -> u32;
@@ -6377,12 +6446,27 @@ unsafe extern "C" {
         desc: *const OnecatCommRmsNormDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_all_reduce_segment_rms_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommSegmentRmsDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
         comm: OnecatComm,
         desc: *const OnecatCommRmsNormDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_1stage_push_sandwich_norm_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommSandwichNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommWideResDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(
         comm: OnecatComm,
         desc: *const OnecatCommWideResDesc,
         stream: OnecatStream,
@@ -6669,6 +6753,110 @@ unsafe extern "C" {
         desc: *const OnecatDenseLinearExDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_dense_linear_ex_rmsnorm(
+        sess: OnecatSession,
+        desc: *const OnecatDenseLinearExDesc,
+        norm_weight_fp16: *const c_void,
+        norm_eps: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_dense_fp8_qpn8_chain2_m8(
+        sess: OnecatSession,
+        a_fp16: *const c_void,
+        w1_codes: *const c_void,
+        w1_scales: *const f32,
+        w2_codes: *const c_void,
+        w2_scales: *const f32,
+        mid_fp16: *mut c_void,
+        out_fp16: *mut c_void,
+        ws_part_fp32: *mut f32,
+        ws_bytes: usize,
+        m: i32,
+        k1: i32,
+        n1: i32,
+        n2: i32,
+        block_n: i32,
+        block_k: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_dense_fp8_qpn8_qkv_chain_m8(
+        sess: OnecatSession,
+        x_fp16: *const c_void,
+        wqa_codes: *const c_void,
+        wqa_scales: *const f32,
+        wkv_codes: *const c_void,
+        wkv_scales: *const f32,
+        q_norm_w_fp16: *const c_void,
+        wqb_codes: *const c_void,
+        wqb_scales: *const f32,
+        idx_codes: *const c_void,
+        idx_scales: *const f32,
+        q_lat_fp16: *mut c_void,
+        kv_lat_fp16: *mut c_void,
+        q_out_fp16: *mut c_void,
+        idx_out_fp16: *mut c_void,
+        ws_part_fp32: *mut f32,
+        ws_bytes: usize,
+        m: i32,
+        block_n: i32,
+        block_k: i32,
+        norm_eps: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_dense_fp8_qpn8_qkv_chain_sharded_m8(
+        sess: OnecatSession,
+        comm: OnecatComm,
+        x_fp16: *const c_void,
+        wqa_codes: *const c_void,
+        wqa_scales: *const f32,
+        wkv_codes: *const c_void,
+        wkv_scales: *const f32,
+        q_norm_w_fp16: *const c_void,
+        wqb_codes: *const c_void,
+        wqb_scales: *const f32,
+        idx_codes: *const c_void,
+        idx_scales: *const f32,
+        q_lat_fp16: *mut c_void,
+        kv_lat_fp16: *mut c_void,
+        q_out_fp16: *mut c_void,
+        idx_out_fp16: *mut c_void,
+        ws_part_fp32: *mut f32,
+        ws_bytes: usize,
+        m: i32,
+        block_n: i32,
+        block_k: i32,
+        norm_eps: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_dense_fp8_qpn8_sharded_ag_m8(
+        sess: OnecatSession,
+        comm: OnecatComm,
+        a_fp16: *const c_void,
+        w_codes: *const c_void,
+        w_scales: *const f32,
+        out_fp16: *mut c_void,
+        ws_part_fp32: *mut f32,
+        ws_bytes: usize,
+        m: i32,
+        n: i32,
+        k: i32,
+        block_n: i32,
+        block_k: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_dense_fp16_compressor_sharded_m8(
+        sess: OnecatSession,
+        comm: OnecatComm,
+        x_fp16: *const c_void,
+        wkv_fp16: *const c_void,
+        wgate_fp16: *const c_void,
+        out_kv_fp32: *mut f32,
+        out_score_fp32: *mut f32,
+        ws_part_fp32: *mut f32,
+        ws_bytes: usize,
+        m: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_lora_bgmv_add_fp16(
         desc: *const OnecatLoraBgmvDesc,
         stream: OnecatStream,
@@ -6758,10 +6946,13 @@ unsafe extern "C" {
         desc: *const OnecatSpecRmsNormResDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_silu_mul_scratch_bytes(num_tokens: i32, n_cols: i32) -> usize;
     pub fn onecat_spec_silu_mul_sm70(
         gate_up: *const c_void,
         out: *mut c_void,
         out_row_scales: *mut c_void,
+        scratch: *mut c_void,
+        scratch_bytes: usize,
         num_tokens: i32,
         n_cols: i32,
         gate_up_scale: f32,
@@ -6920,6 +7111,13 @@ unsafe extern "C" {
         desc: *const OnecatHcTransitionDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32(
+        comm: OnecatComm,
+        desc: *const OnecatHcTransitionDesc,
+        prev_w2_sg4_fp32: *const f32,
+        prev_shared_fp16: *const c_void,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_tensor_aux_capture_fp16(
         hidden_fp32: *const f32,
         src_tok_indices: *const i32,
@@ -7029,6 +7227,15 @@ unsafe extern "C" {
         rotary_dim: i32,
         rope_theta: f64,
         yarn_factor: f64,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_rope_init_fp64_cache_ex(
+        cos_sin_cache_fp32: *mut c_void,
+        max_position: i32,
+        rotary_dim: i32,
+        rope_theta: f64,
+        yarn_factor: f64,
+        yarn_original_max_position: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_qk_norm_rope_kv_write(
@@ -7194,6 +7401,19 @@ unsafe extern "C" {
         desc: *const OnecatSpecDraftPrepDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_ctx_prep_ring_multi_fp16(
+        kv_raw_ptrs: *const *const c_void,
+        kv_norm_w_ptrs: *const *const c_void,
+        ring_ptrs: *const *mut c_void,
+        cos_sin_cache: *const f32,
+        state_slots: *const i32,
+        positions: *const i32,
+        count: i32,
+        ring_len: i32,
+        max_position: i32,
+        norm_eps: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_spec_draft_prep_fp16(
         desc: *const OnecatSpecDraftPrepDesc,
         stream: OnecatStream,
@@ -7267,6 +7487,12 @@ unsafe extern "C" {
         desc: *const OnecatMlaRingPrepDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_attn_mla_ring_prep_dcp_ag_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatMlaRingPrepDesc,
+        q_ag_out_fp16: *mut c_void,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_attn_mla_ring_commit_fp16(
         desc: *const OnecatMlaRingCommitDesc,
         stream: OnecatStream,
@@ -7300,6 +7526,12 @@ unsafe extern "C" {
         desc: *const OnecatMlaTopkLocalDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_attn_mla_index_topk_local_pruned(
+        desc: *const OnecatMlaTopkLocalDesc,
+        blk_max_fp16: *const c_void,
+        blk_max_stride: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_attn_mla_index_topk_merge(
         desc: *const OnecatMlaTopkMergeDesc,
         stream: OnecatStream,
@@ -7317,6 +7549,36 @@ unsafe extern "C" {
     ) -> OnecatStatus;
     pub fn onecat_attn_mla_dcp_combine_invrope(
         desc: *const OnecatMlaDcpCombineDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_dcp_int8_ll_fused(
+        sess: OnecatSession,
+        comm: OnecatComm,
+        attn_desc: *const OnecatMlaDcpInt8AttnDesc,
+        combine_desc: *const OnecatMlaDcpCombineDesc,
+        precompact_cache_buf: *mut c_void,
+        reuse_precompact: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_idx_rope_qw_dcp_ag(
+        comm: OnecatComm,
+        q_in_fp16: *const c_void,
+        x_hidden_fp16: *const c_void,
+        weights_proj_fp16: *const c_void,
+        cos_sin_cache: *const f32,
+        positions: *const i32,
+        q_ag_out_fp16: *mut c_void,
+        w_ag_out_fp32: *mut f32,
+        num_tokens: i32,
+        max_position: i32,
+        weight_scale: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_dcp_ll_all_gather_u64(
+        comm: OnecatComm,
+        src_u64: *const u64,
+        dst_u64: *mut u64,
+        count_u64: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_dcp_token_sparse_mqa(
@@ -7444,12 +7706,77 @@ unsafe extern "C" {
         desc: *const OnecatMoeMxfp4ForwardDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32(
+        sess: OnecatSession,
+        desc: *const OnecatMoeMxfp4ForwardDesc,
+        pre_perm: *const i32,
+        pre_gids: *const i32,
+        pre_goff: *const i32,
+        w2_part_out_fp32: *mut f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
+        sess: OnecatSession,
+        desc: *const OnecatMoeMxfp4ForwardDesc,
+        pre_perm: *const i32,
+        pre_gids: *const i32,
+        pre_goff: *const i32,
+        shared_dn_codes: *const c_void,
+        shared_dn_scales: *const f32,
+        shared_mid_fp16: *const c_void,
+        shared_block_n: i32,
+        shared_block_k: i32,
+        w2_part_out_fp32: *mut f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_moe_router_topk_sqrtsoftplus_fp32(
         desc: *const OnecatMoeRouterSqrtSpDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_moe_router_gemv_topk_sqrtsoftplus_fp32(
         desc: *const OnecatMoeRouterSqrtSpDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_router_gemv_topk_plan_sqrtsoftplus_fp32(
+        desc: *const OnecatMoeRouterSqrtSpDesc,
+        out_perm: *mut i32,
+        out_gids: *mut i32,
+        out_goff: *mut i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_shared_gu_router_plan_sqrtsp_m8(
+        sess: OnecatSession,
+        router_desc: *const OnecatMoeRouterSqrtSpDesc,
+        shared_gu_codes: *const c_void,
+        shared_gu_scales: *const f32,
+        shared_mid_fp16: *mut c_void,
+        ws_sh_part_fp32: *mut f32,
+        ws_sh_bytes: usize,
+        shared_inter: i32,
+        block_n: i32,
+        block_k: i32,
+        swiglu_limit: f32,
+        out_perm: *mut i32,
+        out_gids: *mut i32,
+        out_goff: *mut i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_shared_gu_router_plan_sqrtsp_sharded_m8(
+        sess: OnecatSession,
+        comm: OnecatComm,
+        router_desc: *const OnecatMoeRouterSqrtSpDesc,
+        shared_gu_codes: *const c_void,
+        shared_gu_scales: *const f32,
+        shared_mid_fp16: *mut c_void,
+        ws_sh_part_fp32: *mut f32,
+        ws_sh_bytes: usize,
+        shared_inter: i32,
+        block_n: i32,
+        block_k: i32,
+        swiglu_limit: f32,
+        out_perm: *mut i32,
+        out_gids: *mut i32,
+        out_goff: *mut i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_moe_wna16_forward(
@@ -7747,6 +8074,75 @@ unsafe extern "C" {
     ) -> OnecatStatus;
 
     // --- ops_vision.h ---
+    pub fn onecat_convrot_i8_unpack(
+        codes: *const c_void,
+        scales: *const f32,
+        output: *mut c_void,
+        rows: i32,
+        width: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_segment_rms(
+        x: *const c_void,
+        gamma: *const c_void,
+        modulation: *const c_void,
+        y: *mut c_void,
+        rows: i32,
+        width: i32,
+        prefix: i32,
+        eps: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_segment_add(
+        x: *mut c_void,
+        update: *const c_void,
+        gate: *const c_void,
+        rows: i32,
+        width: i32,
+        prefix: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_dense_sdpa(
+        sess: OnecatSession,
+        input: *const c_void,
+        qw: *const c_void,
+        kw: *const c_void,
+        rope: *const f32,
+        qkv: *mut c_void,
+        scores: *mut c_void,
+        output: *mut c_void,
+        batch: i32,
+        seq: i32,
+        heads: i32,
+        kv: i32,
+        dim: i32,
+        pairs: i32,
+        eps: f32,
+        interleaved: bool,
+        causal: bool,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_dense_sdpa_padded(
+        sess: OnecatSession,
+        input: *const c_void,
+        qw: *const c_void,
+        kw: *const c_void,
+        rope: *const f32,
+        qkv: *mut c_void,
+        scores: *mut c_void,
+        output: *mut c_void,
+        batch: i32,
+        seq: i32,
+        heads: i32,
+        kv: i32,
+        dim: i32,
+        pairs: i32,
+        eps: f32,
+        interleaved: bool,
+        causal: bool,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+
     pub fn onecat_vision_normalize_patchify_fp16(
         desc: *const OnecatVisionPatchifyDesc,
         stream: OnecatStream,
@@ -7812,4 +8208,157 @@ unsafe extern "C" {
     ) -> OnecatStatus;
     pub fn onecat_tracer_flush_json(tracer: OnecatTracer, path: *const c_char) -> OnecatStatus;
     pub fn onecat_tracer_reset(tracer: OnecatTracer);
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMgvNormDesc {
+    pub x: *mut c_void,
+    pub delta: *const c_void,
+    pub gamma: *const c_void,
+    pub beta: *const c_void,
+    pub out_f16: *mut c_void,
+    pub out_f32: *mut c_void,
+    pub rows: i32,
+    pub hidden: i32,
+    pub eps: f32,
+    pub layer_norm: bool,
+    pub write_x: bool,
+}
+
+crate::onecat_ffi_dispatch! {
+    pub fn onecat_mgv_norm_f32(
+        desc: *const OnecatMgvNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_mgv_pos_embed_add(
+        hidden_f32: *mut c_void,
+        table_f16: *const c_void,
+        idx4: *const i32,
+        w4: *const f32,
+        rows: i32,
+        hidden: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_mgv_gelu_erf_fp16(
+        input: *const c_void,
+        output: *mut c_void,
+        numel: i64,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_mgv_pixel_shuffle(
+        input: *const c_void,
+        src_rows: *const i32,
+        output: *mut c_void,
+        merged: i32,
+        hidden: i32,
+        group: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+}
+
+// --- ops_attention_tiered_kv.h ---
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatTieredKvPackDesc {
+    pub layer_k_ptrs: *const *mut c_void,
+    pub layer_v_ptrs: *const *mut c_void,
+    pub layer_ks_ptrs: *const *mut c_void,
+    pub layer_vs_ptrs: *const *mut c_void,
+    pub phys_block_ids: *const i32,
+    pub packed_staging: *mut c_void,
+    pub num_blocks: i32,
+    pub num_layers: i32,
+    pub data_bytes_per_block: i32,
+    pub scale_bytes_per_block: i32,
+    pub pack_to_staging: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatTieredKvLayerDesc {
+    pub hot_k: *mut c_void,
+    pub hot_v: *mut c_void,
+    pub hot_ks: *mut f32,
+    pub hot_vs: *mut f32,
+    pub host_pages_base: *mut c_void,
+    pub generations: *const u64,
+    pub hot_tags: *mut u64,
+    pub hot_owners: *mut i32,
+    pub hot_pin_epoch: *mut u32,
+    pub hot_write_epoch: *mut u32,
+    pub pb_to_slot: *mut i32,
+    pub seen_epoch: *mut u32,
+    pub miss_list: *mut i32,
+    pub state_hdr: *mut u32,
+    pub counters: *mut u64,
+    pub lane_boundary: *const i32,
+    pub lane_id: i32,
+    pub hot_capacity: i32,
+    pub host_pages: i32,
+    pub miss_capacity: i32,
+    pub block_size: i32,
+    pub data_bytes_per_page: i32,
+    pub scale_bytes_per_page: i32,
+    pub dcp_size: i32,
+    pub dcp_rank: i32,
+    pub virtual_host_dummy: i32,
+    pub phys_hot_dummy: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatTieredKvWriteDesc {
+    pub virtual_slots: *const i32,
+    pub phys_write_slots: *mut i32,
+    pub num_tokens: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatTieredKvResolveDesc {
+    pub src_block_table: *const i32,
+    pub dst_block_table: *mut i32,
+    pub topk_pages: *const i32,
+    pub seq_lens: *const i32,
+    pub query_start_loc: *const i32,
+    pub query_positions: *const i32,
+    pub num_seqs: i32,
+    pub num_tokens: i32,
+    pub max_blocks_per_seq: i32,
+    pub topk_num_pages: i32,
+    pub is_causal: i32,
+}
+
+crate::onecat_ffi_dispatch! {
+    pub fn onecat_tiered_kv_pack_blocks(
+        desc: *const OnecatTieredKvPackDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tiered_kv_init_directory(
+        layer: *const OnecatTieredKvLayerDesc,
+        identity_seed_pages: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tiered_kv_prepare_writes(
+        layer: *const OnecatTieredKvLayerDesc,
+        write_desc: *const OnecatTieredKvWriteDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tiered_kv_flush_writes(
+        layer: *const OnecatTieredKvLayerDesc,
+        write_desc: *const OnecatTieredKvWriteDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tiered_kv_resolve_read(
+        layer: *const OnecatTieredKvLayerDesc,
+        resolve_desc: *const OnecatTieredKvResolveDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tiered_kv_invalidate_pages(
+        layer: *const OnecatTieredKvLayerDesc,
+        virtual_block_ids: *const i32,
+        num_blocks: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
 }

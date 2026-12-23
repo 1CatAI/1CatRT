@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure deterministic SM70ExecutionPlan resolver.
 
 use anyhow::{Result, bail};
@@ -10,12 +11,17 @@ use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
 use crate::config::{EngineConfig, KvCodecKind};
+use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::scheduler_config::SchedulerPolicyConfig;
+use crate::state_pool_budget::{
+    PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
+    resolve_l2_state_pool_budget,
+};
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
-pub const DEFAULT_GRAPH_BUCKETS: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
 
 pub use crate::capacity::{ContextCapacityBounds, VramBudget};
 
@@ -59,20 +65,25 @@ pub struct SM70ExecutionPlan {
     pub accel: AccelerationProfile,
     pub prefill_lane: PrefillLanePlan,
     #[serde(default)]
+    pub host_kv: HostKvPlan,
+    #[serde(default)]
+    pub prefix_state: PrefixStateBudget,
+    #[serde(default)]
     pub scheduler: SchedulerPolicyConfig,
 }
 
 impl SM70ExecutionPlan {
     /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE/MLA models whose
     /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B with 2 KV heads on TP=4 -> `dcp_size = 2`;
-    /// DeepSeek-V4.1 MLA or Mistral 5 MQA-1 on TP=4 -> `dcp_size = 4`).
+    /// DeepSeek-V4.1 MLA on TP=4 -> `dcp_size = 4`, TP=8 dual-island -> intra-island `dcp_size = 4`;
+    /// Mistral 5 MQA-1 on TP=4 -> `dcp_size = 4`).
     pub fn resolve_default_dcp_size(model_cfg: &ModelConfig, tp_size: usize) -> usize {
         if model_cfg.family == ModelFamily::DeepseekV41
             && tp_size > 1
             && tp_size.is_power_of_two()
             && tp_size <= 8
         {
-            return tp_size;
+            return tp_size.min(4);
         }
         if model_cfg.family == ModelFamily::Mistral5
             && model_cfg.num_key_value_heads == 1
@@ -219,14 +230,36 @@ impl SM70ExecutionPlan {
         let mut min_clock = i32::MAX;
         let mut min_total_vram = u64::MAX;
         let mut min_free_vram = u64::MAX;
+        let first_sm = (selected_hw[0].sm_major, selected_hw[0].sm_minor);
+        let target_arch =
+            crate::backend::ArchBackend::from_compute_capability(first_sm.0, first_sm.1);
         for info in &selected_hw {
-            if info.sm_major != 7 || info.sm_minor != 0 {
+            let gpu_arch =
+                crate::backend::ArchBackend::from_compute_capability(info.sm_major, info.sm_minor);
+            if !matches!(
+                gpu_arch,
+                Some(crate::backend::ArchBackend::Sm70 | crate::backend::ArchBackend::Sm86)
+            ) {
                 strict_check(
                     format!(
-                        "GPU {} ({}) is SM{}{}, expected SM70 (Tesla V100)",
+                        "GPU {} ({}) is SM{}{}, expected SM70 (Volta) or SM86 (Ampere RTX 30 series)",
                         info.device_id, info.name, info.sm_major, info.sm_minor
                     ),
-                    "strict_plan=true forbids non-SM70 fallback",
+                    "strict_plan=true forbids unsupported SM fallback",
+                )?;
+            } else if (info.sm_major, info.sm_minor) != first_sm {
+                strict_check(
+                    format!(
+                        "GPU {} ({}) is SM{}{}, mismatching GPU {} SM{}{}",
+                        info.device_id,
+                        info.name,
+                        info.sm_major,
+                        info.sm_minor,
+                        selected_hw[0].device_id,
+                        first_sm.0,
+                        first_sm.1
+                    ),
+                    "strict_plan=true forbids mixed-SM device groups",
                 )?;
             }
             if info.sm_clock_mhz > 0 {
@@ -257,26 +290,19 @@ impl SM70ExecutionPlan {
             min_clock = 0;
         }
 
-        // 2. Validate NVLink topology for TP > 1
-        let mut nvlink_full_mesh = true;
-        if config.tp_size > 1 {
-            for info in &selected_hw {
-                for &peer_id in &selected_ids {
-                    if peer_id != info.device_id
-                        && (info.nvlink_peers_mask & 1u32.checked_shl(peer_id as u32).unwrap_or(0))
-                            == 0
-                    {
-                        nvlink_full_mesh = false;
-                    }
-                }
-            }
-            if !nvlink_full_mesh {
+        // 2. Validate NVLink topology for TP > 1 (full-mesh, or 8-GPU 2x4 dual-island bridge)
+        let nvlink_full_mesh = if config.tp_size > 1 {
+            let ok = has_nvlink_p2p_topology(&selected_hw, &selected_ids);
+            if !ok {
                 warn!(
-                    "NVLink full-mesh not detected across TP{} devices {:?}; using SM70 host-mapped zero-copy PCIe LL collectives (CUDA Graphs supported)",
+                    "NVLink full-mesh or 2x4 dual-island bridge not detected across TP{} devices {:?}; probing direct PCIe P2P at communicator initialization with host-mapped fallback",
                     config.tp_size, selected_ids
                 );
             }
-        }
+            ok
+        } else {
+            true
+        };
 
         // 3. Validate model head & FFN sharding divisibility
         if !model_cfg.num_attention_heads.is_multiple_of(config.tp_size) {
@@ -368,12 +394,13 @@ impl SM70ExecutionPlan {
                 config.kv_codec.as_str()
             );
         }
-        if model_cfg.family == ModelFamily::Mistral5
-            && !matches!(
-                config.kv_codec,
-                KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
-            )
-        {
+        if matches!(
+            model_cfg.family,
+            ModelFamily::Mistral5 | ModelFamily::MuseGlimmer
+        ) && !matches!(
+            config.kv_codec,
+            KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+        ) {
             bail!(
                 "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
                 model_cfg.family.as_str(),
@@ -457,17 +484,28 @@ impl SM70ExecutionPlan {
         } else if nvlink_full_mesh {
             "nvlink_p2p_fused_ar_rmsnorm"
         } else {
-            "pcie_host_mapped_ll_sm70"
+            "pcie_ll_sm70"
         };
 
+        let arch_tag = target_arch
+            .map(crate::backend::ArchBackend::arch_name)
+            .unwrap_or("sm70");
+        let map_arch = |name: &str| -> String {
+            if arch_tag == "sm70" {
+                name.to_string()
+            } else {
+                name.replace("sm70", arch_tag)
+                    .replace("flash_v100", "flash_sm86")
+            }
+        };
         let kernels = KernelSelection {
-            gemm: gemm_kernel.to_string(),
-            attention: attn_kernel.to_string(),
-            moe: moe_kernel.to_string(),
-            ssm: ssm_kernel.to_string(),
+            gemm: map_arch(gemm_kernel),
+            attention: map_arch(attn_kernel),
+            moe: map_arch(moe_kernel),
+            ssm: map_arch(ssm_kernel),
             kv_codec: kv_codec.as_str().to_string(),
-            comm: comm_kernel.to_string(),
-            sampler: "sm70_gpu_sampler_topk_topp".to_string(),
+            comm: map_arch(comm_kernel),
+            sampler: map_arch("sm70_gpu_sampler_topk_topp"),
         };
 
         let accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
@@ -498,8 +536,12 @@ impl SM70ExecutionPlan {
             &effective,
             model_cfg,
             first,
-            nvlink_full_mesh,
+            crate::lane_policy::LanePolicy {
+                nvlink_full_mesh,
+                compact: scheduler.compact_prefill_lane,
+            },
             spec_budget,
+            scheduler.prefix_state_vram_ratio,
             dcp_size,
             min_total_vram,
             min_free_vram,
@@ -509,14 +551,107 @@ impl SM70ExecutionPlan {
         let vram = budget.vram;
         let prefill_lane = budget.prefill_lane;
         if vram.num_kv_blocks < 16 {
+            let gib = 1024.0 * 1024.0 * 1024.0;
+            let total_gib = min_total_vram as f64 / gib;
+            let free_gib = min_free_vram as f64 / gib;
+            let usable_gib = vram.usable_vram_bytes as f64 / gib;
+            let weights_gib = vram.estimated_weights_bytes as f64 / gib;
+            let scratch_gib = vram.activation_workspace_bytes as f64 / gib;
+            let gdn_gib = vram.gdn_state_bytes as f64 / gib;
+            let occupied_hint = if min_total_vram > 0 && min_free_vram * 5 < min_total_vram * 4 {
+                format!(
+                    "; note: only {free_gib:.2}/{total_gib:.2} GiB GPU VRAM is currently free \
+                     (another process may be occupying {:.2} GiB)",
+                    min_total_vram.saturating_sub(min_free_vram) as f64 / gib
+                )
+            } else {
+                String::new()
+            };
             bail!(
-                "insufficient VRAM for KV cache: only {} blocks ({} tokens) available after {:.2} GiB weights",
+                "insufficient VRAM for KV cache: only {} blocks ({} tokens) available after {weights_gib:.2} GiB weights \
+                 (usable={usable_gib:.2} GiB of {total_gib:.2} GiB total / {free_gib:.2} GiB free, \
+                 scratch+reserves={scratch_gib:.2} GiB, gdn={gdn_gib:.2} GiB; \
+                 try --kv-codec fp8/int8, lower --max-concurrency, or higher --gpu-memory-util){occupied_hint}",
                 vram.num_kv_blocks,
                 vram.kv_capacity_tokens,
-                vram.estimated_weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             );
         }
-        vram.validate_requested_max_context(&effective, model_cfg, dcp_size)?;
+        let spec_dynamic =
+            accel.spec.active && spec_dynamic_active(config, model_cfg, accel.spec_draft_steps);
+        let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
+            config.pack_dir.as_path()
+        } else {
+            model_cfg.sources.pack_dir.as_path()
+        };
+        let pack_probe = crate::accel::probe_onecw_pack(pack_dir);
+        let host_kv = resolve_host_kv_plan(
+            model_cfg,
+            hicache_cpu_gb,
+            config.enable_prefix_cache,
+            kv_codec,
+            config.block_size,
+            config.tp_size,
+            config.pp_size,
+            dcp_size,
+            accel.spec.policy,
+            mtp_steps,
+            pack_probe,
+            vram.kv_cache_bytes,
+            vram.num_kv_blocks,
+        );
+        let mtp_kv_layers_est = if mtp_steps > 0 {
+            pack_probe
+                .and_then(|p| p.df_kv_geom.map(|(layers, _, _)| layers as u64))
+                .unwrap_or_else(|| model_cfg.mtp_num_hidden_layers.max(1) as u64)
+        } else {
+            0
+        };
+        let (state_kind, gpu_slot_bytes, host_slot_bytes) =
+            estimate_prefix_state_slot_bytes(model_cfg, &effective, kv_codec, mtp_kv_layers_est);
+        let has_ple_mmap = matches!(
+            model_cfg.family,
+            ModelFamily::Qwen4Moe | ModelFamily::Gemma4
+        );
+        let safe_host_ram = probe_safe_host_ram_bytes(vram.estimated_weights_bytes, has_ple_mmap);
+        let explicit_state_host_bytes = if host_kv.prefix_hicache_bytes_per_rank > 0 {
+            host_kv.prefix_hicache_bytes_per_rank
+        } else if config.hicache_cpu_gb > 0.0
+            && model_cfg.family.supports_l2_state_offload()
+            && !model_cfg.family.supports_l2_hicache()
+        {
+            ((f64::from(config.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
+                / (config.tp_size.max(1) as f64)) as u64
+        } else {
+            0
+        };
+        let (l2_host_slots, l2_host_bytes_per_rank, l2_auto_enabled) = resolve_l2_state_pool_budget(
+            state_kind,
+            model_cfg.family.supports_l2_state_offload(),
+            model_cfg.family.supports_l2_hicache(),
+            config.enable_prefix_cache,
+            host_slot_bytes,
+            config.tp_size,
+            explicit_state_host_bytes,
+            scheduler.auto_l2_state_pool,
+            safe_host_ram,
+        );
+        let prefix_state = PrefixStateBudget {
+            kind: state_kind,
+            gpu_bytes_per_slot: gpu_slot_bytes,
+            host_bytes_per_slot: host_slot_bytes,
+            l1_gpu_slots: if state_kind.has_prefix_state() && config.enable_prefix_cache {
+                budget.prefix_gdn_slots_est
+            } else {
+                0
+            },
+            l2_host_slots,
+            l2_host_bytes_per_rank,
+            l2_auto_enabled,
+        };
+        if !host_kv.active_sparse_enabled() || effective.max_context > host_kv.total_capacity_tokens
+        {
+            vram.validate_requested_max_context(&effective, model_cfg, dcp_size)?;
+        }
 
         let graph_buckets = if config.enable_cudagraph {
             DEFAULT_GRAPH_BUCKETS
@@ -532,10 +667,15 @@ impl SM70ExecutionPlan {
         } else {
             32_768
         };
+        let effective_kv_cap_tokens = if host_kv.active_sparse_enabled() {
+            host_kv.total_capacity_tokens.max(vram.kv_capacity_tokens)
+        } else {
+            vram.kv_capacity_tokens
+        };
         let resolved_max_context = if config.max_context > 0 {
             config.max_context
         } else {
-            let kv_cap = (vram.kv_capacity_tokens / config.block_size) * config.block_size;
+            let kv_cap = (effective_kv_cap_tokens / config.block_size) * config.block_size;
             native_ctx
                 .min(kv_cap.max(config.block_size))
                 .max(config.block_size)
@@ -553,9 +693,6 @@ impl SM70ExecutionPlan {
         ) {
             warn!("{msg}");
         }
-
-        let spec_dynamic =
-            accel.spec.active && spec_dynamic_active(config, model_cfg, accel.spec_draft_steps);
         Ok(Self {
             model_family: model_cfg.family,
             architecture: model_cfg.architecture.clone(),
@@ -583,9 +720,35 @@ impl SM70ExecutionPlan {
             vram,
             accel,
             prefill_lane,
+            host_kv,
+            prefix_state,
             scheduler,
         })
     }
+}
+
+/// Returns `true` when `selected_hw` forms either a full-mesh NVLink clique or an 8-GPU
+/// 2x4 Dual-Island NVLink bridge (`0..4` and `4..8` full-mesh + direct `i <-> i ^ 4` bridges).
+pub(crate) fn has_nvlink_p2p_topology(selected_hw: &[&DeviceInfo], selected_ids: &[i32]) -> bool {
+    let has_link = |info: &DeviceInfo, peer_id: i32| -> bool {
+        peer_id == info.device_id
+            || (info.nvlink_peers_mask & 1u32.checked_shl(peer_id as u32).unwrap_or(0)) != 0
+    };
+    if selected_hw.len() < selected_ids.len() {
+        return false;
+    }
+    if selected_hw
+        .iter()
+        .all(|info| selected_ids.iter().all(|&p| has_link(info, p)))
+    {
+        return true;
+    }
+    selected_ids.len() == 8
+        && selected_hw.iter().enumerate().all(|(i, info)| {
+            let island = i & !3;
+            (0..4).all(|j| has_link(info, selected_ids[island + j]))
+                && has_link(info, selected_ids[i ^ 4])
+        })
 }
 
 #[cfg(test)]
