@@ -25,6 +25,7 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "flash_v100",
     "flash_prefill_fa2_v9",
     "fa2_prefill_d128",
+    "varlen_flash_sdpa",
     "skinny_moe",
     "v41",
     "gdn_chunk",
