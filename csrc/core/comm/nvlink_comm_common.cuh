@@ -23,6 +23,9 @@ namespace onecat::comm {
 // device total). Fails when the device cannot be queried.
 OnecatStatus query_stream_sm_count(int32_t device_id, cudaStream_t cu_stream,
                                    int32_t* out_sms);
+OnecatStatus query_onecat_stream_sm_count(int32_t device_id,
+                                          OnecatStream stream,
+                                          int32_t* out_sms);
 
 // 1-shot direct NVLink P2P threshold (131,072 elems = 256 KiB FP16 / 512 KiB
 // FP32). Above this, 2-stage RS+AG halves NVLink traffic and runs in a SINGLE
