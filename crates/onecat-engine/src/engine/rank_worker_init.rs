@@ -371,15 +371,12 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         let max_rows =
             max_batch.max(runner.mtp_max_batch().max(16) * (runner.mtp_steps().max(7) + 1));
         let overlap = OverlapRankState::alloc(&ctx.sess, max_batch, stream)?;
-        let has_recurrent_prefix_state = ctx
-            .model_cfg
-            .has_recurrent_prefix_state(runner.num_gdn_prefix_slots());
         let hicache_host = RankHiCacheHost::alloc(
             &ctx.sess,
             ctx.rank,
             ctx.world_size,
             &ctx.plan,
-            has_recurrent_prefix_state,
+            &ctx.model_cfg,
             runner.as_mut(),
             Some(ctx.shared_host_kv.as_ref()),
             stream,
@@ -388,7 +385,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             &ctx.sess,
             ctx.rank,
             &ctx.plan,
-            has_recurrent_prefix_state,
+            &ctx.model_cfg,
             runner.as_mut(),
             stream,
         )?;
@@ -494,10 +491,15 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         .filter(|&b| b <= mtp_max_b)
         .collect();
     let mut mtp_aborted = false;
-    if ctx.plan.enable_cudagraph && runner.has_mtp() && !spec_capture_widths.is_empty() {
-        let eager_mtp =
-            GraphBucketPolicy::priority_eager_with_lazy(mtp_max_b).select_eager_buckets(&all_mtp);
-        let mut eager_ok = false;
+    let plan_mtp = ctx.plan.enable_cudagraph && runner.has_mtp();
+    let replay_mtp = plan_mtp && runner.can_replay_mtp_graphs(ctx.comm.as_ref());
+    if plan_mtp && !spec_capture_widths.is_empty() {
+        // Keep the scheduler's draft widths even when the runner always executes eagerly.
+        let eager_mtp = if replay_mtp {
+            GraphBucketPolicy::priority_eager_with_lazy(mtp_max_b).select_eager_buckets(&all_mtp)
+        } else {
+            Vec::new()
+        };
         let widths_for = |r: &dyn ModelRunner, b: usize| {
             let ws = r.spec_capture_widths_for_bucket(b);
             resolve_spec_capture_widths(max_k, ctx.plan.spec_dynamic, ws)
@@ -536,12 +538,11 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
                 if ok_ks.contains(&primary_k) {
                     mtp_captured_buckets.push(bucket);
                 }
-                eager_ok = true;
                 captured_spec_ks.push((bucket, ok_ks));
             }
         }
         runner.set_mtp_capture_width(max_k);
-        if !mtp_aborted && eager_ok {
+        if !mtp_aborted {
             for &bucket in &all_mtp {
                 if !eager_mtp.contains(&bucket) {
                     let lazy_ks = widths_for(runner.as_ref(), bucket);
@@ -552,7 +553,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             }
         }
     }
-    let mtp_lazy_buckets = if ctx.plan.enable_cudagraph && runner.has_mtp() && !mtp_aborted {
+    let mtp_lazy_buckets = if replay_mtp && !mtp_aborted {
         all_mtp
     } else {
         mtp_captured_buckets.clone()

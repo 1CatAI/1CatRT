@@ -10,6 +10,8 @@ mod lane_worker;
 mod lora;
 mod pd_api;
 mod pp_loop;
+#[cfg(test)]
+mod prefix_state_reuse_tests;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
@@ -314,7 +316,17 @@ impl OnecatEngine {
         reports.sort_by_key(|r| r.rank);
         let total_ready_s = t_total.elapsed().as_secs_f64();
         let lazy_buckets = reports[0].lazy_buckets.clone();
-        let active_mtp_steps = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
+        let reported_mtp_steps = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
+        // Worker-reported mtp_steps is the pack-native draft width (`max_spec_steps`).
+        // Clamp to the configured `--mtp-steps` (`plan.mtp_steps`, pre-overwrite) when
+        // non-zero so CLI widths below pack-native are honored; default configs
+        // (`configured >= reported` or `0`) remain unchanged.
+        let configured_mtp_steps = plan.mtp_steps;
+        let active_mtp_steps = if configured_mtp_steps > 0 {
+            reported_mtp_steps.min(configured_mtp_steps)
+        } else {
+            reported_mtp_steps
+        };
         if let Some(accel) = &reports[0].accel {
             plan.accel = accel.clone();
         }
@@ -406,9 +418,9 @@ impl OnecatEngine {
             ..EngineStats::default()
         }));
 
-        // Enable bit-exact RadixAttention prefix caching for pure-attention, DeepSeek-V4.1, and
-        // hybrid GDN/SConv models when dedicated recurrent prefix-snapshot slots are available.
-        let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_gdn_prefix_slots);
+        // Enable bit-exact RadixAttention prefix caching for pure-attention models, and for
+        // DeepSeek-V4.1 and hybrid GDN/SConv models only when dedicated prefix-snapshot slots exist.
+        let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state();
         let uses_ngram_drafter =
             plan.accel.spec.policy == SpecAccelPolicy::NgramLookup && plan.accel.spec.active;
         let sched_cfg = SchedulerRebuildConfig {
@@ -423,6 +435,9 @@ impl OnecatEngine {
             model_family: model_cfg.family,
             hicache_cpu_gb: plan.hicache_cpu_gb,
             spec_dynamic: plan.spec_dynamic,
+            // Configured width captured before clamping `plan.mtp_steps`; mirrored
+            // on the wake path via `min(worker_reported, configured_mtp_steps)`.
+            configured_mtp_steps,
             uses_ngram_drafter,
             tp_size: world_size,
             dcp_size: plan.dcp_size,
