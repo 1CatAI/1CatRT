@@ -31,7 +31,7 @@ mod audio_input;
 #[path = "vision_cache.rs"]
 mod vision_cache;
 #[path = "vision_expand.rs"]
-mod vision_expand;
+pub(crate) mod vision_expand;
 
 pub use crate::chat_template::{
     MediaPart, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER, VisionPixelBounds, extract_content_and_media,
@@ -617,7 +617,9 @@ where
     let mut media_spans: Vec<(usize, [i32; 3])> = Vec::with_capacity(decoded_media.len());
 
     if decoded_media.is_empty() {
-        prompt_tokens.extend(encode_segment(rendered_text)?);
+        prompt_tokens.extend(encode_segment(
+            &vision_expand::unescape_literal_media_placeholders(rendered_text),
+        )?);
     } else {
         let segments = vision_expand::split_media_placeholders(rendered_text);
         let placeholder_count = segments.len().saturating_sub(1);
@@ -629,7 +631,9 @@ where
         }
         for (idx, item) in decoded_media.into_iter().enumerate() {
             if !segments[idx].is_empty() {
-                prompt_tokens.extend(encode_segment(segments[idx])?);
+                prompt_tokens.extend(encode_segment(
+                    &vision_expand::unescape_literal_media_placeholders(segments[idx]),
+                )?);
             }
             let prepare = |is_video, frames, bounds: VisionPixelBounds| {
                 let eff = bounds.or(request_bounds).apply_to(meta)?;
@@ -654,7 +658,9 @@ where
         if let Some(tail) = segments.last()
             && !tail.is_empty()
         {
-            prompt_tokens.extend(encode_segment(tail)?);
+            prompt_tokens.extend(encode_segment(
+                &vision_expand::unescape_literal_media_placeholders(tail),
+            )?);
         }
     }
     let (mrope_positions, mrope_position_delta) =
