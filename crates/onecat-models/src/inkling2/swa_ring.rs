@@ -1,35 +1,37 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Bounded per-sequence Sliding-Window Attention (SWA) modulo-ring KV manager.
 //
 // Inkling-2-Mini has 40 SWA-1024 main visits + 2 SWA-1032 DSpark visits alongside 8+1 global visits.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use onecat_ops::{DeviceBuffer, DevicePtr, OnecatStream, Session};
 use onecat_plan::KvCodecKind;
 
-use crate::blocks::PagedKvArena;
-use crate::{MtpRoundInput, StepInput};
+use crate::{MtpRoundInput, StepInput, blocks::PagedKvArena};
 
-/// Computes the exact `(start_blk, count)` logical block range covering every live token in
-pub(super) use super::swa_ring_ops::{copy_kv_blocks_d2d, live_tail_block_range, ring_tail_runs};
+pub(crate) use super::swa_ring_ops::{
+    copy_kv_blocks_d2d, live_tail_block_range, ring_tail_runs, upload_bt_rows,
+};
 
-pub(super) struct SwaRingManager {
-    pub(super) arena: PagedKvArena,
+pub(crate) struct SwaRingManager {
+    pub(crate) arena: PagedKvArena,
     prefix_arena: Option<PagedKvArena>,
-    pub(super) ring_blocks: usize,
-    pub(super) tail_blocks: usize,
-    pub(super) max_swa_window: usize,
-    pub(super) block_size: usize,
-    pub(super) num_active_rings: usize,
-    pub(super) dummy_ring: usize,
-    pub(super) dummy_state_slot: i32,
+    pub(crate) ring_blocks: usize,
+    pub(crate) tail_blocks: usize,
+    pub(crate) max_swa_window: usize,
+    pub(crate) block_size: usize,
+    pub(crate) num_active_rings: usize,
+    pub(crate) dummy_ring: usize,
+    pub(crate) dummy_state_slot: i32,
     prefix_slot_start: i32,
     num_prefix_slots: usize,
-    prefix_seq_len: Vec<usize>,
+    prefix_seq_len: Vec<AtomicUsize>,
     prefix_gen: Vec<u64>,
-    prefix_valid: Vec<bool>,
+    prefix_valid: Vec<AtomicBool>,
     /// Deferred `(src_active, src_gen, dst_prefix, dst_pgen)` flushed after DSpark prefill sync.
     pending_dspark_prefix_saves: Vec<(i32, u64, i32, u64)>,
     slot_to_ring: Vec<Option<usize>>,
@@ -43,8 +45,8 @@ pub(super) struct SwaRingManager {
     max_batch: usize,
     max_step_tokens: usize,
     max_blocks_per_seq_cap: usize,
-    pub(super) d_block_table: DeviceBuffer,
-    pub(super) d_slot_mapping: DeviceBuffer,
+    pub(crate) d_block_table: DeviceBuffer,
+    pub(crate) d_slot_mapping: DeviceBuffer,
     h_block_table: Vec<i32>,
     h_slot_mapping: Vec<i32>,
     /// Last MTP verify round `(old_state_slot, base_kv_len, candidate_out_state_slots)` for O(1)
@@ -54,7 +56,7 @@ pub(super) struct SwaRingManager {
 
 impl SwaRingManager {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn alloc(
+    pub(crate) fn alloc(
         sess: &Session,
         num_swa_layers: usize,
         num_active_rings: usize,
@@ -121,9 +123,13 @@ impl SwaRingManager {
             dummy_state_slot,
             prefix_slot_start,
             num_prefix_slots,
-            prefix_seq_len: vec![0; num_prefix_slots.max(1)],
+            prefix_seq_len: (0..num_prefix_slots.max(1))
+                .map(|_| AtomicUsize::new(0))
+                .collect(),
             prefix_gen: vec![0; num_prefix_slots.max(1)],
-            prefix_valid: vec![false; num_prefix_slots.max(1)],
+            prefix_valid: (0..num_prefix_slots.max(1))
+                .map(|_| AtomicBool::new(false))
+                .collect(),
             pending_dspark_prefix_saves: Vec::new(),
             slot_to_ring: vec![None; total_state_slots.max(1)],
             slot_seq_len: vec![0; total_state_slots.max(1)],
@@ -144,22 +150,22 @@ impl SwaRingManager {
     }
 
     #[inline]
-    pub(super) fn d_block_table_ptr(&self) -> *const i32 {
+    pub(crate) fn d_block_table_ptr(&self) -> *const i32 {
         self.d_block_table.as_ptr() as *const i32
     }
 
     #[inline]
-    pub(super) fn d_slot_mapping_ptr(&self) -> *const i32 {
+    pub(crate) fn d_slot_mapping_ptr(&self) -> *const i32 {
         self.d_slot_mapping.as_ptr() as *const i32
     }
 
     #[inline]
-    pub(super) fn d_slot_mapping_dev_ptr(&self) -> DevicePtr {
+    pub(crate) fn d_slot_mapping_dev_ptr(&self) -> DevicePtr {
         DevicePtr::from_buf(&self.d_slot_mapping)
     }
 
     /// Maps `state_slot` to its active SWA ring (allocating one from `free_rings` on first use).
-    pub(super) fn bind_slot(&mut self, state_slot: i32) -> Result<usize> {
+    pub(crate) fn bind_slot(&mut self, state_slot: i32) -> Result<usize> {
         if state_slot < 0 || state_slot == self.dummy_state_slot {
             return Ok(self.dummy_ring);
         }
@@ -191,7 +197,7 @@ impl SwaRingManager {
     }
 
     /// Resets logical sequence-length tracking and bumps generation IDs for newly started `slots`.
-    pub(super) fn reset_slots(&mut self, slots: &[i32]) {
+    pub(crate) fn reset_slots(&mut self, slots: &[i32]) {
         for &s in slots {
             if s >= 0 && s != self.dummy_state_slot {
                 let idx = s as usize;
@@ -204,28 +210,47 @@ impl SwaRingManager {
     }
 
     /// Releases active SWA rings owned by finished/cancelled/preempted `slots`.
-    pub(super) fn release_slots(&mut self, slots: &[i32]) {
+    pub(crate) fn release_slots(&mut self, slots: &[i32]) {
+        // When every row finishes, the scheduler skips MTP sync and releases the
+        // chosen candidate, but its ring still belongs to the pre-verify slot.
+        // Preserve row indices for any remaining accept_indices and invalidate
+        // released rows so later slot reuse cannot migrate a new owner's ring.
+        for row in 0..self.last_mtp_slots.len() {
+            let (old, _, candidates) = &mut self.last_mtp_slots[row];
+            if slots.iter().any(|&s| {
+                s >= 0 && s != self.dummy_state_slot && (s == *old || candidates.contains(&s))
+            }) {
+                let owner = std::mem::replace(old, self.dummy_state_slot);
+                candidates.clear();
+                if !slots.contains(&owner) {
+                    self.release_slot(owner);
+                }
+            }
+        }
         for &s in slots {
-            if s >= 0 && s != self.dummy_state_slot {
-                let idx = s as usize;
-                if idx < self.slot_to_ring.len() {
-                    self.slot_gen[idx] = self.bump_gen();
-                    self.slot_seq_len[idx] = 0;
-                    if let Some(ring) = self.slot_to_ring[idx].take() {
-                        self.free_rings.push_back(ring);
-                        for cached in &mut self.last_row_ring {
-                            if *cached == Some(ring) {
-                                *cached = None;
-                            }
-                        }
-                    }
+            self.release_slot(s);
+        }
+    }
+
+    fn release_slot(&mut self, s: i32) {
+        if s < 0 || s == self.dummy_state_slot || s as usize >= self.slot_to_ring.len() {
+            return;
+        }
+        let idx = s as usize;
+        self.slot_gen[idx] = self.bump_gen();
+        self.slot_seq_len[idx] = 0;
+        if let Some(ring) = self.slot_to_ring[idx].take() {
+            self.free_rings.push_back(ring);
+            for cached in &mut self.last_row_ring {
+                if *cached == Some(ring) {
+                    *cached = None;
                 }
             }
         }
     }
 
     /// Transfers ring ownership from `old_slot` to `new_slot` in O(1) (0 GPU bytes copied)
-    pub(super) fn migrate_slot(&mut self, old_slot: i32, new_slot: i32) {
+    pub(crate) fn migrate_slot(&mut self, old_slot: i32, new_slot: i32) {
         if old_slot == new_slot || old_slot < 0 || old_slot == self.dummy_state_slot {
             return;
         }
@@ -256,7 +281,7 @@ impl SwaRingManager {
 
     /// Computes physical SWA slot for `(ring, logical_pos)`.
     #[inline]
-    pub(super) fn phys_slot(&self, ring: usize, pos: i32) -> i32 {
+    pub(crate) fn phys_slot(&self, ring: usize, pos: i32) -> i32 {
         let p = pos.max(0) as usize;
         let lb = p / self.block_size;
         let off = p % self.block_size;
@@ -274,7 +299,7 @@ impl SwaRingManager {
     }
 
     /// Stages SWA `block_table` and `slot_mapping` for an eager prefill or decode step.
-    pub(super) fn stage_step(&mut self, input: &StepInput, stream: OnecatStream) -> Result<()> {
+    pub(crate) fn stage_step(&mut self, input: &StepInput, stream: OnecatStream) -> Result<()> {
         let num_seqs = input.num_seqs.max(0) as usize;
         let num_tokens = input.num_tokens.max(0) as usize;
         let stride = input.max_blocks_per_seq.max(1) as usize;
@@ -296,7 +321,7 @@ impl SwaRingManager {
             self.last_bt_stride = stride;
         }
 
-        let mut any_bt_dirty = false;
+        let mut dirty_rows: Option<(usize, usize)> = None;
         for s in 0..num_seqs {
             let slot = input
                 .state_slots
@@ -311,7 +336,8 @@ impl SwaRingManager {
             if self.last_row_ring[s] != Some(ring) {
                 self.fill_bt_row(s, ring, stride);
                 self.last_row_ring[s] = Some(ring);
-                any_bt_dirty = true;
+                dirty_rows =
+                    Some(dirty_rows.map_or((s, s + 1), |(lo, hi)| (lo.min(s), hi.max(s + 1))));
             }
             let q0 = input.query_start_loc.get(s).copied().unwrap_or(0).max(0) as usize;
             let q1 = input
@@ -325,10 +351,13 @@ impl SwaRingManager {
                 self.h_slot_mapping[t] = self.phys_slot(ring, pos);
             }
         }
-        if any_bt_dirty && num_seqs > 0 {
-            self.d_block_table
-                .copy_from_host_slice(&self.h_block_table[..num_seqs * stride], stream)?;
-        }
+        upload_bt_rows(
+            &self.d_block_table,
+            &self.h_block_table,
+            dirty_rows,
+            stride,
+            stream,
+        )?;
         if num_tokens > 0 {
             self.d_slot_mapping
                 .copy_from_host_slice(&self.h_slot_mapping[..num_tokens], stream)?;
@@ -337,31 +366,56 @@ impl SwaRingManager {
     }
 
     /// Stages dummy SWA metadata for pure-decode CUDA Graph capture.
-    pub(super) fn stage_graph_capture(
+    pub(crate) fn stage_graph_capture(
         &mut self,
         bucket_size: usize,
         stride: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.stage_graph_capture_tokens(bucket_size, bucket_size, stride, stream)
+    }
+
+    /// Stages dummy SWA metadata for capturing a graph over `bucket_size` rows and
+    /// `num_tokens` tokens (`bucket_size * k1` for an MTP verify graph).
+    pub(crate) fn stage_graph_capture_tokens(
+        &mut self,
+        bucket_size: usize,
+        num_tokens: usize,
+        stride: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if bucket_size > self.max_batch
+            || num_tokens > self.max_step_tokens
+            || stride > self.max_blocks_per_seq_cap
+        {
+            bail!(
+                "SwaRingManager::stage_graph_capture bounds exceeded: b={bucket_size}/{}, tok={num_tokens}/{}, stride={stride}/{}",
+                self.max_batch,
+                self.max_step_tokens,
+                self.max_blocks_per_seq_cap
+            );
+        }
         self.last_row_ring.fill(None);
         self.last_bt_stride = stride;
         let dummy_slot = self.phys_slot(self.dummy_ring, 0);
         for s in 0..bucket_size {
             self.fill_bt_row(s, self.dummy_ring, stride);
             self.last_row_ring[s] = Some(self.dummy_ring);
-            self.h_slot_mapping[s] = dummy_slot;
         }
+        self.h_slot_mapping[..num_tokens].fill(dummy_slot);
         if bucket_size > 0 {
             self.d_block_table
                 .copy_from_host_slice(&self.h_block_table[..bucket_size * stride], stream)?;
+        }
+        if num_tokens > 0 {
             self.d_slot_mapping
-                .copy_from_host_slice(&self.h_slot_mapping[..bucket_size], stream)?;
+                .copy_from_host_slice(&self.h_slot_mapping[..num_tokens], stream)?;
         }
         Ok(())
     }
 
     /// Stages padded SWA metadata for pure-decode CUDA Graph replay.
-    pub(super) fn stage_graph_replay(
+    pub(crate) fn stage_graph_replay(
         &mut self,
         input: &StepInput,
         bucket_size: usize,
@@ -374,7 +428,7 @@ impl SwaRingManager {
         }
         let actual_b = input.num_seqs.max(0) as usize;
         let dummy_slot = self.phys_slot(self.dummy_ring, 0);
-        let mut any_bt_dirty = false;
+        let mut dirty_rows: Option<(usize, usize)> = None;
         for s in 0..bucket_size {
             let ring = if s < actual_b {
                 let slot = input
@@ -397,13 +451,17 @@ impl SwaRingManager {
             if self.last_row_ring[s] != Some(ring) {
                 self.fill_bt_row(s, ring, stride);
                 self.last_row_ring[s] = Some(ring);
-                any_bt_dirty = true;
+                dirty_rows =
+                    Some(dirty_rows.map_or((s, s + 1), |(lo, hi)| (lo.min(s), hi.max(s + 1))));
             }
         }
-        if any_bt_dirty && bucket_size > 0 {
-            self.d_block_table
-                .copy_from_host_slice(&self.h_block_table[..bucket_size * stride], stream)?;
-        }
+        upload_bt_rows(
+            &self.d_block_table,
+            &self.h_block_table,
+            dirty_rows,
+            stride,
+            stream,
+        )?;
         if bucket_size > 0 {
             self.d_slot_mapping
                 .copy_from_host_slice(&self.h_slot_mapping[..bucket_size], stream)?;
@@ -412,15 +470,29 @@ impl SwaRingManager {
     }
 
     /// Stages SWA `block_table` and `slot_mapping` for an MTP (DSpark or N-gram) verify round,
-    pub(super) fn stage_mtp_verify(
+    pub(crate) fn stage_mtp_verify(
         &mut self,
         round: &MtpRoundInput,
         eff_b: usize,
         stride: usize,
         stream: OnecatStream,
     ) -> Result<Vec<i32>> {
-        let actual_b = round.num_seqs.max(0) as usize;
         let k1 = round.mtp_steps.max(0) as usize + 1;
+        self.stage_mtp_verify_k1(round, eff_b, k1, stride, stream)
+    }
+
+    /// Same as `stage_mtp_verify` with the verify width `k1` given by the caller (a drafter
+    /// that clamps `round.mtp_steps` to its own maximum verifies `k1` tokens per row).
+    pub(crate) fn stage_mtp_verify_k1(
+        &mut self,
+        round: &MtpRoundInput,
+        eff_b: usize,
+        k1: usize,
+        stride: usize,
+        stream: OnecatStream,
+    ) -> Result<Vec<i32>> {
+        let actual_b = round.num_seqs.max(0) as usize;
+        let k1 = k1.max(1);
         let total_toks = eff_b * k1;
         if eff_b > self.max_batch || total_toks > self.max_step_tokens {
             bail!(
@@ -436,7 +508,7 @@ impl SwaRingManager {
         self.last_mtp_slots.clear();
         let dummy_slot = self.phys_slot(self.dummy_ring, 0);
         let mut out_slots = vec![dummy_slot; actual_b * k1];
-        let mut any_bt_dirty = false;
+        let mut dirty_rows: Option<(usize, usize)> = None;
         for s in 0..eff_b {
             let ring = if s < actual_b {
                 let slot = round
@@ -473,13 +545,17 @@ impl SwaRingManager {
             if self.last_row_ring[s] != Some(ring) {
                 self.fill_bt_row(s, ring, stride);
                 self.last_row_ring[s] = Some(ring);
-                any_bt_dirty = true;
+                dirty_rows =
+                    Some(dirty_rows.map_or((s, s + 1), |(lo, hi)| (lo.min(s), hi.max(s + 1))));
             }
         }
-        if any_bt_dirty && eff_b > 0 {
-            self.d_block_table
-                .copy_from_host_slice(&self.h_block_table[..eff_b * stride], stream)?;
-        }
+        upload_bt_rows(
+            &self.d_block_table,
+            &self.h_block_table,
+            dirty_rows,
+            stride,
+            stream,
+        )?;
         if total_toks > 0 {
             self.d_slot_mapping
                 .copy_from_host_slice(&self.h_slot_mapping[..total_toks], stream)?;
@@ -490,7 +566,7 @@ impl SwaRingManager {
     /// Commits O(1) SWA ring migration from `old_state_slot` to `chosen_out_state_slot`
     /// and reconciles `slot_seq_len` to the actual committed endpoint `base + acc + 1`
     /// rather than the proposed `base + k + 1` written during `stage_mtp_verify`.
-    pub(super) fn commit_mtp_sync(&mut self, accept_indices: &[i32]) {
+    pub(crate) fn commit_mtp_sync(&mut self, accept_indices: &[i32]) {
         let saved = std::mem::take(&mut self.last_mtp_slots);
         for (s, (old_slot, base_kv_len, cands)) in saved.into_iter().enumerate() {
             let acc = accept_indices.get(s).copied().unwrap_or(0).max(0) as usize;
@@ -520,7 +596,7 @@ impl SwaRingManager {
     }
 
     /// Saves the exact live SWA tail covering `[seq_len - W, seq_len)` from each
-    pub(super) fn save_prefix_tails(
+    pub(crate) fn save_prefix_tails(
         &mut self,
         copies: &[(i32, i32)],
         defer_dspark: bool,
@@ -535,7 +611,7 @@ impl SwaRingManager {
             };
             let pgen = self.bump_gen();
             self.prefix_gen[p_idx] = pgen;
-            self.prefix_valid[p_idx] = false;
+            self.prefix_valid[p_idx].store(false, Ordering::Relaxed);
             if src_active < 0 || src_active == self.dummy_state_slot {
                 continue;
             }
@@ -545,7 +621,7 @@ impl SwaRingManager {
             };
             let seq_len = self.slot_seq_len.get(su).copied().unwrap_or(0);
             let src_gen = self.slot_gen.get(su).copied().unwrap_or(0);
-            self.prefix_seq_len[p_idx] = seq_len;
+            self.prefix_seq_len[p_idx].store(seq_len, Ordering::Relaxed);
             let (start_blk, count) = live_tail_block_range(
                 seq_len,
                 self.max_swa_window,
@@ -575,14 +651,14 @@ impl SwaRingManager {
                 self.pending_dspark_prefix_saves
                     .push((src_active, src_gen, dst_prefix, pgen));
             } else {
-                self.prefix_valid[p_idx] = true;
+                self.prefix_valid[p_idx].store(true, Ordering::Relaxed);
             }
         }
         Ok(())
     }
 
     /// Flushes deferred DSpark SWA tail snapshots right after `dspark_prefill_sync_impl` commits
-    pub(super) fn flush_dspark_prefix_saves(
+    pub(crate) fn flush_dspark_prefix_saves(
         &mut self,
         dspark_src: &PagedKvArena,
         dspark_prefix: &PagedKvArena,
@@ -603,7 +679,7 @@ impl SwaRingManager {
             let Some(src_ring) = self.slot_to_ring.get(su).copied().flatten() else {
                 continue;
             };
-            let seq_len = self.prefix_seq_len[p_idx];
+            let seq_len = self.prefix_seq_len[p_idx].load(Ordering::Relaxed);
             let (start_blk, count) = live_tail_block_range(
                 seq_len,
                 self.max_swa_window,
@@ -627,31 +703,12 @@ impl SwaRingManager {
                     stream,
                 )?;
             }
-            self.prefix_valid[p_idx] = true;
+            self.prefix_valid[p_idx].store(true, Ordering::Relaxed);
         }
         Ok(())
     }
 
-    /// Validates that every requested `(src_prefix, _)` snapshot is finalized before any
-    pub(super) fn validate_prefix_restores(&self, copies: &[(i32, i32)]) -> Result<()> {
-        if self.prefix_arena.is_none() {
-            return Ok(());
-        }
-        for &(src_prefix, _) in copies {
-            let Some(p_idx) = self.prefix_slot_index(src_prefix) else {
-                continue;
-            };
-            if !self.prefix_valid[p_idx] {
-                bail!(
-                    "SwaRingManager::validate_prefix_restores: prefix slot {src_prefix} is not finalized (stale or aborted DSpark save)"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Restores the saved live SWA tail from each `(src_prefix, dst_active)` snapshot into
-    pub(super) fn restore_prefix_tails(
+    pub(crate) fn restore_prefix_tails(
         &mut self,
         copies: &[(i32, i32)],
         dspark_arenas: Option<(&PagedKvArena, &PagedKvArena)>,
@@ -664,16 +721,14 @@ impl SwaRingManager {
             let Some(p_idx) = self.prefix_slot_index(src_prefix) else {
                 continue;
             };
-            if !self.prefix_valid[p_idx] {
-                bail!(
-                    "SwaRingManager::restore_prefix_tails: prefix slot {src_prefix} was not finalized (stale or aborted DSpark save)"
-                );
+            if !self.prefix_valid[p_idx].load(Ordering::Relaxed) {
+                bail!("SwaRingManager::restore_prefix_tails: slot {src_prefix} not finalized");
             }
             if dst_active < 0 || dst_active == self.dummy_state_slot {
                 continue;
             }
             let dst_ring = self.bind_slot(dst_active)?;
-            let seq_len = self.prefix_seq_len[p_idx];
+            let seq_len = self.prefix_seq_len[p_idx].load(Ordering::Relaxed);
             let du = dst_active as usize;
             if du < self.slot_seq_len.len() {
                 self.slot_seq_len[du] = seq_len;
@@ -721,6 +776,10 @@ impl SwaRingManager {
     }
 }
 
+#[path = "swa_ring_host.rs"]
+mod host;
+#[path = "swa_ring_tail.rs"]
+mod tail;
 #[cfg(test)]
 #[path = "swa_ring_tests.rs"]
 mod tests;

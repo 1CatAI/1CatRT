@@ -1,33 +1,29 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Rank Worker Initialization, Barrier-Safe Lockstep Graph Capture & L2 HiCache DMA.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
-use onecat_kv::{HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCachePrefetchOp};
-use onecat_models::blocks::{GraphBucketPolicy, PagedKvArena};
+use anyhow::{Result, bail};
+use onecat_models::blocks::GraphBucketPolicy;
 use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
     build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
 };
-use onecat_ops::mem as ops_mem;
-use onecat_ops::{
-    Comm, Event, GraphCache, OnecatStream, PinnedBuf, Session, Stream, device_query, stream_sync,
-};
+use onecat_ops::{Comm, GraphCache, OnecatStream, Session, device_query, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
+use super::host_kv_slab::{RankHiCacheHost, SharedHostKvRegistry};
+use super::host_state_slab::HostStateSlab;
 use super::sampler::SamplerBuffers;
-use super::types::{
-    OverlapRankState, RankInitReport, hicache_effective_block_bytes, hicache_per_rank_bytes,
-};
+use super::types::{OverlapRankState, RankInitReport};
 
-pub(super) const MTP_GRAPH_BUCKETS: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
-const MAX_RECYCLED_GDN_HOST_BUFS: usize = 32;
+pub(super) const MTP_GRAPH_BUCKETS: [usize; 10] = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64];
 
 /// Persistent per-rank CUDA session, NCCL comm, and synchronization primitives kept across Sleep/Wake.
 pub(super) struct RankCtx {
@@ -43,197 +39,8 @@ pub(super) struct RankCtx {
     pub(super) spec_batch_limit: Arc<AtomicUsize>,
     pub(super) graph_abort: Arc<AtomicBool>,
     pub(super) mtp_graph_abort: Arc<AtomicBool>,
-}
-
-/// Returns `true` only when an L2 slot previously held a different `block_hash`, so re-evicting
-/// the same content-addressed block without a GDN snapshot never deletes its host GDN buffer.
-#[inline]
-fn should_clear_gdn_buf_on_evict(prev_hash: Option<u64>, new_hash: u64) -> bool {
-    prev_hash.is_some_and(|h| h != new_hash)
-}
-
-/// Per-rank pinned CPU host slab & dedicated async DMA stream for L2 HiCache KV/GDN offloading.
-pub(super) struct RankHiCacheHost {
-    kv_slab: PinnedBuf<u8>,
-    kv_block_bytes: usize,
-    max_slots: usize,
-    gdn_slot_bytes: usize,
-    slot_hashes: HashMap<usize, u64>,
-    gdn_bufs: HashMap<usize, PinnedBuf<u8>>,
-    gdn_free_bufs: Vec<PinnedBuf<u8>>,
-    dma_stream: Stream,
-    compute_ready_ev: Event,
-    dma_done_ev: Event,
-}
-
-impl RankHiCacheHost {
-    pub(super) fn alloc(
-        sess: &Session,
-        rank: usize,
-        world_size: usize,
-        plan: &SM70ExecutionPlan,
-        has_recurrent_prefix_state: bool,
-        runner: &dyn ModelRunner,
-    ) -> Result<Option<Self>> {
-        if !plan.enable_prefix_cache || plan.hicache_cpu_gb <= 0.0 {
-            return Ok(None);
-        }
-        let kv_block_bytes = runner.kv_host_bytes_per_block();
-        let gdn_slot_bytes = runner.gdn_host_bytes_per_slot();
-        if has_recurrent_prefix_state && gdn_slot_bytes == 0 {
-            return Ok(None);
-        }
-        let per_rank_bytes = hicache_per_rank_bytes(plan.hicache_cpu_gb, world_size);
-        let eff_bpb = hicache_effective_block_bytes(kv_block_bytes, gdn_slot_bytes);
-        if per_rank_bytes == 0 || eff_bpb == 0 || per_rank_bytes < eff_bpb {
-            return Ok(None);
-        }
-        let max_slots = per_rank_bytes / eff_bpb;
-        let kv_slab_bytes = max_slots
-            .checked_mul(kv_block_bytes)
-            .context("RankHiCacheHost kv_slab byte size overflow")?;
-        let kv_slab = PinnedBuf::zeroed(kv_slab_bytes)?;
-        let dma_stream = Stream::new(sess, false)?;
-        let compute_ready_ev = Event::new(sess, false)?;
-        let dma_done_ev = Event::new(sess, false)?;
-        info!(
-            rank,
-            max_slots,
-            kv_slab_mb = format_args!("{:.1}", kv_slab_bytes as f64 / (1024.0 * 1024.0)),
-            gdn_slot_kb = format_args!("{:.1}", gdn_slot_bytes as f64 / 1024.0),
-            "allocated L2 pinned CPU host HiCache slab"
-        );
-        Ok(Some(Self {
-            kv_slab,
-            kv_block_bytes,
-            max_slots,
-            gdn_slot_bytes,
-            slot_hashes: HashMap::new(),
-            gdn_bufs: HashMap::new(),
-            gdn_free_bufs: Vec::new(),
-            dma_stream,
-            compute_ready_ev,
-            dma_done_ev,
-        }))
-    }
-
-    pub(super) fn execute_ops(
-        &mut self,
-        runner: &dyn ModelRunner,
-        evict_ops: &[HiCacheEvictOp],
-        prefetch_ops: &[HiCachePrefetchOp],
-        compute_stream: OnecatStream,
-    ) -> Result<()> {
-        if evict_ops.is_empty() && prefetch_ops.is_empty() {
-            return Ok(());
-        }
-        let dma_raw = self.dma_stream.raw();
-        ops_mem::event_record(&self.compute_ready_ev, compute_stream)?;
-        ops_mem::stream_wait_event(dma_raw, &self.compute_ready_ev)?;
-
-        // With `L2HostHiCache` in-flight prefetch pinning, no evict op can reassign an L2 slot
-        // currently read by `prefetch_ops`, so running evicts (freeing/offloading L1 blocks)
-        // before prefetches (populating L1 blocks) is strictly conflict-free.
-        for op in evict_ops {
-            if op.l2_slot_id >= self.max_slots {
-                bail!(
-                    "HiCache evict l2_slot_id {} >= max_slots {}",
-                    op.l2_slot_id,
-                    self.max_slots
-                );
-            }
-            let prev_hash = self.slot_hashes.get(&op.l2_slot_id).copied();
-            if op.l1_block_id != HICACHE_SKIP_KV_EVICT_L1_BLOCK {
-                let dst = self
-                    .kv_slab
-                    .as_host_mut_ptr()
-                    .byte_add(op.l2_slot_id * self.kv_block_bytes);
-                runner.evict_kv_block_to_host_async(
-                    op.l1_block_id,
-                    dst,
-                    dma_raw,
-                    &self.dma_done_ev,
-                )?;
-            }
-
-            if let Some(gdn_slot) = op.gdn_snapshot_slot
-                && self.gdn_slot_bytes > 0
-            {
-                let buf = match self.gdn_bufs.entry(op.l2_slot_id) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(v) => {
-                        let fresh = match self.gdn_free_bufs.pop() {
-                            Some(b) => b,
-                            None => PinnedBuf::zeroed(self.gdn_slot_bytes)?,
-                        };
-                        v.insert(fresh)
-                    }
-                };
-                runner.evict_gdn_slot_to_host_async(
-                    gdn_slot,
-                    buf.as_host_mut_ptr(),
-                    dma_raw,
-                    &self.dma_done_ev,
-                )?;
-            } else if should_clear_gdn_buf_on_evict(prev_hash, op.block_hash)
-                && let Some(old) = self.gdn_bufs.remove(&op.l2_slot_id)
-                && self.gdn_free_bufs.len() < MAX_RECYCLED_GDN_HOST_BUFS
-            {
-                self.gdn_free_bufs.push(old);
-            }
-            self.slot_hashes.insert(op.l2_slot_id, op.block_hash);
-        }
-
-        for op in prefetch_ops {
-            if op.l2_slot_id >= self.max_slots {
-                bail!(
-                    "HiCache prefetch l2_slot_id {} >= max_slots {}",
-                    op.l2_slot_id,
-                    self.max_slots
-                );
-            }
-            let src = self
-                .kv_slab
-                .as_host_ptr()
-                .byte_add(op.l2_slot_id * self.kv_block_bytes);
-            runner.prefetch_kv_block_from_host_async(
-                src,
-                op.dst_l1_block_id,
-                dma_raw,
-                &self.dma_done_ev,
-            )?;
-
-            if let Some(dst_gdn_slot) = op.dst_gdn_snapshot_slot
-                && self.gdn_slot_bytes > 0
-            {
-                let buf = self.gdn_bufs.get(&op.l2_slot_id).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "HiCache prefetch missing host GDN snapshot for l2_slot_id {}",
-                        op.l2_slot_id
-                    )
-                })?;
-                runner.prefetch_gdn_slot_from_host_async(
-                    buf.as_host_ptr(),
-                    dst_gdn_slot,
-                    dma_raw,
-                    &self.dma_done_ev,
-                )?;
-            }
-        }
-
-        PagedKvArena::wait_dma_event(compute_stream, &self.dma_done_ev)
-    }
-
-    pub(super) fn sync_stream(&self) -> Result<()> {
-        self.dma_stream.sync()?;
-        Ok(())
-    }
-}
-
-impl Drop for RankHiCacheHost {
-    fn drop(&mut self) {
-        let _ = self.dma_stream.sync();
-    }
+    pub(super) lockstep_failed_gen: Arc<AtomicU64>,
+    pub(super) shared_host_kv: Arc<SharedHostKvRegistry>,
 }
 
 /// Per-rank active GPU resources dropped atomically on `WorkerCmd::Sleep` and rebuilt on `Wake`.
@@ -243,13 +50,19 @@ pub(super) struct ActiveRankState {
     pub(super) graph_cache: GraphCache,
     pub(super) overlap: OverlapRankState,
     pub(super) hicache_host: Option<RankHiCacheHost>,
+    pub(super) state_slab: Option<HostStateSlab>,
     pub(super) sampler_bufs: SamplerBuffers,
     pub(super) runner: Box<dyn ModelRunner>,
     pub(super) captured_decode_buckets: HashSet<usize>,
     pub(super) failed_decode_buckets: HashSet<usize>,
+    pub(super) captured_overflow_decode_buckets: HashSet<usize>,
+    pub(super) failed_overflow_decode_buckets: HashSet<usize>,
     pub(super) spec_capture_widths: Vec<usize>,
     pub(super) captured_mtp_tiers: HashSet<(usize, usize)>,
     pub(super) failed_mtp_tiers: HashSet<(usize, usize)>,
+    pub(super) captured_overflow_mtp_tiers: HashSet<(usize, usize)>,
+    pub(super) failed_overflow_mtp_tiers: HashSet<(usize, usize)>,
+    pub(super) lockstep_gen: u64,
 }
 
 /// Resolves the sorted-descending discrete draft widths (`1..=max_k`) eligible for CUDA Graph
@@ -270,7 +83,7 @@ pub(super) fn resolve_spec_capture_widths(
         .into_iter()
         .filter(|&k| (1..=max_k).contains(&k))
         .collect();
-    if !widths.contains(&max_k) {
+    if widths.is_empty() {
         widths.push(max_k);
     }
     widths.sort_unstable_by(|a, b| b.cmp(a));
@@ -291,6 +104,7 @@ pub(super) fn capture_decode_bucket_lockstep(
     runner: &mut dyn ModelRunner,
     graph_cache: &GraphCache,
     bucket: usize,
+    graph_key_bit: u64,
     strict_fail: bool,
     stream: OnecatStream,
 ) -> Result<bool> {
@@ -311,7 +125,7 @@ pub(super) fn capture_decode_bucket_lockstep(
         let res = (|| -> Result<()> {
             graph_cache.begin_capture(stream)?;
             let fwd = runner.forward_prepared(&ctx.sess, ctx.comm.as_ref(), dims, None, stream);
-            let end = graph_cache.end_capture(bucket as u64, stream);
+            let end = graph_cache.end_capture((bucket as u64) | graph_key_bit, stream);
             fwd?;
             end?;
             Ok(())
@@ -400,6 +214,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
     bucket: usize,
     k: usize,
     max_k: usize,
+    graph_key_bit: u64,
     strict_fail: bool,
     stream: OnecatStream,
 ) -> Result<bool> {
@@ -416,7 +231,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
         graph_cache,
         bar,
         abort,
-        spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k),
+        spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k) | graph_key_bit,
         stream,
         |r| {
             r.prepare_mtp_draft_capture(sess, b, stream)?;
@@ -431,7 +246,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
         graph_cache,
         bar,
         abort,
-        spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k),
+        spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k) | graph_key_bit,
         stream,
         |r| {
             r.prepare_mtp_verify_capture(sess, b, stream)?;
@@ -446,7 +261,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
         graph_cache,
         bar,
         abort,
-        spec_graph_key(MTP_SYNC_GRAPH_BASE, b, k, max_k),
+        spec_graph_key(MTP_SYNC_GRAPH_BASE, b, k, max_k) | graph_key_bit,
         stream,
         |r| {
             r.prepare_mtp_sync_capture(sess, b, stream)?;
@@ -529,7 +344,8 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             after_load.free_vram_bytes,
             ctx.plan.block_size,
         );
-        let runner = build_model_runner(&ctx.sess, arena, &ctx.model_cfg, &rank_plan, ctx.rank)?;
+        let mut runner =
+            build_model_runner(&ctx.sess, arena, &ctx.model_cfg, &rank_plan, ctx.rank)?;
         // Different ranks may downsize the draft batch differently. Capture exactly the same
         // set of graphs on every rank or a larger rank can deadlock at its next barrier.
         ctx.spec_batch_limit.fetch_min(
@@ -555,16 +371,23 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         let max_rows =
             max_batch.max(runner.mtp_max_batch().max(16) * (runner.mtp_steps().max(7) + 1));
         let overlap = OverlapRankState::alloc(&ctx.sess, max_batch, stream)?;
-        let has_recurrent_prefix_state = ctx
-            .model_cfg
-            .has_recurrent_prefix_state(runner.num_gdn_prefix_slots());
         let hicache_host = RankHiCacheHost::alloc(
             &ctx.sess,
             ctx.rank,
             ctx.world_size,
             &ctx.plan,
-            has_recurrent_prefix_state,
-            runner.as_ref(),
+            &ctx.model_cfg,
+            runner.as_mut(),
+            Some(ctx.shared_host_kv.as_ref()),
+            stream,
+        )?;
+        let state_slab = HostStateSlab::alloc(
+            &ctx.sess,
+            ctx.rank,
+            &ctx.plan,
+            &ctx.model_cfg,
+            runner.as_mut(),
+            stream,
         )?;
         let sampler_bufs = SamplerBuffers::alloc(
             &ctx.sess,
@@ -581,6 +404,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             graph_cache,
             overlap,
             hicache_host,
+            state_slab,
             sampler_bufs,
             max_batch,
         ))
@@ -601,8 +425,16 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         };
     }
 
-    let (timings, mut runner, graph_cache, overlap, hicache_host, sampler_bufs, max_batch) =
-        init_res?;
+    let (
+        timings,
+        mut runner,
+        graph_cache,
+        overlap,
+        hicache_host,
+        state_slab,
+        sampler_bufs,
+        max_batch,
+    ) = init_res?;
     let stream = ctx.sess.compute_stream();
     // Eagerly initialize rank-lockstep P2P collective pools (e.g. Qwen4 HcPeerPool) at boot/wake
     // before any concurrent Mini-PD Prefill Lane starts, eliminating runtime cudaMalloc/cudaMemset.
@@ -624,6 +456,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
                 runner.as_mut(),
                 &graph_cache,
                 bucket,
+                0,
                 ctx.config.strict_plan,
                 stream,
             )?;
@@ -658,13 +491,24 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         .filter(|&b| b <= mtp_max_b)
         .collect();
     let mut mtp_aborted = false;
-    if ctx.plan.enable_cudagraph && runner.has_mtp() && !spec_capture_widths.is_empty() {
-        let eager_mtp =
-            GraphBucketPolicy::priority_eager_with_lazy(mtp_max_b).select_eager_buckets(&all_mtp);
-        let mut eager_common_ks: Option<Vec<usize>> = None;
+    let plan_mtp = ctx.plan.enable_cudagraph && runner.has_mtp();
+    let replay_mtp = plan_mtp && runner.can_replay_mtp_graphs(ctx.comm.as_ref());
+    if plan_mtp && !spec_capture_widths.is_empty() {
+        // Keep the scheduler's draft widths even when the runner always executes eagerly.
+        let eager_mtp = if replay_mtp {
+            GraphBucketPolicy::priority_eager_with_lazy(mtp_max_b).select_eager_buckets(&all_mtp)
+        } else {
+            Vec::new()
+        };
+        let widths_for = |r: &dyn ModelRunner, b: usize| {
+            let ws = r.spec_capture_widths_for_bucket(b);
+            resolve_spec_capture_widths(max_k, ctx.plan.spec_dynamic, ws)
+        };
         for &bucket in &eager_mtp {
-            let mut ok_ks = Vec::with_capacity(spec_capture_widths.len());
-            for &k in &spec_capture_widths {
+            let b_widths = widths_for(runner.as_ref(), bucket);
+            let primary_k = b_widths.first().copied().unwrap_or(max_k);
+            let mut ok_ks = Vec::with_capacity(b_widths.len());
+            for &k in &b_widths {
                 let ok = capture_mtp_bucket_lockstep(
                     ctx,
                     runner.as_mut(),
@@ -672,6 +516,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
                     bucket,
                     k,
                     max_k,
+                    0,
                     ctx.config.strict_plan,
                     stream,
                 )?;
@@ -680,7 +525,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
                     ok_ks.push(k);
                 } else {
                     failed_mtp_tiers.insert((bucket, k));
-                    if k == max_k {
+                    if k == primary_k {
                         mtp_aborted = true;
                         break;
                     }
@@ -690,29 +535,25 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
                 break;
             }
             if !ok_ks.is_empty() {
-                if ok_ks.contains(&max_k) {
+                if ok_ks.contains(&primary_k) {
                     mtp_captured_buckets.push(bucket);
                 }
-                eager_common_ks = Some(match eager_common_ks {
-                    None => ok_ks.clone(),
-                    Some(prev) => prev.into_iter().filter(|k| ok_ks.contains(k)).collect(),
-                });
                 captured_spec_ks.push((bucket, ok_ks));
             }
         }
         runner.set_mtp_capture_width(max_k);
-        if !mtp_aborted
-            && let Some(lazy_ks) = eager_common_ks
-            && !lazy_ks.is_empty()
-        {
+        if !mtp_aborted {
             for &bucket in &all_mtp {
                 if !eager_mtp.contains(&bucket) {
-                    captured_spec_ks.push((bucket, lazy_ks.clone()));
+                    let lazy_ks = widths_for(runner.as_ref(), bucket);
+                    if !lazy_ks.is_empty() {
+                        captured_spec_ks.push((bucket, lazy_ks));
+                    }
                 }
             }
         }
     }
-    let mtp_lazy_buckets = if ctx.plan.enable_cudagraph && runner.has_mtp() && !mtp_aborted {
+    let mtp_lazy_buckets = if replay_mtp && !mtp_aborted {
         all_mtp
     } else {
         mtp_captured_buckets.clone()
@@ -743,13 +584,20 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         mtp_captured_buckets,
         mtp_lazy_buckets,
         captured_spec_ks,
+        free_after_capture: after_graph.free_vram_bytes,
         usable_kv_blocks: runner.usable_kv_blocks(),
+        l1_hot_kv_blocks: runner.l1_hot_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_gdn_prefix_slots: runner.num_gdn_prefix_slots(),
         gdn_prefix_slot_start: runner.gdn_prefix_slot_start(),
         graph_max_kv_len: runner.graph_max_kv_len(),
         kv_host_bytes_per_block: runner.kv_host_bytes_per_block(),
         gdn_host_bytes_per_slot: runner.gdn_host_bytes_per_slot(),
+        prefix_hicache_bytes_per_rank: super::host_kv_slab::effective_prefix_hicache_bytes(
+            &ctx.plan,
+            ctx.world_size,
+        ),
+        l2_state_slots: state_slab.as_ref().map_or(0, HostStateSlab::max_slots),
         supports_embeddings: runner.supports_embeddings(),
         has_vision_tower: runner.has_vision_tower(),
     };
@@ -757,20 +605,27 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         graph_cache,
         overlap,
         hicache_host,
+        state_slab,
         sampler_bufs,
         runner,
         captured_decode_buckets,
         failed_decode_buckets,
+        captured_overflow_decode_buckets: HashSet::new(),
+        failed_overflow_decode_buckets: HashSet::new(),
         spec_capture_widths,
         captured_mtp_tiers,
         failed_mtp_tiers,
+        captured_overflow_mtp_tiers: HashSet::new(),
+        failed_overflow_mtp_tiers: HashSet::new(),
+        lockstep_gen: 0,
     };
     Ok((state, report))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_spec_capture_widths, should_clear_gdn_buf_on_evict};
+    use super::super::host_kv_slab::should_clear_gdn_buf_on_evict;
+    use super::resolve_spec_capture_widths;
 
     #[test]
     fn gdn_host_buf_cleared_only_when_l2_slot_reassigned_to_different_hash() {
@@ -781,15 +636,10 @@ mod tests {
 
     #[test]
     fn resolve_spec_capture_widths_respects_track_a_and_sanitizes_track_b() {
-        assert!(resolve_spec_capture_widths(0, true, vec![7, 3, 1]).is_empty());
-        assert_eq!(
-            resolve_spec_capture_widths(7, false, vec![7, 3, 1]),
-            vec![7]
-        );
-        assert_eq!(
-            resolve_spec_capture_widths(7, true, vec![1, 7, 3, 3, 0, 9]),
-            vec![7, 3, 1]
-        );
-        assert_eq!(resolve_spec_capture_widths(4, true, vec![]), vec![4]);
+        let f = resolve_spec_capture_widths;
+        assert!(f(0, true, vec![7, 3, 1]).is_empty());
+        assert_eq!(f(7, false, vec![7, 3, 1]), [7]);
+        assert_eq!(f(7, true, vec![1, 7, 3, 3, 0, 9]), [7, 3, 1]);
+        assert_eq!(f(4, true, vec![]), [4]);
     }
 }

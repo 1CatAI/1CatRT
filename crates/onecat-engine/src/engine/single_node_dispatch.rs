@@ -1,20 +1,24 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Single-Node Step/MTP Dispatch, Lookahead Planning & Standard Step Commit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use onecat_models::{CANCEL_PACER_MIN_TOKENS, MtpSyncInput, SpecGpuTiming, StepCancelGate};
+#[cfg(test)]
 use tokenizers::Tokenizer;
 use tracing::error;
 
 use crate::request::TokenLogprobInfo;
 use crate::scheduler::{ContinuousScheduler, DeferredToken, ScheduledStep, ScheduledWork};
+use crate::tokenizer::TokenizerDecode;
 
-use super::single_node_control::{Rank0TokenReply, recv_rank0_tokens};
+use super::lane_boot::MainStreamDirty;
+use super::single_node_control::{PendingAck, Rank0TokenReply, recv_rank0_tokens};
 use super::types::{
     BtRecyclePool, LookaheadPlan, LoopMetrics, MtpRoundDispatch, SchedulerRebuildConfig,
     SharedState, StepDispatch, WorkerCmd, WorkerResult,
@@ -42,6 +46,26 @@ pub(super) struct LookaheadCtx<'a> {
     pub(super) seq_generated: &'a HashMap<u64, usize>,
     /// `(graph_max_kv_len, mtp_steps, control_pending)`
     pub(super) limits: (i32, usize, bool),
+}
+
+pub(super) fn flush_deferred_sync(
+    deferred: &mut Option<(Arc<MtpSyncInput>, bool)>,
+    worker_txs: &[std_mpsc::Sender<WorkerCmd>],
+    pending: &mut VecDeque<PendingAck>,
+    dirty: &mut MainStreamDirty,
+) -> bool {
+    let Some((input, use_restricted_stream)) = deferred.take() else {
+        return true;
+    };
+    if !broadcast_cmd(worker_txs, "MtpSync", || WorkerCmd::MtpSync {
+        input: Arc::clone(&input),
+        use_restricted_stream,
+    }) {
+        return false;
+    }
+    dirty.mark(!use_restricted_stream);
+    pending.push_back(PendingAck::MtpSyncAll);
+    true
 }
 
 pub(super) fn broadcast_cmd(
@@ -75,8 +99,13 @@ pub(super) fn plan_lookahead(
         || scheduled.needs_sync_detok()
         || !scheduled.restore_gdn_copies.is_empty()
         || !scheduled.save_gdn_copies.is_empty()
+        || !scheduled.tail_saves.is_empty()
         || !scheduled.hicache_evict_ops.is_empty()
         || !scheduled.hicache_prefetch_ops.is_empty()
+        || !scheduled.state_l2_demote_ops.is_empty()
+        || !scheduled.state_l2_promote_ops.is_empty()
+        || ctx.scheduler.has_active_kv_overflow()
+        || !ctx.scheduler.all_running_masks_unconstrained(2)
         || scheduled.input.max_kv_len + 1 > graph_max_kv_len
         || ctx.scheduler.running_count() != scheduled.seqs.len()
         || ctx.scheduler.waiting_count() > 0
@@ -103,12 +132,12 @@ pub(super) fn plan_lookahead(
     Some(LookaheadPlan { bucket })
 }
 
-pub(super) fn commit_standard_step(
+pub(super) fn commit_standard_step<T: TokenizerDecode + ?Sized>(
     scheduler: &mut ContinuousScheduler,
     scheduled: &ScheduledStep,
     sampled_tokens: &[i32],
     step_logprobs: Option<&[Option<TokenLogprobInfo>]>,
-    tokenizer: &Tokenizer,
+    tokenizer: &T,
     state: (
         &mut Vec<DeferredToken>,
         &mut HashMap<u64, usize>,
@@ -261,6 +290,8 @@ pub(super) struct DispatchOpts {
     pub(super) use_restricted_stream: bool,
     pub(super) prev_sync: Option<Arc<MtpSyncInput>>,
     pub(super) bt_recycle: Option<BtRecyclePool>,
+    pub(super) dirty_kv_generations: Vec<(i32, u64)>,
+    pub(super) kv_overflow_active: bool,
 }
 
 pub(super) struct Rank0MtpReply {
@@ -352,8 +383,13 @@ pub(super) fn dispatch_work(
                 restore_gdn_copies: scheduled.restore_gdn_copies.clone(),
                 save_gdn_copies: scheduled.save_gdn_copies.clone(),
                 released_gdn_slots: scheduled.released_gdn_slots.clone(),
+                tail_saves: scheduled.tail_saves.clone(),
                 hicache_evict_ops: scheduled.hicache_evict_ops.clone(),
                 hicache_prefetch_ops: scheduled.hicache_prefetch_ops.clone(),
+                state_l2_demote_ops: scheduled.state_l2_demote_ops.clone(),
+                state_l2_promote_ops: scheduled.state_l2_promote_ops.clone(),
+                dirty_kv_generations: opts.dirty_kv_generations,
+                kv_overflow_active: opts.kv_overflow_active,
                 ngram_prefix_seeds: scheduled.ngram_prefix_seeds.clone(),
                 token_masks,
                 use_restricted_stream,
@@ -389,6 +425,22 @@ pub(super) fn dispatch_work(
             // Move worker-only Vecs (especially 32 KiB-512 KiB `block_table` at 128K-256K ctx)
             // directly into `MtpRoundDispatch` with zero heap clone while keeping coordinator-side
             // commit & cost-model fields intact on `scheduled_mtp`.
+            let draft_sampling = if scheduled_mtp.all_pure_greedy {
+                Vec::new()
+            } else {
+                scheduled_mtp
+                    .sampling
+                    .iter()
+                    .zip(&scheduled_mtp.seeds)
+                    .map(|(sp, &seed)| onecat_models::DraftSamplingSpec {
+                        temperature: sp.temperature,
+                        top_p: sp.top_p,
+                        top_k: sp.top_k,
+                        min_p: sp.min_p,
+                        seed,
+                    })
+                    .collect()
+            };
             let round_for_workers = onecat_models::MtpRoundInput {
                 num_seqs: scheduled_mtp.round.num_seqs,
                 mtp_steps: scheduled_mtp.round.mtp_steps,
@@ -403,6 +455,7 @@ pub(super) fn dispatch_work(
                 mtp_seq_slots: std::mem::take(&mut scheduled_mtp.round.mtp_seq_slots),
                 materialize_logits: scheduled_mtp.round.materialize_logits,
                 rope_pos_deltas: std::mem::take(&mut scheduled_mtp.round.rope_pos_deltas),
+                draft_sampling,
             };
             let dispatch = Arc::new(MtpRoundDispatch {
                 round: round_for_workers,
@@ -413,8 +466,13 @@ pub(super) fn dispatch_work(
                 all_pure_greedy: scheduled_mtp.all_pure_greedy,
                 seeds: std::mem::take(&mut scheduled_mtp.seeds),
                 released_gdn_slots: std::mem::take(&mut scheduled_mtp.released_gdn_slots),
+                tail_saves: scheduled_mtp.tail_saves.clone(),
                 hicache_evict_ops: scheduled_mtp.hicache_evict_ops.clone(),
                 hicache_prefetch_ops: scheduled_mtp.hicache_prefetch_ops.clone(),
+                state_l2_demote_ops: scheduled_mtp.state_l2_demote_ops.clone(),
+                state_l2_promote_ops: scheduled_mtp.state_l2_promote_ops.clone(),
+                dirty_kv_generations: opts.dirty_kv_generations,
+                kv_overflow_active: opts.kv_overflow_active,
                 use_restricted_stream,
                 record_gpu_timing: la_ctx
                     .shared

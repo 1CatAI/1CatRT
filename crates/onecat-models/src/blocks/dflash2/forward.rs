@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Shared DFlash2 parallel-block draft forward (safe Rust).
 //
 // Supports:
@@ -23,6 +24,7 @@ use onecat_ops::{
 };
 
 use crate::LinearWeight;
+use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
 use crate::blocks::{UnifiedLmHead, require_comm};
 
 use super::weights::{linear_forward_fast, linear_forward_m8_or_fast};
@@ -33,8 +35,8 @@ use super::{DFlash2DraftHeadMode, SharedDFlash2Engine};
 /// `spec_paged_gqa_fp16`'s H=1 path (which reads KV 4x for `num_seqs <= 2`).
 pub const DFLASH2_G4_LONG_CTX_THRESHOLD: i32 = 16_384;
 
-const DFLASH_SM70_GATE_UP_INPUT_SCALE: f32 = 32.0;
-const DFLASH_SM70_WIDE_OUTPUT_SCALE: f32 = 256.0;
+pub(crate) const DFLASH_SM70_GATE_UP_INPUT_SCALE: f32 = 32.0;
+pub(crate) const DFLASH_SM70_WIDE_OUTPUT_SCALE: f32 = 256.0;
 
 impl SharedDFlash2Engine {
     /// Runs DFlash2 parallel-block draft forward for `eff_b * (active_k + 1)` tokens
@@ -221,7 +223,9 @@ impl SharedDFlash2Engine {
                         q: self.d_draft_q.as_ptr(),
                         k_cache: sh.k_caches[d].as_ptr(),
                         v_cache: sh.v_caches[d].as_ptr(),
-                        block_table: DevicePtr::from_buf(d_block_table).as_typed_ptr::<i32>(),
+                        block_table: self
+                            .draft_block_table_ptr(d_block_table)
+                            .as_typed_ptr::<i32>(),
                         seq_lens: self.df_slot_ptr(3).as_typed_ptr::<i32>(),
                         output: self.d_draft_attn_out.as_mut_ptr(),
                         workspace: ws_ptr.as_mut_ptr(),
@@ -244,7 +248,9 @@ impl SharedDFlash2Engine {
                     v_cache: sh.v_caches[d].as_ptr(),
                     k_scales: df_ks.as_ptr(),
                     v_scales: df_vs.as_ptr(),
-                    block_table: DevicePtr::from_buf(d_block_table).as_typed_ptr::<i32>(),
+                    block_table: self
+                        .draft_block_table_ptr(d_block_table)
+                        .as_typed_ptr::<i32>(),
                     seq_lens: self.df_slot_ptr(3).as_typed_ptr::<i32>(),
                     query_start_loc: self.df_slot_ptr(4).as_typed_ptr::<i32>(),
                     output: self.d_draft_attn_out.as_mut_ptr(),
@@ -415,12 +421,16 @@ impl SharedDFlash2Engine {
                 stream,
             )?;
             ops_spec::spec_silu_mul_sm70(
-                DevicePtr::from_buf(&self.d_draft_gate_up),
-                DeviceMutPtr::from_buf(&self.d_draft_mlp_mid),
-                DeviceMutPtr::from_buf(&self.d_draft_row_scales),
-                num_tokens,
-                sh.inter_local,
-                DFLASH_SM70_GATE_UP_INPUT_SCALE,
+                &ops_spec::SiluMulArgs {
+                    gate_up: DevicePtr::from_buf(&self.d_draft_gate_up),
+                    out: DeviceMutPtr::from_buf(&self.d_draft_mlp_mid),
+                    out_row_scales: DeviceMutPtr::from_buf(&self.d_draft_row_scales),
+                    scratch: DeviceMutPtr::from_buf(&self.d_draft_silu_scratch),
+                    scratch_bytes: self.d_draft_silu_scratch.len(),
+                    num_tokens,
+                    n_cols: sh.inter_local,
+                    gate_up_scale: DFLASH_SM70_GATE_UP_INPUT_SCALE,
+                },
                 stream,
             )?;
             linear_forward_m8_or_fast(
@@ -608,8 +618,8 @@ impl SharedDFlash2Engine {
         ws_bytes: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        if num_tokens <= 128
-            && let Some(ref pw) = l.m8_qkv
+        if let Some(ref pw) = l.m8_qkv
+            && (num_tokens <= 40 || (num_tokens <= 128 && pw.n >= 4096))
         {
             let outs_arr = [
                 DeviceMutPtr::from_buf(&self.d_draft_q),
@@ -683,6 +693,43 @@ impl SharedDFlash2Engine {
                 stream,
             )?;
             return Ok(());
+        }
+        if (16..=512).contains(&num_tokens) {
+            let ws = [&l.q_proj, &l.k_proj, &l.v_proj];
+            let outs = [
+                (
+                    DeviceMutPtr::from_buf(&self.d_draft_q),
+                    l.q_proj.out_features(),
+                ),
+                (
+                    DeviceMutPtr::from_buf(&self.d_draft_k),
+                    l.k_proj.out_features(),
+                ),
+                (
+                    DeviceMutPtr::from_buf(&self.d_draft_v),
+                    l.v_proj.out_features(),
+                ),
+            ];
+            let (ran, _) = try_forward_dense_linear_ex(
+                sess,
+                &DenseLinearExCall {
+                    a_fp16: DevicePtr::from_buf(&self.d_draft_conv_out),
+                    a_k16: DevicePtr::null(),
+                    weights: &ws,
+                    outputs: &outs,
+                    out_k16: DeviceMutPtr::null(),
+                    ba_tail: None,
+                    dp: None,
+                    num_tokens,
+                    fuse_silu_mul: false,
+                    ws_ptr,
+                    ws_bytes,
+                },
+                stream,
+            )?;
+            if ran {
+                return Ok(());
+            }
         }
         linear_forward_fast(
             &l.q_proj,

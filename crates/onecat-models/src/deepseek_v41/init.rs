@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DeepseekV41Rank initialization, topology resolution, and VRAM buffer allocation.
 
 use std::sync::Mutex;
@@ -50,28 +51,25 @@ impl DeepseekV41Rank {
         super::engram_peer::maybe_start_engram_peer_server();
         let dcp_size = plan.dcp_size.max(1).min(tp_size);
         let dcp_rank = plan.dcp_rank(rank);
-        let (pp_recv_comm, pp_send_comm, pp_recv_peer, pp_send_peer, pp_stage, pp_size) =
-            match pp_cfg {
-                Some(cfg) => (
-                    cfg.pp_recv_comm,
-                    cfg.pp_send_comm,
-                    cfg.pp_recv_peer,
-                    cfg.pp_send_peer,
-                    cfg.pp_stage,
-                    cfg.pp_size.max(1),
-                ),
-                None => {
-                    let st = arena.header.reserved as usize;
-                    (
-                        None,
-                        None,
-                        st.saturating_sub(1) as i32,
-                        (st + 1) as i32,
-                        st,
-                        plan.pp_size.max(1),
-                    )
-                }
-            };
+        let st_default = arena.header.reserved as usize;
+        let PipelineStageConfig {
+            pp_recv_comm,
+            pp_send_comm,
+            dcp_comm,
+            pp_recv_peer,
+            pp_send_peer,
+            pp_stage,
+            pp_size,
+        } = pp_cfg.unwrap_or(PipelineStageConfig {
+            pp_recv_comm: None,
+            pp_send_comm: None,
+            dcp_comm: None,
+            pp_recv_peer: st_default.saturating_sub(1) as i32,
+            pp_send_peer: (st_default + 1) as i32,
+            pp_stage: st_default,
+            pp_size: plan.pp_size.max(1),
+        });
+        let pp_size = pp_size.max(1);
 
         let cfg_total_layers = model_cfg.num_hidden_layers.max(1);
         let scan_limit = cfg_total_layers.max(40);
@@ -169,16 +167,17 @@ impl DeepseekV41Rank {
         let dummy_state_slot = max_batch as i32;
         let active_state_slots = max_batch + 1;
         let prefix_slot_start = dummy_state_slot + 1;
-        let max_engram_host_slots = if plan.enable_prefix_cache {
-            active_state_slots + DSV41_PREFIX_SNAPSHOT_SLOTS_MAX
-        } else {
-            active_state_slots
-        };
+        let max_engram_host_slots =
+            if plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode {
+                active_state_slots + DSV41_PREFIX_SNAPSHOT_SLOTS_MAX
+            } else {
+                active_state_slots
+            };
         let max_step_tokens = plan.prefill_chunk.max(max_batch).max(256);
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
         let graph_max_kv_len = plan.max_context as i32;
         let max_comp_cap = plan.max_context.max(32768);
-        let idx_score_stride = ((max_comp_cap / dcp_size) + (max_comp_cap / 16) + 1024)
+        let idx_score_stride = ((max_comp_cap / dcp_size) + (max_comp_cap / 4) + 2048)
             .min(max_comp_cap)
             .max((DSV41_CAND_TOPK_BLOCKS as usize) * 8)
             .next_multiple_of(64);
@@ -335,7 +334,7 @@ impl DeepseekV41Rank {
         } else {
             sess.alloc_buffer(0)?
         };
-        let d_idx_blk_max = if has_cand_source_stage {
+        let d_idx_blk_max = if has_any_indexer {
             sess.alloc_buffer((idx_score_buf_elems / 8) * 2)?
         } else {
             sess.alloc_buffer(0)?
@@ -393,7 +392,7 @@ impl DeepseekV41Rank {
         };
 
         let d_router_logits =
-            sess.alloc_buffer((max_step_tokens * 4).max(64 * 8) * (num_experts as usize))?;
+            sess.alloc_buffer((max_step_tokens * 4).max(48 * 20) * (num_experts as usize))?;
         let d_expert_ids = sess.alloc_buffer(max_step_tokens * (top_k as usize) * 4)?;
         let d_expert_weights = sess.alloc_buffer(max_step_tokens * (top_k as usize) * 4)?;
         let d_moe_out_fp32 = sess.alloc_buffer(max_step_tokens * (hidden_size as usize) * 4)?;
@@ -543,7 +542,7 @@ impl DeepseekV41Rank {
         };
         let pre_ring_info = device_query(sess.device_id())?;
         let num_prefix_slots = resolve_dsv41_prefix_snapshot_slots(
-            plan.enable_prefix_cache,
+            plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
             pre_ring_info.free_vram_bytes,
             headroom_bytes,
             active_state_slots,
@@ -674,6 +673,7 @@ impl DeepseekV41Rank {
             end_layer,
             pp_recv_comm,
             pp_send_comm,
+            dcp_comm,
             pp_recv_peer,
             pp_send_peer,
             pp_external_io: false,

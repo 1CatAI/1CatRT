@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unit tests for RSI-0011 engine-liveness gating on /ready and inference routes.
 
 use axum::routing::{get, post};
@@ -191,4 +192,84 @@ async fn rsi_0011_engine_fault_fails_ready_and_rejects_all_inference_routes_fast
         .await
         .unwrap();
     assert_eq!(recovered.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn sleep_and_wake_require_configured_api_key() {
+    let ops = Arc::new(OpsState::new(
+        ServeOpsConfig::default(),
+        Arc::new(ServeMetrics::new()),
+    ));
+    let router = Router::new()
+        .route("/v1/sleep", post(|| async { StatusCode::OK }))
+        .route("/v1/wake", post(|| async { StatusCode::OK }))
+        .route("/v1/sleep_status", get(|| async { StatusCode::OK }));
+    let app = apply_ops_layers(router, Arc::clone(&ops));
+
+    for path in ["/v1/sleep", "/v1/wake"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "{path} must return 403 when --api-key is not configured"
+        );
+    }
+
+    let status_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/sleep_status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn terminal_engine_exit_drains_then_fails_server_for_supervisor_restart() {
+    let alive = Arc::new(AtomicBool::new(true));
+    let (app, ops) = fault_test_app(Arc::clone(&alive));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slot = ops.try_acquire_slot().unwrap();
+    ops.set_sleeping(true);
+    ops.set_engine_unavailable(true);
+    // The first poll checks the coordinator immediately, even when admissions are paused.
+    let mut server = tokio::spawn(crate::serve_listener(listener, app, Arc::clone(&ops)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut server)
+            .await
+            .is_err()
+    );
+    assert!(!ops.is_draining());
+    ops.set_engine_unavailable(false);
+    ops.set_sleeping(false);
+    alive.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !ops.is_draining() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!server.is_finished());
+    drop(slot);
+    let err = tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("coordinator exited unexpectedly"));
 }

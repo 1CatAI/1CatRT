@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Shared Zero-Unsafe Runtime Building Blocks & `ModelContext` Helpers.
 
 pub mod cancel_gate;
@@ -19,6 +20,7 @@ pub mod spec_selector;
 pub mod spec_timing;
 pub mod step_io;
 mod step_io_ring;
+pub mod tiered_kv;
 pub mod vision_bridge;
 
 pub use cancel_gate::{
@@ -42,14 +44,20 @@ pub use gdn_pool::{
     compute_prefix_gdn_slots, verify_replay_dims_eligible,
 };
 pub use graph_runner::{BucketedGraphRunner, DEFAULT_PRIORITY_BUCKETS, GraphBucketPolicy};
-pub use kv_arena::{KvBlockSliceDesc, KvLayerStorage, PagedKvArena};
+pub use kv_arena::{KvBlockSliceDesc, KvLayerStorage, KvPageFirstPacker, PagedKvArena};
 pub use lm_head::{LmHeadConfig, LmHeadWeight, UnifiedLmHead, finish_ngram_verify_lm_head};
 pub use lm_head_quant::{BoundedW8A8State, HotNvfp4DraftHead, HotQpnDraftHead, PackedQpnWeight};
 pub use moe_dispatch::{MoeExpertDims, MoeExperts, MoeForwardArgs, forward_moe_experts};
 pub use spec_driver::{NgramLookupDrafter, SpecRoundHelpers, SpecRoundOutcome, SpeculativeDriver};
-pub use spec_selector::{DEFAULT_SELECTOR_TOP_K, SpecCandidateSelector};
+pub use spec_selector::{
+    DEFAULT_SELECTOR_TOP_K, SelectorBufferBytes, SelectorLayout, SpecCandidateSelector,
+};
 pub use spec_timing::{SpecGpuTimer, SpecGpuTiming};
 pub use step_io::{StepDeviceStaging, StepStagingConfig};
+pub use tiered_kv::{
+    TIERED_OVERFLOW_GRAPH_BIT, TieredKvConfig, TieredKvLaneScratch, TieredKvShared,
+    TieredKvTelemetry,
+};
 pub use vision_bridge::{VisionBridge, VisionEmbedCacheHook};
 
 use anyhow::{Result, bail};

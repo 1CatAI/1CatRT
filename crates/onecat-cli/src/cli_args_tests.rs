@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unit tests for Clap CLI argument definitions and concurrency/context resolvers.
 
 use std::path::PathBuf;
@@ -35,12 +36,14 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             no_spec_dynamic,
             otel_endpoint,
             max_concurrency,
+            request_timeout_s,
             ..
         } => {
-            assert_eq!(hicache_gb, 0.0);
+            assert_eq!(hicache_gb, None);
             assert!(!no_spec_dynamic);
             assert!(otel_endpoint.is_none());
             assert_eq!(max_concurrency, None);
+            assert_eq!(request_timeout_s, 3000);
         }
         other => panic!("expected Serve, got {other:?}"),
     }
@@ -67,7 +70,7 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             max_concurrency,
             ..
         } => {
-            assert_eq!(hicache_gb, 32.5);
+            assert_eq!(hicache_gb, Some(32.5));
             assert!(no_spec_dynamic);
             assert_eq!(
                 otel_endpoint.as_deref(),
@@ -94,7 +97,7 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             no_spec_dynamic,
             ..
         } => {
-            assert_eq!(hicache_gb, 16.0);
+            assert_eq!(hicache_gb, Some(16.0));
             assert!(no_spec_dynamic);
         }
         other => panic!("expected Bench, got {other:?}"),
@@ -110,11 +113,16 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
     ])
     .unwrap();
     match router.command {
-        Commands::Router { tokenizer, .. } => {
+        Commands::Router {
+            tokenizer,
+            request_timeout_s,
+            ..
+        } => {
             assert_eq!(
                 tokenizer,
                 Some(PathBuf::from("/models/qwen/tokenizer.json"))
             );
+            assert_eq!(request_timeout_s, 3000);
         }
         other => panic!("expected Router, got {other:?}"),
     }
@@ -339,7 +347,7 @@ fn sglang_scheduler_flags_parse_and_validate_across_plan_bench_serve() {
             onecat_plan::HybridCheckpointLevelKind::ForkEndpoint
         );
         assert!((sched.schedule_conservativeness - 1.0).abs() < 1e-6);
-        assert!((sched.prefix_state_vram_ratio - 0.25).abs() < 1e-6);
+        assert!((sched.prefix_state_vram_ratio - 0.50).abs() < 1e-6);
 
         let custom = Cli::try_parse_from([
             "onecat",
@@ -393,4 +401,86 @@ fn sglang_scheduler_flags_parse_and_validate_across_plan_bench_serve() {
         unreachable!()
     };
     assert!(scheduler.into_policy_config().is_err());
+}
+
+#[test]
+fn pd_disaggregation_serve_and_router_flags_parse_cleanly() {
+    let prefill_cli =
+        Cli::try_parse_from(["onecat", "serve", "--model", "/m", "--pd-role", "prefill"]).unwrap();
+    let Commands::Serve {
+        scheduler,
+        pd_prefill,
+        pd_min_prompt,
+        ..
+    } = prefill_cli.command
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        scheduler.into_policy_config().unwrap().pd_role,
+        onecat_plan::PdRole::Prefill
+    );
+    assert!(pd_prefill.is_empty());
+    assert_eq!(pd_min_prompt, 0);
+
+    let decode_cli = Cli::try_parse_from([
+        "onecat",
+        "serve",
+        "--model",
+        "/m",
+        "--pd-role",
+        "decode",
+        "--pd-prefill",
+        "http://127.0.0.1:18001,http://127.0.0.1:18002",
+        "--pd-min-prompt",
+        "64",
+    ])
+    .unwrap();
+    let Commands::Serve {
+        scheduler,
+        pd_prefill,
+        pd_min_prompt,
+        ..
+    } = decode_cli.command
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        scheduler.into_policy_config().unwrap().pd_role,
+        onecat_plan::PdRole::Decode
+    );
+    assert_eq!(
+        pd_prefill,
+        vec![
+            "http://127.0.0.1:18001".to_string(),
+            "http://127.0.0.1:18002".to_string()
+        ]
+    );
+    assert_eq!(pd_min_prompt, 64);
+
+    let pd_router = Cli::try_parse_from([
+        "onecat",
+        "router",
+        "--prefill",
+        "http://127.0.0.1:18001",
+        "--decode",
+        "http://127.0.0.1:18002",
+        "--port",
+        "18000",
+    ])
+    .unwrap();
+    let Commands::Router {
+        workers,
+        prefill,
+        decode,
+        port,
+        ..
+    } = pd_router.command
+    else {
+        unreachable!()
+    };
+    assert!(workers.is_empty());
+    assert_eq!(prefill, vec!["http://127.0.0.1:18001".to_string()]);
+    assert_eq!(decode, vec!["http://127.0.0.1:18002".to_string()]);
+    assert_eq!(port, 18000);
 }

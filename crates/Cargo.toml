@@ -1,3 +1,4 @@
+# Modified by 1CatAI for the 1CatRT distribution. See LICENSE and NOTICE.
 [workspace]
 resolver = "2"
 members = [
@@ -14,9 +15,9 @@ members = [
 ]
 
 [workspace.package]
-version = "2.3.0"
+version = "2.0.1"
 edition = "2024"
-license = "Apache-2.0"
+license-file = "../LICENSE"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -36,6 +37,7 @@ uuid = { version = "1", features = ["v4"] }
 parking_lot = "0.12"
 minijinja = { version = "2", features = ["builtins", "json", "loop_controls"] }
 base64 = "0.22"
+fancy-regex = "0.14"
 
 onecat-sys = { path = "onecat-sys" }
 onecat-ops = { path = "onecat-ops" }

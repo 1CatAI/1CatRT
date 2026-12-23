@@ -7,14 +7,17 @@
 ## Documentation Map
 
 ### Users & Operators
+- [MiniMax-H3-Image INT8 and NVFP4](h3-image.md) covers the native text-to-image CLI, weight checks and two- or four-GPU execution.
 - **[README (English)](../README.md)** · **[中文 README](../README.zh-CN.md)** — Quick start, capabilities, verification status matrix, and packaging.
 - **[SM70 (Tesla V100) Deployment Guide](sm70_deployment_guide.md)** — Production serving with `onecat`, Docker, multi-node `PP4×TP4`, Engram/DSpark sidecars, and 1Cat Studio integration.
 - **[Release Notes (2.3.0)](../RELEASE.md)** — What's new in 2.3.0, migration from V1 (`v1.6.1`), upgrade, and rollback procedures.
 - **[Security Policy](../SECURITY.md)** — Private vulnerability reporting, V2 threat model, and API/media hardening.
 
 ### Contributors & Kernel/Model Engineers
-- **[Contributing Overview](../CONTRIBUTING.md)** & **[Developer Guide](contributing/README.md)** — Local build/test/audit workflow, CI gates, DCO sign-off, and AI contribution rules.
+- **[Contributing Overview](../CONTRIBUTING.md)** & **[Developer Guide](contributing/README.md)** — Local build/test/audit workflow, CI gates, licensing and sign-off, and AI contribution rules.
 - **[1Cat V2 Architecture Constitution](contributing/1cat-v2-architecture.md)** — 6-layer acyclic stack, C ABI rules, LOC caps, zero-`unsafe`/zero-panic invariants, and operator/model contracts.
 - **[V2 Codebase Guide & Roadmap (中文)](design/v2-codebase-guide-and-roadmap.md)** — Full workspace navigation, reusable `blocks/*` catalog, 8 kernel capability families, and onboarding checklists.
 - **[Runtime Acceptance Contract](contributing/1cat-development.md)** — Root-cause-driven experimentation, bounded numerical tolerances, and Track A/B evidence rules.
 - **[Agent Instructions](../AGENTS.md)** & **[Editing Agent Instructions](contributing/editing-agent-instructions.md)** — Rules for AI-assisted contributions and keeping agent docs lean.
+
+<!-- Modified by 1CatAI for the 1CatRT distribution. See LICENSE and NOTICE. -->

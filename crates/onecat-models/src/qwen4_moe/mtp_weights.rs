@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Standalone Qwen4 / Qwen3.8-Flash-Next (dmtp/MTP-5) & Qwen3.5/3.6-MoE MTP
 // weight binding and KV/scratch allocation (safe Rust).
 
@@ -424,6 +425,7 @@ pub(super) fn init_mtp_state(
         use_hc,
         tp_size,
         plan.nvlink_full_mesh,
+        plan.vram.total_vram_bytes,
         rank,
         hidden_size,
         hc_count,

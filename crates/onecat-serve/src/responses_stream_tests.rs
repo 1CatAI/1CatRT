@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Unit tests for OpenAI Responses API SSE driver.
 
 use super::*;
@@ -145,15 +146,20 @@ fn test_responses_sse_length_drops_unclosed_tool_call() {
         12,
         4,
     ));
-    assert!(
-        events
-            .iter()
-            .all(|(n, _)| *n != "response.function_call_arguments.delta")
-    );
     let inc: Value = serde_json::from_str(&events.last().unwrap().1).unwrap();
     assert_eq!(inc["type"], "response.incomplete");
     assert_eq!(inc["response"]["status"], "incomplete");
-    assert_eq!(inc["response"]["output"], json!([]));
+    assert_eq!(
+        inc["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    assert!(
+        inc["response"]["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["status"] != "completed")
+    );
 }
 
 #[test]
@@ -175,11 +181,6 @@ fn test_rsi0014_responses_sse_stop_truncated_tool_call_is_incomplete() {
         0,
         5,
     ));
-    assert!(
-        events
-            .iter()
-            .all(|(n, _)| *n != "response.function_call_arguments.delta")
-    );
     let last = events.last().unwrap();
     assert_eq!(last.0, "response.incomplete");
     let inc: Value = serde_json::from_str(&last.1).unwrap();
@@ -188,7 +189,13 @@ fn test_rsi0014_responses_sse_stop_truncated_tool_call_is_incomplete() {
         inc["response"]["incomplete_details"]["reason"],
         "stop_sequence"
     );
-    assert_eq!(inc["response"]["output"], json!([]));
+    assert!(
+        inc["response"]["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["status"] != "completed")
+    );
 }
 
 #[test]
@@ -416,6 +423,7 @@ async fn test_rsi0065_capacity_exceeded_surfaces_explicit_errors_never_length_or
         completion_tokens: 0,
         logprob_info: None,
         matched_stop: None,
+        telemetry: None,
     };
     let span = ActiveRequestSpan::disabled();
     let timeout = (Duration::from_secs(5), 5);
@@ -456,6 +464,60 @@ async fn test_rsi0065_capacity_exceeded_surfaces_explicit_errors_never_length_or
     let b2: Value =
         serde_json::from_slice(&to_bytes(err2.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(b2["error"]["type"], "kv_capacity_exceeded");
+
+    // 4. FinishReason::InternalError (e.g., PD transport failure) must report server_error / HTTP 502,
+    //    NEVER kv_capacity_exceeded ("insufficient GPU KV cache capacity").
+    let mut chat_int = ChatSseDriver::new(
+        "chatcmpl-int".to_string(),
+        "qwen".to_string(),
+        1_700_000_202,
+        true,
+        128,
+        OutputStreamParser::new(ParserFamily::Qwen, false, false, false),
+    );
+    let chat_int_frames = chat_int.push_token("", Some(FinishReason::InternalError), 128, 0);
+    let chat_int_err: Value = serde_json::from_str(chat_int_frames.last().unwrap()).unwrap();
+    assert_eq!(chat_int_err["error"]["type"], "server_error");
+
+    let mut anth_int = AnthropicStreamDriver::new(
+        "msg_int".to_string(),
+        "qwen".to_string(),
+        128,
+        OutputStreamParser::new(ParserFamily::Qwen, false, false, false),
+    );
+    let anth_int_evs = anth_int.push_token("", Some(FinishReason::InternalError), 128, 0);
+    let anth_int_err: Value = serde_json::from_str(&anth_int_evs.last().unwrap().1).unwrap();
+    assert_eq!(anth_int_err["error"]["type"], "server_error");
+
+    let int_tok = TokenOutput {
+        token_id: -1,
+        text_delta: String::new(),
+        finish_reason: Some(FinishReason::InternalError),
+        prompt_tokens: 128,
+        cached_tokens: 0,
+        completion_tokens: 0,
+        logprob_info: None,
+        matched_stop: None,
+        telemetry: None,
+    };
+    let m3 = Arc::new(ServeMetrics::new());
+    let (tx3, rx3) = mpsc::unbounded_channel();
+    tx3.send(int_tok).unwrap();
+    let err3 = *collect_responses_nonstream(
+        GenerationHandle::from_channel(3, rx3, CancellationToken::new()),
+        m3.start_request(EndpointKind::Responses),
+        &span,
+        128,
+        Instant::now(),
+        timeout,
+    )
+    .await
+    .err()
+    .expect("InternalError must fail non-streaming Responses");
+    assert_eq!(err3.status(), StatusCode::BAD_GATEWAY);
+    let b3: Value =
+        serde_json::from_slice(&to_bytes(err3.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(b3["error"]["type"], "server_error");
 }
 
 #[test]

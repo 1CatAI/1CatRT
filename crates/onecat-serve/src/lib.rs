@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Production Axum HTTP/SSE server (OpenAI, Responses, Anthropic, Tokenize, Prometheus, Router).
 
 pub mod anthropic;
@@ -25,13 +26,18 @@ mod openai_types;
 pub mod ops_middleware;
 pub mod otel;
 pub mod parsers;
+pub mod pd_api;
+pub mod pd_client;
+mod pd_wire_bin;
 pub mod responses;
 mod responses_stream;
 pub mod router;
 mod router_hash;
+pub mod router_pd;
 mod router_proxy;
 pub mod sampling_defaults;
 pub mod status;
+pub mod thinking_budget;
 pub mod vision_input;
 
 use std::sync::{Arc, OnceLock};
@@ -136,9 +142,10 @@ impl ServeState {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
-        let default_sampling = DefaultSamplingConfig::from_model_dirs(
+        let default_sampling = DefaultSamplingConfig::from_model_dirs_for_family(
             &cfg.model_path,
             &cfg.pack_dir,
+            arch_hint,
             ops_cfg.default_greedy,
         );
         let vocab_pieces = Arc::new(engine.vocab_pieces());
@@ -164,6 +171,7 @@ impl ServeState {
             parser = parser_family.as_str(),
             hf_chat_template = chat_renderer.has_hf_template(),
             default_temperature = ?default_sampling.temperature,
+            default_top_p = ?default_sampling.top_p,
             auth_enabled = ops.config.api_key.is_some(),
             max_body_bytes = ops.config.max_body_bytes,
             max_queue_depth = ops.config.max_queue_depth,
@@ -300,7 +308,9 @@ pub fn build_router_from_state(state: ServeState) -> Router {
         )
         .route("/tokenize", post(tokenize_handler))
         .route("/metrics", get(metrics_handler))
-        .with_state(state);
+        .with_state(state.clone())
+        .merge(pd_api::pd_routes(state))
+        .layer(axum::middleware::from_fn(pd_api::pd_peer_header_middleware));
     apply_ops_layers(router, ops)
 }
 
@@ -348,6 +358,7 @@ pub async fn serve_http_with_ops(
     port: u16,
     ops_cfg: ServeOpsConfig,
 ) -> Result<()> {
+    pd_api::attach_pd_client_if_configured(&engine, &ops_cfg)?;
     let state = ServeState::with_ops(engine, served_name.clone(), ops_cfg);
     let ops = Arc::clone(&state.ops);
     let app = build_router_from_state(state);
@@ -362,9 +373,29 @@ pub async fn serve_http_with_ops(
         ),
         addr, served_name
     );
+    serve_listener(listener, app, ops).await
+}
+
+async fn serve_listener(listener: TcpListener, app: Router, ops: Arc<OpsState>) -> Result<()> {
+    // Capture the cause before Axum drops its router (and the last strong engine
+    // reference). Probing the weak handle after a normal SIGTERM would look fatal.
+    let (failed, mut failure) = tokio::sync::oneshot::channel();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal_with_drain(ops))
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = shutdown_signal_with_drain(Arc::clone(&ops)) => {}
+                _ = ops.wait_for_engine_exit() => {
+                    tracing::error!("inference coordinator exited unexpectedly; draining for supervisor restart");
+                    let _ = failed.send(());
+                    ops.begin_drain();
+                    ops.wait_for_drain().await;
+                }
+            }
+        })
         .await?;
+    if failure.try_recv().is_ok() {
+        anyhow::bail!("inference coordinator exited unexpectedly");
+    }
     Ok(())
 }
 
@@ -495,6 +526,11 @@ async fn sleep_status_handler(State(state): State<ServeState>) -> Response {
 async fn models_handler(State(state): State<ServeState>) -> Json<ModelListResponse> {
     let max_model_len = state.engine.plan().max_context;
     let adapters = state.engine.list_lora_adapters();
+    let input_modalities = if state.engine.has_vision_tower() {
+        vec!["text", "image"]
+    } else {
+        vec!["text"]
+    };
     let mut data = Vec::with_capacity(1 + adapters.len());
     data.push(ModelCard {
         id: state.served_name.clone(),
@@ -502,6 +538,7 @@ async fn models_handler(State(state): State<ServeState>) -> Json<ModelListRespon
         created: state.created_unix,
         owned_by: "1cat-vllm",
         max_model_len,
+        input_modalities: input_modalities.clone(),
     });
     for adapter in adapters {
         data.push(ModelCard {
@@ -510,6 +547,7 @@ async fn models_handler(State(state): State<ServeState>) -> Json<ModelListRespon
             created: state.created_unix,
             owned_by: "1cat-lora",
             max_model_len,
+            input_modalities: input_modalities.clone(),
         });
     }
     Json(ModelListResponse {
@@ -601,194 +639,4 @@ pub(crate) fn resolve_arch_family_hint<'a>(
 mod vision_validation_tests;
 
 #[cfg(test)]
-mod family_priority_tests {
-    use super::resolve_arch_family_hint;
-    use crate::chat_template::TemplateFamily;
-    use crate::parsers::{ParserFamily, ReasoningStyle, ToolParserKind};
-
-    #[test]
-    fn known_architectures_ignore_conflicting_served_aliases() {
-        let cases = [
-            // Qwen3.8-27B / Qwen3.5 / Qwen2.5 under adversarial DeepSeek / Gemma / Inkling / Qwen4 aliases
-            (
-                "qwen35_dense",
-                "Qwen3_5ForConditionalGeneration",
-                "qwen3_5",
-                "deepseek-flash",
-                TemplateFamily::QwenChatMl,
-                ParserFamily::Qwen,
-                ToolParserKind::HermesQwen,
-            ),
-            (
-                "qwen35_dense",
-                "Qwen3_5ForConditionalGeneration",
-                "qwen3_5",
-                "deepseek-v4.1",
-                TemplateFamily::QwenChatMl,
-                ParserFamily::Qwen,
-                ToolParserKind::HermesQwen,
-            ),
-            (
-                "qwen35_dense",
-                "Qwen3_5ForConditionalGeneration",
-                "qwen3_5",
-                "rsi-qwen",
-                TemplateFamily::QwenChatMl,
-                ParserFamily::Qwen,
-                ToolParserKind::HermesQwen,
-            ),
-            (
-                "qwen35_dense",
-                "Qwen2ForCausalLM",
-                "qwen2",
-                "gemma-4-compat",
-                TemplateFamily::QwenChatMl,
-                ParserFamily::Qwen,
-                ToolParserKind::HermesQwen,
-            ),
-            (
-                "qwen35_dense",
-                "Qwen3_5ForConditionalGeneration",
-                "qwen3_5",
-                "qwen4-compat",
-                TemplateFamily::QwenChatMl,
-                ParserFamily::Qwen,
-                ToolParserKind::HermesQwen,
-            ),
-            // Qwen4 MoE under DeepSeek / Qwen3 aliases
-            (
-                "qwen4_moe",
-                "Qwen4MoeForConditionalGeneration",
-                "qwen4_moe",
-                "deepseek-flash",
-                TemplateFamily::Qwen4,
-                ParserFamily::Qwen4,
-                ToolParserKind::HermesQwen,
-            ),
-            // Real DeepSeek-V4.1 under Qwen / neutral / Claude aliases
-            (
-                "deepseek_v41",
-                "DeepseekV41ForCausalLM",
-                "deepseek_v41",
-                "rsi-qwen",
-                TemplateFamily::DeepSeekV41,
-                ParserFamily::DeepSeekV41,
-                ToolParserKind::DeepSeekV41,
-            ),
-            (
-                "deepseek_v41",
-                "DSparkDeepseekV41ForCausalLM",
-                "deepseek_v41_text",
-                "claude-sonnet-4-5",
-                TemplateFamily::DeepSeekV41,
-                ParserFamily::DeepSeekV41,
-                ToolParserKind::DeepSeekV41,
-            ),
-            // Real DeepSeek-V3 / V3.2 under Qwen / V4.1 aliases
-            (
-                "deepseek_v41",
-                "DeepseekV3ForCausalLM",
-                "deepseek_v3",
-                "rsi-qwen",
-                TemplateFamily::DeepSeekV32,
-                ParserFamily::DeepSeekV32,
-                ToolParserKind::DeepSeekV32V4,
-            ),
-            (
-                "deepseek_v41",
-                "DeepseekV3ForCausalLM",
-                "deepseek_v32",
-                "deepseek-v4.1",
-                TemplateFamily::DeepSeekV32,
-                ParserFamily::DeepSeekV32,
-                ToolParserKind::DeepSeekV32V4,
-            ),
-            // Gemma4 / Inkling2 / Llama3 under DeepSeek alias
-            (
-                "gemma4",
-                "Gemma4ForConditionalGeneration",
-                "gemma4",
-                "deepseek-flash",
-                TemplateFamily::Gemma4,
-                ParserFamily::Gemma4,
-                ToolParserKind::Gemma4,
-            ),
-            (
-                "inkling2",
-                "Inkling2LoopForConditionalGeneration",
-                "inkling2_loop",
-                "deepseek-flash",
-                TemplateFamily::Inkling2,
-                ParserFamily::Inkling2,
-                ToolParserKind::Inkling2,
-            ),
-            (
-                "qwen35_dense",
-                "LlamaForCausalLM",
-                "llama",
-                "deepseek-flash",
-                TemplateFamily::Llama3,
-                ParserFamily::Generic,
-                ToolParserKind::HermesQwen,
-            ),
-            // Unknown architecture falls back cleanly to served_name
-            (
-                "qwen35_dense",
-                "CustomForCausalLM",
-                "custom",
-                "deepseek-v4.1",
-                TemplateFamily::DeepSeekV41,
-                ParserFamily::DeepSeekV41,
-                ToolParserKind::DeepSeekV41,
-            ),
-            (
-                "qwen35_dense",
-                "CustomForCausalLM",
-                "custom",
-                "deepseek-flash",
-                TemplateFamily::DeepSeekV32,
-                ParserFamily::DeepSeekV32,
-                ToolParserKind::DeepSeekV32V4,
-            ),
-            (
-                "qwen35_dense",
-                "CustomForCausalLM",
-                "custom",
-                "claude-v4.1",
-                TemplateFamily::QwenChatMl,
-                ParserFamily::Generic,
-                ToolParserKind::HermesQwen,
-            ),
-        ];
-
-        for (fam, arch, mtype, alias, exp_tpl, exp_parser, exp_tool) in cases {
-            let hint = resolve_arch_family_hint(fam, arch, mtype);
-            let tpl = TemplateFamily::detect(hint, alias);
-            let parser = ParserFamily::detect(hint, alias);
-            assert_eq!(
-                tpl, exp_tpl,
-                "template mismatch for ({fam}, {arch}, {mtype}, alias={alias}) hint={hint}"
-            );
-            assert_eq!(
-                parser, exp_parser,
-                "parser mismatch for ({fam}, {arch}, {mtype}, alias={alias}) hint={hint}"
-            );
-            assert_eq!(
-                parser.tool_parser_kind(),
-                exp_tool,
-                "tool parser mismatch for ({fam}, {arch}, {mtype}, alias={alias})"
-            );
-            if matches!(
-                parser,
-                ParserFamily::DeepSeekV41 | ParserFamily::DeepSeekV32
-            ) {
-                assert_eq!(
-                    parser.reasoning_style(),
-                    ReasoningStyle::ThinkTag {
-                        allow_implicit_tool_end: false
-                    }
-                );
-            }
-        }
-    }
-}
+mod family_priority_tests;

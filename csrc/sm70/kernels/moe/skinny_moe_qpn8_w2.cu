@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.1.0 — L2 Skinny FP8 QPN8 W2 Kernels (SM70).
 // Built on canonical `sm70_weight_loaders.cuh` (`wload::mma_k16_fp8_qpn8`)
 // and shared `skinny_moe_w2_ws.cuh`.
@@ -243,6 +244,7 @@ void skinny_moe_fp8_w2_fused_1k_kernel(
         w2_st_cg_u4(&g_skinny_w2_tile_y[tile][out_sl][c8],
                     *reinterpret_cast<const uint4*>(&s_y[warp][out_row][c8]));
       }
+      __syncwarp();
       my_inc += static_cast<unsigned>(cnt);
     }
     if (my_inc == 0u) return;
@@ -503,6 +505,7 @@ void skinny_moe_fp8_w2_ws_kernel(
                       local_tile * 32 + c8,
                   *reinterpret_cast<const uint4*>(&s_y[warp][out_row][c8]));
     }
+    __syncwarp();
   };
 
   if (cnt <= 8) {

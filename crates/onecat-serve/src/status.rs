@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Studio-compatible /v1/1cat/status, /v1/sm70/acceleration & shared context budgeting.
 
 use crate::json_extract::ApiJson;
@@ -198,6 +199,7 @@ pub(crate) fn build_kv_status(
         "warm_prefix_limited_by": startup.kv_resident.warm_prefix_limited_by(),
         "utilization": st.kv_util,
         "hicache_l2_blocks": st.hicache_l2_blocks,
+        "hicache_l2_bytes": st.hicache_l2_bytes,
     })
 }
 
@@ -340,6 +342,7 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
             "inflight": state.ops.inflight(),
         },
         "scheduler": build_scheduler_status(&st, &plan.scheduler),
+        "pd": state.engine.pd_status(),
         "prefix_cache": {
             "enabled": plan.enable_prefix_cache,
             "hit_tokens": st.prefix_cache_hit_tokens,
@@ -362,6 +365,7 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
                 "eviction_policy": t.eviction_policy.as_str(),
                 "checkpoint_level": t.checkpoint_level.as_str(),
             })),
+            "l2_state": crate::metrics_spec::build_prefix_state_l2_status(&st.prefix_state_l2),
         },
         "throughput": build_throughput_status(&st, &state.metrics),
         "startup": build_startup_status(startup, ple_warmup_status()),
@@ -479,7 +483,7 @@ fn acceleration_paths(state: &ServeState, steps: usize) -> (Vec<&'static str>, V
                 } else if plan.nvlink_full_mesh {
                     "nvlink_p2p"
                 } else {
-                    "pcie_host_mapped_ll"
+                    "pcie_ll"
                 },
                 "kernel": plan.kernels.comm,
             },
@@ -586,11 +590,19 @@ pub async fn anthropic_count_tokens_handler(
     State(state): State<ServeState>,
     ApiJson(req): ApiJson<AnthropicCountTokensRequest>,
 ) -> Response {
-    let prepared = match prepare_anthropic_prompt(
-        &state.chat_renderer,
-        state.parser_family,
-        AnthropicPromptInput::from(req),
-    ) {
+    let mut input = AnthropicPromptInput::from(req);
+    input.chat_template_kwargs = crate::openai::openai_prompt::merge_chat_template_kwargs(
+        state.ops.config.default_chat_template_kwargs.as_ref(),
+        input.chat_template_kwargs,
+        input.thinking.is_some(),
+        input
+            .output_config
+            .as_ref()
+            .and_then(|c| c.effort.as_deref())
+            .is_some(),
+    );
+    let prepared = match prepare_anthropic_prompt(&state.chat_renderer, state.parser_family, input)
+    {
         Ok(p) => p,
         Err(err) => {
             return (

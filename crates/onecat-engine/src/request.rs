@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Request, SamplingParams, CancellationToken & GenerationHandle.
 
 use std::sync::Arc;
@@ -52,10 +53,30 @@ pub trait TokenMaskProvider: Send + Sync {
     /// via [`Self::spec_verify_bitmasks`]. Providers that only implement single-step masking
     /// (e.g. stateful thinking-budget counters) return `false` so the scheduler stays on 1-token
     /// decode instead of bypassing the mask during MTP rounds.
-    fn supports_spec_verify(&self, prefix: &str) -> bool {
-        self.spec_verify_bitmasks(prefix, &[], 1).is_some()
-            || (!prefix.contains("</think>")
-                && self.spec_verify_bitmasks("</think>", &[], 1).is_some())
+    /// This capability check must never feed a synthetic prefix to a live matcher.
+    fn supports_spec_verify(&self, _prefix: &str) -> bool {
+        false
+    }
+
+    /// Committed token IDs temporarily withheld by the incremental UTF-8 decoder.
+    /// A new snapshot replaces the previous suffix. It never includes draft tokens.
+    fn set_pending_tokens(&self, _tokens: &[u32]) {}
+
+    /// Notifies the provider that `token_id` was committed to the sequence output.
+    /// Called once per committed output token on the coordinator across standard decode,
+    /// Jump-Forward, MTP/DFlash2 speculative rounds, and PP speculative steps so stateful
+    /// token budgets stay exact without mutating state inside mask queries.
+    fn on_token_committed(&self, _token_id: i32) {}
+
+    /// Returns `true` when this provider is guaranteed unconstrained for the next
+    /// `num_positions` generated token positions (`1` for standard decode; `k + 1` for an
+    /// MTP/DFlash2 verify round) starting from `prefix`.
+    ///
+    /// When `true`, the scheduler keeps the sequence on the 0%-overhead unconstrained fast
+    /// path (skipping synchronous detokenization, greedy-argmax bypass, and bitmask H2D /
+    /// NVLink broadcast) while still invoking [`Self::on_token_committed`] for every output.
+    fn is_unconstrained_for_next(&self, _prefix: &str, _num_positions: usize) -> bool {
+        false
     }
 }
 
@@ -173,6 +194,7 @@ pub enum FinishReason {
     Length,
     Cancelled,
     CapacityExceeded,
+    InternalError,
 }
 
 impl FinishReason {
@@ -181,7 +203,7 @@ impl FinishReason {
             Self::Stop => "stop",
             Self::Length => "length",
             Self::Cancelled => "stop",
-            Self::CapacityExceeded => "error",
+            Self::CapacityExceeded | Self::InternalError => "error",
         }
     }
 
@@ -189,6 +211,29 @@ impl FinishReason {
     pub fn is_capacity_error(self) -> bool {
         matches!(self, Self::CapacityExceeded)
     }
+
+    #[inline]
+    pub fn is_internal_error(self) -> bool {
+        matches!(self, Self::InternalError)
+    }
+
+    #[inline]
+    pub fn is_error(self) -> bool {
+        matches!(self, Self::CapacityExceeded | Self::InternalError)
+    }
+}
+
+/// Per-request timing and speculative-decoding telemetry attached to the terminal `TokenOutput`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RequestTelemetry {
+    pub queue_s: f64,
+    pub prefill_s: f64,
+    pub decode_s: f64,
+    pub inference_s: f64,
+    pub ttft_s: f64,
+    pub num_spec_steps: usize,
+    pub num_draft_tokens: usize,
+    pub num_accepted_draft_tokens: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +247,8 @@ pub struct TokenOutput {
     pub logprob_info: Option<TokenLogprobInfo>,
     /// Exact stop sequence string that triggered `FinishReason::Stop`, if any.
     pub matched_stop: Option<String>,
+    /// Per-request timings and speculative decoding counters (populated on terminal token).
+    pub telemetry: Option<Box<RequestTelemetry>>,
 }
 
 /// Decoded multimodal image (or multi-frame video clip) attached to a `GenerateRequest`

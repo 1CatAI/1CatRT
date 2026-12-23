@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Local TP4 PP Stage Worker Pool, Dedicated IB Streams & Async Recv Queue.
 
 use std::sync::atomic::AtomicBool;
@@ -7,7 +8,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, DsparkDraftTicket, PP_RING_SLOTS};
+use onecat_models::deepseek_v41::{
+    DSPARK_VERIFY_K, DsparkDraftTicket, PP_RING_SLOTS, PdStageKvView,
+};
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
@@ -20,21 +23,14 @@ use crate::request::TokenLogprobInfo;
 
 use super::adaptive_verify::resolve_step_graph_and_xfer;
 use super::ib_ring::{PpIbRecvShared, PpIbRecvWorker, PpRingSlotTracker, create_pp_link_comms};
+use super::pd_xfer::PdStageXferPool;
 use super::radix_sync::StageRadixReplica;
+use super::stage_cmd_bus::{StageCmdBus, StageRankCmd};
 use super::stage_step::execute_pp_rank_step;
 use super::stage_worker_init::{locate_dspark_dir, stage_rank_init};
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
 
 pub(super) type RecvRingInfo = ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize, usize);
-
-enum StageRankCmd {
-    Step {
-        step_seq: u64,
-        async_recv_gen: Option<u64>,
-        frame: Arc<PpWireFrame>,
-    },
-    Shutdown,
-}
 
 pub(super) struct StageRankInit {
     pub(super) rank: usize,
@@ -50,6 +46,7 @@ pub(super) struct StageRankInit {
     pub(super) num_prefix_slots: usize,
     pub(super) graph_max_kv_len: i32,
     pub(super) recv_ring_info: Option<RecvRingInfo>,
+    pub(super) pd_kv_view: Option<PdStageKvView>,
 }
 
 pub(super) struct PinnedI32Buf {
@@ -196,10 +193,11 @@ impl StageReplyCollector {
 }
 
 pub(super) struct LocalPpStagePool {
-    txs: Vec<std_mpsc::Sender<StageRankCmd>>,
+    cmd_bus: Arc<StageCmdBus>,
     collector: Option<StageReplyCollector>,
     ib_recv_worker: Option<PpIbRecvWorker>,
     ib_recv_shared: Option<Arc<PpIbRecvShared>>,
+    pd_xfer_pool: Option<Arc<PdStageXferPool>>,
     recv_bytes_per_tok: usize,
     recv_async_slot_bytes: usize,
     next_step_seq: u64,
@@ -253,6 +251,14 @@ impl LocalPpStagePool {
         } else {
             vec![None]
         };
+        let mut dcp_comms: Vec<Option<Comm>> = if world_size == 8 && plan.dcp_size == 4 {
+            let mut c0 = Comm::create_local_p2p(&sessions[0..4])?;
+            let mut c1 = Comm::create_local_p2p(&sessions[4..8])?;
+            c0.append(&mut c1);
+            c0.into_iter().map(Some).collect()
+        } else {
+            (0..world_size).map(|_| None).collect()
+        };
 
         // Rank 0 initializes dedicated per-link 2-rank IB NCCL communicators on dedicated
         // high-priority `pp_recv_stream` and `pp_send_stream` (100% full-duplex IB overlap!).
@@ -301,19 +307,19 @@ impl LocalPpStagePool {
         let graph_abort = Arc::new(AtomicBool::new(false));
         let recv_ok = Arc::new(AtomicBool::new(true));
         let (init_tx, init_rx) = std_mpsc::channel::<Result<StageRankInit>>();
-        let mut txs = Vec::with_capacity(world_size);
+        let cmd_bus = Arc::new(StageCmdBus::new(world_size));
         let mut done_rxs = Vec::with_capacity(world_size);
         let mut threads = Vec::with_capacity(world_size);
 
         for rank in 0..world_size {
             let sess = sessions.remove(0);
             let tp_comm = tp_comms.remove(0);
+            let dcp_comm = dcp_comms.remove(0);
             let send_comm = pp_send_comms.remove(0);
             let send_stream = pp_send_streams.remove(0);
             let recv_shared = ib_recv_shared.clone();
-            let (cmd_tx, cmd_rx) = std_mpsc::channel::<StageRankCmd>();
+            let cmd_bus_c = Arc::clone(&cmd_bus);
             let (done_tx, done_rx) = std_mpsc::channel::<Result<StageRankReply>>();
-            txs.push(cmd_tx);
             done_rxs.push(done_rx);
 
             let cfg_c = config.clone();
@@ -333,6 +339,7 @@ impl LocalPpStagePool {
                         world_size,
                         sess,
                         tp_comm,
+                        dcp_comm,
                         send_comm,
                         send_stream,
                         recv_shared,
@@ -344,7 +351,7 @@ impl LocalPpStagePool {
                         abort_c,
                         recv_ok_c,
                         init_tx_c,
-                        cmd_rx,
+                        cmd_bus_c,
                         done_tx,
                     );
                 })
@@ -439,11 +446,29 @@ impl LocalPpStagePool {
         let has_dspark = reports.iter().all(|r| r.has_dspark);
         let has_vision_tower = reports.iter().all(|r| r.has_vision_tower);
 
+        let pd_xfer_pool = if plan.scheduler.pd_role.is_disaggregated() {
+            let mut kv_views = Vec::with_capacity(world_size);
+            for r in &mut reports {
+                let view = r.pd_kv_view.take().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "PP stage {} rank {} missing PdStageKvView",
+                        config.pp_stage,
+                        r.rank
+                    )
+                })?;
+                kv_views.push(view);
+            }
+            Some(PdStageXferPool::spawn(config.pp_stage, &devices, kv_views)?)
+        } else {
+            None
+        };
+
         Ok(Self {
-            txs,
+            cmd_bus,
             collector: Some(StageReplyCollector { done_rxs }),
             ib_recv_worker,
             ib_recv_shared,
+            pd_xfer_pool,
             recv_bytes_per_tok,
             recv_async_slot_bytes,
             next_step_seq: 0,
@@ -479,6 +504,10 @@ impl LocalPpStagePool {
         self.ib_recv_shared.clone()
     }
 
+    pub(super) fn pd_xfer_pool(&self) -> Option<Arc<PdStageXferPool>> {
+        self.pd_xfer_pool.clone()
+    }
+
     pub(super) fn abort_ib_recv(&self, msg: &str) {
         if let Some(ref shared) = self.ib_recv_shared {
             shared.abort(msg);
@@ -511,34 +540,36 @@ impl LocalPpStagePool {
         } else {
             None
         };
-        for tx in &self.txs {
-            tx.send(StageRankCmd::Step {
-                step_seq,
-                async_recv_gen,
-                frame: Arc::clone(&frame),
-            })
-            .map_err(|_| anyhow::anyhow!("PP stage rank thread disconnected"))?;
-        }
+        self.cmd_bus.push(StageRankCmd::Step {
+            step_seq,
+            async_recv_gen,
+            frame,
+        })?;
         Ok(mb_id)
     }
 
-    pub(super) fn execute_local_step(&mut self, frame: Arc<PpWireFrame>) -> Result<StageStepReply> {
-        let _ = self.submit_local_step(frame)?;
+    pub(super) fn collect_local_step(&self) -> Result<StageStepReply> {
         self.collector
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("LocalPpStagePool reply collector already taken"))?
             .collect_next()
     }
 
+    pub(super) fn execute_local_step(&mut self, frame: Arc<PpWireFrame>) -> Result<StageStepReply> {
+        let _ = self.submit_local_step(frame)?;
+        self.collect_local_step()
+    }
+
     pub(super) fn shutdown(&mut self) {
-        // Strict drop order: stop & join IB receiver thread FIRST while Rank 0's `d_pp_recv_ring`
-        // and `d_pp_recv` VRAM buffers are still alive, then stop all TP rank worker threads!
+        // Strict drop order: stop & join PD xfer threads + IB receiver thread FIRST while
+        // Rank 0..TP-1 VRAM buffers are still alive, then stop all TP rank worker threads!
+        if let Some(pd_pool) = self.pd_xfer_pool.take() {
+            pd_pool.shutdown();
+        }
         if let Some(mut recv_w) = self.ib_recv_worker.take() {
             recv_w.shutdown();
         }
-        for tx in &self.txs {
-            let _ = tx.send(StageRankCmd::Shutdown);
-        }
+        self.cmd_bus.shutdown();
         for h in self.threads.drain(..) {
             let _ = h.join();
         }
@@ -557,6 +588,7 @@ fn stage_rank_worker_main(
     world_size: usize,
     sess: Session,
     tp_comm: Option<Comm>,
+    dcp_comm: Option<Comm>,
     pp_send_comm: Option<Comm>,
     pp_send_stream: Option<Stream>,
     ib_recv_shared: Option<Arc<PpIbRecvShared>>,
@@ -568,7 +600,7 @@ fn stage_rank_worker_main(
     graph_abort: Arc<AtomicBool>,
     recv_ok: Arc<AtomicBool>,
     init_tx: std_mpsc::Sender<Result<StageRankInit>>,
-    cmd_rx: std_mpsc::Receiver<StageRankCmd>,
+    cmd_bus: Arc<StageCmdBus>,
     done_tx: std_mpsc::Sender<Result<StageRankReply>>,
 ) {
     let init_res = stage_rank_init(
@@ -576,6 +608,7 @@ fn stage_rank_worker_main(
         world_size,
         &sess,
         tp_comm.as_ref(),
+        dcp_comm,
         pp_send_comm,
         &config,
         dspark_dir.as_deref(),
@@ -622,7 +655,8 @@ fn stage_rank_worker_main(
     let stream = sess.compute_stream();
     let raw_send_stream = pp_send_stream.as_ref().map(Stream::raw);
     let vocab_size = model_cfg.vocab_size as i32;
-    while let Ok(cmd) = cmd_rx.recv() {
+    let mut next_cmd_seq = 0u64;
+    while let Some(cmd) = cmd_bus.recv(&mut next_cmd_seq) {
         match cmd {
             StageRankCmd::Shutdown => break,
             StageRankCmd::Step {

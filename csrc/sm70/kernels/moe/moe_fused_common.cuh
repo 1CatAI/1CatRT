@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Internal shared helpers & launchers for Fused MoE (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 #pragma once
@@ -17,6 +18,9 @@
 namespace onecat::sm70::moe_detail {
 
 static __device__ __forceinline__ half2 qpn_e8m0_to_half2(uint8_t b) {
+  if (b == 255u) {
+    return __half2half2(__ushort_as_half(0x7E00u));
+  }
   const unsigned bits =
       (b == 0u) ? (1u << 22) : (static_cast<unsigned>(b) << 23);
   return __float2half2_rn(__uint_as_float(bits));
@@ -78,5 +82,11 @@ OnecatStatus launch_v41_router_hmma_scores(
     const half* x_fp16, const half* w_fp16, const float* bias_fp32,
     float2* out_pairs, int32_t num_tokens, int32_t num_experts,
     int32_t hidden_size, cudaStream_t cu_stream);
+
+OnecatStatus launch_v41_router_gemv_topk_sk5(
+    const half* x_fp16, const half* w_fp16, const float* bias_fp32,
+    float* ws_part_fp32, int32_t* out_ids, float* out_weights,
+    int32_t num_tokens, int32_t num_experts, int32_t top_k,
+    float routed_scaling_factor, bool norm_topk_prob, cudaStream_t cu_stream);
 
 }  // namespace onecat::sm70::moe_detail

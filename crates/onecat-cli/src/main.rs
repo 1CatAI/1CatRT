@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Single-binary Rust CLI (`onecat doctor | plan | pack | engram | rebalance-pp | audit-ptx | verify | cache | bench | serve | router`).
 
 mod audit_ptx;
@@ -8,6 +9,7 @@ mod cache_cmd;
 mod cli_args;
 mod doctor;
 mod engram_cmd;
+mod image;
 mod preflight;
 mod verify_ci;
 mod verify_prefix;
@@ -58,6 +60,7 @@ async fn main() -> Result<()> {
         onecat_ops::ensure_eager_cuda_module_loading();
     }
     match cli.command {
+        Commands::Image(args) => image::run(args),
         Commands::Doctor { min_sm_clock, json } => run_doctor(min_sm_clock, json),
         Commands::Engram {
             model,
@@ -112,12 +115,14 @@ async fn main() -> Result<()> {
         Commands::AuditPtx {
             artifact,
             strict,
+            arch,
             max_regs,
             max_lmem,
             json_out,
         } => run_audit_ptx(AuditPtxArgs {
             artifact,
             strict,
+            arch,
             max_regs,
             max_lmem,
             json_out,
@@ -187,7 +192,8 @@ async fn main() -> Result<()> {
             json,
             scheduler,
         } => {
-            let sched_policy = scheduler.into_policy_config()?;
+            let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
+            let hicache_gb = hicache_gb.unwrap_or(0.0);
             let resolved_tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
             let overlays = PackOverlayArgs {
                 dflash2_dir,
@@ -216,7 +222,7 @@ async fn main() -> Result<()> {
                 gpu_memory_util,
                 strict_plan: !no_strict,
                 min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
-                hicache_cpu_gb: hicache_gb.max(0.0),
+                hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
@@ -267,7 +273,8 @@ async fn main() -> Result<()> {
             spec_gpu_timing,
             scheduler,
         } => {
-            let sched_policy = scheduler.into_policy_config()?;
+            let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
+            let hicache_gb = hicache_gb.unwrap_or(0.0);
             let resolved_max_concurrency =
                 resolve_bench_max_concurrency(concurrency, max_concurrency)?;
             let resolved_max_context =
@@ -304,7 +311,7 @@ async fn main() -> Result<()> {
                     strict_plan: !no_strict,
                     enable_cudagraph: !no_cudagraph,
                     repack_qpn2_on_load: !no_repack_qpn2,
-                    hicache_cpu_gb: hicache_gb.max(0.0),
+                    hicache_cpu_gb: hicache_gb,
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
@@ -340,7 +347,7 @@ async fn main() -> Result<()> {
                 strict_plan: !no_strict,
                 enable_cudagraph: !no_cudagraph,
                 repack_qpn2_on_load: !no_repack_qpn2,
-                hicache_cpu_gb: hicache_gb.max(0.0),
+                hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
@@ -398,6 +405,7 @@ async fn main() -> Result<()> {
             gpu_memory_util,
             min_sm_clock,
             default_greedy,
+            default_chat_template_kwargs,
             mtp_steps,
             hicache_gb,
             no_spec_dynamic,
@@ -414,9 +422,16 @@ async fn main() -> Result<()> {
             max_queue_depth,
             request_timeout_s,
             lora,
+            pd_prefill,
+            pd_min_prompt,
             scheduler,
         } => {
-            let sched_policy = scheduler.into_policy_config()?;
+            let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
+            let hicache_gb = hicache_gb.unwrap_or(0.0);
+            let default_chat_template_kwargs = default_chat_template_kwargs
+                .as_deref()
+                .map(cli_args::parse_default_chat_template_kwargs)
+                .transpose()?;
             let startup_loras: Vec<(String, std::path::PathBuf)> = lora
                 .iter()
                 .map(|spec| parse_lora_spec(spec))
@@ -455,7 +470,7 @@ async fn main() -> Result<()> {
                     enable_cudagraph: !no_cudagraph,
                     min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
                     repack_qpn2_on_load: !no_repack_qpn2,
-                    hicache_cpu_gb: hicache_gb.max(0.0),
+                    hicache_cpu_gb: hicache_gb,
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
@@ -495,7 +510,7 @@ async fn main() -> Result<()> {
                 host: host.clone(),
                 port,
                 repack_qpn2_on_load: !no_repack_qpn2,
-                hicache_cpu_gb: hicache_gb.max(0.0),
+                hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
@@ -551,14 +566,19 @@ async fn main() -> Result<()> {
                 otel_endpoint: resolved_otel_endpoint,
                 default_max_tokens: default_max_tokens.filter(|&n| n > 0),
                 default_greedy,
+                default_chat_template_kwargs,
                 cors_allow_origin: cors_origin,
                 media_policy,
+                pd_prefill_peers: pd_prefill,
+                pd_min_prompt_tokens: pd_min_prompt,
                 ..onecat_serve::ServeOpsConfig::default()
             };
             onecat_serve::serve_with_ops(engine, &host, port, ops_cfg).await
         }
         Commands::Router {
             workers,
+            prefill,
+            decode,
             host,
             port,
             api_key,
@@ -570,6 +590,8 @@ async fn main() -> Result<()> {
         } => {
             let router_cfg = onecat_serve::RouterConfig {
                 workers,
+                prefill_workers: prefill,
+                decode_workers: decode,
                 host,
                 port,
                 api_key: api_key.filter(|s| !s.trim().is_empty()),

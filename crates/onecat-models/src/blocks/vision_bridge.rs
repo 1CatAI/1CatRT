@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Shared Multimodal Vision Bridge (`VisionBridge`) & Bounded LRU `VisionEmbedCache`.
 
 use std::collections::HashMap;
@@ -25,9 +26,7 @@ pub const DEFAULT_VISION_CACHE_MAX_ENTRIES: usize = 64;
 /// Default maximum host FP16 embedding memory budget in `VisionEmbedCache` (128 MiB).
 pub const DEFAULT_VISION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
-/// Maximum merged vision tokens encoded per ViT GPU sub-batch so arbitrarily many images
-/// per request execute with bounded VisionWorkspace scratch VRAM (zero hardcoded image cap).
-const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = 4096;
+use onecat_vision::MAX_VIT_SUBBATCH_MERGED_TOKENS;
 
 /// Canonical lookup key for a projected image or video embedding slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -437,7 +436,20 @@ impl VisionBridge {
         stream: OnecatStream,
     ) -> Result<i32> {
         self.pending_vision_tokens = 0;
-        if is_pure_decode || vision_inputs.is_empty() {
+        if is_pure_decode {
+            return Ok(0);
+        }
+        if vision_inputs.is_empty() {
+            // Keep small thumbnails and reuse the workspace across successive media
+            // prefills. Only retire large ViT scratch on a text prefill, after the
+            // preceding scatter. Decode graphs never own these buffers.
+            const IDLE_VISION_BYTES: usize = 64 * 1024 * 1024;
+            if let Some(ws) = self.workspace.as_mut()
+                && ws.retained_bytes() > IDLE_VISION_BYTES
+            {
+                ops_mem::stream_sync(stream)?;
+                *ws = VisionWorkspace::empty(sess)?;
+            }
             return Ok(0);
         }
         if let Some(ref mut ink) = self.inkling2 {
@@ -542,8 +554,7 @@ impl VisionBridge {
                 });
             }
         }
-        // Bounded ViT sub-batch path for large multi-image prompts (> 4096 merged tokens):
-        // encodes arbitrarily many images without blowing VisionWorkspace VRAM!
+        // Bound simultaneous scratch allocations to the same budget as a single image.
         if miss_entries.len() > 1 && total_miss_tokens > MAX_VIT_SUBBATCH_MERGED_TOKENS {
             let mut miss_host = vec![0u16; total_miss_tokens.saturating_mul(hidden)];
             let mut miss_offsets: Vec<usize> = Vec::with_capacity(miss_entries.len());

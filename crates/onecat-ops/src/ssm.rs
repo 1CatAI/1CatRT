@@ -1,11 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Safe wrappers for GDN delta-rule and sconv/residual-blend ops.
 
 use anyhow::Result;
 use onecat_sys::ffi::{
     OnecatAttnResStackDesc, OnecatGdnSplitDesc, OnecatGdnStepDesc, OnecatGdnVerify3In1Desc,
-    OnecatLoopControllerDesc, OnecatSconvDynamicDesc, OnecatSconvResidualDesc, OnecatSconvStepDesc,
-    OnecatStream,
+    OnecatGdpStepDesc, OnecatLoopControllerDesc, OnecatSconvDynamicDesc, OnecatSconvResidualDesc,
+    OnecatSconvStepDesc, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -167,5 +168,11 @@ pub fn loop_controller_blend_norm(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_loop_controller_blend_norm(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn gdp_forward(sess: &Session, desc: &OnecatGdpStepDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_gdp_forward(sess.raw(), desc, stream) })?;
     Ok(())
 }

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unified LM-Head Execution Block (`UnifiedLmHead`).
 //
 // Consolidates all 5 duplicated `lm_head.rs` implementations (`qwen35_dense`, `qwen4_moe`,
@@ -85,6 +86,8 @@ pub struct UnifiedLmHead {
     pub rank: usize,
     pub tp_size: usize,
     pub vocab_size: i32,
+    /// Original unpadded vocab size (`0` = `vocab_size`). Ranks owning tail rows mask to `-inf`.
+    pub unpadded_vocab_size: i32,
     pub hidden_size: i32,
     pub vocab_local: i32,
     pub vocab_offset: i32,
@@ -159,6 +162,7 @@ impl UnifiedLmHead {
             rank: cfg.rank,
             tp_size: cfg.tp_size,
             vocab_size: cfg.vocab_size,
+            unpadded_vocab_size: 0,
             hidden_size: cfg.hidden_size,
             vocab_local: cfg.vocab_local,
             vocab_offset: cfg.vocab_offset,
@@ -185,6 +189,12 @@ impl UnifiedLmHead {
             qpn4_draft: None,
             hot_qpn_draft: None,
         })
+    }
+
+    #[inline]
+    pub fn with_unpadded_vocab_size(mut self, unpadded: i32) -> Self {
+        self.unpadded_vocab_size = unpadded.clamp(0, self.vocab_size);
+        self
     }
 
     #[inline]
@@ -244,7 +254,7 @@ impl UnifiedLmHead {
         if let Some(opt) = self.p2p_ll_handle.get() {
             return Ok(opt.as_ref());
         }
-        if self.tp_size != 4 {
+        if !matches!(self.tp_size, 4 | 8) {
             return Ok(None);
         }
         let Some(c) = comm else {
@@ -522,6 +532,7 @@ impl UnifiedLmHead {
             min_hmma_vocab,
             stream,
         )?;
+        self.mask_padded_tail_fp16(num_rows, stream)?;
         if self.vocab_owned() {
             ops_lm_head::local_argmax_fp16(
                 DevicePtr::from_buf(&self.d_logits),
@@ -545,7 +556,7 @@ impl UnifiedLmHead {
         stream: OnecatStream,
     ) -> Result<bool> {
         if self.sharded
-            && self.tp_size == 4
+            && matches!(self.tp_size, 4 | 8)
             && (1..=512).contains(&num_rows)
             && !self.d_verify_tokens.is_empty()
             && let Some(handle) = self.p2p_ll_handle()
@@ -584,7 +595,7 @@ impl UnifiedLmHead {
             if self.tp_size > 1 {
                 if use_p2p_ll
                     && self.top1_policy == LmHeadTop1Policy::P2pLl1HopTop1x
-                    && self.tp_size == 4
+                    && matches!(self.tp_size, 4 | 8)
                     && (1..=512).contains(&num_rows)
                     && let Some(handle) = self.ensure_p2p_ll_ready(comm, strict_p2p_ll_err)?
                 {
@@ -651,23 +662,42 @@ impl UnifiedLmHead {
         Ok(())
     }
 
-    /// Gathers exact `[num_rows, vocab_size]` FP16 logits across TP ranks for non-greedy sampling.
-    pub fn gather_full_logits(
+    /// Maximum rows fitting in pre-allocated `d_full_logits` for one sharded AllGather chunk.
+    #[inline]
+    pub fn max_full_logit_rows(&self) -> usize {
+        if self.sharded && self.tp_size > 1 {
+            let row_bytes = (self.vocab_size.max(1) as usize) * 2;
+            self.d_full_logits.len() / row_bytes
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Gathers exact `[num_rows, vocab_size]` FP16 logits starting at `row_start` across TP ranks
+    /// into pre-allocated `d_full_logits` (zero hot-path `cuMemAlloc`).
+    pub fn gather_full_logits_range(
         &self,
         comm: Option<&Comm>,
-        num_rows: i32,
+        row_start: usize,
+        num_rows: usize,
         stream: OnecatStream,
     ) -> Result<*const c_void> {
-        if !self.is_active() || num_rows <= 0 {
+        if !self.is_active() || num_rows == 0 {
             return Ok(self.logits_ptr());
         }
+        let full_v = self.vocab_size as usize;
         if self.sharded && self.tp_size > 1 {
-            let comm_ref = require_comm(comm, "gather_full_logits")?;
+            let cap = self.max_full_logit_rows();
+            if num_rows > cap {
+                bail!(
+                    "gather_full_logits_range: requested {num_rows} rows exceeds d_full_logits capacity {cap}"
+                );
+            }
+            let comm_ref = require_comm(comm, "gather_full_logits_range")?;
             let local_v = self.vocab_local as usize;
-            let full_v = self.vocab_size as usize;
-            for row in 0..(num_rows as usize) {
-                let src = DevicePtr::from_buf_offset(&self.d_logits, row * local_v * 2);
-                let dst = DeviceMutPtr::from_buf_offset(&self.d_full_logits, row * full_v * 2);
+            for r in 0..num_rows {
+                let src = DevicePtr::from_buf_offset(&self.d_logits, (row_start + r) * local_v * 2);
+                let dst = DeviceMutPtr::from_buf_offset(&self.d_full_logits, r * full_v * 2);
                 ops_comm::all_gather(
                     comm_ref,
                     src,
@@ -679,8 +709,28 @@ impl UnifiedLmHead {
             }
             Ok(self.d_full_logits.as_ptr())
         } else {
-            Ok(self.logits_ptr())
+            let ptr = self.logits_ptr();
+            if ptr.is_null() {
+                Ok(ptr)
+            } else {
+                Ok(DevicePtr::from_raw(ptr)
+                    .byte_add(row_start * full_v * 2)
+                    .as_ptr())
+            }
         }
+    }
+
+    /// Gathers exact `[num_rows, vocab_size]` FP16 logits across TP ranks for non-greedy sampling.
+    pub fn gather_full_logits(
+        &self,
+        comm: Option<&Comm>,
+        num_rows: i32,
+        stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        if num_rows <= 0 {
+            return Ok(self.logits_ptr());
+        }
+        self.gather_full_logits_range(comm, 0, num_rows as usize, stream)
     }
 }
 

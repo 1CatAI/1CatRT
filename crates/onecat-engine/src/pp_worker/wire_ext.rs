@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Backwards-Clean PP Wire Extensions (Logit Bias, Token Bitmasks & Logprobs).
 
 use anyhow::{Result, bail};
@@ -13,8 +14,13 @@ const EXT_TOKEN_MASK: u8 = 1 << 1;
 const EXT_LOGPROBS: u8 = 1 << 2;
 const EXT_STATE_COPIES: u8 = 1 << 3;
 const EXT_BLOCK_TABLE_DELTA: u8 = 1 << 4;
-const EXT_KNOWN_MASK: u8 =
-    EXT_LOGIT_BIAS | EXT_TOKEN_MASK | EXT_LOGPROBS | EXT_STATE_COPIES | EXT_BLOCK_TABLE_DELTA;
+const EXT_PENALTY_SEEDS: u8 = 1 << 5;
+const EXT_KNOWN_MASK: u8 = EXT_LOGIT_BIAS
+    | EXT_TOKEN_MASK
+    | EXT_LOGPROBS
+    | EXT_STATE_COPIES
+    | EXT_BLOCK_TABLE_DELTA
+    | EXT_PENALTY_SEEDS;
 
 /// Result of one coordinated PP step (standard prefill/decode, Jump-Forward, or DSpark5 verify).
 #[derive(Debug, Clone)]
@@ -22,6 +28,18 @@ pub(crate) struct PpStepResult {
     pub accepted_per_seq: Vec<Vec<i32>>,
     pub logprobs: Option<Vec<Option<TokenLogprobInfo>>>,
     pub is_dspark_round: bool,
+    /// Positions the verify round of each sequence checked (its draft tokens plus the current
+    /// one); `0` for a sequence that decoded without a round. Empty when no sequence ran one.
+    pub verify_len_per_seq: Vec<usize>,
+}
+
+/// Draft tokens of the widest verify round of a step (every round of a step has the same width
+/// except results a drained pipeline kept from an earlier round); `0` without a round.
+pub(crate) fn widest_draft_count(verify_len_per_seq: &[usize]) -> usize {
+    verify_len_per_seq
+        .iter()
+        .max()
+        .map_or(0, |len| len.saturating_sub(1))
 }
 
 #[derive(Debug, Default)]
@@ -33,6 +51,7 @@ pub(super) struct StepWireExtensions {
     pub(super) restore_state_copies: Vec<(i32, i32)>,
     pub(super) save_state_copies: Vec<(i32, i32)>,
     pub(super) block_table_deltas: Vec<BlockTableDelta>,
+    pub(super) penalty_history_seeds: Vec<(i32, Vec<(i32, i32)>)>,
 }
 
 pub(super) fn step_extensions_wire_capacity(
@@ -64,6 +83,13 @@ pub(super) fn step_extensions_wire_capacity(
             .map(|d| 16 + d.changed.len() * 4)
             .sum::<usize>();
     }
+    if !s.penalty_history_seeds.is_empty() {
+        cap += 4 + s
+            .penalty_history_seeds
+            .iter()
+            .map(|(_, entries)| 8 + entries.len() * 8)
+            .sum::<usize>();
+    }
     if cap > 0 { cap + 1 } else { 0 }
 }
 
@@ -90,6 +116,9 @@ pub(super) fn encode_step_extensions(
     }
     if bt_deltas.is_some_and(|d| !d.is_empty()) {
         flags |= EXT_BLOCK_TABLE_DELTA;
+    }
+    if !s.penalty_history_seeds.is_empty() {
+        flags |= EXT_PENALTY_SEEDS;
     }
     if flags == 0 {
         return;
@@ -148,6 +177,17 @@ pub(super) fn encode_step_extensions(
             w.u32(d.total_len);
             w.u32(d.diff_start);
             w.vec_i32(&d.changed);
+        }
+    }
+    if flags & EXT_PENALTY_SEEDS != 0 {
+        w.u32(s.penalty_history_seeds.len() as u32);
+        for (slot, entries) in &s.penalty_history_seeds {
+            w.i32(*slot);
+            w.u32(entries.len() as u32);
+            for &(tok_id, cnt) in entries {
+                w.i32(tok_id);
+                w.i32(cnt);
+            }
         }
     }
 }
@@ -287,6 +327,33 @@ pub(super) fn decode_step_extensions(r: &mut WireReader<'_>) -> Result<StepWireE
             });
         }
         ext.block_table_deltas = deltas;
+    }
+
+    if flags & EXT_PENALTY_SEEDS != 0 {
+        let n_slots = r.u32()? as usize;
+        if n_slots > r.remaining() / 8 {
+            bail!(
+                "wire frame truncated for penalty_history_seeds len {n_slots} (remaining {} bytes)",
+                r.remaining()
+            );
+        }
+        let mut seeds = Vec::with_capacity(n_slots);
+        for _ in 0..n_slots {
+            let slot = r.i32()?;
+            let n_entries = r.u32()? as usize;
+            if n_entries > r.remaining() / 8 {
+                bail!(
+                    "wire frame truncated for penalty_history_seeds entries {n_entries} (remaining {} bytes)",
+                    r.remaining()
+                );
+            }
+            let mut entries = Vec::with_capacity(n_entries);
+            for _ in 0..n_entries {
+                entries.push((r.i32()?, r.i32()?));
+            }
+            seeds.push((slot, entries));
+        }
+        ext.penalty_history_seeds = seeds;
     }
 
     Ok(ext)
@@ -485,5 +552,18 @@ impl StageReadyReport {
             graph_s,
             total_file_bytes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_draft_count_of_a_step_follows_the_verify_rounds_it_ran() {
+        assert_eq!(widest_draft_count(&[]), 0);
+        assert_eq!(widest_draft_count(&[0, 0]), 0);
+        assert_eq!(widest_draft_count(&[3]), 2);
+        assert_eq!(widest_draft_count(&[7, 0, 5]), 6);
     }
 }

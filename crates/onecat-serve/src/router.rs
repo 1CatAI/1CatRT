@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — SGLang-style Prefix-Aware DP Load Balancer (`onecat router`).
 
 use std::cmp::Reverse;
@@ -33,7 +34,9 @@ pub use router_admin::{
     WorkerRemoveError, WorkerRemoveOutcome, WorkerTelemetry, compute_kv_load_score,
     normalize_and_validate_worker_url, parse_worker_status_json, serve_router,
 };
-pub(crate) use router_admin::{add_worker_handler, delete_worker_handler, list_workers_handler};
+pub(crate) use router_admin::{
+    add_worker_handler, delete_worker_handler, list_workers_handler, router_shutdown_signal,
+};
 
 fn lock_read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read()
@@ -65,6 +68,10 @@ pub struct RadixDigestResponse {
 #[derive(Debug, Clone)]
 pub struct RouterConfig {
     pub workers: Vec<String>,
+    /// Prefill cluster URLs for PD-disaggregated routing (`--prefill`).
+    pub prefill_workers: Vec<String>,
+    /// Decode cluster URLs for PD-disaggregated routing (`--decode`).
+    pub decode_workers: Vec<String>,
     pub host: String,
     pub port: u16,
     pub api_key: Option<String>,
@@ -81,6 +88,8 @@ impl Default for RouterConfig {
     fn default() -> Self {
         Self {
             workers: Vec::new(),
+            prefill_workers: Vec::new(),
+            decode_workers: Vec::new(),
             host: "0.0.0.0".to_string(),
             port: 18000,
             api_key: None,
@@ -545,6 +554,10 @@ impl PrefixAwareRouter {
 
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_draining(&self, draining: bool) {
+        self.draining.store(draining, Ordering::Release);
     }
 
     pub fn worker_count(&self) -> usize {

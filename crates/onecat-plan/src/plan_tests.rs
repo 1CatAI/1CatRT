@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Comprehensive unit tests for `ModelConfig` parsing across all 5 model families
 // and deterministic `SM70ExecutionPlan::resolve` (TP1/TP2/TP4/PP4, KV codecs, VRAM, strict guardrails).
 
@@ -422,11 +423,11 @@ fn strict_plan_enforces_sm70_clock_ecc_nvlink_and_config_guardrails() {
     bad_ecc[1].ecc_uncorrected = 1;
     assert!(SM70ExecutionPlan::resolve(&cfg, &bad_ecc, &model).is_err());
 
-    // 4. Missing NVLink mesh on SM70 succeeds under strict_plan=true via host-mapped PCIe LL comm.
+    // 4. Missing NVLink mesh on SM70 succeeds under strict_plan=true via PCIe LL comm.
     let no_nvl = vec![make_v100(0, 0, 1530, 0), make_v100(1, 0, 1530, 0)];
     let p_pcie = SM70ExecutionPlan::resolve(&cfg, &no_nvl, &model).unwrap();
     assert!(!p_pcie.nvlink_full_mesh);
-    assert_eq!(p_pcie.kernels.comm, "pcie_host_mapped_ll_sm70");
+    assert_eq!(p_pcie.kernels.comm, "pcie_ll_sm70");
 
     // 5. Invalid config parameters & VRAM exhaustion rejected.
     let hw4 = full_mesh_v100s(4);

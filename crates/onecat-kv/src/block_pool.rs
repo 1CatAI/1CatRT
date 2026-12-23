@@ -1,11 +1,13 @@
 // onecat-loc-exempt: Cohesive PagedKvPool physical block allocator, DCP parity shards, and Unit Eviction reclaim
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unified Paged KV Block Pool backed by Pure-Rust UnifiedRadixCache.
 
 use std::collections::{HashMap, VecDeque};
 
 use anyhow::{Result, bail};
 
+use crate::backing::BlockTierState;
 use crate::hicache::{HiCacheEvictOp, HiCachePrefetchOp, L2HostHiCache};
 use crate::prefix_state::HybridStateKind;
 use crate::unified_radix::{
@@ -16,6 +18,10 @@ use crate::unified_radix::{
 pub(crate) struct PhysicalBlock {
     pub(crate) ref_count: u32,
     pub(crate) in_radix: bool,
+    /// Monotonic allocation generation (`>= 1` once allocated; `0` = unallocated/invalid).
+    pub(crate) generation: u64,
+    /// Unified 3-state tier residency (`L1Resident` / `L1HotMirrored` / `L2HostOnly`).
+    pub(crate) tier: BlockTierState,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +75,16 @@ pub struct PagedKvPool {
     pub(crate) recycled_bt: Vec<i32>,
     pub(crate) prefix_hits: u64,
     pub(crate) prefix_lookups: u64,
+    /// GPU L1 hot threshold (`<= num_blocks`); `< l1_hot_blocks` are preferred for Fast Path.
+    pub(crate) l1_hot_blocks: usize,
+    /// Monotonic generation counter incremented on fresh allocations.
+    pub(crate) next_generation: u64,
+    /// Active (`ref_count > 0`) overflow blocks (`id >= l1_hot_blocks`).
+    pub(crate) active_overflow_blocks: usize,
+    /// Latched once any overflow block (`id >= l1_hot_blocks`) is used; resets once `seqs` & `radix` drain.
+    pub(crate) overflow_mode_latched: bool,
+    /// Delta `(block_id, generation)` updates emitted since the last `drain_dirty_generations()`.
+    pub(crate) dirty_generations: Vec<(i32, u64)>,
 }
 
 impl PagedKvPool {
@@ -79,6 +95,8 @@ impl PagedKvPool {
             blocks.push(PhysicalBlock {
                 ref_count: 0,
                 in_radix: false,
+                generation: 1,
+                tier: BlockTierState::L1Resident,
             });
             free_unhashed.push_back(id as i32);
         }
@@ -99,6 +117,11 @@ impl PagedKvPool {
             recycled_bt: Vec::new(),
             prefix_hits: 0,
             prefix_lookups: 0,
+            l1_hot_blocks: num_blocks,
+            next_generation: 2,
+            active_overflow_blocks: 0,
+            overflow_mode_latched: false,
+            dirty_generations: Vec::new(),
         }
     }
 
@@ -120,6 +143,9 @@ impl PagedKvPool {
         }
         self.dcp_size = dcp_size;
         self.free_unhashed_shards = shards;
+        if let Some(ref mut l2) = self.hicache {
+            l2.set_dcp_size(dcp_size);
+        }
         self
     }
 
@@ -199,9 +225,8 @@ impl PagedKvPool {
             let blk = &mut self.blocks[phys_id as usize];
             debug_assert!(blk.ref_count == 0 && blk.in_radix);
             blk.in_radix = false;
-            let shard = (phys_id as usize) % self.dcp_size;
-            self.free_unhashed_shards[shard].push_back(phys_id);
-            self.free_unhashed_count += 1;
+            blk.tier = BlockTierState::L2HostOnly;
+            self.push_free_unhashed(phys_id);
         }
         if allow_l2_offload && self.hicache.is_some() {
             match state {
@@ -214,6 +239,7 @@ impl PagedKvPool {
                 _ => {}
             }
         }
+        self.maybe_reset_overflow_latch();
         reclaimed
     }
 
@@ -364,7 +390,7 @@ impl PagedKvPool {
                 self.prefix_lookups +=
                     matched_blocks as u64 + u64::from(matched_blocks < max_match);
                 for &phys_id in &m.blocks {
-                    self.blocks[phys_id as usize].ref_count += 1;
+                    self.inc_block_ref(phys_id);
                 }
                 block_table = m.blocks;
                 radix_leaf = m.last_node;
@@ -604,12 +630,12 @@ impl PagedKvPool {
     /// Rolls back `seq_id`'s committed KV length to `new_len` (for example after a partial
     /// MTP/DFlash2 speculative accept where trailing draft KV slots were rejected), releasing
     /// any unhashed trailing physical blocks past `div_ceil(new_len, block_size)` back to the
-    /// free list while keeping RadixTree invariants intact.
-    pub fn rollback_seq_len(&mut self, seq_id: u64, new_len: usize) {
+    /// free list while keeping RadixTree invariants intact. Returns the number of freed blocks.
+    pub fn rollback_seq_len(&mut self, seq_id: u64, new_len: usize) -> usize {
         let mut freed_blocks = Vec::new();
         if let Some(seq) = self.seqs.get_mut(&seq_id) {
             if new_len >= seq.committed_len {
-                return;
+                return 0;
             }
             let min_locked_len = seq.hashed_blocks * self.block_size;
             let clamped_len = new_len.max(min_locked_len);
@@ -619,9 +645,11 @@ impl PagedKvPool {
             }
             seq.committed_len = clamped_len;
         }
+        let freed = freed_blocks.len();
         for phys_id in freed_blocks {
             self.release_block(phys_id);
         }
+        freed
     }
 
     /// Registers newly completed full text blocks of `seq_id` into the compressed RadixTree.
@@ -713,7 +741,7 @@ impl PagedKvPool {
                 // Canonicalize the sequence's block_table onto the already-resident RadixTree
                 // physical block so subsequent chunks & hybrid checkpoints observe the exact same
                 // KV tensor as future prefix-cache hits, and immediately reclaim the duplicate block.
-                self.blocks[canon_id as usize].ref_count += 1;
+                self.inc_block_ref(canon_id);
                 if let Some(seq) = self.seqs.get_mut(&seq_id)
                     && let Some(slot) = seq.block_table.get_mut(old_hashed + offset)
                 {
@@ -764,6 +792,7 @@ impl PagedKvPool {
             for phys_id in seq.block_table {
                 self.release_block(phys_id);
             }
+            self.maybe_reset_overflow_latch();
         }
     }
 
@@ -782,19 +811,59 @@ impl PagedKvPool {
         let blk = &mut self.blocks[id as usize];
         debug_assert!(blk.ref_count == 0 && blk.in_radix);
         blk.in_radix = false;
-        let shard = (id as usize) % self.dcp_size;
-        self.free_unhashed_shards[shard].push_back(id);
-        self.free_unhashed_count += 1;
+        blk.tier = BlockTierState::L2HostOnly;
+        self.push_free_unhashed(id);
+        self.maybe_reset_overflow_latch();
         true
     }
 
-    fn take_from_unhashed_shard(&mut self, shard: usize) -> Option<i32> {
+    pub(crate) fn take_from_unhashed_shard(&mut self, shard: usize) -> Option<i32> {
         let id = self.free_unhashed_shards[shard].pop_front()?;
         self.free_unhashed_count -= 1;
-        let blk = &mut self.blocks[id as usize];
+        let idx = id as usize;
+        let block_gen = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        let blk = &mut self.blocks[idx];
         debug_assert!(blk.ref_count == 0 && !blk.in_radix);
         blk.ref_count = 1;
+        blk.generation = block_gen;
+        blk.tier = if idx < self.l1_hot_blocks {
+            BlockTierState::L1Resident
+        } else {
+            self.active_overflow_blocks += 1;
+            self.overflow_mode_latched = true;
+            BlockTierState::L1HotMirrored
+        };
+        self.dirty_generations.push((id, block_gen));
         Some(id)
+    }
+
+    /// Allocates a physical KV block strictly on DCP shard `shard % dcp_size`.
+    ///
+    /// Never falls back to a different DCP shard: if `free_unhashed_shards[shard]` is empty,
+    /// verifies that at least one unpinned RadixCache block exists on `shard` before evicting LRU
+    /// leaf blocks until `shard` yields a block, returning `None` cleanly when `shard` is pinned.
+    pub(crate) fn alloc_block_for_dcp_shard(&mut self, shard: usize) -> Option<usize> {
+        let dcp = self.dcp_size.max(1);
+        let shard = shard % dcp;
+        if let Some(id) = self.take_from_unhashed_shard(shard) {
+            return Some(id as usize);
+        }
+        if self.radix.evictable_blocks() == 0 {
+            return None;
+        }
+        let has_evictable_on_shard = (shard..self.blocks.len())
+            .step_by(dcp)
+            .any(|id| self.blocks[id].in_radix && self.blocks[id].ref_count == 0);
+        if !has_evictable_on_shard {
+            return None;
+        }
+        while self.free_unhashed_shards[shard].is_empty() {
+            if !self.evict_one_radix_to_unhashed() {
+                break;
+            }
+        }
+        self.take_from_unhashed_shard(shard).map(|id| id as usize)
     }
 
     pub(crate) fn alloc_block_for_logical(&mut self, logical_block_idx: usize) -> Result<i32> {
@@ -847,15 +916,20 @@ impl PagedKvPool {
     }
 
     pub(crate) fn release_block(&mut self, phys_id: i32) {
-        let blk = &mut self.blocks[phys_id as usize];
+        let idx = phys_id as usize;
+        let blk = &mut self.blocks[idx];
         if blk.ref_count == 0 {
             return;
         }
         blk.ref_count -= 1;
-        if blk.ref_count == 0 && !blk.in_radix {
-            let shard = (phys_id as usize) % self.dcp_size;
-            self.free_unhashed_shards[shard].push_back(phys_id);
-            self.free_unhashed_count += 1;
+        if blk.ref_count == 0 {
+            if idx >= self.l1_hot_blocks {
+                self.active_overflow_blocks = self.active_overflow_blocks.saturating_sub(1);
+            }
+            if !blk.in_radix {
+                self.push_free_unhashed(phys_id);
+            }
+            self.maybe_reset_overflow_latch();
         }
     }
 }

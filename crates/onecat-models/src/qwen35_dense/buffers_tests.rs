@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unit tests for Qwen3.5 / Qwen3.8 Dense KV/GDN budgeting and Mini-PD reservation.
 
 use super::{
@@ -69,6 +70,7 @@ fn extra_gdn_vram_reclaims_gigabytes_and_scales_dynamic_prefix_slots() {
         true,
         plan_kv_bytes,
         plan_phys_bytes,
+        onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
         1024 * 1024 * 1024,
     );
     let (extra_coupled, _, pfx_bytes_cpl) = compute_qwen35_gdn_and_prefix_budget(
@@ -84,6 +86,7 @@ fn extra_gdn_vram_reclaims_gigabytes_and_scales_dynamic_prefix_slots() {
         true,
         plan_kv_bytes,
         plan_phys_bytes,
+        onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
         1024 * 1024 * 1024,
     );
     // Decoupled physical sizing (20 slots) saves > 4.5 GiB base GDN vs coupled (148 slots)!
@@ -107,6 +110,7 @@ fn extra_gdn_vram_reclaims_gigabytes_and_scales_dynamic_prefix_slots() {
         true,
         1536 * 1024 * 1024,
         plan_phys_bytes * 2,
+        onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
         0,
     );
     assert!(pfx_tight <= 8);

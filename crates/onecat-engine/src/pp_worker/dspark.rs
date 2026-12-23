@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — PP Multi-Step Dispatch & DSpark5 Zero-Bubble Continuous Pipelining.
 
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 
 use crate::request::TokenLogprobInfo;
 
-use super::adaptive_verify::{DSPARK_MAX_CONCURRENCY, resolve_dspark_verify_k};
+use super::adaptive_verify::DSPARK_MAX_CONCURRENCY;
 use super::coordinator::{InFlightMb, InFlightSeq, PpCoordinator};
 use super::radix_sync::plan_micro_batches;
 use super::wire::{
@@ -60,9 +61,16 @@ impl PpCoordinator {
                     self.spec_slots[slot as usize].clear();
                 }
             }
-            for &slot in &step.input.state_slots {
+            for (s, &slot) in step.input.state_slots.iter().enumerate() {
                 if slot >= 0 && (slot as usize) < self.spec_slots.len() {
-                    self.spec_slots[slot as usize].clear();
+                    let known = self.known_blocks_for_seq(&step, s);
+                    let st = &mut self.spec_slots[slot as usize];
+                    st.drain_ready_copies(
+                        known,
+                        &mut self.pending_kv_copy_src,
+                        &mut self.pending_kv_copy_dst,
+                    );
+                    st.clear();
                 }
             }
             let is_output_step = !step.input.logit_token_indices.is_empty();
@@ -103,6 +111,7 @@ impl PpCoordinator {
                         accepted_per_seq: tokens.into_iter().map(|t| vec![t]).collect(),
                         logprobs: (!logprobs.is_empty()).then_some(logprobs),
                         is_dspark_round: false,
+                        verify_len_per_seq: Vec::new(),
                     });
                 }
                 StageStepReply::PrefillDspark {
@@ -135,6 +144,7 @@ impl PpCoordinator {
                         accepted_per_seq: tokens.into_iter().map(|t| vec![t]).collect(),
                         logprobs: (!logprobs.is_empty()).then_some(logprobs),
                         is_dspark_round: false,
+                        verify_len_per_seq: Vec::new(),
                     });
                 }
                 other => bail!("unexpected reply {other:?} for prefill step"),
@@ -155,6 +165,7 @@ impl PpCoordinator {
 
         let b = step.input.num_seqs as usize;
         let mut results: Vec<Vec<i32>> = vec![Vec::new(); b];
+        let mut verify_lens = vec![0usize; b];
 
         let mut in_flight_orig_mask = vec![false; b];
         for mb in &self.in_flight {
@@ -186,13 +197,13 @@ impl PpCoordinator {
 
         let mut resets_consumed = false;
 
-        // 3. Synchronized DSpark5 speculative verify path (BOTH greedy AND non-greedy
-        //    `temperature > 0` / penalties via GPU sparse Top-K rejection sampling on Stage 3,
-        //    `C=1..64`) with zero-bubble continuous PP4 pipelining (`C=4..64`) and batch-adaptive
-        //    verify widths. Sequences requesting grammar masks, logprobs, or `top_k > 64` are
-        //    isolated per-sequence into `plain_indices` so the rest of the batch stays speculative.
+        // 3. Synchronized DSpark5 speculative verify path (BOTH greedy AND exact full-vocab /
+        //    sparse Top-K stochastic rejection sampling on Stage 3, `C=1..64`) with zero-bubble
+        //    continuous PP4 pipelining (`C=4..64`) and batch-adaptive verify widths. Sequences
+        //    requesting grammar masks or logprobs are isolated per-sequence into `plain_indices`
+        //    so the rest of the batch stays speculative.
         if use_dspark && b <= DSPARK_MAX_CONCURRENCY {
-            let active_verify_k = resolve_dspark_verify_k(b, self.spec_dynamic);
+            let active_verify_k = self.adaptive_verify.resolve_verify_k(b, self.spec_dynamic);
             let active_draft_k = active_verify_k.saturating_sub(1);
             let mut verify_indices = Vec::with_capacity(b);
             let mut plain_indices = Vec::new();
@@ -205,7 +216,6 @@ impl PpCoordinator {
                 let seq_has_mask = step.token_mask_bitmasks.get(i).is_some_and(Option::is_some);
                 let seq_wants_lp = step.want_logprobs.get(i).copied().unwrap_or(false)
                     || step.top_logprobs.get(i).copied().unwrap_or(0) > 0;
-                let seq_topk_ok = step.top_ks.get(i).copied().unwrap_or(-1) <= 64;
                 let slot = step.input.state_slots[i];
                 let pos = step.input.positions[i];
                 let tok = step.input.token_ids[i];
@@ -213,7 +223,6 @@ impl PpCoordinator {
                 // Consume any already-computed result from a previously drained in-flight micro-batch.
                 if !seq_has_mask
                     && !seq_wants_lp
-                    && seq_topk_ok
                     && slot >= 0
                     && (slot as usize) < self.spec_slots.len()
                 {
@@ -225,6 +234,7 @@ impl PpCoordinator {
                         let acc_cnt = pr.accepted_tokens.len().clamp(1, DSPARK_VERIFY_K);
                         let last_tok = pr.accepted_tokens[acc_cnt - 1];
                         results[i] = pr.accepted_tokens;
+                        verify_lens[i] = pr.verify_len;
                         if let Some(d) = pr.new_drafts {
                             self.spec_slots[slot as usize].pending_drafts =
                                 Some((pos + (acc_cnt as i32), last_tok, d));
@@ -239,7 +249,6 @@ impl PpCoordinator {
                 let known_blocks = self.known_blocks_for_seq(&step, i);
                 let can_verify = !seq_has_mask
                     && !seq_wants_lp
-                    && seq_topk_ok
                     && slot >= 0
                     && (slot as usize) < self.spec_slots.len()
                     && pos + (active_draft_k as i32) < self.graph_max_kv_len
@@ -326,6 +335,7 @@ impl PpCoordinator {
                         active_verify_k,
                         resets,
                         step.step_offset,
+                        false,
                     )?;
                     let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst) = if mb_idx == 0
                     {
@@ -357,18 +367,29 @@ impl PpCoordinator {
                 }
             }
 
+            struct DeferredPrelaunch {
+                micro_batch_id: u32,
+                verify_k: usize,
+                specs: Vec<(usize, i32, i32, i32, Vec<i32>)>,
+                seqs: Vec<InFlightSeq>,
+            }
+            let mut deferred_prelaunches: Vec<DeferredPrelaunch> = Vec::new();
+
             if !running_mbs.is_empty() {
                 ran_dspark = true;
-                // Keep all PP stages continuously saturated when `2..=pp_size` micro-batches are
-                // active and no plain subset interrupts the pipeline.
-                let prelaunch_limit = if self.pp_size >= 2
-                    && (2..=self.pp_size).contains(&running_mbs.len())
-                    && plain_indices.is_empty()
-                {
-                    running_mbs.len()
-                } else {
-                    0
-                };
+                // Keep PP stages overlapped across `1..=pp_size` micro-batches (including C=1,
+                // hiding post-step commit + SSE emit + next schedule behind Stage 0 GPU).
+                // When `plain_indices` is non-empty (e.g. a single sequence requested JSON grammar
+                // or logprobs), defer sending the next verify wave until right after
+                // `plain_indices` completes so TCP frame order stays strictly FIFO while keeping
+                // the other speculative sequences continuously pipelined across rounds.
+                let defer_prelaunch = !plain_indices.is_empty();
+                let prelaunch_limit =
+                    if self.pp_size >= 2 && (1..=self.pp_size).contains(&running_mbs.len()) {
+                        running_mbs.len()
+                    } else {
+                        0
+                    };
 
                 for (mb_idx, mb) in running_mbs.into_iter().enumerate() {
                     let (reply_mb_id, accepted_counts, accepted_tokens, new_drafts) =
@@ -381,6 +402,11 @@ impl PpCoordinator {
                     }
                     let vb = mb.seqs.len();
                     let mb_vk = mb.verify_k.clamp(1, DSPARK_VERIFY_K);
+                    if self.spec_dynamic {
+                        self.adaptive_verify
+                            .observe(b, mb_vk, &accepted_counts[..vb]);
+                    }
+                    let next_verify_k = self.adaptive_verify.resolve_verify_k(b, self.spec_dynamic);
                     let mut tok_off = 0usize;
                     let mut mb_commit_slots = Vec::with_capacity(vb);
                     let mut mb_commit_accept_idx = Vec::with_capacity(vb);
@@ -398,6 +424,7 @@ impl PpCoordinator {
                         let acc_slice = &accepted_tokens[tok_off..tok_off + acc_cnt];
                         tok_off += acc_cnt;
                         results[orig_i] = acc_slice.to_vec();
+                        verify_lens[orig_i] = mb_vk;
 
                         let next_pos = pos + (acc_cnt as i32);
                         let next_tok = acc_slice[acc_cnt - 1];
@@ -426,7 +453,7 @@ impl PpCoordinator {
                             if self.can_prelaunch_seq(
                                 slot,
                                 next_pos,
-                                active_verify_k,
+                                next_verify_k,
                                 acc_slice,
                                 known_blocks,
                             ) {
@@ -442,13 +469,14 @@ impl PpCoordinator {
                         }
                     }
 
-                    if can_prelaunch && !next_specs.is_empty() {
+                    if can_prelaunch && !next_specs.is_empty() && !defer_prelaunch {
                         let next_step = self.build_verify_from_specs(
                             &step,
                             &next_specs,
-                            active_verify_k,
+                            next_verify_k,
                             Vec::new(),
                             step.step_offset.wrapping_add(1),
+                            true,
                         )?;
                         let next_frame = Arc::new(PpWireFrame {
                             step: next_step,
@@ -463,7 +491,7 @@ impl PpCoordinator {
                         self.send_and_run_stage0(next_frame)?;
                         self.in_flight.push_back(InFlightMb {
                             micro_batch_id: mb.micro_batch_id,
-                            verify_k: active_verify_k,
+                            verify_k: next_verify_k,
                             seqs: next_in_flight_seqs,
                         });
                     } else {
@@ -471,6 +499,18 @@ impl PpCoordinator {
                         self.pending_commit_accept_idx.extend(mb_commit_accept_idx);
                         self.pending_kv_copy_src.extend(mb_kv_src);
                         self.pending_kv_copy_dst.extend(mb_kv_dst);
+                        if can_prelaunch && !next_specs.is_empty() && defer_prelaunch {
+                            let owned_specs = next_specs
+                                .into_iter()
+                                .map(|(oi, sl, np, nt, kb)| (oi, sl, np, nt, kb.to_vec()))
+                                .collect();
+                            deferred_prelaunches.push(DeferredPrelaunch {
+                                micro_batch_id: mb.micro_batch_id,
+                                verify_k: next_verify_k,
+                                specs: owned_specs,
+                                seqs: next_in_flight_seqs,
+                            });
+                        }
                     }
                 }
             }
@@ -512,10 +552,44 @@ impl PpCoordinator {
                     plain_logprobs = Some(merged);
                 }
             }
+            for def in deferred_prelaunches {
+                let spec_refs: Vec<(usize, i32, i32, i32, &[i32])> = def
+                    .specs
+                    .iter()
+                    .map(|(oi, sl, np, nt, kb)| (*oi, *sl, *np, *nt, kb.as_slice()))
+                    .collect();
+                let next_step = self.build_verify_from_specs(
+                    &step,
+                    &spec_refs,
+                    def.verify_k,
+                    Vec::new(),
+                    step.step_offset.wrapping_add(1),
+                    true,
+                )?;
+                let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst) =
+                    self.take_maintenance();
+                let next_frame = Arc::new(PpWireFrame {
+                    step: next_step,
+                    mode: STEP_MODE_VERIFY6_DSPARK,
+                    micro_batch_id: def.micro_batch_id,
+                    commit_slots,
+                    commit_accept_idx,
+                    kv_copy_src,
+                    kv_copy_dst,
+                    prefix_deltas: self.take_prefix_deltas(),
+                });
+                self.send_and_run_stage0(next_frame)?;
+                self.in_flight.push_back(InFlightMb {
+                    micro_batch_id: def.micro_batch_id,
+                    verify_k: def.verify_k,
+                    seqs: def.seqs,
+                });
+            }
             return Ok(PpStepResult {
                 accepted_per_seq: results,
                 logprobs: plain_logprobs,
                 is_dspark_round: ran_dspark,
+                verify_len_per_seq: verify_lens,
             });
         }
 
@@ -534,6 +608,7 @@ impl PpCoordinator {
                 self.spec_slots[slot as usize].pending_drafts = None;
                 if let Some(pr) = prefetched {
                     *result = pr.accepted_tokens;
+                    verify_lens[i] = pr.verify_len;
                     continue;
                 }
             }
@@ -582,7 +657,8 @@ impl PpCoordinator {
         Ok(PpStepResult {
             accepted_per_seq: results,
             logprobs: all_logprobs,
-            is_dspark_round: false,
+            is_dspark_round: verify_lens.iter().any(|&len| len > 0),
+            verify_len_per_seq: verify_lens,
         })
     }
 }

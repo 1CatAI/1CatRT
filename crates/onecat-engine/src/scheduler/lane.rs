@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // onecat-loc-exempt: Cohesive Mini-PD Prefill Lane admission, chunk slicing, checkpoint commit, and symmetric demotion
 // 1Cat-vLLM 2.3.1 — Same-GPU Mini-PD `WaitingForLane` Prefill Lane & Symmetric Demotion State Machine.
 
@@ -14,9 +15,9 @@ use crate::request::{GenerateRequest, VisionImageInput};
 
 use super::detokenizer::SeqDetokState;
 use super::vision_prefix::{
-    commit_kv_prefix, common_multimodal_prefix_len, last_block_hash_for_prefix,
+    commit_kv_prefix, commit_prefill_prefix_at, common_multimodal_prefix_len,
 };
-use super::{ActiveSequence, ContinuousScheduler, WaitingRequest};
+use super::{ActiveSequence, ContinuousScheduler, ScheduledWork, WaitingRequest};
 
 /// One long-prompt request admitted into `WaitingForLane` with disjoint pre-allocated KV blocks,
 /// a logical GDN slot, and an optional MTP slot until `[0 .. target_lane_tokens)` finish on lane.
@@ -70,6 +71,20 @@ fn build_penalty_counts(req: &GenerateRequest, generated: &[i32]) -> HashMap<i32
 }
 
 impl ContinuousScheduler {
+    pub(crate) fn schedule_with_lane(
+        &mut self,
+        tier: Option<PrefillLaneTier>,
+    ) -> Option<ScheduledWork> {
+        if tier != Some(PrefillLaneTier::Full) {
+            return self.schedule_next();
+        }
+        // Admit now so the next chunk yields to Main. Building a step would
+        // force the coordinator to block on every rank before dispatch.
+        self.evict_cancelled();
+        self.admit_waiting();
+        None
+    }
+
     pub fn with_prefill_lane(mut self, plan: PrefillLanePlan) -> Self {
         self.lane.plan = Some(plan);
         self
@@ -90,7 +105,9 @@ impl ContinuousScheduler {
         let cancelled = job.req.cancel.is_cancelled() || job.req.tx.is_closed();
         let req_id = job.req.id;
         self.release_lane_job_slots(&mut job);
+        // Otherwise kept, as in `preempt_running_at`: the client may have output already.
         if cancelled {
+            self.detok_states.remove(&req_id);
             self.lane.aborted_jobs = self.lane.aborted_jobs.saturating_add(1);
             self.promote_prefix_leader_followers(req_id);
             return;
@@ -105,6 +122,34 @@ impl ContinuousScheduler {
             bypassed_by_long: false,
             preempted_generated_tokens: job.preempted_generated_tokens,
         });
+    }
+
+    /// Sends the idle job that has computed least back to `waiting`, the newest of equals.
+    pub(super) fn requeue_idle_lane_job(&mut self) -> bool {
+        let jobs = self.lane.jobs.iter().enumerate().rev();
+        let Some((idx, _)) = jobs
+            .filter(|(_, j)| !j.in_flight)
+            .min_by_key(|(_, j)| j.computed_tokens)
+        else {
+            return false;
+        };
+        let job = self.remove_lane_job_at(idx);
+        self.policy.record_preemption();
+        warn!(
+            seq_id = job.req.id,
+            computed_tokens = job.computed_tokens,
+            "KV pressure: moving a Prefill Lane job back to the waiting queue"
+        );
+        self.requeue_lane_job_to_waiting(job);
+        true
+    }
+
+    /// The only running request cannot decode its next token while Lane jobs hold blocks.
+    /// `make_decode_space` takes them back as soon as no chunk is in flight.
+    pub(super) fn decode_waits_for_lane(&self) -> bool {
+        !self.lane.jobs.is_empty()
+            && matches!(self.running.as_slice(), [s] if !s.is_prefilling())
+            && !self.decoders_fit()
     }
 
     /// Disables Prefill Lane offload and requeues any unfinished lane jobs back onto Main Path.
@@ -173,7 +218,6 @@ impl ContinuousScheduler {
         {
             hc.recycle_gdn_slot(dst_prefix_slot);
         }
-        self.detok_states.remove(&job.req.id);
         self.kv_pool.free_sequence(job.req.id);
         self.release_gdn_slot(job.gdn_slot);
         self.release_mtp_slot(job.mtp_slot);
@@ -190,6 +234,7 @@ impl ContinuousScheduler {
         splits: &mut Vec<usize>,
     ) {
         let has_hybrid = self.hybrid_cache.is_some();
+        let next = usize::from(self.mtp_prefix_next);
         for peer in &mut self.lane.jobs {
             let peer_prompt = &peer.req.prompt_tokens;
             if peer.req.lora_hash() != tenant || peer_prompt.len() <= bs {
@@ -201,7 +246,11 @@ impl ContinuousScheduler {
                 prompt_tokens,
                 images,
             );
-            let aligned = (common_toks.min(prompt_tokens.len() - 1) / bs) * bs;
+            let aligned = (common_toks
+                .saturating_sub(next)
+                .min(prompt_tokens.len() - 1)
+                / bs)
+                * bs;
             if aligned >= bs.saturating_mul(2) {
                 splits.push(aligned);
                 if has_hybrid
@@ -237,6 +286,8 @@ impl ContinuousScheduler {
             gdn_slot: job.gdn_slot,
             mtp_slot: job.mtp_slot,
             needs_gdn_reset: job.needs_gdn_reset,
+            needs_engram_seed: false,
+            needs_penalty_seed: false,
             needs_ngram_prefix_seed: self.uses_ngram_prefix_seed
                 && job.mtp_slot >= 0
                 && job.computed_tokens > 0,
@@ -254,6 +305,7 @@ impl ContinuousScheduler {
             generated_tokens: job.preempted_generated_tokens,
             all_tokens,
             penalty_counts,
+            last_logprob: None,
         });
     }
 
@@ -306,6 +358,7 @@ impl ContinuousScheduler {
         let mut job = self.remove_lane_job_at(pos);
         let req_id = job.req.id;
         self.release_lane_job_slots(&mut job);
+        self.detok_states.remove(&req_id);
         self.lane.aborted_jobs = self.lane.aborted_jobs.saturating_add(1);
         self.promote_prefix_leader_followers(req_id);
     }
@@ -365,6 +418,14 @@ impl ContinuousScheduler {
         let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled).cloned() else {
             return 0;
         };
+        // A later short arrival still triggers demote_running_long_prefills_to_lane.
+        if plan.prefer_main_when_idle
+            && self.running.is_empty()
+            && self.lane.jobs.is_empty()
+            && self.waiting.len() == 1
+        {
+            return 0;
+        }
         if self.lane.jobs.iter().all(|j| j.computed_tokens == 0)
             && self.is_long_burst_coalesce_ready(plan.min_prompt_tokens)
         {
@@ -372,6 +433,8 @@ impl ContinuousScheduler {
             return 0;
         }
         if !self.pending_hicache_prefetch.is_empty()
+            || !self.pending_state_l2_demotes.is_empty()
+            || !self.pending_state_l2_promotes.is_empty()
             || self.lane.jobs.len() >= plan.max_concurrent_jobs
             || self.has_held_ready_lane_job()
         {
@@ -381,16 +444,20 @@ impl ContinuousScheduler {
         let (bs, prefill_chunk) = (self.kv_pool.block_size().max(1), self.prefill_chunk);
         let (mut admitted, mut idx) = (0usize, 0usize);
 
+        // Skipping a candidate leaves the short queue unchanged. A successful
+        // admission can change who is waiting for a prefix, so refresh then.
+        let shortest = |s: &Self| {
+            if !s.running.is_empty() {
+                return None;
+            }
+            s.waiting
+                .iter()
+                .filter(|w| w.req.prompt_tokens.len() < plan.min_prompt_tokens)
+                .map(|w| w.req.prompt_tokens.len().min(prefill_chunk).div_ceil(bs))
+                .min()
+        };
+        let mut short_blocks = shortest(self);
         while idx < self.waiting.len() && self.lane.jobs.len() < plan.max_concurrent_jobs {
-            let short_blocks = if self.running.is_empty() {
-                self.waiting
-                    .iter()
-                    .filter(|w| w.req.prompt_tokens.len() < plan.min_prompt_tokens)
-                    .map(|w| w.req.prompt_tokens.len().min(prefill_chunk).div_ceil(bs))
-                    .min()
-            } else {
-                None
-            };
             let slot_headroom = usize::from(short_blocks.is_some());
             if self.running.len() + self.lane.jobs.len() + slot_headroom >= self.max_concurrency
                 || self.free_gdn_slots.len() <= slot_headroom
@@ -456,6 +523,7 @@ impl ContinuousScheduler {
                     entry.req.sampling.stop_strings.clone(),
                     entry.req.tx.clone(),
                 )
+                .with_queued_at(entry.enqueued_at)
             });
             let target_lane_tokens = self.target_lane_tokens_for(prompt_len, pfx.cached_tokens);
             let restored_prefix_hash = pfx.pending_gdn_restore.map(|(_, h)| h);
@@ -477,12 +545,16 @@ impl ContinuousScheduler {
                 in_flight: false,
             });
             admitted += 1;
+            short_blocks = shortest(self);
         }
         admitted
     }
 
     /// Picks the next idle `LaneJob` in round-robin order and slices one chunk sized for `tier`.
     pub fn next_lane_chunk(&mut self, tier: PrefillLaneTier) -> Option<LaneChunkTask> {
+        if self.decode_waits_for_lane() {
+            return None;
+        }
         let chunk_budget = self
             .lane
             .plan
@@ -514,12 +586,8 @@ impl ContinuousScheduler {
                         {
                             continue;
                         }
-                        if let Some(h) = last_block_hash_for_prefix(
-                            &j.req.prompt_tokens[..target],
-                            &j.req.vision_images,
-                            j.req.lora_hash(),
-                            bs,
-                        ) && !hc.contains(h)
+                        if let Some(h) = self.checkpoint_hash(&j.req, target)
+                            && !hc.contains(h)
                         {
                             cap = target;
                             break;
@@ -575,12 +643,7 @@ impl ContinuousScheduler {
                     CheckpointTier::Endpoint
                 };
                 let hash = if hit_target {
-                    last_block_hash_for_prefix(
-                        &j.req.prompt_tokens[..end],
-                        &j.req.vision_images,
-                        j.req.lora_hash(),
-                        bs,
-                    )
+                    self.checkpoint_hash(&j.req, end)
                 } else {
                     None
                 };
@@ -695,12 +758,13 @@ impl ContinuousScheduler {
                 &self.lane.jobs[pos].req.vision_images,
             );
         } else if let Some((token_count, dst_prefix_slot, boundary_hash, tier)) = pending_gdn_save {
-            commit_kv_prefix(
+            commit_prefill_prefix_at(
                 &mut self.kv_pool,
                 req_id,
                 &self.lane.jobs[pos].req.prompt_tokens,
                 token_count,
                 &self.lane.jobs[pos].req.vision_images,
+                self.mtp_prefix_next,
             );
             let (splits, targets, parent_hash, session_id) = {
                 let job = &self.lane.jobs[pos];
@@ -824,7 +888,10 @@ impl ContinuousScheduler {
         let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled) else {
             return false;
         };
-        if !self.pending_hicache_prefetch.is_empty() {
+        if !self.pending_hicache_prefetch.is_empty()
+            || !self.pending_state_l2_demotes.is_empty()
+            || !self.pending_state_l2_promotes.is_empty()
+        {
             return false;
         }
         let has_decoders = self.running.iter().any(|s| !s.is_prefilling());
@@ -882,7 +949,10 @@ impl ContinuousScheduler {
         let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled).cloned() else {
             return 0;
         };
-        if !self.pending_hicache_prefetch.is_empty() {
+        if !self.pending_hicache_prefetch.is_empty()
+            || !self.pending_state_l2_demotes.is_empty()
+            || !self.pending_state_l2_promotes.is_empty()
+        {
             return 0;
         }
         let active_decoders = self.running.iter().filter(|s| !s.is_prefilling()).count();
@@ -1069,3 +1139,7 @@ mod tests;
 #[cfg(test)]
 #[path = "lane_demote_tests.rs"]
 mod demote_tests;
+
+#[cfg(test)]
+#[path = "lane_yield_tests.rs"]
+mod yield_tests;

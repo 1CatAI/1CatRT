@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — WeightArena VisionTower auto-loader, exact Qwen3/3.5/4-VL
 // 2D learned pos_embed bilinear interpolation, and HF vision metadata resolver.
 
@@ -13,6 +14,7 @@ use serde_json::Value;
 use tracing::info;
 
 use crate::arch::VisionArch;
+use crate::pil_resample::fill_rows;
 use crate::tower::{
     VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,
     VisionTowerConfig, VisionTowerWeights,
@@ -25,7 +27,7 @@ pub const DEFAULT_IMAGE_TOKEN_ID: i32 = 248056;
 
 /// Default Qwen3.5 / Qwen4 ViT smart-resize bounds (factor = 16 * 2 = 32).
 pub const DEFAULT_MIN_PIXELS: usize = 64 * 32 * 32; // 65,536 (256x256 = 64 merged tokens)
-pub const DEFAULT_MAX_PIXELS: usize = 1280 * 32 * 32; // 1,310,720 (1280 merged tokens)
+pub const DEFAULT_MAX_PIXELS: usize = crate::MAX_VIT_SUBBATCH_MERGED_TOKENS * 32 * 32;
 
 /// Learned 2D ViT positional embedding table (`[num_grid_per_side^2, hidden_size]`),
 /// pre-decoded to FP32 on host at boot for fast exact bilinear interpolation.
@@ -79,32 +81,7 @@ pub fn interpolate_pos_embed_fp16(
         .iter()
         .map(|g| (g[0].max(0) as usize) * (g[1].max(0) as usize))
         .sum();
-    let mut out = Vec::with_capacity(total_patches * d);
-
-    let emit_interp = |hi: f32, wi: f32, out: &mut Vec<u16>| {
-        let hf = (hi.floor() as usize).min(n - 1);
-        let wf = (wi.floor() as usize).min(n - 1);
-        let hc = (hf + 1).min(n - 1);
-        let wc = (wf + 1).min(n - 1);
-        let dh = hi - (hf as f32);
-        let dw = wi - (wf as f32);
-
-        let w11 = dh * dw;
-        let w10 = dh - w11;
-        let w01 = dw - w11;
-        let w00 = 1.0f32 - dh - w01;
-
-        let r00 = &pe.table_f32[(hf * n + wf) * d..(hf * n + wf + 1) * d];
-        let r01 = &pe.table_f32[(hf * n + wc) * d..(hf * n + wc + 1) * d];
-        let r10 = &pe.table_f32[(hc * n + wf) * d..(hc * n + wf + 1) * d];
-        let r11 = &pe.table_f32[(hc * n + wc) * d..(hc * n + wc + 1) * d];
-
-        for k in 0..d {
-            let v = w00 * r00[k] + w01 * r01[k] + w10 * r10[k] + w11 * r11[k];
-            out.push(f32_to_f16(v));
-        }
-    };
-
+    let mut coords = Vec::with_capacity(total_patches);
     for pair in grid_hw.as_chunks::<2>().0 {
         let gh = usize::try_from(pair[0]).context("negative grid_h")?;
         let gw = usize::try_from(pair[1]).context("negative grid_w")?;
@@ -115,27 +92,42 @@ pub fn interpolate_pos_embed_fp16(
         }
         let h_idxs = linspace_f32(n - 1, gh);
         let w_idxs = linspace_f32(n - 1, gw);
-
-        if merge_grouped {
-            for bh in 0..(gh / merge_size) {
-                for bw in 0..(gw / merge_size) {
-                    for mh in 0..merge_size {
-                        for mw in 0..merge_size {
-                            let y = bh * merge_size + mh;
-                            let x = bw * merge_size + mw;
-                            emit_interp(h_idxs[y], w_idxs[x], &mut out);
-                        }
-                    }
-                }
-            }
-        } else {
-            for &hi in &h_idxs {
-                for &wi in &w_idxs {
-                    emit_interp(hi, wi, &mut out);
+        let m = if merge_grouped { merge_size } else { 1 };
+        for bh in (0..gh).step_by(m) {
+            for bw in (0..gw).step_by(m) {
+                for &h in &h_idxs[bh..bh + m] {
+                    coords.extend(w_idxs[bw..bw + m].iter().map(|&w| (h, w)));
                 }
             }
         }
     }
+
+    let mut out = vec![0u16; total_patches * d];
+    fill_rows(&mut out, d, |first, part| {
+        for (dst, &(hi, wi)) in part.chunks_exact_mut(d).zip(&coords[first..]) {
+            let hf = (hi.floor() as usize).min(n - 1);
+            let wf = (wi.floor() as usize).min(n - 1);
+            let hc = (hf + 1).min(n - 1);
+            let wc = (wf + 1).min(n - 1);
+            let dh = hi - (hf as f32);
+            let dw = wi - (wf as f32);
+
+            let w11 = dh * dw;
+            let w10 = dh - w11;
+            let w01 = dw - w11;
+            let w00 = 1.0f32 - dh - w01;
+
+            let r00 = &pe.table_f32[(hf * n + wf) * d..(hf * n + wf + 1) * d];
+            let r01 = &pe.table_f32[(hf * n + wc) * d..(hf * n + wc + 1) * d];
+            let r10 = &pe.table_f32[(hc * n + wf) * d..(hc * n + wf + 1) * d];
+            let r11 = &pe.table_f32[(hc * n + wc) * d..(hc * n + wc + 1) * d];
+
+            for (k, o) in dst.iter_mut().enumerate() {
+                let v = w00 * r00[k] + w01 * r01[k] + w10 * r10[k] + w11 * r11[k];
+                *o = f32_to_f16(v);
+            }
+        }
+    });
     Ok(out)
 }
 
@@ -386,7 +378,7 @@ impl VisionTower {
             image_mean,
             image_std,
             min_pixels: 64 * factor * factor,
-            max_pixels: 1280 * factor * factor,
+            max_pixels: crate::MAX_VIT_SUBBATCH_MERGED_TOKENS * factor * factor,
         };
 
         let weights = VisionTowerWeights {
@@ -447,9 +439,11 @@ pub struct VisionModelMetadata {
     pub min_pixels: usize,
     pub max_pixels: usize,
     pub max_image_tokens: usize,
+    pub max_image_edge: usize,
     pub vision_start_token_id: i32,
     pub vision_end_token_id: i32,
     pub image_token_id: i32,
+    pub image_break_token_id: i32,
 }
 
 impl Default for VisionModelMetadata {
@@ -462,9 +456,11 @@ impl Default for VisionModelMetadata {
             min_pixels: DEFAULT_MIN_PIXELS,
             max_pixels: DEFAULT_MAX_PIXELS,
             max_image_tokens: 0,
+            max_image_edge: 0,
             vision_start_token_id: DEFAULT_VISION_START_TOKEN_ID,
             vision_end_token_id: DEFAULT_VISION_END_TOKEN_ID,
             image_token_id: DEFAULT_IMAGE_TOKEN_ID,
+            image_break_token_id: -1,
         }
     }
 }
@@ -524,6 +520,71 @@ impl VisionModelMetadata {
                     .and_then(Value::as_i64)
                     .map(|v| v as i32)
             };
+            if meta.arch == VisionArch::MistralPixtral {
+                let ve = root.get("vision_encoder").or(vc);
+                meta.patch_size = ve
+                    .and_then(|v| v.get("patch_size"))
+                    .and_then(Value::as_u64)
+                    .filter(|&p| p > 0)
+                    .map_or(crate::pixtral_vit::PIXTRAL_DEFAULT_PATCH_SIZE, |p| {
+                        p as usize
+                    });
+                meta.merge_size = ve
+                    .and_then(|v| v.get("spatial_merge_size"))
+                    .and_then(Value::as_u64)
+                    .filter(|&m| m > 0)
+                    .map_or(crate::pixtral_vit::PIXTRAL_DEFAULT_MERGE_SIZE, |m| {
+                        m as usize
+                    });
+                meta.temporal_patch_size = 1;
+                meta.max_image_edge = ve
+                    .and_then(|v| v.get("max_image_size").or_else(|| v.get("image_size")))
+                    .and_then(Value::as_u64)
+                    .filter(|&e| e > 0)
+                    .map_or(crate::pixtral_vit::PIXTRAL_DEFAULT_MAX_IMAGE_EDGE, |e| {
+                        e as usize
+                    });
+                meta.image_token_id = ve
+                    .and_then(|v| v.get("image_token_id"))
+                    .and_then(Value::as_i64)
+                    .map_or(crate::pixtral_vit::PIXTRAL_DEFAULT_IMAGE_TOKEN_ID, |id| {
+                        id as i32
+                    });
+                meta.image_break_token_id = ve
+                    .and_then(|v| v.get("image_break_token_id"))
+                    .and_then(Value::as_i64)
+                    .map_or(
+                        crate::pixtral_vit::PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID,
+                        |id| id as i32,
+                    );
+                meta.vision_start_token_id = -1;
+                meta.vision_end_token_id = ve
+                    .and_then(|v| v.get("image_end_token_id"))
+                    .and_then(Value::as_i64)
+                    .map_or(
+                        crate::pixtral_vit::PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID,
+                        |id| id as i32,
+                    );
+                let cell = meta.patch_size * meta.merge_size;
+                meta.min_pixels = cell * cell;
+                meta.max_pixels = meta.max_image_edge.saturating_mul(meta.max_image_edge);
+                return meta;
+            }
+            if meta.arch == VisionArch::MuseGlimmer {
+                use crate::muse_glimmer_vit as mg;
+                meta.patch_size = mg::MUSE_GLIMMER_PATCH_SIZE;
+                meta.merge_size = mg::MUSE_GLIMMER_MERGE_SIZE;
+                meta.temporal_patch_size = 1;
+                meta.vision_start_token_id = mg::MUSE_GLIMMER_IMAGE_START_TOKEN_ID;
+                meta.vision_end_token_id = mg::MUSE_GLIMMER_IMAGE_END_TOKEN_ID;
+                meta.image_token_id =
+                    tok_id("image_token_id").unwrap_or(mg::MUSE_GLIMMER_IMAGE_TOKEN_ID);
+                meta.max_image_tokens = mg::muse_glimmer_max_image_tokens();
+                let cell = meta.patch_size * meta.merge_size;
+                meta.min_pixels = cell * cell;
+                meta.max_pixels = meta.max_image_tokens.saturating_mul(cell * cell);
+                return meta;
+            }
             if meta.arch == VisionArch::DeepSeekVl {
                 meta.temporal_patch_size = 1;
                 meta.vision_start_token_id = tok_id("vision_start_token_id").unwrap_or(-1);
@@ -556,7 +617,7 @@ impl VisionModelMetadata {
         }
 
         let factor = meta.patch_size * meta.merge_size;
-        let sm70_cap = 1280 * factor * factor;
+        let sm70_cap = crate::MAX_VIT_SUBBATCH_MERGED_TOKENS * factor * factor;
         meta.min_pixels = 64 * factor * factor;
         meta.max_pixels = sm70_cap;
 

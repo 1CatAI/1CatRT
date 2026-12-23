@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 //! Online pricing of legal speculative widths. No synthetic requests or extra device fences.
 
 use std::collections::HashMap;
@@ -224,6 +225,8 @@ impl ContinuousScheduler {
             || !scheduled.token_masks.is_empty()
             || !scheduled.hicache_prefetch_ops.is_empty()
             || !scheduled.hicache_evict_ops.is_empty()
+            || !scheduled.state_l2_demote_ops.is_empty()
+            || !scheduled.state_l2_promote_ops.is_empty()
         {
             return;
         }

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — OpenAI n > 1 multi-choice SSE fan-in streaming with immediate disconnect cancel.
 
 use std::collections::VecDeque;
@@ -124,6 +125,11 @@ pub(crate) struct MultiChoiceError {
 }
 
 impl MultiChoiceError {
+    pub(crate) const INVALID_TOOL_CALL: Self = Self {
+        err_type: "invalid_tool_call",
+        message: "model emitted a malformed tool call; no complete call was produced",
+    };
+
     pub(crate) const TIMEOUT: Self = Self {
         err_type: "timeout_error",
         message: "request exceeded configured timeout",
@@ -134,10 +140,10 @@ impl MultiChoiceError {
         message: "generation stream ended unexpectedly before completion",
     };
 
-    pub(crate) const CAPACITY_EXCEEDED: Self = Self {
-        err_type: crate::openai::openai_prompt::KV_CAPACITY_ERR_TYPE,
-        message: crate::openai::openai_prompt::KV_CAPACITY_ERR_MSG,
-    };
+    pub(crate) fn from_finish_reason(reason: FinishReason) -> Option<Self> {
+        crate::openai::openai_prompt::finish_reason_error_spec(reason)
+            .map(|(_, err_type, message)| Self { err_type, message })
+    }
 }
 
 pub(crate) enum MultiSseMsg {
@@ -294,6 +300,7 @@ pub(crate) fn unfold_multi_sse(
                                 model: u.model.clone(),
                                 choices: Vec::new(),
                                 usage: Some(usage),
+                                metrics: None,
                             })
                         };
                         if let Ok(p) = serialized {
@@ -384,6 +391,7 @@ pub(crate) fn stream_multi_chat_sse(
             ),
         )
         .with_return_token_ids(meta.return_token_ids);
+        driver.defer_tool_error = true;
         tokio::spawn(async move {
             let mut last_tok_t: Option<Instant> = None;
             let mut completion_tokens = 0usize;
@@ -412,11 +420,11 @@ pub(crate) fn stream_multi_chat_sse(
                         completion_tokens = tok.completion_tokens;
                         cached_tokens = cached_tokens.max(tok.cached_tokens);
                         let is_end = tok.finish_reason.is_some();
-                        if tok
+                        if let Some(err) = tok
                             .finish_reason
-                            .is_some_and(FinishReason::is_capacity_error)
+                            .and_then(MultiChoiceError::from_finish_reason)
                         {
-                            error = Some(MultiChoiceError::CAPACITY_EXCEEDED);
+                            error = Some(err);
                             for p in driver.finish_truncated_frames() {
                                 if tx_c
                                     .send(MultiSseMsg::Payload(reindex_sse_chunk(p, choice_idx)))
@@ -449,6 +457,9 @@ pub(crate) fn stream_multi_chat_sse(
                             }
                         }
                         if is_end {
+                            if driver.invalid_tool_call {
+                                error = Some(MultiChoiceError::INVALID_TOOL_CALL);
+                            }
                             break;
                         }
                     }
@@ -581,11 +592,11 @@ pub(crate) fn stream_multi_completion_sse(
                         last_tok_t = Some(now);
                         completion_tokens = tok.completion_tokens;
                         cached_tokens = cached_tokens.max(tok.cached_tokens);
-                        if tok
+                        if let Some(err) = tok
                             .finish_reason
-                            .is_some_and(FinishReason::is_capacity_error)
+                            .and_then(MultiChoiceError::from_finish_reason)
                         {
-                            error = Some(MultiChoiceError::CAPACITY_EXCEEDED);
+                            error = Some(err);
                             break;
                         }
                         if let Some(prefix) = pending_echo.take() {

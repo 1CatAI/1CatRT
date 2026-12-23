@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-Rust Safe Vision Preprocessing & SM70 ViT Tower Crate.
 //
 // Strictly memory-safe: delegates every GPU operation to `onecat-ops::vision::*`
@@ -13,11 +14,19 @@ pub mod gemma4_vit;
 pub mod inkling2_vit;
 pub mod load;
 pub mod mrope;
+mod muse_glimmer_layout;
+pub mod muse_glimmer_vit;
+pub mod pil_resample;
+mod pixtral_preprocess;
+pub mod pixtral_vit;
 pub mod preprocess;
 mod preprocess_decode;
 mod preprocess_video;
 pub mod tower;
 mod tower_types;
+
+/// The ViT batcher can split between items, never inside a single image or video.
+pub const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = 4096;
 
 pub use arch::{VisionAdapterConfig, VisionArch};
 pub use audio::{
@@ -36,6 +45,14 @@ pub use load::{
     interpolate_pos_embed_fp16,
 };
 pub use mrope::{build_mrope_3d_positions, default_mrope_section, resolve_mrope_config};
+pub use pixtral_vit::{
+    PIXTRAL_CLIP_MEAN, PIXTRAL_CLIP_STD, PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID,
+    PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID, PIXTRAL_DEFAULT_IMAGE_TOKEN_ID,
+    PIXTRAL_DEFAULT_MAX_IMAGE_EDGE, PIXTRAL_DEFAULT_MERGE_SIZE, PIXTRAL_DEFAULT_NORM_EPS,
+    PIXTRAL_DEFAULT_PATCH_SIZE, PIXTRAL_DEFAULT_ROPE_THETA, PixtralGrid, PixtralVisionConfig,
+    PixtralVisionTower, PixtralWorkspace, build_pixtral_rope_2d, plan_pixtral_grid,
+    resize_rgb_bicubic,
+};
 pub use preprocess::{
     MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MediaStepItem, PreparedVisionBatch, PreprocessConfig,
     ResizedGrid, RgbImage, Rope2DTables, build_rope_2d_tables, decode_base64_data_url,
@@ -48,3 +65,4 @@ pub use tower::{
     VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,
     VisionTowerConfig, VisionTowerWeights, VisionWorkspace,
 };
+pub mod h3_image;

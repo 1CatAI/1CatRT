@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // onecat-loc-exempt: Cohesive standard, Jump-Forward, PP-Spec, and MTP/DFlash2 step commit & ITL telemetry
 // 1Cat-vLLM 2.3.1 — Fast Integer Commit, Overlapped Detok Flush, PP Spec & MTP/DFlash2 Commit Paths.
 
@@ -6,12 +7,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use onecat_models::{CANCEL_PACER_MIN_TOKENS, MtpRoundInput, MtpSyncInput};
-use tokenizers::Tokenizer;
 use tracing::warn;
 
 use crate::request::{
     FinishReason, GenerateRequest, TokenLogprobInfo, TokenMaskProvider, TokenOutput,
 };
+use crate::tokenizer::TokenizerDecode;
 
 use super::detokenizer::{DeferredToken, emit_deferred_token};
 use super::{
@@ -116,18 +117,26 @@ impl ContinuousScheduler {
                 has_stop_strings = true;
             }
             if let Some(ref mask) = seq.req.token_mask {
-                all_pure_greedy = false;
-                has_stop_strings = true;
-                if token_masks.is_empty() {
-                    token_masks.reserve(num_seqs);
-                    token_masks.resize_with(row_i, || None);
-                }
-                let prefix = self
+                let raw_prefix = self
                     .detok_states
                     .get(&seq_id)
-                    .map(|d| d.decoded_text.clone())
-                    .unwrap_or_default();
-                token_masks.push(Some((Arc::clone(mask), prefix)));
+                    .map_or("", |d| d.decoded_text.as_str());
+                if !mask.is_unconstrained_for_next(raw_prefix, k1) {
+                    all_pure_greedy = false;
+                    has_stop_strings = true;
+                    if token_masks.is_empty() {
+                        token_masks.reserve(num_seqs);
+                        token_masks.resize_with(row_i, || None);
+                    }
+                    let prefix = self
+                        .detok_states
+                        .get(&seq_id)
+                        .map(|d| d.mask_prefix(mask.as_ref()).to_owned())
+                        .unwrap_or_default();
+                    token_masks.push(Some((Arc::clone(mask), prefix)));
+                } else if !token_masks.is_empty() {
+                    token_masks.push(None);
+                }
             } else if !token_masks.is_empty() {
                 token_masks.push(None);
             }
@@ -208,6 +217,7 @@ impl ContinuousScheduler {
         }
         let hicache_evict_ops = self.kv_pool.take_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
+        let (state_l2_demote_ops, state_l2_promote_ops) = self.take_state_l2_ops();
         let (sampling, seeds) = if all_pure_greedy {
             (Vec::new(), Vec::new())
         } else {
@@ -242,6 +252,7 @@ impl ContinuousScheduler {
                 mtp_seq_slots,
                 materialize_logits: !all_pure_greedy,
                 rope_pos_deltas,
+                draft_sampling: Vec::new(),
             },
             seq_ids,
             old_gdn_slots,
@@ -252,8 +263,11 @@ impl ContinuousScheduler {
             seeds,
             all_pure_greedy,
             released_gdn_slots: self.take_released_gdn_slots(),
+            tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
             hicache_prefetch_ops,
+            state_l2_demote_ops,
+            state_l2_promote_ops,
         })
     }
 
@@ -267,6 +281,7 @@ impl ContinuousScheduler {
         for &pin_hash in &scheduled.pinned_restore_hashes {
             self.unpin_hybrid_hash(pin_hash);
         }
+        self.release_tail_save_pins(&scheduled.tail_saves);
         if let Some(ref mut hc) = self.hybrid_cache {
             for &(_, _, dst_prefix_slot, _, _) in &scheduled.pending_gdn_saves {
                 hc.recycle_gdn_slot(dst_prefix_slot);
@@ -340,56 +355,61 @@ impl ContinuousScheduler {
         let mut has_adopter = false;
         let mut has_unrelated = false;
 
-        let check_candidate =
-            |cand: &GenerateRequest, has_adopter: &mut bool, has_unrelated: &mut bool| {
-                if cand.cancel.is_cancelled() || cand.tx.is_closed() {
-                    return;
-                }
-                let cand_len = cand.prompt_tokens.len();
-                let max_cand_reuse = if bs > 0 && cand_len > bs {
-                    ((cand_len - 1) / bs) * bs
-                } else {
-                    0
-                };
-                let matched = targets
-                    .iter()
-                    .any(|&(idx, start, committed_end, planned_cp)| {
-                        let active = &self.running[idx];
-                        if cand.lora_hash() != active.req.lora_hash() {
-                            return false;
-                        }
-                        let target_end = planned_cp.unwrap_or(committed_end);
-                        let new_committed = target_end.saturating_sub(start);
-                        let min_gain = (new_committed / 2)
-                            .max(min_adopt_tokens)
-                            .min(new_committed.saturating_sub(bs).max(bs));
-                        if max_cand_reuse < start.saturating_add(min_gain) {
-                            return false;
-                        }
-                        let active_end = target_end.min(active.req.prompt_tokens.len());
-                        let common = super::vision_prefix::common_multimodal_prefix_len(
-                            &active.req.prompt_tokens[..active_end],
-                            &active.req.vision_images,
-                            &cand.prompt_tokens,
-                            &cand.vision_images,
-                        );
-                        let gained_end = if let Some(cp) = planned_cp {
-                            if common >= cp && max_cand_reuse >= cp {
-                                cp
-                            } else {
-                                0
-                            }
-                        } else {
-                            (common.min(committed_end).min(max_cand_reuse) / bs) * bs
-                        };
-                        gained_end.saturating_sub(start) >= min_gain
-                    });
-                if matched {
-                    *has_adopter = true;
-                } else {
-                    *has_unrelated = true;
-                }
+        let check_candidate = |cand: &GenerateRequest,
+                               has_adopter: &mut bool,
+                               has_unrelated: &mut bool| {
+            if cand.cancel.is_cancelled() || cand.tx.is_closed() {
+                return;
+            }
+            let cand_len = cand.prompt_tokens.len();
+            let max_cand_reuse = if bs > 0 && cand_len > bs {
+                ((cand_len - 1) / bs) * bs
+            } else {
+                0
             };
+            let matched = targets
+                .iter()
+                .any(|&(idx, start, committed_end, planned_cp)| {
+                    let active = &self.running[idx];
+                    if cand.lora_hash() != active.req.lora_hash() {
+                        return false;
+                    }
+                    let target_end = planned_cp.unwrap_or(committed_end);
+                    let new_committed = target_end.saturating_sub(start);
+                    let min_gain = (new_committed / 2)
+                        .max(min_adopt_tokens)
+                        .min(new_committed.saturating_sub(bs).max(bs));
+                    if max_cand_reuse < start.saturating_add(min_gain) {
+                        return false;
+                    }
+                    let active_end = target_end.min(active.req.prompt_tokens.len());
+                    let common = super::vision_prefix::common_multimodal_prefix_len(
+                        &active.req.prompt_tokens[..active_end],
+                        &active.req.vision_images,
+                        &cand.prompt_tokens,
+                        &cand.vision_images,
+                    );
+                    let gained_end = if let Some(cp) = planned_cp {
+                        if common >= cp
+                            && max_cand_reuse >= cp
+                            && (!self.mtp_prefix_next
+                                || active.req.prompt_tokens.get(cp) == cand.prompt_tokens.get(cp))
+                        {
+                            cp
+                        } else {
+                            0
+                        }
+                    } else {
+                        (common.min(committed_end).min(max_cand_reuse) / bs) * bs
+                    };
+                    gained_end.saturating_sub(start) >= min_gain
+                });
+            if matched {
+                *has_adopter = true;
+            } else {
+                *has_unrelated = true;
+            }
+        };
 
         for w in &self.waiting {
             check_candidate(&w.req, &mut has_adopter, &mut has_unrelated);
@@ -404,11 +424,17 @@ impl ContinuousScheduler {
         for &fid in finished_ids {
             if let Some(pos) = self.running.iter().position(|s| s.req.id == fid) {
                 let seq = self.running.remove(pos);
+                let Some(seq) = self.try_hold_finished_prefill(seq) else {
+                    continue;
+                };
                 if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
                 }
+                self.plan_tail_snapshot(&seq);
                 self.release_gdn_slot(seq.gdn_slot);
                 self.release_mtp_slot(seq.mtp_slot);
+            } else {
+                self.fail_pending_pd_hold(fid, "sequence finished without active state");
             }
             self.adaptive_spec.remove_seq(fid);
             self.kv_pool.free_sequence(fid);
@@ -428,6 +454,12 @@ impl ContinuousScheduler {
             || seq.req.sampling.stop_token_ids.contains(&next_tok);
         seq.generated_tokens.push(next_tok);
         seq.all_tokens.push(next_tok);
+        if let Some(ref mask) = seq.req.token_mask {
+            mask.on_token_committed(next_tok);
+        }
+        if logprob_info.is_some() {
+            seq.last_logprob = logprob_info.clone();
+        }
         if next_tok >= 0 && seq.req.sampling.has_penalties_or_bias() {
             *seq.penalty_counts.entry(next_tok).or_insert(0) += 1;
         }
@@ -436,6 +468,18 @@ impl ContinuousScheduler {
         } else if seq.generated_tokens.len() >= seq.req.sampling.max_tokens
             || seq.all_tokens.len() >= max_context
         {
+            Some(FinishReason::Length)
+        } else if seq.req.token_mask.is_none()
+            && let Some((period, repeats)) =
+                super::loop_guard::check_verbatim_loop(&seq.generated_tokens)
+        {
+            warn!(
+                seq_id = seq.req.id,
+                generated = seq.generated_tokens.len(),
+                period,
+                repeats,
+                "degenerate verbatim repetition loop detected; stopping sequence cleanly"
+            );
             Some(FinishReason::Length)
         } else {
             None
@@ -481,6 +525,7 @@ impl ContinuousScheduler {
         for &pin_hash in &scheduled.pinned_restore_hashes {
             self.unpin_hybrid_hash(pin_hash);
         }
+        self.release_tail_save_pins(&scheduled.tail_saves);
 
         for (i, meta) in scheduled.seqs.iter().enumerate() {
             let Some(seq) = self.running.iter_mut().find(|s| s.req.id == meta.seq_id) else {
@@ -533,6 +578,7 @@ impl ContinuousScheduler {
                     hybrid_active,
                     seq,
                     &scheduled.pending_gdn_saves,
+                    self.mtp_prefix_next,
                 );
                 if seq.req.cancel.is_cancelled() || seq.req.tx.is_closed() {
                     self.detok_states.remove(&seq.req.id);
@@ -569,12 +615,17 @@ impl ContinuousScheduler {
         }
 
         self.commit_pending_gdn_saves(&scheduled.pending_gdn_saves);
+        self.queue_prompt_tail_saves(&scheduled.deferred_tail_saves);
         self.free_finished_seqs(&finished_ids);
         (stats, deferred)
     }
 
     /// Detokenizes and emits previously staged tokens to client SSE channels.
-    pub fn flush_emissions(&mut self, emissions: Vec<DeferredToken>, tokenizer: &Tokenizer) {
+    pub fn flush_emissions<T: TokenizerDecode + ?Sized>(
+        &mut self,
+        emissions: Vec<DeferredToken>,
+        tokenizer: &T,
+    ) {
         for item in emissions {
             let finished = match self.detok_states.get_mut(&item.seq_id) {
                 Some(detok) => emit_deferred_token(detok, &item, tokenizer),
@@ -587,22 +638,22 @@ impl ContinuousScheduler {
     }
 
     /// Commits sampled tokens synchronously and frees finished sequences.
-    pub fn commit_step(
+    pub fn commit_step<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledStep,
         sampled_tokens: &[i32],
-        tokenizer: &Tokenizer,
+        tokenizer: &T,
     ) -> StepCommitStats {
         self.commit_step_with_logprobs(scheduled, sampled_tokens, None, tokenizer)
     }
 
     /// Synchronous standard commit with optional per-sequence GPU logprob metadata.
-    pub fn commit_step_with_logprobs(
+    pub fn commit_step_with_logprobs<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledStep,
         sampled_tokens: &[i32],
         logprobs: Option<&[Option<TokenLogprobInfo>]>,
-        tokenizer: &Tokenizer,
+        tokenizer: &T,
     ) -> StepCommitStats {
         let (mut stats, deferred) =
             self.commit_step_fast_with_logprobs(scheduled, sampled_tokens, logprobs);
@@ -629,14 +680,17 @@ impl ContinuousScheduler {
     }
 
     /// Commits synchronized multi-token speculative outputs (e.g. PP4 DSpark5 returning 1..=6
-    /// accepted tokens per sequence in one batched round).
-    pub fn commit_pp_spec_step(
+    /// accepted tokens per sequence in one batched round). `verify_len_per_seq` holds the
+    /// positions each sequence's verify round checked (draft tokens plus the current one, `0` or
+    /// missing for a sequence that decoded without a round): the PP scheduler is built without
+    /// draft slots (`mtp_steps == 0`), so the draft counters come from the rounds the stages ran.
+    pub fn commit_pp_spec_step<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledStep,
         accepted_per_seq: &[Vec<i32>],
         logprobs: Option<&[Option<TokenLogprobInfo>]>,
-        is_dspark_round: bool,
-        tokenizer: &Tokenizer,
+        verify_len_per_seq: &[usize],
+        tokenizer: &T,
     ) -> StepCommitStats {
         let mut stats = StepCommitStats::default();
         let mut finished_ids = Vec::new();
@@ -662,7 +716,9 @@ impl ContinuousScheduler {
             }
             self.running[idx].last_token_at = Some(now);
 
-            let k_pp = self.mtp_steps;
+            let verify_len = verify_len_per_seq.get(i).copied().unwrap_or(0);
+            let is_dspark_round = verify_len > 0;
+            let k_pp = verify_len.saturating_sub(1);
             let j_pp = toks.len().saturating_sub(1).min(k_pp);
             if is_dspark_round {
                 stats.mtp_rounds += 1;
@@ -673,6 +729,9 @@ impl ContinuousScheduler {
 
             let (mut emitted, mut finished) = (0usize, false);
             if let Some(detok) = self.detok_states.get_mut(&meta.seq_id) {
+                if is_dspark_round {
+                    detok.record_spec_round(k_pp, j_pp);
+                }
                 let seq = &mut self.running[idx];
                 for (tj, &tok) in toks.iter().enumerate() {
                     emitted += 1;
@@ -770,6 +829,7 @@ impl ContinuousScheduler {
                                     completion_tokens: seq.generated_tokens.len(),
                                     logprob_info: None,
                                     matched_stop: None,
+                                    telemetry: None,
                                 });
                             }
                             finished_ids.push(seq_id);
@@ -836,6 +896,7 @@ impl ContinuousScheduler {
             self.kv_pool
                 .unpin_hicache_prefetch_ops(&scheduled.hicache_prefetch_ops);
         }
+        self.release_tail_save_pins(&scheduled.tail_saves);
 
         for i in 0..b {
             let cand_slice = &scheduled.round.out_state_slots[i * k1..(i + 1) * k1];
@@ -846,6 +907,7 @@ impl ContinuousScheduler {
             else {
                 for &slot in cand_slice {
                     self.free_gdn_slots.push_back(slot);
+                    stats.freed_gdn_slots = true;
                 }
                 continue;
             };
@@ -870,9 +932,11 @@ impl ContinuousScheduler {
 
             let chosen_gdn_slot = cand_slice[j];
             self.free_gdn_slots.push_back(scheduled.old_gdn_slots[i]);
+            stats.freed_gdn_slots = true;
             for (t, &slot) in cand_slice.iter().enumerate() {
                 if t != j {
                     self.free_gdn_slots.push_back(slot);
+                    stats.freed_gdn_slots = true;
                 }
             }
             seq.gdn_slot = chosen_gdn_slot;
@@ -883,6 +947,9 @@ impl ContinuousScheduler {
             stats.mtp_draft_proposed += k;
             stats.mtp_draft_accepted += j;
             stats.mtp_verified_tokens += j + 1;
+            if let Some(detok) = self.detok_states.get_mut(&seq.req.id) {
+                detok.record_spec_round(k, j);
+            }
 
             for t in 0..=j {
                 sync_tokens[i * k1 + t] = seq_verify[t];
@@ -907,8 +974,8 @@ impl ContinuousScheduler {
             stats.mtp_draft_delivered += emitted.min(j);
 
             seq.kv_len = old_kv_len + emitted;
-            if emitted < k1 {
-                self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len);
+            if emitted < k1 && self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len) > 0 {
+                stats.rolled_back_kv_blocks = true;
             }
             super::vision_prefix::commit_decode_kv_prefix(
                 &mut self.kv_pool,
@@ -958,13 +1025,13 @@ impl ContinuousScheduler {
     }
 
     /// Synchronous MTP round commit.
-    pub fn commit_mtp_round(
+    pub fn commit_mtp_round<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledMtpRound,
         drafts: &[i32],
         verify: &[i32],
         bucket_size: Option<usize>,
-        tokenizer: &Tokenizer,
+        tokenizer: &T,
     ) -> (StepCommitStats, Option<MtpSyncInput>) {
         self.commit_mtp_round_with_counts(
             scheduled,
@@ -979,7 +1046,7 @@ impl ContinuousScheduler {
 
     /// Synchronous MTP/DFlash2 commit supporting GPU stochastic rejection counts + logprobs.
     #[allow(clippy::too_many_arguments)]
-    pub fn commit_mtp_round_with_counts(
+    pub fn commit_mtp_round_with_counts<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledMtpRound,
         drafts: &[i32],
@@ -987,7 +1054,7 @@ impl ContinuousScheduler {
         accepted_counts: Option<&[i32]>,
         logprobs: Option<&[Option<TokenLogprobInfo>]>,
         bucket_size: Option<usize>,
-        tokenizer: &Tokenizer,
+        tokenizer: &T,
     ) -> (StepCommitStats, Option<MtpSyncInput>) {
         if !scheduled.has_stop_strings {
             let (stats, sync_input, deferred) = self.commit_mtp_round_fast_with_counts(
@@ -1019,6 +1086,7 @@ impl ContinuousScheduler {
             self.kv_pool
                 .unpin_hicache_prefetch_ops(&scheduled.hicache_prefetch_ops);
         }
+        self.release_tail_save_pins(&scheduled.tail_saves);
 
         for i in 0..b {
             let cand_slice = &scheduled.round.out_state_slots[i * k1..(i + 1) * k1];
@@ -1029,6 +1097,7 @@ impl ContinuousScheduler {
             else {
                 for &slot in cand_slice {
                     self.free_gdn_slots.push_back(slot);
+                    stats.freed_gdn_slots = true;
                 }
                 continue;
             };
@@ -1053,9 +1122,11 @@ impl ContinuousScheduler {
 
             let chosen_gdn_slot = cand_slice[j];
             self.free_gdn_slots.push_back(scheduled.old_gdn_slots[i]);
+            stats.freed_gdn_slots = true;
             for (t, &slot) in cand_slice.iter().enumerate() {
                 if t != j {
                     self.free_gdn_slots.push_back(slot);
+                    stats.freed_gdn_slots = true;
                 }
             }
             seq.gdn_slot = chosen_gdn_slot;
@@ -1066,6 +1137,9 @@ impl ContinuousScheduler {
             stats.mtp_draft_proposed += k;
             stats.mtp_draft_accepted += j;
             stats.mtp_verified_tokens += j + 1;
+            if let Some(detok) = self.detok_states.get_mut(&seq.req.id) {
+                detok.record_spec_round(k, j);
+            }
 
             for t in 0..=j {
                 sync_tokens[i * k1 + t] = seq_verify[t];
@@ -1091,8 +1165,8 @@ impl ContinuousScheduler {
             stats.mtp_draft_delivered += emitted.min(j);
 
             seq.kv_len = old_kv_len + emitted;
-            if emitted < k1 {
-                self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len);
+            if emitted < k1 && self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len) > 0 {
+                stats.rolled_back_kv_blocks = true;
             }
             super::vision_prefix::commit_decode_kv_prefix(
                 &mut self.kv_pool,

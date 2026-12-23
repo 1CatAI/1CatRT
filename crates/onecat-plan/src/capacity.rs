@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 //! Planning estimates, resident rank budgets and final usable pages are separate quantities.
 
 use std::fmt;
@@ -31,6 +32,29 @@ pub struct VramBudget {
     pub kv_block_bytes: u64,
     pub num_kv_blocks: usize,
     pub kv_capacity_tokens: usize,
+}
+
+/// Additional target-equivalent KV layers reserved for speculative drafter KV caches.
+pub(crate) fn extra_mtp_kv_layers(
+    model_cfg: &ModelConfig,
+    mtp_steps: usize,
+    tp_size: usize,
+    df_kv_geom: Option<(usize, usize, usize)>,
+) -> u64 {
+    if mtp_steps == 0 {
+        return 0;
+    }
+    match model_cfg.family {
+        ModelFamily::Inkling2 => model_cfg.mtp_num_hidden_layers.max(1) as u64,
+        ModelFamily::MuseGlimmer => {
+            let tp = tp_size.max(1);
+            let target_kvh = (model_cfg.num_key_value_heads / tp).max(1);
+            let (df_l, df_kvh) = df_kv_geom.map_or((5, 8), |(l, kvh, _)| (l, kvh));
+            let df_local = (df_kvh / tp).max(1);
+            (df_l * df_local).div_ceil(target_kvh) as u64
+        }
+        _ => 1,
+    }
 }
 
 impl VramBudget {
@@ -68,7 +92,7 @@ impl VramBudget {
     }
 
     /// Computes both the conservative pre-load KV token estimate and the provable hard upper bound
-    /// on post-load usable KV tokens across all 5 supported model families:
+    /// on post-load usable KV tokens across all supported model families:
     /// - `Qwen35Dense` / `Inkling2`: rank init caps KV bytes by `self.kv_cache_bytes` via
     ///   `for_loaded_rank` and excludes 1 graph-padding block, so `self.kv_capacity_tokens` is exact.
     /// - `DeepseekV41`: sizes INT8+DCP compressed KV directly to post-load free VRAM up to the
@@ -89,7 +113,9 @@ impl VramBudget {
         let block_size = config.block_size.max(1);
         let max_indexable = (i32::MAX as usize) / block_size - 1;
         let hard_max = match model_cfg.family {
-            ModelFamily::Qwen35Dense | ModelFamily::Inkling2 => conservative,
+            ModelFamily::Qwen35Dense | ModelFamily::Inkling2 | ModelFamily::MuseGlimmer => {
+                conservative
+            }
             ModelFamily::DeepseekV41 => {
                 let arena_cap = 2_250_000usize.saturating_mul(block_size);
                 let phys_blocks = (self.usable_vram_bytes / self.kv_block_bytes.max(1)) as usize;
@@ -100,7 +126,7 @@ impl VramBudget {
                     .saturating_mul(block_size);
                 conservative.min(arena_cap).max(phys_cap)
             }
-            ModelFamily::Qwen4Moe => {
+            ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => {
                 let local_full_layers = model_cfg
                     .num_kv_layers()
                     .div_ceil(config.pp_size.max(1))

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // Unit tests for Prometheus metrics exposition & HTTP serving telemetry.
 
 use std::sync::Arc;
@@ -21,7 +22,7 @@ fn test_metrics_counters_and_prometheus_output() {
         let prefix: Vec<i32> = (0..24).collect();
         metrics.observe_prompt_prefix(&prefix);
         metrics.observe_prompt_prefix(&prefix);
-        metrics.sync_hicache_metrics(12, 34, 8_388_608);
+        metrics.sync_hicache_metrics(12, 34, 0);
         g1.finish_ok();
         g2.finish_err();
     }
@@ -48,6 +49,7 @@ fn test_metrics_counters_and_prometheus_output() {
         prefix_cache_hits: 1,
         prefix_cache_lookups: 2,
         hicache_l2_blocks: 64,
+        hicache_l2_bytes: 8_388_608,
         hicache_hits: 15,
         hicache_misses: 5,
         hicache_evictions: 40,

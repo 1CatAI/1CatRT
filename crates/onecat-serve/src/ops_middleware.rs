@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Production ops middleware (Bearer/x-api-key auth, body limit, 429 backpressure,
 // request timeout helpers, /ready graceful SIGTERM drain, X-Request-Id & structured tracing).
 
@@ -36,8 +37,8 @@ static X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 pub const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Default maximum concurrent in-flight/queued requests before HTTP 429 rejection.
 pub const DEFAULT_MAX_QUEUE_DEPTH: usize = 256;
-/// Default per-request generation timeout (10 minutes).
-pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 600;
+/// Default per-request generation timeout (3000 seconds / 50 minutes, accommodating 700K+ prefills).
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 3000;
 /// Default graceful drain timeout on SIGTERM/SIGINT (30 seconds).
 pub const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 30;
 
@@ -54,10 +55,16 @@ pub struct ServeOpsConfig {
     pub default_max_tokens: Option<usize>,
     /// When `true`, force greedy sampling (`temperature=0.0`) when clients omit sampling params instead of reading `generation_config.json`.
     pub default_greedy: bool,
+    /// Optional default Jinja chat-template kwargs merged under per-request `chat_template_kwargs` (request wins).
+    pub default_chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
     /// Value for `Access-Control-Allow-Origin` (`Some("*")` by default; `None` disables CORS headers).
     pub cors_allow_origin: Option<String>,
     /// SSRF & `file://` allowlist policy for multimodal media inputs.
     pub media_policy: MediaSecurityPolicy,
+    /// Disaggregated PD Prefill peer base URLs used when serving with `--pd-role decode`.
+    pub pd_prefill_peers: Vec<String>,
+    /// Minimum prompt length (in tokens) to offload to remote Prefill in Decode mode (`0` = all).
+    pub pd_min_prompt_tokens: usize,
 }
 
 impl Default for ServeOpsConfig {
@@ -71,8 +78,11 @@ impl Default for ServeOpsConfig {
             otel_endpoint: None,
             default_max_tokens: None,
             default_greedy: false,
+            default_chat_template_kwargs: None,
             cors_allow_origin: Some("*".to_string()),
             media_policy: MediaSecurityPolicy::default(),
+            pd_prefill_peers: Vec::new(),
+            pd_min_prompt_tokens: 0,
         }
     }
 }
@@ -133,6 +143,14 @@ impl OpsState {
     pub fn is_engine_alive(&self) -> bool {
         !self.engine_unavailable.load(Ordering::Acquire)
             && self.engine_alive_probe.as_ref().is_none_or(|probe| probe())
+    }
+
+    /// Only the coordinator probe is terminal. A manual admission gate, sleep, or
+    /// queue pressure must never cause an otherwise healthy server to exit.
+    pub(crate) async fn wait_for_engine_exit(&self) {
+        while self.engine_alive_probe.as_ref().is_none_or(|probe| probe()) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 
     pub fn subscribe_force_shutdown(&self) -> watch::Receiver<bool> {
@@ -564,6 +582,22 @@ async fn ops_guard_middleware(
 
     let exempt = is_ops_exempt_path(&path);
 
+    // 1a. Mutating sleep/wake control endpoints require a configured `--api-key` (fail-closed).
+    if matches!(path.as_str(), "/v1/sleep" | "/v1/wake")
+        && method == Method::POST
+        && ops.config.api_key.is_none()
+    {
+        let mut resp = openai_error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "Sleep/wake control endpoints require a configured --api-key",
+        );
+        attach_cors_headers(&mut resp, cors_origin);
+        attach_trace_headers(&mut resp, &req_id, &trace_ctx);
+        finish_span(active_span, resp.status().as_u16());
+        return resp;
+    }
+
     // 1. Auth gate (skips /health, /ready, /metrics, /v1/radix_digest)
     if !exempt
         && let Some(ref expected) = ops.config.api_key
@@ -595,7 +629,15 @@ async fn ops_guard_middleware(
 
     // 2. Graceful drain, sleep gate & atomic queue backpressure (skips exempt paths)
     // Authenticated Studio probes must observe the queue without occupying a slot.
-    let status_probe = matches!(path.as_str(), "/v1/1cat/status" | "/v1/sm70/acceleration");
+    let status_probe = matches!(
+        path.as_str(),
+        "/v1/1cat/status"
+            | "/v1/sm70/acceleration"
+            | "/v1/internal/pd/handshake"
+            | "/v1/internal/pd/send"
+            | "/v1/internal/pd/release"
+            | "/v1/internal/pd/status"
+    );
     let inflight_guard = if exempt {
         None
     } else if ops.is_draining() {

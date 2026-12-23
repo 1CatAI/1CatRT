@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Safe wrappers for NVLink P2P, DirectPush, P2P-LL, and NCCL collectives.
 
 use std::ffi::c_void;
@@ -12,6 +13,11 @@ use onecat_sys::ffi::{
 use onecat_sys::{Comm, check, ffi};
 
 use crate::mem::{DeviceMutPtr, DevicePtr};
+
+pub use onecat_sys::ffi::{
+    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommSandwichNormDesc, OnecatCommSegmentRmsDesc,
+    OnecatCommWideResDesc,
+};
 
 // ============================================================================
 // DirectPushMailbox (NVLink 1-stage DirectPush mailbox metadata)
@@ -337,6 +343,20 @@ pub fn prefill_push_rs_rms_norm_ag_fp16(
     Ok(())
 }
 
+/// Fused AllReduce + gated segment residual add + optional modulated segment RMSNorm (FP16).
+/// Automatically selects the 1-kernel NVLink P2P SP path when full-mesh NVLink P2P is available
+/// and falls back cleanly on PCIe P2P, host-mapped PCIe, NCCL, and single-GPU (`comm == None`).
+#[inline]
+pub fn all_reduce_segment_rms_fp16(
+    comm: Option<&Comm>,
+    desc: &OnecatCommSegmentRmsDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    let raw = comm.map_or(ptr::null_mut(), Comm::raw);
+    check(unsafe { ffi::onecat_comm_all_reduce_segment_rms_fp16(raw, desc, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn push_1stage_rms_norm_fp16_overwrite_res(
     comm: &Comm,
@@ -345,6 +365,67 @@ pub fn push_1stage_rms_norm_fp16_overwrite_res(
 ) -> Result<()> {
     check(unsafe {
         ffi::onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(comm.raw(), desc, stream)
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn all_reduce_1stage_push_rms_norm_fp16_overwrite_res(
+    comm: &Comm,
+    desc: &OnecatCommRmsNormDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    push_1stage_rms_norm_fp16_overwrite_res(comm, desc, stream)
+}
+
+#[inline]
+pub fn push_1stage_sandwich_norm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommSandwichNormDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_1stage_push_sandwich_norm_fp16(comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn push_1stage_wide_res_rmsnorm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommWideResDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_1stage_push_wide_res_rmsnorm_fp16(comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
+pub fn prefill_push_rs_wide_res_rmsnorm_ag_fp16(
+    comm: &Comm,
+    desc: &OnecatCommWideResDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(comm.raw(), desc, stream)
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn all_reduce_1stage_push_wide_res_rmsnorm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommWideResDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    push_1stage_wide_res_rmsnorm_fp16(comm, desc, stream)
+}
+
+#[inline]
+pub fn push_1stage_moe_route_sum_rms_norm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommMoeRouteSumRmsNormDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(comm.raw(), desc, stream)
     })?;
     Ok(())
 }

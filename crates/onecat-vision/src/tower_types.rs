@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — VisionTower configuration, weight descriptors & reusable GPU workspace.
 
 use anyhow::{Result, bail};
@@ -187,6 +188,20 @@ impl VisionLinear {
         beta: f32,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.forward_alpha(sess, input, output, m, 1.0, beta, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_alpha(
+        &self,
+        sess: &Session,
+        input: DevicePtr,
+        output: DeviceMutPtr,
+        m: i32,
+        alpha: f32,
+        beta: f32,
+        stream: OnecatStream,
+    ) -> Result<()> {
         let desc = OnecatGemmFp16Desc {
             a: input.as_ptr(),
             b: self.weight.as_ptr(),
@@ -195,7 +210,7 @@ impl VisionLinear {
             m,
             n: self.out_features,
             k: self.in_features,
-            alpha: 1.0,
+            alpha,
             beta,
             out_fp32: false,
             accumulate_fp32: true,
@@ -328,6 +343,36 @@ impl VisionWorkspace {
         Ok(ws)
     }
 
+    /// Actual live allocations, including an oversized scatter buffer on cache hits.
+    pub fn retained_bytes(&self) -> usize {
+        [
+            &self.d_rgb_u8,
+            &self.d_cu_seqlens,
+            &self.d_grid_hw,
+            &self.d_rope_cos,
+            &self.d_rope_sin,
+            &self.d_patches_fp16,
+            &self.d_pos_embed,
+            &self.d_hidden,
+            &self.d_normed,
+            &self.d_qkv,
+            &self.d_q,
+            &self.d_k,
+            &self.d_v,
+            &self.d_attn_out,
+            &self.d_mlp_mid,
+            &self.d_mlp_aux,
+            &self.d_mlp_gate_up,
+            &self.d_merged,
+            &self.d_proj_mid,
+            &self.d_vision_embeds,
+            &self.d_vision_positions,
+        ]
+        .iter()
+        .map(|buf| buf.len())
+        .sum()
+    }
+
     pub fn estimated_vram_bytes(
         cfg: &VisionTowerConfig,
         max_patches: usize,
@@ -343,6 +388,7 @@ impl VisionWorkspace {
             + max_patches * half_dim * 8
             + max_patches * patch_dim * 2
             + max_patches * cfg.hidden_size * 20
+            // A gated MLP takes three times as much again (`ensure_gated_mlp_capacity`).
             + max_patches * cfg.intermediate_size * 2
             + max_merged * (cfg.merged_dim() + cfg.projector_hidden_size + cfg.text_hidden_size) * 2
             + max_merged * 4
@@ -380,16 +426,6 @@ impl VisionWorkspace {
             &mut self.d_mlp_mid,
             num_patches * cfg.intermediate_size * 2,
         )?;
-        ensure_buf(
-            sess,
-            &mut self.d_mlp_aux,
-            num_patches * cfg.intermediate_size * 2,
-        )?;
-        ensure_buf(
-            sess,
-            &mut self.d_mlp_gate_up,
-            num_patches * cfg.intermediate_size * 4,
-        )?;
         ensure_buf(sess, &mut self.d_merged, num_merged * cfg.merged_dim() * 2)?;
         ensure_buf(
             sess,
@@ -403,6 +439,18 @@ impl VisionWorkspace {
         )?;
         ensure_buf(sess, &mut self.d_vision_positions, num_merged * 4)?;
         Ok(())
+    }
+
+    /// The two further buffers of a gated MLP (`VisionMlpWeights::SwiGlu`).
+    pub fn ensure_gated_mlp_capacity(
+        &mut self,
+        sess: &Session,
+        cfg: &VisionTowerConfig,
+        num_patches: usize,
+    ) -> Result<()> {
+        let mid = num_patches * cfg.intermediate_size * 2;
+        ensure_buf(sess, &mut self.d_mlp_aux, mid)?;
+        ensure_buf(sess, &mut self.d_mlp_gate_up, mid * 2)
     }
 
     #[inline]

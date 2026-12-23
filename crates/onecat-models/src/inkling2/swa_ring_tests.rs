@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // Unit tests for Inkling-2 bounded SWA modulo-ring tail coverage and snapshot generations.
 
 use super::*;
@@ -278,6 +279,7 @@ fn commit_mtp_sync_reconciles_partial_acceptance_seq_len_across_wrap_gpu() -> Re
                 mtp_seq_slots: vec![0],
                 materialize_logits: false,
                 rope_pos_deltas: Vec::new(),
+                draft_sampling: Vec::new(),
             };
             let _slots = mgr.stage_mtp_verify(&round, 1, 128, stream)?;
             assert_eq!(mgr.slot_seq_len[old_slot as usize], base + k + 1);
@@ -290,10 +292,88 @@ fn commit_mtp_sync_reconciles_partial_acceptance_seq_len_across_wrap_gpu() -> Re
             );
             // Prefix snapshot saved right after partial acceptance must record `expected`, not `base + k + 1`.
             mgr.save_prefix_tails(&[(chosen, 12)], false, stream)?;
-            assert_eq!(mgr.prefix_seq_len[0], expected);
+            assert_eq!(
+                mgr.prefix_seq_len[0].load(std::sync::atomic::Ordering::Relaxed),
+                expected
+            );
             mgr.release_slots(&[chosen, old_slot]);
         }
     }
+    ops_mem::stream_sync(stream)?;
+    Ok(())
+}
+
+#[test]
+#[ignore]
+fn release_of_uncommitted_verify_candidate_frees_the_pre_round_ring_gpu() -> Result<()> {
+    // A verify round whose rows all finish gets no `MtpSyncInput`: the scheduler then releases
+    // the chosen candidate slot while the ring is still bound to the pre-round slot. Every ring
+    // must come back, or `bind_slot` runs out after `num_active_rings` such rounds.
+    let sess = Session::new(0)?;
+    let stream = sess.compute_stream();
+    let num_rings = 2usize;
+    let mut mgr = SwaRingManager::alloc(
+        &sess,
+        1,
+        num_rings,
+        193,
+        66,
+        1024,
+        16,
+        1,
+        128,
+        KvCodecKind::Fp16,
+        32,
+        31,
+        30,
+        0,
+        4,
+        64,
+        256,
+        stream,
+    )?;
+    let k = 3usize;
+    for round_i in 0..(4 * num_rings) {
+        let old_slot = 1 + (round_i % 2) as i32;
+        let _ring = mgr.bind_slot(old_slot)?;
+        let cands: Vec<i32> = (0..=k).map(|j| 10 + j as i32).collect();
+        let round = MtpRoundInput {
+            num_seqs: 1,
+            mtp_steps: k as i32,
+            last_accepted_tokens: vec![0],
+            base_kv_lens: vec![100],
+            verify_slot_mapping: vec![0; k + 1],
+            block_table: vec![0; 128],
+            max_blocks_per_seq: 128,
+            max_kv_len: 104,
+            state_slots: vec![old_slot],
+            out_state_slots: cands.clone(),
+            mtp_seq_slots: vec![0],
+            materialize_logits: false,
+            rope_pos_deltas: Vec::new(),
+            draft_sampling: Vec::new(),
+        };
+        let _ = mgr.stage_mtp_verify(&round, 1, 128, stream)?;
+        // No commit_mtp_sync: the sequence finished in this round.
+        mgr.release_slots(&[cands[1]]);
+        assert!(mgr.slot_to_ring[old_slot as usize].is_none());
+        assert_eq!(mgr.free_rings.len(), num_rings);
+    }
+
+    // A partial release must neither shift the next row's acceptance index
+    // nor let a stale candidate release reclaim the rebound slot.
+    mgr.bind_slot(1)?;
+    let live = mgr.bind_slot(2)?;
+    mgr.last_mtp_slots = vec![(1, 100, vec![10, 11]), (2, 200, vec![12, 13])];
+    mgr.release_slots(&[11]);
+    let rebound = mgr.bind_slot(1)?;
+    mgr.release_slots(&[11]);
+    mgr.commit_mtp_sync(&[0, 1]);
+    assert_eq!(mgr.slot_to_ring[1], Some(rebound));
+    assert_eq!(mgr.slot_to_ring[13], Some(live));
+    assert_eq!(mgr.slot_seq_len[13], 202);
+    mgr.release_slots(&[1, 13]);
+    assert_eq!(mgr.free_rings.len(), num_rings);
     ops_mem::stream_sync(stream)?;
     Ok(())
 }

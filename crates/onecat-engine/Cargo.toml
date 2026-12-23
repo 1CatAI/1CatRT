@@ -1,12 +1,16 @@
+# Modified by 1CatAI for the 1CatRT distribution. See LICENSE and NOTICE.
 [package]
 name = "onecat-engine"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
+fancy-regex.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true

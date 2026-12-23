@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Unit tests for sampling defaults, validation, document blocks & ThinkingBudgetMask.
 
 use serde_json::json;
@@ -59,12 +60,22 @@ fn document_block_extracts_text_and_rejects_binary_pdf_cleanly() {
 #[test]
 fn thinking_budget_mask_forces_close_tag_at_budget() {
     let mask = ThinkingBudgetMask::new(2, 3, "</think>", true, None);
+    assert!(mask.supports_spec_verify("step0"));
+    assert!(mask.is_unconstrained_for_next("", 2));
+    assert!(!mask.is_unconstrained_for_next("", 3));
     assert!(mask.allowed_token_mask("step0", 16).is_none());
+    mask.on_token_committed(10);
+    assert!(mask.is_unconstrained_for_next("step0", 1));
+    assert!(!mask.is_unconstrained_for_next("step0", 2));
     assert!(mask.allowed_token_mask("step0 step1", 16).is_none());
+    mask.on_token_committed(11);
+    assert!(!mask.is_unconstrained_for_next("step0 step1", 1));
     let forced = mask.allowed_token_mask("step0 step1 step2", 16).unwrap();
     assert_eq!(forced[3], 1);
     assert_eq!(forced.iter().filter(|&&v| v == 1).count(), 1);
-    // Once </think> appears, mask stops constraining.
+    // Once </think> is committed, mask stops constraining and stays on fast path forever.
+    mask.on_token_committed(3);
+    assert!(mask.is_unconstrained_for_next("step0 step1</think>", 8));
     assert!(mask.allowed_token_mask("step0</think>answer", 16).is_none());
 }
 
@@ -177,6 +188,10 @@ fn family_close_think_token_and_step0_open_and_spec_verify() {
 
     struct OnlyBraceMask;
     impl TokenMaskProvider for OnlyBraceMask {
+        fn supports_spec_verify(&self, _prefix: &str) -> bool {
+            true
+        }
+
         fn allowed_token_mask(&self, _prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
             let mut m = vec![0u8; vocab_size];
             m[5] = 1;
@@ -208,8 +223,10 @@ fn family_close_think_token_and_step0_open_and_spec_verify() {
 
     // Implicit thinking spec_verify_bitmasks: budget=2, drafts=[0, 0, 0] -> pos 0,1 None, pos 2,3 force close (3).
     let spec_mask = ThinkingBudgetMask::new(2, 3, "</think>", true, Some(Arc::new(OnlyBraceMask)));
-    assert!(!spec_mask.supports_spec_verify("thinking"));
+    assert!(spec_mask.supports_spec_verify("thinking"));
     assert!(spec_mask.supports_spec_verify("done</think>"));
+    // Inner grammar present -> cannot bypass spec_verify during thinking (close tag may land mid-round).
+    assert!(!spec_mask.is_unconstrained_for_next("thinking", 1));
     let verify = spec_mask
         .spec_verify_bitmasks("thinking", &[0, 0, 0], 16)
         .unwrap();
@@ -218,6 +235,21 @@ fn family_close_think_token_and_step0_open_and_spec_verify() {
     assert!(verify[1].is_none());
     assert_eq!(verify[2].as_deref(), Some(&[1u32 << 3][..]));
     assert_eq!(verify[3].as_deref(), Some(&[1u32 << 3][..]));
+
+    // Explicit open-think without inner grammar still enforces budget when draft[0] opens <think>.
+    let explicit_no_inner =
+        ThinkingBudgetMask::new(1, 3, "</think>", false, None).with_open_think_token(Some(2));
+    assert!(explicit_no_inner.supports_spec_verify(""));
+    assert!(explicit_no_inner.is_unconstrained_for_next("", 1));
+    assert!(!explicit_no_inner.is_unconstrained_for_next("", 2));
+    let open_verify = explicit_no_inner
+        .spec_verify_bitmasks("", &[2, 7, 8], 16)
+        .unwrap();
+    assert_eq!(open_verify.len(), 4);
+    assert!(open_verify[0].is_none());
+    assert!(open_verify[1].is_none());
+    assert_eq!(open_verify[2].as_deref(), Some(&[1u32 << 3][..]));
+    assert_eq!(open_verify[3].as_deref(), Some(&[1u32 << 3][..]));
 
     // Mid-round close tag at draft[0] = 3 engages inner mask at pos 1 and 2.
     let mid = spec_mask
@@ -309,13 +341,101 @@ fn openai_thinking_token_budget_deserializes_aliases_and_resolves_controls() {
         resolve_openai_thinking_controls(None, None, Some(&th)),
         (Some(true), Some(48))
     );
-    // `wrap_thinking_budget` forces close tag at the budget boundary.
+    // `wrap_thinking_budget` forces close tag at the budget boundary and preserves spec verify.
     let wrapped = wrap_thinking_budget(None, Some(2), Some((9, "</think>")), None, true)
         .expect("budget mask must wrap when close token exists");
+    assert!(wrapped.supports_spec_verify(""));
     assert!(wrapped.allowed_token_bitmask("step0", 16).is_none());
+    wrapped.on_token_committed(4);
     assert!(wrapped.allowed_token_bitmask("step1", 16).is_none());
+    wrapped.on_token_committed(5);
     assert_eq!(
         wrapped.allowed_token_bitmask("step2", 16).as_deref(),
         Some(&[1u32 << 9][..])
     );
+}
+
+#[test]
+fn deepseek_v41_family_fallback_and_extended_defaults() {
+    let missing = std::path::Path::new("/nonexistent/1cat-dsv41-model-dir");
+    let dsv41 =
+        DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, "deepseek_v41", false);
+    assert_eq!(dsv41.temperature, Some(1.0));
+    assert_eq!(dsv41.top_p, Some(1.0));
+
+    // `--default-greedy` always suppresses family fallbacks.
+    let forced_greedy =
+        DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, "deepseek_v41", true);
+    assert_eq!(forced_greedy, DefaultSamplingConfig::default());
+
+    // Unrelated families without generation_config.json remain untouched.
+    assert_eq!(
+        DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, "qwen3", false),
+        DefaultSamplingConfig::default()
+    );
+
+    // `from_json` parses `min_p` and `frequency_penalty`, and `apply_input` respects explicit T=0.
+    let cfg = DefaultSamplingConfig::from_json(&json!({
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "min_p": 0.05,
+        "frequency_penalty": 0.25
+    }));
+    let sampled = build_sampling_params_with_defaults(&cfg, SamplingInput::default());
+    assert_eq!(sampled.temperature, 1.0);
+    assert_eq!(sampled.top_p, 0.95);
+    assert_eq!(sampled.min_p, 0.05);
+    assert_eq!(sampled.frequency_penalty, 0.25);
+
+    let greedy = build_sampling_params_with_defaults(
+        &cfg,
+        SamplingInput {
+            temperature: Some(0.0),
+            ..Default::default()
+        },
+    );
+    assert_eq!(greedy.temperature, 0.0);
+    assert_eq!(greedy.top_p, 1.0);
+    assert_eq!(greedy.min_p, 0.0);
+    assert_eq!(greedy.frequency_penalty, 0.0);
+}
+
+#[test]
+fn mistral5_family_fallback_defaults_and_greedy_override() {
+    let missing = std::path::Path::new("/nonexistent/1cat-mistral5-model-dir");
+    for hint in [
+        "mistral5",
+        "Mistral5ForConditionalGeneration",
+        "Mistral5ForCausalLM",
+        "mistral-5",
+        "nemochonk",
+    ] {
+        let cfg = DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, hint, false);
+        assert_eq!(cfg.temperature, Some(1.0), "hint={hint}");
+        assert_eq!(cfg.top_p, Some(1.0), "hint={hint}");
+        assert_eq!(cfg.min_p, Some(0.005), "hint={hint}");
+        let params = build_sampling_params_with_defaults(&cfg, SamplingInput::default());
+        assert_eq!(params.temperature, 1.0, "hint={hint}");
+        assert_eq!(params.top_p, 1.0, "hint={hint}");
+        assert_eq!(params.min_p, 0.005, "hint={hint}");
+    }
+
+    // `--default-greedy` suppresses the Mistral 5 family fallback.
+    assert_eq!(
+        DefaultSamplingConfig::from_model_dirs_for_family(missing, missing, "mistral5", true),
+        DefaultSamplingConfig::default()
+    );
+
+    // Explicit `temperature=0` stays pure greedy (`min_p == 0.0`).
+    let m5 = DefaultSamplingConfig::family_fallback("mistral5");
+    let greedy = build_sampling_params_with_defaults(
+        &m5,
+        SamplingInput {
+            temperature: Some(0.0),
+            ..Default::default()
+        },
+    );
+    assert_eq!(greedy.temperature, 0.0);
+    assert_eq!(greedy.top_p, 1.0);
+    assert_eq!(greedy.min_p, 0.0);
 }

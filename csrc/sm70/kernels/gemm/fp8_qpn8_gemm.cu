@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 Signed-INT8 QPN8 Quant-Pack & K=2048 HMMA884 GEMM (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
@@ -1108,6 +1109,10 @@ extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
   // Unified single-pass SMEM-staged Volta HMMA884 fast path for M = 17..512
   // (eliminates 4x weight re-reads on 27B DFlash2-7 C=8/16 and Qwen4-35B!).
   if (total_m >= 17 && total_m <= 512 && !fused_ba && num_outs <= 5 &&
+      (total_m > 64 ||
+       onecat::sm70::ceil_div(total_n, 128) *
+               onecat::sm70::ceil_div(total_m, 64) >=
+           32) &&
       !((k == 2048 || k == 2560) && total_m <= 32 && total_n >= 1280) &&
       ((reinterpret_cast<uintptr_t>(a) & 15u) == 0u)) {
     bool all_out_mod32 = true;

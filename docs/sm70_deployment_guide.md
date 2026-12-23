@@ -1,6 +1,6 @@
-# 1Cat-vLLM 2.3.0 SM70 (Tesla V100) 部署指南
+# 1CatRT 2.0.0 SM70 (Tesla V100) 部署指南
 
-本文档面向 **1Cat-vLLM V2（2.3.0，ABI `20300`）**，覆盖基于纯 Rust 2024 单二进制 `onecat` 与预编译 AOT SM70 CUDA 算子库 `lib1cat_sm70.so` 的完整生产部署流程。
+本文档面向 **1CatRT 2.0.0（ABI `20302`）**，覆盖基于纯 Rust 2024 单二进制 `onecat` 与预编译 AOT SM70 CUDA 算子库 `lib1cat_sm70.so` 的完整生产部署流程。
 
 > 旧版 Python/PyTorch V1（`vllm serve`）已只读归档至 `release/v1.6` 分支与 `v1.6.1` Tag。V2 无需 Python 运行时、无需 PyTorch、无需配置 `VLLM_SM70_*` 环境变量。
 
@@ -10,7 +10,7 @@
 
 - **GPU**：NVIDIA Tesla V100（SM70，16GB / 32GB，SXM2 NVLink 或 PCIe），驱动支持 CUDA 12.x
 - **构建依赖**（仅源码编译需要）：CUDA Toolkit 12.8（最低 12.0）、CMake >= 3.20、Ninja、Rust `1.95.0`（见 `rust-toolchain.toml`）
-- **配对升级**：`onecat` 与 `lib1cat_sm70.so` 必须同版本配对部署（2.3.0 强制校验 ABI `20300`）
+- **配对升级**：`onecat` 与 `lib1cat_sm70.so` 必须同版本配对部署（2.0.0 强制校验 ABI `20302`）
 
 启动服务前先运行硬件体检（检查 SM70 型号、显存、ECC、时钟频率与 NVLink 拓扑）：
 
@@ -42,6 +42,10 @@ onecat plan --model /path/to/models/Qwen3.8-27B-QUASAR-NVFP4 --tp 4 --json
 预检按所选设备的总显存、当前空闲量和 `--gpu-memory-util` 估算预算。权重加载后，各卡按实际权重占用和剩余显存复核预算。启动时以所有参与卡中最少的可用 KV 块数为准，扣除图执行保留块。共享 GPU 上其他任务仍可能在预检后占用显存。
 
 省略 `--max-context` 可自动限制上下文。显式指定超过可用容量的值时，默认启动失败并报告上限。优先降低该值或让引擎自动选择。`--no-strict` 允许下调上限，也会放宽其他执行计划检查。服务就绪后用 `/v1/models` 的 `max_model_len` 确认单请求上限，所有并发请求共享 KV 池。
+
+如果执行计划已启用同卡 Mini-PD，可在 `onecat plan`、`onecat bench` 和 `onecat serve` 中加上 `--compact-prefill-lane`。该选项默认关闭。它将独立预填区的全卡分块上限设为 1024 token 与受限分块中的较大值，保留原有硬件要求和 SM 分配。若分块因此缩小，单独到达的长请求会先用主路径的大分块，出现短请求竞争时可在分块边界转入独立预填区。多条长请求同时到达时，较小的分块可能延长预填时间。
+
+比较开关前后的 Mini-PD 分块、预留显存和实际 KV 容量。无论是否开启此选项，若任一卡在 CUDA Graph 捕获后的空闲显存低于独立预填区的预算，启动时会跳过该分区并记录原因。已分配的 KV 池保持原大小。
 
 ### 2. Qwen3.8-27B-NVFP4（内置 MTP-4，4×V100）
 
@@ -158,13 +162,13 @@ onecat router \
 `docker/Dockerfile.v2` 构建零 PyTorch、零 Python 的极简 CUDA 12.8 运行时镜像：
 
 ```bash
-docker build -f docker/Dockerfile.v2 -t onecat:2.3.0 .
+docker build -f docker/Dockerfile.v2 -t 1catrt:2.0.0 .
 
 docker run --gpus all --ipc=host \
   -p 18000:18000 \
   -v /path/to/models:/models:ro \
   -v /path/to/onecat-cache:/var/cache/onecat \
-  onecat:2.3.0 \
+  1catrt:2.0.0 \
   serve --model /models/Qwen3.8-27B-QUASAR-NVFP4 --tp 4 --mtp-steps 4 --port 18000
 ```
 
@@ -197,7 +201,7 @@ docker run --gpus all --ipc=host \
 
 - `--api-key <SECRET>`：启用 `Authorization: Bearer` / `x-api-key` 鉴权（`/health`、`/ready`、`/metrics` 免鉴权）
 - `--cors-allow-origin none`（或显式域名）：关闭默认 `*` CORS
-- `--max-body-mb 32` / `--max-queue-depth 256` / `--request-timeout-s 600`：保护服务免受请求队列与内存耗尽
+- `--max-body-mb 32` / `--max-queue-depth 256` / `--request-timeout-s 3000`：保护服务免受请求队列与内存耗尽
 - 多模态媒体默认禁止本地 `file://` 读取与私网 SSRF（仅在受控目录下按需配置 `--allowed-local-media-path`）
 
 ### 上线前验收与基准测试

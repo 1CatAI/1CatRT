@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Layer 3 Declarative Same-GPU Mini-PD Prefill Lane Planner.
 
 //! Pure declarative planner for Same-GPU Mini-PD (hardware SM-partitioned
@@ -41,6 +42,9 @@ pub struct PrefillLanePlan {
     pub full_sms: i32,
     pub chunk_restricted: usize,
     pub chunk_full: usize,
+    /// Start a lone prompt on the wider main path until competing work arrives.
+    #[serde(default)]
+    pub prefer_main_when_idle: bool,
     pub max_concurrent_jobs: usize,
     pub estimated_vram_reserve_bytes: usize,
     pub disabled_reason: Option<String>,
@@ -144,6 +148,7 @@ impl PrefillLanePlan {
             full_sms,
             chunk_restricted: DEFAULT_CHUNK_RESTRICTED,
             chunk_full: DEFAULT_CHUNK_FULL,
+            prefer_main_when_idle: false,
             max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS,
             estimated_vram_reserve_bytes,
             disabled_reason,
@@ -212,8 +217,10 @@ impl PrefillLanePlan {
                 3_584 * 1024 * 1024
             };
         let spacious_vram = post_weights_free_vram_bytes >= SPACIOUS_LANE_MIN_FREE_VRAM_BYTES
-            || (model_cfg.family == ModelFamily::Qwen4Moe
-                && model_cfg.num_experts >= 512
+            || (matches!(
+                model_cfg.family,
+                ModelFamily::Qwen4Moe | ModelFamily::Mistral5
+            ) && model_cfg.num_experts >= 512
                 && first_gpu.total_vram_bytes >= 28 * 1024 * 1024 * 1024
                 && post_weights_free_vram_bytes >= flash_spacious_min_bytes);
         let target_chunk_full = if spacious_vram {
@@ -227,7 +234,7 @@ impl PrefillLanePlan {
             plan.disable("PP > 1 pipeline parallelism disables Same-GPU Mini-PD");
         } else if !matches!(
             model_cfg.family,
-            ModelFamily::Qwen4Moe | ModelFamily::Qwen35Dense
+            ModelFamily::Qwen4Moe | ModelFamily::Qwen35Dense | ModelFamily::Mistral5
         ) || (model_cfg.family == ModelFamily::Qwen35Dense
             && model_cfg.num_gdn_layers() == 0)
         {
@@ -316,6 +323,25 @@ impl PrefillLanePlan {
                     }
                 }
             }
+        } else if plan.enabled && model_cfg.family == ModelFamily::Mistral5 {
+            let tp = config.tp_size.max(1);
+            plan.estimated_vram_reserve_bytes =
+                crate::mistral5_config::estimate_mistral5_lane_reserve_bytes(
+                    config,
+                    model_cfg,
+                    plan.chunk_full,
+                );
+            let min_required = (plan.estimated_vram_reserve_bytes as u64)
+                .saturating_add(MIN_KV_HEADROOM_BYTES as u64);
+            if post_weights_free_vram_bytes < min_required {
+                plan.disable(format!(
+                    "free VRAM ({post_weights_free_vram_bytes} B) below Mistral5 TP={tp} lane min ({min_required} B)"
+                ));
+            } else if first_gpu.total_vram_bytes >= 28 * 1024 * 1024 * 1024 {
+                // On 32 GiB+ GPUs, halve the inter-chunk lane idle bubble while staying
+                // within `estimated_vram_reserve_bytes` (already sized for `chunk_full`).
+                plan.chunk_restricted = 2048.min(plan.chunk_full);
+            }
         }
         plan
     }
@@ -324,6 +350,16 @@ impl PrefillLanePlan {
     pub fn apply_driver_support(&mut self, supported: bool) {
         if !supported && self.enabled {
             self.disable("CUDA 12.5+ Green Context SM partitioning unsupported by host driver");
+        }
+    }
+
+    /// The private runner and its communicator have not been allocated yet.
+    pub fn apply_capture_budget(&mut self, rank: usize, free_bytes: u64) {
+        let reserve = self.estimated_vram_reserve_bytes;
+        if self.enabled && free_bytes < reserve as u64 {
+            self.disable(format!(
+                "rank {rank} has {free_bytes} bytes free after graph capture, below lane reserve {reserve}"
+            ));
         }
     }
 
@@ -458,6 +494,17 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn lane_reserve_must_still_fit_after_capture() {
+        let mut plan = PrefillLanePlan::resolve(80, 7, 0, 8 * GIB, 4, true, 8, true);
+        let reserve = plan.estimated_vram_reserve_bytes as u64;
+        plan.apply_capture_budget(0, reserve);
+        assert!(plan.enabled);
+        plan.apply_capture_budget(2, reserve - 1);
+        assert!(!plan.enabled);
+        assert!(plan.disabled_reason.unwrap().contains("rank 2"));
+    }
 
     #[test]
     fn v100_80sm_48_32_partition_and_defaults() {

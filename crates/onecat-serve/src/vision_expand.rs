@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Pure multimodal placeholder splitting, content-hash salting,
 // DeepSeek-V4.1 / Qwen-VL / SigLIP grid planning, and span expansion helpers (0 unsafe).
 
@@ -8,8 +9,9 @@ use anyhow::{Context, Result};
 use onecat_engine::VisionImageInput;
 use onecat_vision::deepseek_vit::plan_deepseek_v41_grid;
 use onecat_vision::{
-    RgbImage, VisionArch, VisionModelMetadata, fnv1a_64_image, resize_rgb_bilinear,
-    smart_resize_grid,
+    PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID, PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID,
+    PIXTRAL_DEFAULT_MAX_IMAGE_EDGE, RgbImage, VisionArch, VisionModelMetadata, fnv1a_64_image,
+    plan_pixtral_grid, resize_rgb_bicubic, smart_resize_grid,
 };
 
 use super::{AUDIO_PLACEHOLDER, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER};
@@ -66,8 +68,34 @@ fn resize_if_needed(img: RgbImage, h: usize, w: usize) -> Result<RgbImage> {
     if img.height == h && img.width == w {
         Ok(img)
     } else {
-        resize_rgb_bilinear(&img, h, w)
+        resize_rgb_bicubic(&img, h, w)
     }
+}
+
+fn push_pixtral_grid_span(
+    tokens: &mut Vec<i32>,
+    meta: &VisionModelMetadata,
+    merged_h: usize,
+    merged_w: usize,
+) -> usize {
+    let offset = tokens.len();
+    let img_tok = meta.image_token_id;
+    let brk_tok = if meta.image_break_token_id >= 0 {
+        meta.image_break_token_id
+    } else {
+        PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID
+    };
+    let end_tok = if meta.vision_end_token_id >= 0 {
+        meta.vision_end_token_id
+    } else {
+        PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID
+    };
+    tokens.reserve(merged_h * (merged_w + 1));
+    for r in 0..merged_h {
+        tokens.resize(tokens.len() + merged_w, img_tok);
+        tokens.push(if r + 1 == merged_h { end_tok } else { brk_tok });
+    }
+    offset
 }
 
 fn push_vision_span(tokens: &mut Vec<i32>, meta: &VisionModelMetadata, count: usize) -> usize {
@@ -99,6 +127,60 @@ pub(super) fn expand_single_media_item(
         let chash = salt_content_hash(base_hash, prepped.width, prepped.height, gthw);
         let toff = push_vision_span(prompt_tokens, eff, n_tok);
         let mut v = VisionImageInput::new(prepped, chash, toff, n_tok);
+        v.grid_thw = Some(gthw);
+        return Ok((v, toff, gthw));
+    }
+    if !is_video && eff.arch == VisionArch::MistralPixtral {
+        let max_edge = if eff.max_image_edge > 0 {
+            eff.max_image_edge
+        } else {
+            PIXTRAL_DEFAULT_MAX_IMAGE_EDGE
+        };
+        let default_cap = max_edge.saturating_mul(max_edge);
+        let max_px_override =
+            (eff.max_pixels > 0 && eff.max_pixels < default_cap).then_some(eff.max_pixels);
+        let pg = plan_pixtral_grid(
+            first.height,
+            first.width,
+            eff.patch_size,
+            eff.merge_size,
+            max_edge,
+            max_px_override,
+        )?;
+        let gthw = [1i32, pg.merged_h as i32, pg.merged_w as i32];
+        let chash = salt_content_hash(base_hash, pg.width, pg.height, gthw);
+        let n_prompt = pg.num_prompt_tokens();
+        let toff = push_pixtral_grid_span(prompt_tokens, eff, pg.merged_h, pg.merged_w);
+        let resized = resize_rgb_bicubic(&frames.remove(0), pg.height, pg.width)?;
+        let mut v = VisionImageInput::new(resized, chash, toff, n_prompt);
+        v.grid_thw = Some(gthw);
+        return Ok((v, toff, gthw));
+    }
+    if eff.arch == VisionArch::MuseGlimmer {
+        anyhow::ensure!(
+            !is_video,
+            "video input is not supported for this model; send pictures"
+        );
+        let cell = eff.patch_size * eff.merge_size;
+        let max_tok = eff.max_image_tokens.max(1);
+        let (ch, cw) = onecat_vision::muse_glimmer_vit::plan_muse_glimmer_grid(
+            first.height,
+            first.width,
+            cell,
+            max_tok,
+        );
+        let (h, w) = (ch * cell, cw * cell);
+        let n_tok = ch * cw;
+        let gthw = [1i32, ch as i32, cw as i32];
+        let chash = salt_content_hash(base_hash, w, h, gthw);
+        let toff = push_vision_span(prompt_tokens, eff, n_tok);
+        let img = frames.remove(0);
+        let img = if img.height == h && img.width == w {
+            img
+        } else {
+            onecat_vision::muse_glimmer_vit::resize_muse_glimmer(&img, h, w)?
+        };
+        let mut v = VisionImageInput::new(img, chash, toff, n_tok);
         v.grid_thw = Some(gthw);
         return Ok((v, toff, gthw));
     }
@@ -135,6 +217,9 @@ pub(super) fn expand_single_media_item(
     let n_tok = grid_t
         .checked_mul(g.num_merged_tokens())
         .context("vision token count overflow")?;
+    if eff.arch == VisionArch::QwenVl {
+        check_vit_item(n_tok)?;
+    }
     let gthw = [grid_t as i32, g.merged_h as i32, g.merged_w as i32];
     let chash = salt_content_hash(base_hash, g.width, g.height, gthw);
     let toff = push_vision_span(prompt_tokens, eff, n_tok);
@@ -155,4 +240,59 @@ pub(super) fn expand_single_media_item(
         v
     };
     Ok((entry, toff, gthw))
+}
+
+fn check_vit_item(tokens: usize) -> Result<()> {
+    use onecat_vision::MAX_VIT_SUBBATCH_MERGED_TOKENS as LIMIT;
+    anyhow::ensure!(
+        tokens <= LIMIT,
+        "single vision item requires {tokens} merged tokens (limit {LIMIT}); reduce max_pixels or send fewer video frames"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_item_must_fit_one_vision_subbatch() {
+        for tokens in [1, 1280, 4096] {
+            check_vit_item(tokens).unwrap();
+        }
+        for tokens in [4097, 33 * 256, 16384] {
+            let err = check_vit_item(tokens).unwrap_err().to_string();
+            assert!(err.contains("max_pixels") && err.contains("frames"));
+        }
+    }
+
+    #[test]
+    fn a_picture_made_smaller_keeps_its_thin_lines() {
+        // One white column in four: a quarter of the light, wherever the samples fall.
+        let (w, h) = (1024usize, 256usize);
+        let data = (0..h * w * 3)
+            .map(|i| if (i / 3) % w % 4 == 1 { 255 } else { 0 })
+            .collect();
+        let img = resize_if_needed(RgbImage::new(w, h, data).unwrap(), 64, 256).unwrap();
+        let inner = |y: usize, x: usize| i32::from(img.data[(y * 256 + x) * 3]);
+        for x in 8..248 {
+            assert!(
+                (inner(32, x) - 64).abs() <= 24,
+                "column {x}: {}",
+                inner(32, x)
+            );
+        }
+    }
+
+    #[test]
+    fn video_container_is_not_an_encoded_frame() {
+        for url in [
+            "data:video/mp4;base64,AQID",
+            "https://example.org/v.MP4?x=1",
+        ] {
+            let part = serde_json::json!({"video_url":{"url":url}});
+            let error = crate::media_parse::try_parse_video_part(&part, 0).unwrap_err();
+            assert!(error.contains("frames"));
+        }
+    }
 }

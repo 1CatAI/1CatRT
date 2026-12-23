@@ -1,10 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unified Acceleration Path Management Center.
 //
 // Deterministically resolves all 5 orthogonal SM70 acceleration axes from
 // `EngineConfig`, probed `DeviceInfo`, and `ModelConfig`, emitting an auditable
 // `AccelerationProfile` with explicit reasons for every active path or fallback.
 
+use crate::ArchBackend;
 use std::fmt;
 
 use onecat_ops::DeviceInfo;
@@ -163,7 +165,8 @@ impl LmHeadTop1Policy {
 pub enum CommAccelPolicy {
     DirectPushArRmsNorm,
     P2pLl1Rtt,
-    PcieHostMappedLl,
+    #[serde(alias = "pcie_host_mapped_ll")]
+    PcieLl,
     NcclRing,
     SingleGpu,
 }
@@ -173,7 +176,7 @@ impl CommAccelPolicy {
         match self {
             Self::DirectPushArRmsNorm => "direct_push_ar_rmsnorm",
             Self::P2pLl1Rtt => "p2p_ll_1rtt",
-            Self::PcieHostMappedLl => "pcie_host_mapped_ll",
+            Self::PcieLl => "pcie_ll",
             Self::NcclRing => "nccl_ring",
             Self::SingleGpu => "single_gpu",
         }
@@ -280,7 +283,9 @@ impl fmt::Display for AccelerationProfile {
 pub struct AccelerationRegistry;
 
 struct AccelContext {
-    is_sm70: bool,
+    is_native: bool,
+    is_sm70_hcx: bool,
+    arch: &'static str,
     nvlink_full_mesh: bool,
     is_tp4_nvlink: bool,
     is_tp2_or_4_nvlink: bool,
@@ -302,27 +307,20 @@ impl AccelerationRegistry {
             .filter_map(|&dev_id| hw_infos.iter().find(|h| h.device_id == dev_id))
             .collect();
 
-        let is_sm70 = !selected_hw.is_empty()
-            && selected_hw
-                .iter()
-                .all(|h| h.sm_major == 7 && h.sm_minor == 0);
-
-        let nvlink_full_mesh = if config.tp_size <= 1 {
-            true
-        } else if selected_hw.len() < config.tp_size {
-            false
+        let cc = |h: &DeviceInfo| ArchBackend::from_compute_capability(h.sm_major, h.sm_minor);
+        let first = selected_hw.first().copied().and_then(cc);
+        let is_native = matches!(first, Some(ArchBackend::Sm70 | ArchBackend::Sm86))
+            && selected_hw.iter().all(|h| cc(h) == first);
+        let arch = if first == Some(ArchBackend::Sm86) {
+            "SM86"
         } else {
-            selected_hw.iter().all(|info| {
-                selected_ids.iter().all(|&peer_id| {
-                    if peer_id == info.device_id {
-                        true
-                    } else {
-                        let bit = 1u32.checked_shl(peer_id as u32).unwrap_or(0);
-                        (info.nvlink_peers_mask & bit) != 0
-                    }
-                })
-            })
+            "SM70"
         };
+        let is_sm70_hcx = is_native && first == Some(ArchBackend::Sm70);
+
+        let nvlink_full_mesh = config.tp_size <= 1
+            || (selected_hw.len() >= config.tp_size
+                && crate::plan::has_nvlink_p2p_topology(&selected_hw, &selected_ids));
 
         let vocab_sharded = config.tp_size > 1
             && !model_cfg.tie_word_embeddings
@@ -330,10 +328,12 @@ impl AccelerationRegistry {
             && model_cfg.vocab_size.is_multiple_of(config.tp_size);
         let vocab_owned = vocab_sharded || (config.tp_size == 1 && model_cfg.vocab_size > 0);
         let ctx = AccelContext {
-            is_sm70,
+            is_native,
+            is_sm70_hcx,
+            arch,
             nvlink_full_mesh,
-            is_tp4_nvlink: is_sm70 && config.tp_size == 4 && nvlink_full_mesh,
-            is_tp2_or_4_nvlink: is_sm70
+            is_tp4_nvlink: is_native && matches!(config.tp_size, 4 | 8) && nvlink_full_mesh,
+            is_tp2_or_4_nvlink: is_native
                 && (config.tp_size == 2 || config.tp_size == 4)
                 && nvlink_full_mesh,
             is_llama_qwen: model_cfg.family == ModelFamily::Qwen35Dense
@@ -375,21 +375,20 @@ fn resolve_gemm(
     model_cfg: &ModelConfig,
     ctx: &AccelContext,
 ) -> AccelDecision<GemmAccelPolicy> {
-    if !ctx.is_sm70 {
+    if !ctx.is_native {
         return AccelDecision::fallback(
             GemmAccelPolicy::CuBlasLt,
             "non-SM70 GPU or unprobed hardware; falling back to cuBLASLt FP16",
         );
     }
+    let a = ctx.arch;
     match model_cfg.quant_scheme {
         QuantScheme::Nvfp4 if config.repack_qpn2_on_load => {
+            let tp = config.tp_size;
             let reason = if ctx.is_tp2_or_4_nvlink {
-                format!(
-                    "SM70 NVFP4 QPN2 decode + TP{} DirectPush epilogue + cuBLASLt prefill",
-                    config.tp_size
-                )
+                format!("{a} NVFP4 QPN2 decode + TP{tp} DirectPush epilogue + cuBLASLt prefill")
             } else {
-                "SM70 NVFP4 QPN2 decode + cuBLASLt prefill (no TP2/4 NVLink DirectPush)".to_string()
+                format!("{a} NVFP4 QPN2 decode + cuBLASLt prefill (no TP2/4 NVLink DirectPush)")
             };
             AccelDecision::active(GemmAccelPolicy::Nvfp4Qpn2DirectPush, reason)
         }
@@ -399,11 +398,13 @@ fn resolve_gemm(
         ),
         QuantScheme::Fp8Block => AccelDecision::active(
             GemmAccelPolicy::Fp8Qpn8,
-            "SM70 FP8 block-128 QPN8 decode GEMM + cuBLASLt FP16 prefill",
+            format!("{a} FP8 block-128 QPN8 decode GEMM + cuBLASLt FP16 prefill"),
         ),
         QuantScheme::Mxfp4 => AccelDecision::active(
             GemmAccelPolicy::Fp8Qpn8,
-            "SM70 MXFP4 model: FP8 QPN8 for dense MLA/shared projections + cuBLASLt prefill",
+            format!(
+                "{a} MXFP4 model: FP8 QPN8 for dense MLA/shared projections + cuBLASLt prefill"
+            ),
         ),
         QuantScheme::Awq | QuantScheme::Gptq | QuantScheme::W4A16 | QuantScheme::W8A16 => {
             if config.repack_qpn2_on_load {
@@ -446,37 +447,43 @@ fn resolve_moe(model_cfg: &ModelConfig, ctx: &AccelContext) -> AccelDecision<Moe
     if model_cfg.num_experts == 0 {
         return AccelDecision::fallback(MoeAccelPolicy::None, "dense model (num_experts=0)");
     }
-    if !ctx.is_sm70 {
+    if !ctx.is_native {
         return AccelDecision::fallback(
             MoeAccelPolicy::None,
             "non-SM70 GPU; SM70 fused MoE fast paths disabled",
         );
     }
-    let (e, k) = (model_cfg.num_experts, model_cfg.num_experts_per_tok);
+    let (e, k, a) = (
+        model_cfg.num_experts,
+        model_cfg.num_experts_per_tok,
+        ctx.arch,
+    );
     match (model_cfg.family, model_cfg.quant_scheme) {
-        (ModelFamily::Qwen4Moe, QuantScheme::Fp8Block) if ctx.is_tp4_nvlink => {
+        (ModelFamily::Qwen4Moe, QuantScheme::Fp8Block) if ctx.is_tp4_nvlink && ctx.is_sm70_hcx => {
             AccelDecision::active(
                 MoeAccelPolicy::SkinnyFp8Qpn8Hcx,
                 format!("SM70 TP4 NVLink skinny FP8 QPN8 MoE ({e}E top-{k}) + 1-hop HCX AR"),
             )
         }
-        (ModelFamily::Qwen4Moe, QuantScheme::Nvfp4) if ctx.is_tp4_nvlink => AccelDecision::active(
-            MoeAccelPolicy::SkinnyNvfp4Qpn2Hcx,
-            format!(
-                "SM70 TP4 NVLink skinny NVFP4 QPN2/VEC4 decode MoE ({e}E top-{k}) + 1-hop HCX AR; grouped NVFP4 prefill"
-            ),
-        ),
+        (ModelFamily::Qwen4Moe, QuantScheme::Nvfp4) if ctx.is_tp4_nvlink && ctx.is_sm70_hcx => {
+            AccelDecision::active(
+                MoeAccelPolicy::SkinnyNvfp4Qpn2Hcx,
+                format!(
+                    "SM70 TP4 NVLink skinny NVFP4 QPN2/VEC4 decode MoE ({e}E top-{k}) + 1-hop HCX AR; grouped NVFP4 prefill"
+                ),
+            )
+        }
         (_, QuantScheme::Nvfp4) => AccelDecision::active(
             MoeAccelPolicy::FusedNvfp4,
-            format!("SM70 fused NVFP4 QPN2/VEC4 MoE ({e}E top-{k}; HCX requires TP4 NVLink Qwen4)"),
+            format!("{a} fused NVFP4 QPN2/VEC4 MoE ({e}E top-{k}; HCX requires TP4 NVLink Qwen4)"),
         ),
         (_, QuantScheme::Mxfp4) => AccelDecision::active(
             MoeAccelPolicy::Mxfp4QpnOverlap,
-            format!("SM70 MXFP4 UE8M0 QPN MoE ({e}E top-{k}) + overlapped FP8 shared expert"),
+            format!("{a} MXFP4 UE8M0 QPN MoE ({e}E top-{k}) + overlapped FP8 shared expert"),
         ),
         (_, QuantScheme::Fp8Block) => AccelDecision::active(
             MoeAccelPolicy::FusedFp8,
-            format!("SM70 fused FP8 block-128 MoE ({e}E top-{k}; HCX requires TP4 NVLink Qwen4)"),
+            format!("{a} fused FP8 block-128 MoE ({e}E top-{k}; HCX requires TP4 NVLink Qwen4)"),
         ),
         (_, QuantScheme::Awq | QuantScheme::Gptq | QuantScheme::W4A16 | QuantScheme::W8A16) => {
             AccelDecision::active(
@@ -517,7 +524,7 @@ fn resolve_lm_head(
     spec_active: bool,
     has_dflash2_selector: bool,
 ) -> AccelDecision<LmHeadAccelPolicy> {
-    if !ctx.is_sm70 {
+    if !ctx.is_native {
         return AccelDecision::fallback(
             LmHeadAccelPolicy::Fp16Sharded,
             "non-SM70 GPU; using standard FP16 LM head",
@@ -526,6 +533,15 @@ fn resolve_lm_head(
     let draft_label = spec_draft_label(spec_policy);
     match model_cfg.family {
         ModelFamily::Qwen35Dense if !ctx.is_llama_qwen => {
+            // A DFlash2 pack with the candidate selector drafts through the full-vocabulary Top-K
+            // and the selector (`SpecCandidateSelector::select_greedy`), not the hot-vocabulary head.
+            let selector_draft =
+                has_dflash2_selector && spec_policy == SpecAccelPolicy::DFlash2Parallel;
+            let draft_desc = if selector_draft {
+                format!("full-vocab FP16 Top-K + CandidateSelector {draft_label} draft")
+            } else {
+                format!("HotVocab NVFP4 QPN2 {draft_label} draft")
+            };
             if ctx.vocab_owned
                 && spec_active
                 && matches!(
@@ -536,21 +552,20 @@ fn resolve_lm_head(
             {
                 AccelDecision::active(
                     LmHeadAccelPolicy::BoundedW8A8,
-                    format!(
-                        "lossless W8A8 __dp4a bounded Target Verify + HotVocab NVFP4 QPN2 {draft_label} draft"
-                    ),
+                    format!("lossless W8A8 __dp4a bounded Target Verify + {draft_desc}"),
                 )
             } else if ctx.vocab_owned && spec_active && model_cfg.hidden_size.is_multiple_of(16) {
-                let reason = if config.tp_size == 1 {
-                    format!(
-                        "HotVocab NVFP4 QPN2 {draft_label} draft head + exact FP16 full-vocab target verify"
-                    )
+                let target_desc = if config.tp_size == 1 {
+                    "exact FP16 full-vocab target verify"
                 } else {
-                    format!(
-                        "HotVocab NVFP4 QPN2 {draft_label} draft head + exact FP16 vocab-sharded target verify"
-                    )
+                    "exact FP16 vocab-sharded target verify"
                 };
-                AccelDecision::active(LmHeadAccelPolicy::HotVocabNvfp4, reason)
+                let policy = if selector_draft {
+                    LmHeadAccelPolicy::Fp16Sharded
+                } else {
+                    LmHeadAccelPolicy::HotVocabNvfp4
+                };
+                AccelDecision::active(policy, format!("{draft_desc} head + {target_desc}"))
             } else if ctx.vocab_sharded {
                 AccelDecision::active(
                     LmHeadAccelPolicy::Fp16Sharded,
@@ -633,7 +648,11 @@ fn resolve_lm_head(
                 )
             }
         }
-        ModelFamily::Inkling2 | ModelFamily::Qwen35Dense | ModelFamily::Gemma4 => {
+        ModelFamily::Inkling2
+        | ModelFamily::Qwen35Dense
+        | ModelFamily::Gemma4
+        | ModelFamily::Mistral5
+        | ModelFamily::MuseGlimmer => {
             if model_cfg.quant_scheme == QuantScheme::Fp8Block && !model_cfg.tie_word_embeddings {
                 AccelDecision::active(
                     LmHeadAccelPolicy::Fp8LmHead,
@@ -697,6 +716,7 @@ fn resolve_comm(
     model_cfg: &ModelConfig,
     ctx: &AccelContext,
 ) -> AccelDecision<CommAccelPolicy> {
+    let (a, tp) = (ctx.arch, config.tp_size);
     if config.tp_size == 1 {
         let reason = if config.pp_size > 1 {
             format!(
@@ -709,41 +729,42 @@ fn resolve_comm(
         return AccelDecision::fallback(CommAccelPolicy::SingleGpu, reason);
     }
     if !ctx.nvlink_full_mesh {
-        if ctx.is_sm70 {
+        if ctx.is_native {
             return AccelDecision::active(
-                CommAccelPolicy::PcieHostMappedLl,
+                CommAccelPolicy::PcieLl,
                 format!(
-                    "SM70 PCIe host-mapped zero-copy TP{} LL collectives (NVLink full-mesh absent; CUDA Graphs supported)",
+                    "SM70 PCIe TP{} LL collectives (NVLink full-mesh absent; probe direct P2P at startup, fall back to host mapping)",
                     config.tp_size
                 ),
             );
         }
         return AccelDecision::fallback(
             CommAccelPolicy::NcclRing,
-            format!(
-                "NVLink full-mesh absent across TP{}; falling back to NCCL Ring AllReduce",
-                config.tp_size
-            ),
+            format!("NVLink full-mesh absent across TP{tp}; falling back to NCCL Ring AllReduce"),
         );
     }
     if ctx.is_tp2_or_4_nvlink
-        && model_cfg.family == ModelFamily::Qwen35Dense
-        && !ctx.is_llama_qwen
-        && model_cfg.quant_scheme == QuantScheme::Nvfp4
-        && config.repack_qpn2_on_load
+        && ((model_cfg.family == ModelFamily::Qwen35Dense
+            && !ctx.is_llama_qwen
+            && model_cfg.quant_scheme == QuantScheme::Nvfp4
+            && config.repack_qpn2_on_load)
+            || (model_cfg.family == ModelFamily::MuseGlimmer
+                && (model_cfg.quant_scheme == QuantScheme::Fp16
+                    || (model_cfg.quant_scheme == QuantScheme::Nvfp4
+                        && config.repack_qpn2_on_load))))
     {
         return AccelDecision::active(
             CommAccelPolicy::DirectPushArRmsNorm,
-            format!(
-                "SM70 NVLink TP{} 1-stage DirectPush GEMM->mailbox + fused AR+RMSNorm",
-                config.tp_size
-            ),
+            format!("{a} NVLink TP{tp} 1-stage DirectPush GEMM->mailbox + fused AR+RMSNorm"),
         );
     }
     if ctx.is_tp4_nvlink
         && matches!(
             model_cfg.family,
-            ModelFamily::Qwen4Moe | ModelFamily::DeepseekV41
+            ModelFamily::Qwen4Moe
+                | ModelFamily::DeepseekV41
+                | ModelFamily::Mistral5
+                | ModelFamily::MuseGlimmer
         )
     {
         let pp_note = if config.pp_size > 1 {
@@ -756,13 +777,10 @@ fn resolve_comm(
             format!("SM70 NVLink TP4 1-RTT zero-barrier P2P-LL collectives{pp_note}"),
         );
     }
-    if ctx.is_sm70 {
+    if ctx.is_native {
         AccelDecision::active(
             CommAccelPolicy::P2pLl1Rtt,
-            format!(
-                "SM70 NVLink full-mesh TP{} P2P fused AR+RMSNorm",
-                config.tp_size
-            ),
+            format!("{a} NVLink full-mesh TP{tp} P2P fused AR+RMSNorm"),
         )
     } else {
         AccelDecision::fallback(

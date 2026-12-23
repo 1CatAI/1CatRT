@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Continuous Cross-Chunk PP4 Prefill Pipelining (Single & Multi-Request).
 
 use std::collections::VecDeque;
@@ -441,6 +442,15 @@ fn build_prefill_sub_step(
     } else {
         Vec::new()
     };
+    let penalty_history_seeds = if item.emits_output && !step.penalty_history_seeds.is_empty() {
+        step.penalty_history_seeds
+            .iter()
+            .filter(|(s_slot, _)| *s_slot == slot)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let pick_f32 = |v: &[f32], def: f32| -> Vec<f32> {
         if v.is_empty() {
@@ -540,6 +550,7 @@ fn build_prefill_sub_step(
         top_logprobs,
         restore_state_copies,
         save_state_copies,
+        penalty_history_seeds,
         all_greedy: sub_greedy,
         seeds: vec![step.seeds.get(s).copied().unwrap_or(0)],
         step_offset: step.step_offset,

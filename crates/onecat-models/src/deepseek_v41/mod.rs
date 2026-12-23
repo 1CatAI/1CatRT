@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1-Flash-1017 Exact Architecture Recipe & PP4 x TP4 Runner.
 //
 // Exact numerical parity with DeepSeek-V4.1-Flash-1017:
@@ -15,6 +16,7 @@
 //     KV-boundary-aligned and 10,10,10,10 packs) and per-stage CUDA Graph decode/verify capture.
 
 mod dspark;
+mod dspark_ctx;
 mod dspark_load;
 mod engram;
 mod engram_host;
@@ -26,6 +28,7 @@ mod mla;
 mod mla_dcp;
 mod mla_proj;
 mod moe;
+mod pd_kv;
 mod pp_io;
 mod types;
 mod verify;
@@ -43,6 +46,7 @@ use onecat_weights::WeightArena;
 
 use crate::blocks::{StepDeviceStaging, UnifiedLmHead};
 
+pub use pd_kv::{PdCompCacheView, PdStageKvView};
 pub use types::{
     DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DsparkDraftTicket, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS,
     PipelineStageConfig,
@@ -73,6 +77,7 @@ pub struct DeepseekV41Rank {
     end_layer: usize,
     pp_recv_comm: Option<Comm>,
     pp_send_comm: Option<Comm>,
+    dcp_comm: Option<Comm>,
     pp_recv_peer: i32,
     pp_send_peer: i32,
     pp_external_io: bool,

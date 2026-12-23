@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Strongly-Typed SGLang-Aligned Scheduler & Prefix-Cache Policy Configuration.
 //
 // Keeps `EngineConfig` within its strict <= 25-field structural ceiling while exposing first-class
@@ -101,14 +102,55 @@ impl HybridCheckpointLevelKind {
     }
 }
 
-/// Default share of post-headroom free VRAM allocated to hybrid/SWA prefix state snapshots (25%).
-pub const DEFAULT_PREFIX_STATE_VRAM_RATIO: f32 = 0.25;
+/// Default share of post-headroom free VRAM allocated to hybrid/SWA prefix state snapshots (50%).
+/// On DeepSeek-V4.1 PP4 V100-32GB, 50% scales cleanly to the 2,048-slot tier (~2.8–3.2 GiB/GPU)
+/// while retaining ~12M–19M tokens of INT8+DCP KV cache.
+pub const DEFAULT_PREFIX_STATE_VRAM_RATIO: f32 = 0.50;
 pub const MIN_PREFIX_STATE_VRAM_RATIO: f32 = 0.05;
-pub const MAX_PREFIX_STATE_VRAM_RATIO: f32 = 0.35;
+pub const MAX_PREFIX_STATE_VRAM_RATIO: f32 = 0.55;
 
 /// Default SGLang admission conservativeness multiplier (`1.0`).
 pub const DEFAULT_SCHEDULE_CONSERVATIVENESS: f32 = 1.0;
 pub const MAX_SCHEDULE_CONSERVATIVENESS: f32 = 4.0;
+
+/// Disaggregated Prefill-Decode cluster execution role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PdRole {
+    /// Standard colocated serving (runs both prefill and decode locally).
+    #[default]
+    Colocated,
+    /// Dedicated Prefill cluster (computes prompts, produces first token + drafts, exports KV over IB).
+    Prefill,
+    /// Dedicated Decode cluster (imports delta KV over IB, runs pure uninterrupted Decode/SpecDecode).
+    Decode,
+}
+
+impl PdRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Colocated => "colocated",
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "colocated" | "both" | "default" | "none" => Ok(Self::Colocated),
+            "prefill" | "p" => Ok(Self::Prefill),
+            "decode" | "d" => Ok(Self::Decode),
+            other => {
+                bail!("invalid --pd-role '{other}' (expected 'colocated', 'prefill', or 'decode')")
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_disaggregated(self) -> bool {
+        !matches!(self, Self::Colocated)
+    }
+}
 
 /// Strongly-typed SGLang-aligned scheduler & unified prefix-cache configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -123,6 +165,16 @@ pub struct SchedulerPolicyConfig {
     pub schedule_conservativeness: f32,
     #[serde(default = "default_prefix_state_vram_ratio")]
     pub prefix_state_vram_ratio: f32,
+    #[serde(default)]
+    pub pd_role: PdRole,
+    /// Cap private lane scratch while keeping the main prefill chunk unchanged.
+    #[serde(default)]
+    pub compact_prefill_lane: bool,
+    /// Auto-enable lazy-pinned L2 CPU warm prefix-state pool when `--hicache-gb` is omitted
+    /// (zero startup pinning, strictly bounded by container/PLE-safe available host RAM;
+    /// explicitly disabled when the user passes `--hicache-gb 0`).
+    #[serde(default = "default_auto_l2_state_pool")]
+    pub auto_l2_state_pool: bool,
 }
 
 fn default_schedule_conservativeness() -> f32 {
@@ -133,6 +185,10 @@ fn default_prefix_state_vram_ratio() -> f32 {
     DEFAULT_PREFIX_STATE_VRAM_RATIO
 }
 
+fn default_auto_l2_state_pool() -> bool {
+    true
+}
+
 impl Default for SchedulerPolicyConfig {
     fn default() -> Self {
         Self {
@@ -141,6 +197,9 @@ impl Default for SchedulerPolicyConfig {
             hybrid_checkpoints_level: HybridCheckpointLevelKind::ForkEndpoint,
             schedule_conservativeness: DEFAULT_SCHEDULE_CONSERVATIVENESS,
             prefix_state_vram_ratio: DEFAULT_PREFIX_STATE_VRAM_RATIO,
+            pd_role: PdRole::Colocated,
+            compact_prefill_lane: false,
+            auto_l2_state_pool: true,
         }
     }
 }
@@ -186,7 +245,7 @@ mod tests {
             HybridCheckpointLevelKind::ForkEndpoint
         );
         assert!((cfg.schedule_conservativeness - 1.0).abs() < 1e-6);
-        assert!((cfg.prefix_state_vram_ratio - 0.25).abs() < 1e-6);
+        assert!((cfg.prefix_state_vram_ratio - 0.50).abs() < 1e-6);
         assert!(cfg.validate().is_ok());
 
         assert_eq!(
@@ -222,6 +281,15 @@ mod tests {
             HybridCheckpointLevelKind::Chunked
         );
         assert!(HybridCheckpointLevelKind::parse_str("invalid").is_err());
+
+        assert_eq!(cfg.pd_role, PdRole::Colocated);
+        assert!(!PdRole::Colocated.is_disaggregated());
+        assert!(PdRole::Prefill.is_disaggregated());
+        assert!(PdRole::Decode.is_disaggregated());
+        assert_eq!(PdRole::parse_str("prefill").unwrap(), PdRole::Prefill);
+        assert_eq!(PdRole::parse_str("decode").unwrap(), PdRole::Decode);
+        assert_eq!(PdRole::parse_str("colocated").unwrap(), PdRole::Colocated);
+        assert!(PdRole::parse_str("unknown").is_err());
     }
 
     #[test]
@@ -236,7 +304,7 @@ mod tests {
                 "expected error for conservativeness={bad}"
             );
         }
-        for bad in [0.0, 0.04, 0.36, f32::NAN, f32::INFINITY] {
+        for bad in [0.0, 0.04, 0.56, f32::NAN, f32::INFINITY] {
             let cfg = SchedulerPolicyConfig {
                 prefix_state_vram_ratio: bad,
                 ..SchedulerPolicyConfig::default()
@@ -248,7 +316,7 @@ mod tests {
         }
         let edge = SchedulerPolicyConfig {
             schedule_conservativeness: 0.0,
-            prefix_state_vram_ratio: 0.35,
+            prefix_state_vram_ratio: 0.55,
             ..SchedulerPolicyConfig::default()
         };
         assert!(edge.validate().is_ok());

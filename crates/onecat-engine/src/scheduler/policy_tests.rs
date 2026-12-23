@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unit tests for Unified StepBudgetController, AdmissionWatermark,
 // SchedulePolicy (LPM vs FCFS), Aging-SRPT, PP4 Bounded-Quantum Coalescer, and ITL Telemetry.
 
@@ -39,6 +40,8 @@ fn make_seq(id: u64, prompt_len: usize, processed: usize, admitted_at: Instant) 
         gdn_slot: id as i32,
         mtp_slot: -1,
         needs_gdn_reset: false,
+        needs_engram_seed: false,
+        needs_penalty_seed: false,
         needs_ngram_prefix_seed: false,
         pending_gdn_restore: None,
         restored_prefix_hash: None,
@@ -54,6 +57,7 @@ fn make_seq(id: u64, prompt_len: usize, processed: usize, admitted_at: Instant) 
         generated_tokens: Vec::new(),
         all_tokens: vec![42; prompt_len],
         penalty_counts: Default::default(),
+        last_logprob: None,
     }
 }
 

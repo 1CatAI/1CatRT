@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — KV-load-aware scoring, worker status telemetry parsing & hot-worker Admin API.
 
 use std::fmt::Write as _;
@@ -373,7 +374,7 @@ impl PrefixAwareRouter {
         out
     }
 
-    pub(super) async fn probe_once(&self) {
+    pub(crate) async fn probe_once(&self) {
         let snapshot = self.workers();
         for w in snapshot {
             if w.is_draining() {
@@ -413,6 +414,9 @@ impl PrefixAwareRouter {
 
 /// Launches the prefix-aware DP router with background health checks and graceful shutdown.
 pub async fn serve_router(config: RouterConfig) -> Result<()> {
+    if !config.prefill_workers.is_empty() || !config.decode_workers.is_empty() {
+        return crate::router_pd::serve_pd_router(config).await;
+    }
     let state = PrefixAwareRouter::new(config.clone())?;
     let probe_state = Arc::clone(&state);
     let interval = Duration::from_secs(config.health_interval_secs.max(1));
@@ -473,7 +477,7 @@ pub async fn serve_router(config: RouterConfig) -> Result<()> {
     Ok(())
 }
 
-async fn router_shutdown_signal() {
+pub(crate) async fn router_shutdown_signal() {
     #[cfg(unix)]
     {
         let mut sigterm =

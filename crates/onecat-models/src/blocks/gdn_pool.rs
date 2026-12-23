@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Shared Hybrid GDN State Pool (`HybridGdnPool`).
 //
 // Consolidates `qwen35_dense` and `qwen4_moe` recurrent state pools:
@@ -24,7 +25,7 @@ mod gdn_slot_map;
 pub use gdn_slot_map::{
     GdnReplayTracker, GdnSlotMapper, compute_dynamic_prefix_gdn_slots,
     compute_dynamic_prefix_gdn_slots_with_kv_floor, compute_prefix_gdn_slots,
-    verify_replay_dims_eligible,
+    prefix_slots_with_ratio, verify_replay_dims_eligible,
 };
 
 /// Device buffers for one GDN linear-attention layer's recurrent state pool.
@@ -91,8 +92,22 @@ pub struct HybridGdnPool {
 
 impl HybridGdnPool {
     pub fn alloc(sess: &Session, cfg: &GdnPoolConfig, stream: OnecatStream) -> Result<Self> {
-        let qkv_dim_local =
-            2 * cfg.k_heads_local * cfg.k_head_dim + cfg.v_heads_local * cfg.v_head_dim;
+        Self::alloc_with_conv_dim(sess, cfg, 0, stream)
+    }
+
+    /// Allocates a hybrid linear-attention state pool with an optional explicit `conv_dim_local`
+    /// override (used by rank-R Householder GDP where `conv_dim = (1+R)*Hk*Dk + R*Hv*Dv`).
+    pub fn alloc_with_conv_dim(
+        sess: &Session,
+        cfg: &GdnPoolConfig,
+        conv_dim_override: i32,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let qkv_dim_local = if conv_dim_override > 0 {
+            conv_dim_override
+        } else {
+            2 * cfg.k_heads_local * cfg.k_head_dim + cfg.v_heads_local * cfg.v_head_dim
+        };
         let v_dim_local = cfg.v_heads_local * cfg.v_head_dim;
         let conv_slot_bytes =
             (qkv_dim_local as usize) * ((cfg.conv_kernel as usize).saturating_sub(1)) * 2;
@@ -303,23 +318,35 @@ impl HybridGdnPool {
         Ok(logical_slots.iter().map(|&s| mapper.translate(s)).collect())
     }
 
-    /// Thread-safe release of physical slots owned by finished/cancelled/preempted logical slots.
+    /// Main releases slots after committing any surviving verify rows, before Lane reuse.
     pub fn release_slots_shared(&self, slots: &[i32]) {
-        if slots.is_empty() {
+        if slots.is_empty() && self.replay.is_none() {
             return;
         }
         let mut mapper = self.lock_mapper_infallible();
         if !mapper.is_decoupled() {
             return;
         }
-        let mut freed = Vec::with_capacity(slots.len());
-        for &s in slots {
-            if let Some(p) = mapper.release_logical(s) {
-                freed.push(p);
-            }
+        let mut tracker = self.replay.as_ref().map(Self::lock_tracker_infallible);
+        Self::release_main_slots(&mut mapper, tracker.as_deref_mut(), slots);
+    }
+
+    fn release_main_slots(
+        mapper: &mut GdnSlotMapper,
+        mut tracker: Option<&mut GdnReplayTracker>,
+        slots: &[i32],
+    ) {
+        // When all rows finish there is no MTP sync. Only winners are in the
+        // release list, but the tracker still owns the old logical inputs.
+        if let Some(t) = &mut tracker {
+            t.reclaim_abandoned_verify_round(mapper);
         }
-        if let Some(ref r) = self.replay {
-            Self::lock_tracker_infallible(r).clear_pending_for(&freed);
+        for &slot in slots {
+            if let Some(phys) = mapper.release_logical(slot)
+                && let Some(t) = &mut tracker
+            {
+                t.clear_pending_for(&[phys]);
+            }
         }
     }
 

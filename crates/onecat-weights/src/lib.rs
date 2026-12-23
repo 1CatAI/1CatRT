@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unified Weight Container Format (.1cw, Safetensors, GGUF),
 // Streaming Loader, Pure-Rust Auto-Packer, Qwen4/DeepSeek-V4.1/Vision/PP4 Packers,
 // CPU Dequantizers, and Transparent Disk Pack Cache.
@@ -16,6 +17,7 @@ mod hf_fp8;
 mod hf_linear;
 pub mod loader;
 mod loader_io;
+pub mod loader_vision;
 pub mod lora;
 pub mod onecw_writer;
 pub mod pack_dflash2;
@@ -25,6 +27,12 @@ mod pack_dsv41_layers;
 pub mod pack_engram;
 pub mod pack_gemma4;
 pub mod pack_inkling2;
+pub mod pack_mistral5;
+mod pack_mistral5_layers;
+mod pack_mistral5_moe;
+mod pack_mistral5_vision;
+pub mod pack_muse_glimmer;
+pub mod pack_muse_glimmer_vision;
 pub mod pack_ops;
 pub mod pack_qwen4;
 mod pack_qwen4_aux;
@@ -87,6 +95,11 @@ pub use pack_engram::{
 };
 pub use pack_gemma4::{Gemma4PackMeta, Gemma4PackOptions, pack_gemma4_to_onecw};
 pub use pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
+pub use pack_mistral5::{Mistral5PackOptions, pack_mistral5_to_onecw, shard_gdp_householder_rows};
+pub use pack_muse_glimmer::{
+    MUSE_GLIMMER_VOCAB_ALIGN, MuseGlimmerPackMeta, MuseGlimmerPackOptions,
+    muse_glimmer_padded_vocab, pack_muse_glimmer_to_onecw, parse_muse_glimmer_meta,
+};
 pub use pack_qwen4::{Qwen4PackOptions, pack_qwen4_to_onecw, pack_qwen4_to_onecw_with_mtp};
 pub use pack_vision::{
     VisionTensorEntry, collect_vision_tensors, emit_vision_tensors_for_rank,
@@ -108,3 +121,4 @@ pub use safetensors::{
     SafetensorsSource, bf16_to_fp16_slice, bf16_to_fp16_vec, f32_to_fp16_slice, f32_to_fp16_vec,
 };
 pub use source::{SourceDtype, SourceFormat, SourceTensorMeta, WeightSource};
+pub use st_reader::{RawSafetensorsStore, RawStDtype, RawStMeta};

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // onecat-loc-exempt: Cohesive ContinuousScheduler core state machine, request admission, and cancellation lifecycle
 // 1Cat-vLLM 2.0.0 — Continuous Batching Scheduler with Pure Prefill/Decode Separation,
 // SGLang LPM/FCFS Admission, AdmissionWatermark, UnifiedRadixCache Checkpoints & MTP k=1..7.
@@ -8,9 +9,13 @@ mod batch;
 mod commit;
 mod detokenizer;
 mod lane;
+mod loop_guard;
+mod pd_handoff;
 mod policy;
+mod preempt;
 pub(crate) mod prefix;
 mod spec_cost;
+mod tail_snapshot;
 mod vision_prefix;
 
 use std::collections::{HashMap, VecDeque};
@@ -20,7 +25,8 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use onecat_kv::{
     HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp, HybridCheckpointLevel, HybridPrefixCache,
-    PagedKvPool, RadixEvictionPolicy,
+    L2StateCache, L2StateMetrics, PagedKvPool, RadixEvictionPolicy, StateL2DemoteOp,
+    StateL2PromoteOp,
 };
 use onecat_models::{MtpRoundInput, StepInput};
 use onecat_plan::{
@@ -37,6 +43,10 @@ pub use self::adaptive_spec::AdaptiveSpecController;
 use self::detokenizer::SeqDetokState;
 pub use self::detokenizer::{DeferredToken, decode_token_with_raw_bytes};
 pub use self::lane::LaneChunkTask;
+pub use self::pd_handoff::{
+    PdActivateDecodeSpec, PdDecodeReservation, PdDecodeReserveSpec, PdNewlyHeld, PdPrefillReady,
+    PdReserveOutcome,
+};
 pub use self::policy::{
     AdmissionWatermark, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,
 };
@@ -76,6 +86,12 @@ pub(super) struct ActiveSequence {
     pub(super) gdn_slot: i32,
     pub(super) mtp_slot: i32,
     pub(super) needs_gdn_reset: bool,
+    /// True for one Decode step after disaggregated PD handoff so `SharedEngramHost` seeds
+    /// `[prompt[pos-3], prompt[pos-2], prompt[pos-1]]` before Round-1 Engram lookup.
+    pub(super) needs_engram_seed: bool,
+    /// True for one Decode step after disaggregated PD handoff when penalties/logit_bias are
+    /// active so Stage 3 seeds `SlotPenaltyHistory` with prompt + first_token counts.
+    pub(super) needs_penalty_seed: bool,
     /// True when a model-free N-gram drafter must reset & seed `mtp_slot` from cached prompt
     /// history before its first uncached prefill chunk (`start > 0`).
     pub(super) needs_ngram_prefix_seed: bool,
@@ -104,6 +120,8 @@ pub(super) struct ActiveSequence {
     /// Incrementally maintained unique token counts (`0` = prompt-only, `>0` = generated count),
     /// populated ONLY when `req.sampling.has_penalties_or_bias()` is true (O(1) update per token).
     pub(super) penalty_counts: HashMap<i32, i32>,
+    /// Most recent sampled token's optional logprob metadata (used by PD Prefill handoff).
+    pub(super) last_logprob: Option<crate::request::TokenLogprobInfo>,
 }
 
 impl ActiveSequence {
@@ -125,6 +143,8 @@ pub struct ScheduledSeqMeta {
     pub jump_forward_tokens: Vec<i32>,
     /// Shared lock-free cancellation handle for cooperative inter-layer prefill abort.
     pub cancel: CancellationToken,
+    /// True on the very first Decode step after disaggregated PD import when penalties are active.
+    pub needs_penalty_seed: bool,
 }
 
 pub struct ScheduledStep {
@@ -137,13 +157,22 @@ pub struct ScheduledStep {
     pub save_gdn_copies: Vec<(i32, i32)>,
     /// Logical GDN slots released by finished/cancelled/preempted sequences since the previous step.
     pub released_gdn_slots: Vec<i32>,
+    /// `(src_active, dst_prefix, token_count)` window tails saved before those slots are released.
+    pub tail_saves: Vec<(i32, i32, i32)>,
     /// L1 -> L2 HiCache DMA eviction ops queued while allocating KV blocks for this step.
     pub hicache_evict_ops: Vec<HiCacheEvictOp>,
     /// L2 -> L1 HiCache DMA prefetch ops to restore warm CPU-cached KV/GDN blocks before forward.
     pub hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
+    /// Premix L1 -> L2 decoupled state demote ops (executed BEFORE `tail_saves`/promotes/saves).
+    pub state_l2_demote_ops: Vec<StateL2DemoteOp>,
+    /// Premix L2 -> L1 decoupled state promote ops (executed BEFORE `restore_gdn_copies`).
+    pub state_l2_promote_ops: Vec<StateL2PromoteOp>,
     pub(super) pinned_restore_hashes: Vec<u64>,
     /// `(seq_id, token_count, dst_prefix_slot, boundary_hash, tier)`
     pub(crate) pending_gdn_saves: Vec<(u64, usize, i32, u64, onecat_kv::CheckpointTier)>,
+    /// `(src_active, dst_prefix, token_count, boundary_hash)` window tails of prompt checkpoints
+    /// inside this step's chunks, queued as tail saves once the step has run (`tail_snapshot.rs`).
+    pub(crate) deferred_tail_saves: Vec<(i32, i32, i32, u64)>,
     /// Optional `(mtp_slot, cached_prefix_tokens)` seeds for model-free N-gram lookup drafters
     /// when a sequence begins prefill after a prefix-cache hit (`positions[0] > 0`).
     pub ngram_prefix_seeds: Vec<(i32, Vec<i32>)>,
@@ -184,10 +213,16 @@ pub struct ScheduledMtpRound {
     pub all_pure_greedy: bool,
     /// Logical GDN slots released by finished/cancelled/preempted sequences since the previous step.
     pub released_gdn_slots: Vec<i32>,
+    /// `(src_active, dst_prefix, token_count)` window tails saved before those slots are released.
+    pub tail_saves: Vec<(i32, i32, i32)>,
     /// L1 -> L2 HiCache DMA eviction ops queued while allocating MTP verify KV blocks.
     pub hicache_evict_ops: Vec<HiCacheEvictOp>,
     /// L2 -> L1 HiCache DMA prefetch ops pending from earlier L2 admissions before this round.
     pub hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
+    /// Premix L1 -> L2 decoupled state demote ops (executed BEFORE `tail_saves`).
+    pub state_l2_demote_ops: Vec<StateL2DemoteOp>,
+    /// Premix L2 -> L1 decoupled state promote ops.
+    pub state_l2_promote_ops: Vec<StateL2PromoteOp>,
 }
 
 // Hot-path per-step enum; kept inline to avoid per-step heap allocation.
@@ -213,13 +248,24 @@ pub struct StepCommitStats {
     pub mtp_accepted_tokens: usize,
     /// Raw verified speculative tokens (`j + 1` per round) before end-of-sequence/budget truncation.
     pub mtp_verified_tokens: usize,
+    /// True when `rollback_seq_len` freed >= 1 physical KV block during an MTP round commit.
+    pub rolled_back_kv_blocks: bool,
+    /// True when >= 1 physical GDN/GDP slot was returned to `free_gdn_slots` during commit.
+    pub freed_gdn_slots: bool,
 }
 
 pub struct ContinuousScheduler {
     pub(super) kv_pool: PagedKvPool,
     pub(super) hybrid_cache: Option<HybridPrefixCache>,
+    pub(super) l2_state_cache: Option<L2StateCache>,
+    pub(super) pending_state_l2_demotes: Vec<StateL2DemoteOp>,
+    pub(super) pending_state_l2_promotes: Vec<StateL2PromoteOp>,
     pub(super) free_gdn_slots: VecDeque<i32>,
     pub(super) pending_released_gdn_slots: Vec<i32>,
+    /// Window snapshots at the end of answers (`tail_snapshot.rs`).
+    pub(super) tail_snapshots: bool,
+    pub(super) pending_tail_saves: Vec<(i32, i32, i32)>,
+    pub(super) pending_tail_save_pins: Vec<(i32, u64)>,
     /// Scheduler-level L2 -> L1 HiCache DMA prefetch ops unconditionally drained into the very
     /// next dispatched GPU step so cancelling/skipping/preempting a sequence never drops DMA ops
     /// for L1 blocks already committed to `UnifiedRadixCache` / `HybridPrefixCache`.
@@ -229,6 +275,7 @@ pub struct ContinuousScheduler {
     pub(super) prefill_chunk: usize,
     pub(super) max_context: usize,
     pub(super) allow_prefix_reuse: bool,
+    pub(super) disable_local_prefill_prefix_reuse: bool,
     pub(super) allow_jump_forward: bool,
     pub(super) mtp_steps: usize,
     pub(super) mtp_max_batch: usize,
@@ -238,6 +285,8 @@ pub struct ContinuousScheduler {
     pub(super) uses_physical_kv_positions: bool,
     pub(super) supports_dynamic_k: bool,
     pub(super) uses_ngram_prefix_seed: bool,
+    /// Native shifted-MTP KV is part of each hybrid checkpoint's physical block payload.
+    pub(super) mtp_prefix_next: bool,
     pub(super) eos_token_ids: Vec<i32>,
     pub(super) vocab_size: usize,
     pub(super) lpm_max_wait_steps: u64,
@@ -254,6 +303,10 @@ pub struct ContinuousScheduler {
     pub(super) last_queue_wait_ms: f64,
     pub(super) avg_queue_wait_ms: f64,
     pub(super) queue_wait_samples: u64,
+    pub(super) pd_pending_holds: HashMap<u64, pd_handoff::PendingPdPrefill>,
+    pub(super) pd_held_prefills: HashMap<u64, pd_handoff::HeldPrefillEntry>,
+    pub(super) pd_newly_held: Vec<PdNewlyHeld>,
+    pub(super) pd_reserved_decodes: HashMap<u64, pd_handoff::ReservedPdDecode>,
 }
 
 impl ContinuousScheduler {
@@ -286,14 +339,21 @@ impl ContinuousScheduler {
         Self {
             kv_pool,
             hybrid_cache: None,
+            l2_state_cache: None,
+            pending_state_l2_demotes: Vec::new(),
+            pending_state_l2_promotes: Vec::new(),
             free_gdn_slots,
             pending_released_gdn_slots: Vec::new(),
+            tail_snapshots: false,
+            pending_tail_saves: Vec::new(),
+            pending_tail_save_pins: Vec::new(),
             pending_hicache_prefetch: Vec::new(),
             free_mtp_slots,
             max_concurrency: max_conc,
             prefill_chunk: prefill_chunk.max(1),
             max_context,
             allow_prefix_reuse,
+            disable_local_prefill_prefix_reuse: false,
             allow_jump_forward: true,
             mtp_steps,
             mtp_max_batch,
@@ -303,6 +363,7 @@ impl ContinuousScheduler {
             uses_physical_kv_positions: false,
             supports_dynamic_k: true,
             uses_ngram_prefix_seed: false,
+            mtp_prefix_next: false,
             eos_token_ids,
             vocab_size: i32::MAX as usize,
             lpm_max_wait_steps: DEFAULT_LPM_MAX_WAIT_STEPS,
@@ -319,6 +380,10 @@ impl ContinuousScheduler {
             last_queue_wait_ms: 0.0,
             avg_queue_wait_ms: 0.0,
             queue_wait_samples: 0,
+            pd_pending_holds: HashMap::new(),
+            pd_held_prefills: HashMap::new(),
+            pd_newly_held: Vec::new(),
+            pd_reserved_decodes: HashMap::new(),
         }
     }
 
@@ -336,6 +401,11 @@ impl ContinuousScheduler {
         let caps = family.capabilities();
         self.uses_physical_kv_positions = caps.uses_physical_kv_positions;
         self.supports_dynamic_k = caps.supports_dynamic_k;
+        self
+    }
+
+    pub(crate) fn with_mtp_prefix_next(mut self, enabled: bool) -> Self {
+        self.mtp_prefix_next = enabled && self.mtp_steps > 0 && self.hybrid_cache.is_some();
         self
     }
 
@@ -466,6 +536,45 @@ impl ContinuousScheduler {
         self.running.len()
     }
 
+    /// Drains newly allocated/reallocated `(block_id, generation)` updates for GPU tiered KV sync.
+    #[inline]
+    pub fn drain_dirty_kv_generations(&mut self) -> Vec<(i32, u64)> {
+        self.kv_pool.drain_dirty_generations()
+    }
+
+    /// Returns `true` when any live block exceeds the GPU L1 hot capacity (engaging Active Overflow).
+    #[inline]
+    pub fn has_active_kv_overflow(&self) -> bool {
+        self.kv_pool.has_active_overflow()
+    }
+
+    /// Returns `true` when every running sequence's optional `token_mask` is guaranteed
+    /// unconstrained across the next `num_positions` generated tokens (used to guard
+    /// `OverlapScheduler v2` lookahead so step `N+1` never overshoots a thinking budget).
+    #[inline]
+    pub fn all_running_masks_unconstrained(&self, num_positions: usize) -> bool {
+        self.running.iter().all(|seq| {
+            seq.req.token_mask.as_ref().is_none_or(|mask| {
+                let prefix = self
+                    .detok_states
+                    .get(&seq.req.id)
+                    .map_or("", |d| d.decoded_text.as_str());
+                mask.is_unconstrained_for_next(prefix, num_positions)
+            })
+        })
+    }
+
+    /// Returns `true` when Unified Active Sparse Host KV is configured (`l1_hot < total`).
+    #[inline]
+    pub fn has_tiered_kv(&self) -> bool {
+        self.kv_pool.l1_hot_blocks() < self.kv_pool.total_blocks()
+    }
+
+    #[inline]
+    pub fn kv_l1_hot_blocks(&self) -> usize {
+        self.kv_pool.l1_hot_blocks()
+    }
+
     pub fn waiting_count(&self) -> usize {
         self.waiting.len()
     }
@@ -496,6 +605,52 @@ impl ContinuousScheduler {
     #[inline]
     pub fn l2_cached_blocks(&self) -> usize {
         self.kv_pool.l2_cached_blocks()
+    }
+
+    /// Enables decoupled Premix L2 CPU warm state tier (`l2_state_slots` bounded capacity).
+    /// Also narrows L1 session soft-protection to 1 newest turn so turn `T-1` demotes smoothly
+    /// to CPU L2 rather than occupying scarce GPU L1 slots (2x active session concurrency).
+    pub fn with_l2_state_cache(mut self, l2_state_slots: usize) -> Self {
+        if l2_state_slots > 0
+            && let Some(ref mut hc) = self.hybrid_cache
+        {
+            hc.set_session_soft_protect_turns(1);
+            self.l2_state_cache = Some(L2StateCache::new(l2_state_slots));
+        }
+        self
+    }
+
+    #[inline]
+    pub fn l2_state_metrics(&self) -> L2StateMetrics {
+        self.l2_state_cache
+            .as_ref()
+            .map_or_else(L2StateMetrics::default, L2StateCache::metrics)
+    }
+
+    pub fn take_state_l2_ops(&mut self) -> (Vec<StateL2DemoteOp>, Vec<StateL2PromoteOp>) {
+        (
+            std::mem::take(&mut self.pending_state_l2_demotes),
+            std::mem::take(&mut self.pending_state_l2_promotes),
+        )
+    }
+
+    pub fn requeue_state_l2_ops(
+        &mut self,
+        demotes: &[StateL2DemoteOp],
+        promotes: &[StateL2PromoteOp],
+    ) {
+        if !demotes.is_empty() {
+            let mut r = Vec::with_capacity(demotes.len() + self.pending_state_l2_demotes.len());
+            r.extend_from_slice(demotes);
+            r.append(&mut self.pending_state_l2_demotes);
+            self.pending_state_l2_demotes = r;
+        }
+        if !promotes.is_empty() {
+            let mut r = Vec::with_capacity(promotes.len() + self.pending_state_l2_promotes.len());
+            r.extend_from_slice(promotes);
+            r.append(&mut self.pending_state_l2_promotes);
+            self.pending_state_l2_promotes = r;
+        }
     }
 
     #[inline]
@@ -559,7 +714,12 @@ impl ContinuousScheduler {
     }
 
     #[inline]
-    pub(super) fn take_released_gdn_slots(&mut self) -> Vec<i32> {
+    pub(crate) fn has_released_gdn_slots(&self) -> bool {
+        !self.pending_released_gdn_slots.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn take_released_gdn_slots(&mut self) -> Vec<i32> {
         std::mem::take(&mut self.pending_released_gdn_slots)
     }
 
@@ -664,6 +824,7 @@ impl ContinuousScheduler {
                 completion_tokens: 0,
                 logprob_info: None,
                 matched_stop: None,
+                telemetry: None,
             });
             return;
         }
@@ -688,6 +849,7 @@ impl ContinuousScheduler {
                 completion_tokens: 0,
                 logprob_info: None,
                 matched_stop: None,
+                telemetry: None,
             });
             return;
         }
@@ -825,6 +987,7 @@ impl ContinuousScheduler {
                 || self.waiting[w_idx].req.tx.is_closed()
             {
                 if let Some(entry) = self.waiting.remove(w_idx) {
+                    self.fail_pending_pd_hold(entry.req.id, "request cancelled in queue");
                     self.detok_states.remove(&entry.req.id);
                     self.promote_prefix_leader_followers(entry.req.id);
                 }
@@ -845,6 +1008,7 @@ impl ContinuousScheduler {
                 if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
                 }
+                self.fail_pending_pd_hold(seq.req.id, "request cancelled while running");
                 self.detok_states.remove(&seq.req.id);
                 self.adaptive_spec.remove_seq(seq.req.id);
                 self.kv_pool.free_sequence(seq.req.id);
@@ -878,6 +1042,7 @@ impl ContinuousScheduler {
         }
         self.free_finished_seqs(&running_ids);
         aborted += running_ids.len();
+        aborted += self.abort_all_pd_state();
         self.detok_states.clear();
         aborted
     }
@@ -928,7 +1093,9 @@ impl ContinuousScheduler {
                 completion_tokens: entry.preempted_generated_tokens.len(),
                 logprob_info: None,
                 matched_stop: None,
+                telemetry: None,
             });
+            self.fail_pending_pd_hold(seq_id, "capacity exceeded on idle engine");
             self.promote_prefix_leader_followers(seq_id);
             rejected += 1;
             if !self.waiting.is_empty()
@@ -967,6 +1134,7 @@ impl ContinuousScheduler {
                         completion_tokens: 0,
                         logprob_info: None,
                         matched_stop: None,
+                        telemetry: None,
                     });
                 }
                 continue;
@@ -985,6 +1153,7 @@ impl ContinuousScheduler {
                         completion_tokens: 0,
                         logprob_info: None,
                         matched_stop: None,
+                        telemetry: None,
                     });
                 }
                 continue;
@@ -1037,6 +1206,7 @@ impl ContinuousScheduler {
                 Ok(res) => res,
                 Err(e) => {
                     warn!(seq_id, error = %e, "failed to register KV sequence");
+                    self.fail_pending_pd_hold(seq_id, "failed to register KV sequence");
                     self.detok_states.remove(&seq_id);
                     self.promote_prefix_leader_followers(seq_id);
                     continue;
@@ -1077,6 +1247,7 @@ impl ContinuousScheduler {
                     req.sampling.stop_strings.clone(),
                     req.tx.clone(),
                 )
+                .with_queued_at(entry.enqueued_at)
             });
             let initial_uncached_tokens =
                 req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
@@ -1086,6 +1257,8 @@ impl ContinuousScheduler {
                 gdn_slot,
                 mtp_slot,
                 needs_gdn_reset: plan.needs_gdn_reset,
+                needs_engram_seed: false,
+                needs_penalty_seed: false,
                 needs_ngram_prefix_seed: self.uses_ngram_prefix_seed
                     && mtp_slot >= 0
                     && plan.cached_tokens > 0,
@@ -1103,6 +1276,7 @@ impl ContinuousScheduler {
                 generated_tokens: entry.preempted_generated_tokens,
                 all_tokens,
                 penalty_counts,
+                last_logprob: None,
             });
         }
 
@@ -1200,6 +1374,10 @@ impl ContinuousScheduler {
                         self.unpin_hybrid_hash(pin_hash);
                     }
                     self.kv_pool.free_sequence(seq.req.id);
+                    self.fail_pending_pd_hold(
+                        seq.req.id,
+                        "KV pool capacity exceeded during prefill",
+                    );
                     self.adaptive_spec.remove_seq(seq.req.id);
                     let (prompt_tokens, cached_tokens, text_delta) = self
                         .detok_states
@@ -1219,6 +1397,7 @@ impl ContinuousScheduler {
                         completion_tokens: seq.generated_tokens.len(),
                         logprob_info: None,
                         matched_stop: None,
+                        telemetry: None,
                     });
                 }
                 return None;
@@ -1260,3 +1439,7 @@ mod hybrid_checkpoint_tests;
 #[cfg(test)]
 #[path = "prefix_share_tests.rs"]
 mod prefix_share_tests;
+
+#[cfg(test)]
+#[path = "state_tier_tests.rs"]
+mod state_tier_tests;

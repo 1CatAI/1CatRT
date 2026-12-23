@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Binary Wire Codec (WireWriter/WireReader & PP Frame/Reply Serialization).
 
 use anyhow::{Result, bail};
@@ -189,6 +190,7 @@ pub(crate) struct PpStepWire {
     pub top_logprobs: Vec<usize>,
     pub restore_state_copies: Vec<(i32, i32)>,
     pub save_state_copies: Vec<(i32, i32)>,
+    pub penalty_history_seeds: Vec<(i32, Vec<(i32, i32)>)>,
     pub all_greedy: bool,
     pub seeds: Vec<u64>,
     pub step_offset: u64,
@@ -244,6 +246,7 @@ const PREFIX_DELTA_ALLOC: u8 = 0;
 const PREFIX_DELTA_PIN: u8 = 1;
 const PREFIX_DELTA_EVICT: u8 = 2;
 const PREFIX_DELTA_RELEASE_SEQ: u8 = 3;
+const PREFIX_DELTA_RELEASE_SLOT: u8 = 4;
 
 /// Compact prefix-cache control delta piggybacked inside `PpWireFrame` (zero extra network RTT)
 /// so PP Stages 1..P-1 maintain exact lockstep KV/MLA block state with Stage 0's `RadixCache`.
@@ -264,6 +267,10 @@ pub(crate) enum PrefixControlDelta {
     },
     ReleaseSeq {
         seq_id: u64,
+    },
+    /// Clears Stage-3 per-slot penalty history when a slot finishes, cancels, or is preempted.
+    ReleaseSlot {
+        slot: i32,
     },
 }
 
@@ -297,6 +304,10 @@ impl PrefixControlDelta {
                 w.u8(PREFIX_DELTA_RELEASE_SEQ);
                 w.u64(*seq_id);
             }
+            Self::ReleaseSlot { slot } => {
+                w.u8(PREFIX_DELTA_RELEASE_SLOT);
+                w.i32(*slot);
+            }
         }
     }
 
@@ -326,6 +337,10 @@ impl PrefixControlDelta {
             PREFIX_DELTA_RELEASE_SEQ => {
                 let seq_id = r.u64()?;
                 Ok(Self::ReleaseSeq { seq_id })
+            }
+            PREFIX_DELTA_RELEASE_SLOT => {
+                let slot = r.i32()?;
+                Ok(Self::ReleaseSlot { slot })
             }
             other => bail!("unexpected PrefixControlDelta tag {other}"),
         }
@@ -528,6 +543,7 @@ impl PpWireFrame {
                     top_logprobs: ext.top_logprobs,
                     restore_state_copies: ext.restore_state_copies,
                     save_state_copies: ext.save_state_copies,
+                    penalty_history_seeds: ext.penalty_history_seeds,
                     all_greedy,
                     seeds,
                     step_offset,

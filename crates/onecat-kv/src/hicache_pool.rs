@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — L2 HiCache integration, two-tier L1+L2 prefix restore & live Radix digest
 // for `PagedKvPool`.
 
@@ -17,7 +18,8 @@ impl PagedKvPool {
     /// Enables the bounded L2 CPU host HiCache backing evicted L1 KV blocks & GDN snapshots.
     pub fn enable_hicache(&mut self, max_bytes: usize, bytes_per_block: usize) {
         if max_bytes > 0 && bytes_per_block > 0 {
-            self.hicache = Some(L2HostHiCache::new(max_bytes, bytes_per_block));
+            self.hicache =
+                Some(L2HostHiCache::new(max_bytes, bytes_per_block).with_dcp_size(self.dcp_size));
         } else {
             self.hicache = None;
         }
@@ -280,7 +282,7 @@ impl PagedKvPool {
                 let m = self.radix.match_and_pin(key.as_slice(), max_match);
                 let l1_matched = m.blocks.len();
                 for &phys_id in &m.blocks {
-                    self.blocks[phys_id as usize].ref_count += 1;
+                    self.inc_block_ref(phys_id);
                 }
                 block_table = m.blocks;
                 radix_leaf = m.last_node;
@@ -314,12 +316,22 @@ impl PagedKvPool {
                         if self.free_blocks() <= 1 {
                             break;
                         }
-                        let still_in_l2 = self.hicache.as_ref().is_some_and(|l2| l2.contains(h));
-                        if !still_in_l2 {
+                        let Some(req_shard) =
+                            self.hicache.as_ref().and_then(|l2| l2.dcp_shard_of(h))
+                        else {
                             break;
-                        }
-                        let Ok(dst_l1) = self.alloc_block_for_logical(block_table.len()) else {
-                            break;
+                        };
+                        let dst_l1 = if self.dcp_size > 1 {
+                            let shard = usize::from(req_shard);
+                            let Some(id) = self.alloc_block_for_dcp_shard(shard) else {
+                                break;
+                            };
+                            id as i32
+                        } else {
+                            let Ok(id) = self.alloc_block_for_logical(block_table.len()) else {
+                                break;
+                            };
+                            id
                         };
                         let dst_gdn = gdn_dst_slot_for_hash(h);
                         let op_opt = self

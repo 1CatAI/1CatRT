@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Anthropic Messages API (/v1/messages) DTOs & template conversion helpers.
 
 use std::collections::HashMap;
@@ -137,6 +138,14 @@ pub struct AnthropicMessagesRequest {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub top_k: Option<i32>,
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
     #[serde(default)]
     pub stream: bool,
     #[serde(default)]

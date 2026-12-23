@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Load-time GPU weight packing for LM head, FP8 MoE QPN8, mHC, GDN, and QSA (safe Rust).
 
 use anyhow::Result;
@@ -402,6 +403,7 @@ pub(super) fn pack_hc_and_attn_weights(
     use_hc: bool,
     tp_size: usize,
     nvlink_full_mesh: bool,
+    total_vram_bytes: u64,
     rank: usize,
     hidden_size: i32,
     hc_count: i32,
@@ -410,6 +412,23 @@ pub(super) fn pack_hc_and_attn_weights(
 ) -> Result<()> {
     // Pack HC weights only when `use_hc` is enabled; still pack GDN & Attention INT8-QPN8
     // decode weights for non-HC models (Qwen3.5/3.6-MoE).
+    // On tight <24 GiB PCIe/non-1hop cards (#1930), skip the ~658 MiB optional `pack_hc_m8` copy
+    // (`hc.rs` falls back cleanly to cuBLAS `hc_mix_fast`). On ALL <24 GiB cards (including 16 GiB
+    // NVLink, #1951), guard optional INT8-QPN8 decode packs against live free VRAM headroom so
+    // startup and eager graph capture never OOM.
+    let use_hc_1hop = tp_size == 4 && nvlink_full_mesh;
+    let tight_vram = total_vram_bytes > 0 && total_vram_bytes < 24 * 1024 * 1024 * 1024;
+    let skip_opt_hc_m8 = !use_hc_1hop && tight_vram;
+    let has_opt_m8_headroom = |needed_bytes: usize| -> bool {
+        if !tight_vram {
+            return true;
+        }
+        onecat_ops::runtime::device_query(sess.device_id())
+            .ok()
+            .is_none_or(|info| {
+                (info.free_vram_bytes as usize) >= needed_bytes.saturating_add(512 * 1024 * 1024)
+            })
+    };
 
     let pack_hc_m8 = |hc: &mut HcWeights| -> Result<()> {
         if hidden_size == 2048
@@ -513,11 +532,10 @@ pub(super) fn pack_hc_and_attn_weights(
         Ok(())
     };
 
-    let use_hc_1hop = tp_size == 4 && nvlink_full_mesh;
     if use_hc && let Some(ref mut fhc) = *final_hc {
         if use_hc_1hop {
             pack_hc_1hop(fhc)?;
-        } else {
+        } else if !skip_opt_hc_m8 {
             pack_hc_m8(fhc)?;
         }
     }
@@ -527,14 +545,14 @@ pub(super) fn pack_hc_and_attn_weights(
             if let Some(ref mut ahc) = layer.attn_hc {
                 if use_hc_1hop {
                     pack_hc_1hop(ahc)?;
-                } else {
+                } else if !skip_opt_hc_m8 {
                     pack_hc_m8(ahc)?;
                 }
             }
             if let Some(ref mut mhc) = layer.mlp_hc {
                 if use_hc_1hop {
                     pack_hc_1hop(mhc)?;
-                } else {
+                } else if !skip_opt_hc_m8 {
                     pack_hc_m8(mhc)?;
                 }
             }
@@ -555,9 +573,12 @@ pub(super) fn pack_hc_and_attn_weights(
                 ) = (&gdn.in_proj_qkv, &gdn.in_proj_z)
                     && *qk == *zk
                 {
+                    let est_bytes = ((*qn + *zn) as usize) * (*qk as usize) + 64 * 1024;
                     // Quantize qkv + z to K=128 signed-INT8 QPN8 while keeping
                     // GDN b/a projections in exact FP16 (fused in the same launch!).
-                    if let Some(pw) = pack_m8_concat(sess, &[(*qw, *qn), (*zw, *zn)], *qk, stream)?
+                    if has_opt_m8_headroom(est_bytes)
+                        && let Some(pw) =
+                            pack_m8_concat(sess, &[(*qw, *qn), (*zw, *zn)], *qk, stream)?
                     {
                         gdn.m8_in_proj = Some(pw);
                         gdn.m8_in_ns = [*qn, *zn];
@@ -611,7 +632,9 @@ pub(super) fn pack_hc_and_attn_weights(
                         }
                     }
                 }
-                gdn.m8_out_proj = pack_m8_single(sess, &gdn.out_proj, stream)?;
+                if has_opt_m8_headroom((hidden_size as usize) * (hidden_size as usize)) {
+                    gdn.m8_out_proj = pack_m8_single(sess, &gdn.out_proj, stream)?;
+                }
             }
             Qwen4AttnBlock::FullOrQsa(attn) => {
                 if let (
@@ -674,7 +697,12 @@ pub(super) fn pack_hc_and_attn_weights(
                             cnt += 1;
                             has_idx = true;
                         }
-                        if let Some(pw) = pack_m8_concat(sess, &slices, *qk, stream)? {
+                        let est_bytes = slices.iter().map(|&(_, n)| n as usize).sum::<usize>()
+                            * (*qk as usize)
+                            + 64 * 1024;
+                        if has_opt_m8_headroom(est_bytes)
+                            && let Some(pw) = pack_m8_concat(sess, &slices, *qk, stream)?
+                        {
                             attn.m8_in_proj = Some(pw);
                             attn.m8_in_ns = ns;
                             attn.m8_in_count = cnt;
@@ -683,7 +711,9 @@ pub(super) fn pack_hc_and_attn_weights(
                         }
                     }
                 }
-                attn.m8_o_proj = pack_m8_single(sess, &attn.o_proj, stream)?;
+                if has_opt_m8_headroom((hidden_size as usize) * (hidden_size as usize)) {
+                    attn.m8_o_proj = pack_m8_single(sess, &attn.o_proj, stream)?;
+                }
             }
         }
     }

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — HTTP/SSE streaming proxy handlers for the Prefix-Aware DP Router.
 
 use std::sync::Arc;
@@ -168,6 +169,7 @@ pub fn build_dp_router(state: Arc<PrefixAwareRouter>) -> Router {
         .route("/v1/embeddings", post(proxy_embeddings_handler))
         .route("/v1/responses", post(proxy_inference_handler))
         .route("/v1/messages", post(proxy_inference_handler))
+        .route("/v1/messages/count_tokens", post(proxy_tokenize_handler))
         .route("/tokenize", post(proxy_tokenize_handler))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),

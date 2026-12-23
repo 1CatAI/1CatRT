@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — OpenAI Responses API (/v1/responses) DTOs & HTTP handler.
 
 use std::sync::Arc;
@@ -30,7 +31,9 @@ use crate::grammar::{
 };
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
-use crate::openai::openai_prompt::{openai_kv_capacity_error, validate_kv_capacity};
+use crate::openai::openai_prompt::{
+    ReasoningParse, openai_finish_reason_error, resolve_reasoning_parse, validate_kv_capacity,
+};
 use crate::openai::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
     resolve_openai_thinking_controls, validate_sampling_input, wrap_thinking_budget,
@@ -89,6 +92,10 @@ pub struct ResponsesRequest {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<i32>,
+    pub min_p: Option<f32>,
+    pub repetition_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
     pub seed: Option<u64>,
     pub stop: Option<StopParam>,
     #[serde(default)]
@@ -296,6 +303,11 @@ pub(crate) fn finalize_responses_nonstream(
     Ok(body)
 }
 
+fn responses_bad_request(guard: ActiveRequestGuard, msg: impl Into<String>) -> Response {
+    guard.finish_err();
+    openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg.into())
+}
+
 pub async fn responses_handler(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -313,30 +325,27 @@ pub async fn responses_handler(
         temperature: req.temperature,
         top_p: req.top_p,
         top_k: req.top_k,
+        min_p: req.min_p,
+        repetition_penalty: req.repetition_penalty,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
         max_tokens: req.max_output_tokens,
         ..SamplingValidationInput::default()
     }) {
-        guard.finish_err();
-        return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
+        return responses_bad_request(guard, err);
     }
 
     let constraint = match req.text.as_ref().and_then(|t| t.format.as_ref()) {
         Some(fmt) => match JsonSchemaCompiler::compile(fmt) {
             Ok(c) => c,
-            Err(err) => {
-                guard.finish_err();
-                return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
-            }
+            Err(err) => return responses_bad_request(guard, err),
         },
         None => None,
     };
 
     let tool_choice = match parse_openai_tool_choice(req.tool_choice.as_ref()) {
         Ok(tc) => tc,
-        Err(err) => {
-            guard.finish_err();
-            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
-        }
+        Err(err) => return responses_bad_request(guard, err),
     };
     let parallel_tool_calls = req.parallel_tool_calls.unwrap_or(true);
     let normalized_tools = req.tools.as_deref().map(normalize_responses_tools);
@@ -366,14 +375,10 @@ pub async fn responses_handler(
         should_store,
     ) {
         Ok(res) => res,
-        Err(err) => {
-            guard.finish_err();
-            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
-        }
+        Err(err) => return responses_bad_request(guard, err),
     };
     if let Err(err) = validate_tool_result_references_with_mode(&msgs, resolved_prev_id.is_some()) {
-        guard.finish_err();
-        return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
+        return responses_bad_request(guard, err);
     }
     if should_store
         && let Err(err) = global_responses_store()
@@ -392,17 +397,17 @@ pub async fn responses_handler(
     }
 
     let reasoning_effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
-    let (enable_thinking, thinking_budget) = resolve_openai_thinking_controls(
+    let (explicit_et, thinking_budget) = resolve_openai_thinking_controls(
         reasoning_effort.map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off")),
         req.thinking_token_budget,
         None,
     );
-    let parse_reasoning = enable_thinking != Some(false)
-        || matches!(
-            state.parser_family,
-            ParserFamily::Gemma4 | ParserFamily::Inkling2
+    let (enable_thinking, extra_kwargs) =
+        crate::openai::openai_prompt::apply_default_kwargs_for_responses(
+            state.ops.config.default_chat_template_kwargs.as_ref(),
+            explicit_et,
+            reasoning_effort.is_some(),
         );
-
     let rendered = state.chat_renderer.render(
         &msgs,
         &RenderOptions {
@@ -410,11 +415,13 @@ pub async fn responses_handler(
             enable_thinking,
             reasoning_effort,
             tools: tool_choice.template_tools(tools_slice),
-            extra_kwargs: None,
+            extra_kwargs: extra_kwargs.as_ref(),
         },
     );
-    let implicit_thinking = enable_thinking != Some(false)
-        && (rendered.implicit_thinking || rendered.text.trim_end().ends_with("<think>"));
+    let ReasoningParse {
+        parse_reasoning,
+        implicit_thinking,
+    } = resolve_reasoning_parse(enable_thinking, state.parser_family, &rendered);
     let constraint = constraint.map(|c| {
         if parse_reasoning && !implicit_thinking && c.kind.is_json() {
             c.with_optional_thinking(state.parser_family)
@@ -432,10 +439,7 @@ pub async fn responses_handler(
         },
     ) {
         Ok(c) => c,
-        Err(err) => {
-            guard.finish_err();
-            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
-        }
+        Err(err) => return responses_bad_request(guard, err),
     };
 
     let request_bounds = vision_input::VisionPixelBounds {
@@ -466,14 +470,7 @@ pub async fn responses_handler(
                         p.mrope_position_delta,
                     )
                 }
-                Err(e) => {
-                    guard.finish_err();
-                    return openai_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        e.to_string(),
-                    );
-                }
+                Err(e) => return responses_bad_request(guard, e.to_string()),
             }
         } else {
             let t_tok = Instant::now();
@@ -482,14 +479,7 @@ pub async fn responses_handler(
                     span.record_tokenize(t_tok.elapsed());
                     (toks, Vec::new(), None, 0)
                 }
-                Err(e) => {
-                    guard.finish_err();
-                    return openai_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        e.to_string(),
-                    );
-                }
+                Err(e) => return responses_bad_request(guard, e.to_string()),
             }
         };
     let prompt_len = prompt_tokens.len();
@@ -509,8 +499,7 @@ pub async fn responses_handler(
         }
     };
     if let Err(msg) = validate_kv_capacity(&state, prompt_len) {
-        guard.finish_err();
-        return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+        return responses_bad_request(guard, msg);
     }
     let sampling = build_sampling_params_with_defaults(
         &state.default_sampling,
@@ -518,6 +507,10 @@ pub async fn responses_handler(
             temperature: req.temperature,
             top_p: req.top_p,
             top_k: req.top_k,
+            min_p: req.min_p,
+            repetition_penalty: req.repetition_penalty,
+            presence_penalty: req.presence_penalty,
+            frequency_penalty: req.frequency_penalty,
             max_tokens,
             stop_strings: req.stop.map_or_else(Vec::new, StopParam::into_vec),
             seed: req.seed,
@@ -536,10 +529,7 @@ pub async fn responses_handler(
         implicit_thinking,
     ) {
         Ok(m) => m,
-        Err(err) => {
-            guard.finish_err();
-            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
-        }
+        Err(err) => return responses_bad_request(guard, err),
     };
     let token_mask = wrap_thinking_budget(
         base_mask,
@@ -620,21 +610,20 @@ pub async fn responses_handler(
         completion_tokens,
         cached_tokens,
     } = collected;
-    let effective_implicit = implicit_thinking
-        || (parse_reasoning
-            && matches!(
-                parser_family.reasoning_style(),
-                ReasoningStyle::ThinkTag { .. }
-            )
-            && !full_text.contains("<think>")
-            && full_text.contains("</think>"));
+    let effective_implicit = resolve_responses_implicit_thinking(
+        parser_family,
+        implicit_thinking,
+        parse_reasoning,
+        &full_text,
+    );
     let mut parser = OutputStreamParser::with_tool_schemas(
         parser_family,
         effective_implicit,
         parse_reasoning,
         parse_tools,
         tool_schemas,
-    );
+    )
+    .with_buffered_tool_calls();
     let mut events = parser.push(&full_text);
     events.extend(parser.finish_with_stop(finish, matched_stop.as_deref()));
     let had_truncated_tool_call = parser.had_truncated_tool_call();
@@ -750,8 +739,9 @@ pub(crate) async fn collect_responses_nonstream(
             completion_tokens,
         )));
     };
-    if finish.is_capacity_error() {
-        return Err(Box::new(openai_kv_capacity_error(
+    if finish.is_error() {
+        return Err(Box::new(openai_finish_reason_error(
+            finish,
             guard,
             span,
             prompt_len,
@@ -776,6 +766,25 @@ pub(crate) async fn collect_responses_nonstream(
             cached_tokens,
         },
     ))
+}
+
+pub(crate) fn resolve_responses_implicit_thinking(
+    family: ParserFamily,
+    implicit_thinking: bool,
+    parse_reasoning: bool,
+    text: &str,
+) -> bool {
+    implicit_thinking
+        || (parse_reasoning
+            && match family.reasoning_style() {
+                ReasoningStyle::ThinkTag { .. } => {
+                    !text.contains("<think>") && text.contains("</think>")
+                }
+                ReasoningStyle::MistralThink => {
+                    !text.contains("[THINK]") && text.contains("[/THINK]")
+                }
+                _ => false,
+            })
 }
 
 #[cfg(test)]

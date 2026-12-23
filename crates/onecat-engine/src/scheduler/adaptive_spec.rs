@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.2 — Hysteresis-Protected Graph-Friendly Adaptive Speculative Controller (`spec_dynamic`).
 
 use std::collections::{BTreeMap, HashMap};
@@ -10,14 +11,14 @@ const EMA_ALPHA: f32 = 0.25;
 /// Consecutive rounds required below/above threshold before changing tier (prevents thrashing).
 const HYSTERESIS_STREAK: u8 = 2;
 
-/// Thresholds for `max_k <= 4`: shrinking `4 -> 3` evicts the Fixed-K CUDA Graph into eager mode
-/// (`+1.5 ms` launch penalty vs `-0.2 ms` compute saved), so stay at `max_k` until acceptance is
+/// Thresholds for 2-tier drafters (`max_k <= 2`): stay at `max_k` until acceptance is
 /// genuinely collapsed (`< 0.25` sustained) and then jump directly to `min_k`.
 const SHRINK_SMALL_K_THRESHOLD: f32 = 0.25;
 const RECOVER_SMALL_K_THRESHOLD: f32 = 0.50;
 
-/// Thresholds for wider drafters (`max_k > 4`, e.g. DFlash2-7 / DSpark-5): step down only along
-/// graph/tensorcore-friendly widths (`max_k -> mid_k -> min_k`) with hysteresis deadbands.
+/// Thresholds for 3-tier drafters (`max_k >= 3`, e.g. MTP-3 `[3, 2, 1]`, MTP-4 `[4, 2, 1]`,
+/// DFlash2-7 `[7, 3, 1]`): step down only along graph-friendly widths (`max_k -> mid_k -> min_k`)
+/// with hysteresis deadbands.
 const SHRINK_WIDE_TO_MID_THRESHOLD: f32 = 0.35;
 const RECOVER_WIDE_TO_MAX_THRESHOLD: f32 = 0.55;
 const SHRINK_WIDE_TO_MIN_THRESHOLD: f32 = 0.20;
@@ -68,8 +69,8 @@ impl AdaptiveSpecController {
     /// Creates a controller with fixed upper bound `max_k` and dynamic adaptation toggle `enabled`.
     pub fn new(max_k: usize, enabled: bool) -> Self {
         let min_k = usize::from(max_k >= 1);
-        let mid_k = if max_k >= 4 {
-            (max_k / 2).max(min_k)
+        let mid_k = if max_k >= 3 {
+            (max_k / 2).max(2)
         } else {
             min_k
         };
@@ -213,7 +214,7 @@ impl AdaptiveSpecController {
             return;
         }
 
-        // 3-tier drafters (`max_k >= 4`, e.g. DFlash2-7 `[7, 3, 1]`, MTP-4 `[4, 2, 1]`).
+        // 3-tier drafters (`max_k >= 3`: DFlash2-7 `[7, 3, 1]`, MTP-4 `[4, 2, 1]`, MTP-3 `[3, 2, 1]`).
         if st.active_k >= self.max_k {
             if st.ema < SHRINK_WIDE_TO_MID_THRESHOLD {
                 st.low_streak = st.low_streak.saturating_add(1);
@@ -604,7 +605,7 @@ mod tests {
         );
         assert_eq!(
             AdaptiveSpecController::new(3, true).default_tiers(),
-            vec![3, 1]
+            vec![3, 2, 1]
         );
 
         // Captured graphs only have [7, 3] (NOT 1!) for buckets 1 and 4.
@@ -707,5 +708,68 @@ mod tests {
             "expected recovery back to k=7 on sustained full accepts, got {:?}",
             trajectories[0]
         );
+    }
+
+    #[test]
+    fn mtp3_steps_down_smoothly_via_k2_and_clamps_to_captured_tiers() {
+        let mut ctrl =
+            AdaptiveSpecController::new(3, true).with_captured_spec_ks(vec![(1, vec![3, 2, 1])]);
+        assert_eq!(ctrl.default_tiers(), vec![3, 2, 1]);
+        assert_eq!(ctrl.allowed_ks_for_rows(1), Some(vec![3, 2, 1]));
+        assert_eq!(ctrl.active_k_for_batch(&[1]), 3);
+
+        // Sustained 0/3 misses step down smoothly 3 -> 2 before collapsing to 1.
+        for _ in 0..4 {
+            ctrl.observe_round(1, 0, 3);
+        }
+        assert_eq!(ctrl.active_k_for_batch(&[1]), 2);
+        for _ in 0..2 {
+            ctrl.observe_round(1, 0, 2);
+        }
+        assert_eq!(ctrl.active_k_for_batch(&[1]), 1);
+
+        // Sustained accepts recover cleanly back to k=3.
+        for _ in 0..4 {
+            ctrl.observe_round(1, 1, 1);
+        }
+        assert_eq!(ctrl.active_k_for_batch(&[1]), 3);
+
+        // Hard Zero-Eager Invariant: when only [3, 1] are captured, raw k=2 clamps to 3.
+        let mut clamped =
+            AdaptiveSpecController::new(3, true).with_captured_spec_ks(vec![(1, vec![3, 1])]);
+        for _ in 0..4 {
+            clamped.observe_round(1, 0, 3);
+        }
+        assert_eq!(clamped.active_k_for_batch(&[1]), 3);
+        for _ in 0..2 {
+            clamped.observe_round(1, 0, 3);
+        }
+        assert_eq!(clamped.active_k_for_batch(&[1]), 1);
+    }
+
+    #[test]
+    fn bucket_capped_spec_widths_narrow_at_high_concurrency_and_keep_track_a_fixed() {
+        let tiers = vec![
+            (1, vec![7, 4, 2, 1]),
+            (2, vec![7, 4, 2, 1]),
+            (4, vec![7, 4, 2, 1]),
+            (8, vec![4, 2, 1]),
+            (16, vec![3, 2, 1]),
+        ];
+        let dyn_ctrl = AdaptiveSpecController::new(7, true).with_captured_spec_ks(tiers.clone());
+        let ids: Vec<u64> = (1..=16).collect();
+        assert_eq!(dyn_ctrl.active_k_for_batch(&ids[..1]), 7);
+        assert_eq!(dyn_ctrl.active_k_for_batch(&ids[..2]), 7);
+        assert_eq!(dyn_ctrl.active_k_for_batch(&ids[..4]), 7);
+        assert_eq!(dyn_ctrl.active_k_for_batch(&ids[..8]), 4);
+        assert_eq!(dyn_ctrl.active_k_for_batch(&ids[..16]), 3);
+        assert_eq!(dyn_ctrl.allowed_ks_for_rows(8), Some(vec![4, 2, 1]));
+        assert_eq!(dyn_ctrl.allowed_ks_for_rows(16), Some(vec![3, 2, 1]));
+
+        // Track A (`--no-spec-dynamic`) stays strictly fixed at `max_k` for all rows.
+        let fixed = AdaptiveSpecController::new(7, false);
+        assert_eq!(fixed.active_k_for_batch(&ids[..1]), 7);
+        assert_eq!(fixed.active_k_for_batch(&ids[..8]), 7);
+        assert_eq!(fixed.active_k_for_batch(&ids[..16]), 7);
     }
 }

@@ -1,5 +1,6 @@
 // onecat-loc-exempt: Cohesive HybridPrefixCache FlashStates cost model, session protection, and state-slot lifecycle
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Lossless Hybrid Prefix Cache for recurrent/SWA checkpoints
 // (Qwen4, Qwen3.8-27B, Inkling2, DeepSeek-V4.1) synchronized with `UnifiedRadixCache`
 // via FlashStates `state_cost`, Unit Eviction, and optional session soft-protection.
@@ -36,6 +37,7 @@ pub struct HybridPrefixCache {
     eviction_policy: RadixEvictionPolicy,
     checkpoint_level: HybridCheckpointLevel,
     session_history: HashMap<u64, VecDeque<u64>>,
+    session_soft_protect_turns: usize,
     detached_evictions: Vec<DetachedStateEviction>,
     tick: u64,
     aging_clock: f64,
@@ -70,7 +72,7 @@ impl HybridPrefixCache {
         // checkpoints to zero, while small/tight pools (`cap < 64`, e.g. `cap=17` at C=16) keep
         // full `Endpoint` capacity (`RSI-0076` / `RSI-0081`).
         let periodic_reserve = if gdn_checkpoint_slots >= 64 {
-            (gdn_checkpoint_slots / 8).clamp(4, 128)
+            (gdn_checkpoint_slots / 8).clamp(4, 256)
         } else {
             0
         };
@@ -87,6 +89,7 @@ impl HybridPrefixCache {
             eviction_policy: RadixEvictionPolicy::default(),
             checkpoint_level: HybridCheckpointLevel::default(),
             session_history: HashMap::new(),
+            session_soft_protect_turns: SESSION_SOFT_PROTECT_TURNS,
             detached_evictions: Vec::new(),
             tick: 0,
             aging_clock: 0.0,
@@ -122,6 +125,19 @@ impl HybridPrefixCache {
     pub fn checkpoint_level(&self) -> HybridCheckpointLevel {
         self.checkpoint_level
     }
+    /// Protect one interior point per eight slots if two slots per admitted sequence fit.
+    /// Sub-eight and C+1 pools keep their full endpoint capacity.
+    pub fn with_endpoint_capacity(mut self, concurrency: usize) -> Self {
+        let cap = self.gdn_slot_capacity;
+        if cap < 64 && cap / 2 >= concurrency.max(1) {
+            self.default_periodic_reserve = cap / 8;
+            if self.checkpoint_level != HybridCheckpointLevel::Minimal {
+                self.periodic_reserve = self.default_periodic_reserve;
+            }
+        }
+        self
+    }
+
     pub fn set_checkpoint_level(&mut self, level: HybridCheckpointLevel) {
         self.checkpoint_level = level;
         match level {
@@ -186,9 +202,16 @@ impl HybridPrefixCache {
         }
     }
 
+    /// Configures session soft-protection depth: `1` when decoupled L2 State Tier is active
+    /// (keeps newest turn hot in GPU L1 while demoting turn `T-1` cleanly to CPU L2, doubling
+    /// effective L1 session concurrency) and `2` when GPU-only.
+    pub fn set_session_soft_protect_turns(&mut self, turns: usize) {
+        self.session_soft_protect_turns = turns.max(1);
+    }
+
     /// Associates `block_hash` with logical `session_id` (SGLang `--enable-session-radix-cache`
-    /// semantics): keeps up to the newest 2 active endpoint turns per session protected and
-    /// demotes older non-fork unpinned turns in the same session to `CheckpointTier::Superseded`.
+    /// semantics): keeps up to `session_soft_protect_turns` newest active endpoint turns per
+    /// session protected and demotes older non-fork unpinned turns to `CheckpointTier::Superseded`.
     pub fn record_session_checkpoint(&mut self, session_id: u64, block_hash: u64) {
         if let Some(entry) = self.entries.get_mut(&block_hash) {
             entry.session_id = Some(session_id);
@@ -196,10 +219,11 @@ impl HybridPrefixCache {
             return;
         }
         let clock = self.aging_clock;
+        let max_turns = self.session_soft_protect_turns.max(1);
         let hist = self.session_history.entry(session_id).or_default();
         hist.retain(|&h| h != block_hash && self.entries.contains_key(&h));
         hist.push_back(block_hash);
-        while hist.len() > SESSION_SOFT_PROTECT_TURNS {
+        while hist.len() > max_turns {
             let Some(old_hash) = hist.pop_front() else {
                 break;
             };
@@ -411,6 +435,24 @@ impl HybridPrefixCache {
         }
     }
 
+    /// Pins a checkpoint whose own copy has not run yet, so that nothing reads or reuses its slot.
+    /// Unlike [`Self::pin`] this is no sign of a second reader.
+    pub fn pin_for_save(&mut self, block_hash: u64) -> bool {
+        let pinned = self.pin(block_hash);
+        if let Some(e) = self.entries.get_mut(&block_hash) {
+            e.save_pins += 1;
+        }
+        pinned
+    }
+
+    /// Releases one [`Self::pin_for_save`].
+    pub fn unpin_saved(&mut self, block_hash: u64) -> bool {
+        if let Some(e) = self.entries.get_mut(&block_hash) {
+            e.save_pins = e.save_pins.saturating_sub(1);
+        }
+        self.unpin(block_hash)
+    }
+
     /// Refreshes LRU recency and `state_cost` priority for `block_hash` without modifying `ref_count`.
     pub fn touch(&mut self, block_hash: u64) -> bool {
         let t = self.next_tick();
@@ -463,12 +505,15 @@ impl HybridPrefixCache {
                     parent.last_child_hash = Some(child_hash);
                     if self.checkpoint_level != HybridCheckpointLevel::Chunked
                         && !parent.is_fork
-                        && parent.ref_count == 0
+                        && parent.readers() == 0
                         && parent.tier == CheckpointTier::Endpoint
                     {
                         parent.tier = CheckpointTier::Superseded;
                         parent.cost_priority = clock;
-                    } else if parent.ref_count > 0 {
+                        if let Some(twin) = parent.twin {
+                            self.supersede(twin);
+                        }
+                    } else if parent.readers() > 0 {
                         parent.is_fork = true;
                         parent.tier = CheckpointTier::Endpoint;
                         parent.lru_tick = t;
@@ -487,6 +532,28 @@ impl HybridPrefixCache {
                 }
                 Some(_) => {}
             }
+        }
+    }
+
+    /// Notes that one turn left both checkpoints, at the end of its prompt and of its answer: when
+    /// the next turn extends either, [`Self::mark_parent_extended`] supersedes the other too.
+    pub fn pair_turn_checkpoints(&mut self, a: u64, b: u64) {
+        for (hash, twin) in [(a, b), (b, a)] {
+            if let Some(e) = self.entries.get_mut(&hash) {
+                e.twin = Some(twin);
+            }
+        }
+    }
+
+    fn supersede(&mut self, block_hash: u64) {
+        let clock = self.aging_clock;
+        if let Some(e) = self.entries.get_mut(&block_hash)
+            && !e.is_fork
+            && e.readers() == 0
+            && e.tier == CheckpointTier::Endpoint
+        {
+            e.tier = CheckpointTier::Superseded;
+            e.cost_priority = clock;
         }
     }
 
@@ -613,8 +680,8 @@ impl HybridPrefixCache {
             let e = self.entries.get_mut(&h)?;
             e.lru_tick = t;
             e.hit_count = e.hit_count.saturating_add(1);
-            // Concurrent hit while already pinned proves a shared branch point!
-            if e.ref_count > 0 {
+            // Concurrent hit while another request restores it proves a shared branch point!
+            if e.readers() > 0 {
                 e.is_fork = true;
                 e.tier = CheckpointTier::Endpoint;
             } else if e.tier == CheckpointTier::Superseded {
@@ -677,11 +744,41 @@ impl HybridPrefixCache {
 
         let effective_rebuild = rebuild_tokens.max(token_count.min(16));
         let mut evicted = Vec::new();
-        if let Some(old_bytes) = self
+        if let Some((old_bytes, pinned)) = self
             .entries
             .get(&block_hash)
-            .map(|e| boundary_len(&e.state))
+            .map(|e| (boundary_len(&e.state), e.ref_count > 0))
         {
+            if pinned {
+                let t = self.next_tick();
+                let clock = self.aging_clock;
+                let same = if let Some(e) = self.entries.get_mut(&block_hash) {
+                    e.token_count = token_count;
+                    e.lru_tick = t;
+                    if is_fork {
+                        e.is_fork = true;
+                    }
+                    if tier == CheckpointTier::Endpoint || e.is_fork {
+                        e.tier = CheckpointTier::Endpoint;
+                    }
+                    e.rebuild_tokens = e.rebuild_tokens.max(effective_rebuild);
+                    e.cost_priority = if e.tier == CheckpointTier::Superseded {
+                        clock
+                    } else {
+                        clock + prefill_cost_units(e.rebuild_tokens, e.is_fork, e.hit_count)
+                    };
+                    matches!(
+                        (&e.state, &state),
+                        (HybridStateKind::GdnSlot(a), HybridStateKind::GdnSlot(b)) if a == b
+                    )
+                } else {
+                    false
+                };
+                if !same {
+                    self.recycle_if_gdn(&state);
+                }
+                return evicted;
+            }
             if !self.ensure_boundary_budget(
                 new_bytes.saturating_sub(old_bytes),
                 Some(block_hash),
@@ -793,12 +890,14 @@ impl HybridPrefixCache {
                 token_count,
                 lru_tick: t,
                 ref_count: 0,
+                save_pins: 0,
                 tier: eff_tier,
                 is_fork,
                 hit_count: 1,
                 rebuild_tokens: effective_rebuild,
                 cost_priority,
                 last_child_hash: None,
+                twin: None,
                 session_id: None,
             },
         );
@@ -927,6 +1026,9 @@ impl HybridPrefixCache {
         self.detached_evictions.push(DetachedStateEviction {
             block_hash: victim,
             state: removed.state.clone(),
+            token_count: removed.token_count,
+            rebuild_tokens: removed.rebuild_tokens,
+            is_fork: removed.is_fork,
         });
         Some(removed.state)
     }

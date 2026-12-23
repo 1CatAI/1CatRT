@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unit tests for Unified Acceleration Path Management Center (`accel.rs`).
 
 use std::fs;
@@ -271,7 +272,7 @@ fn resolves_llama_qwen_wna16_gguf_and_inkling2_with_fallbacks() {
     assert_eq!(p_ink.spec.policy, SpecAccelPolicy::NgramLookup);
     assert!(p_ink.spec.active);
 
-    // Missing NVLink mesh on SM70 resolves cleanly to PcieHostMappedLl with explicit reason.
+    // Missing NVLink mesh on SM70 resolves cleanly to PcieLl with explicit reason.
     let no_nvl = vec![make_v100(0, 0), make_v100(1, 0)];
     let cfg_tp2 = EngineConfig {
         tp_size: 2,
@@ -279,9 +280,10 @@ fn resolves_llama_qwen_wna16_gguf_and_inkling2_with_fallbacks() {
         ..EngineConfig::default()
     };
     let p_pcie = AccelerationRegistry::resolve(&cfg_tp2, &no_nvl, &inkling);
-    assert_eq!(p_pcie.comm.policy, CommAccelPolicy::PcieHostMappedLl);
+    assert_eq!(p_pcie.comm.policy, CommAccelPolicy::PcieLl);
     assert!(p_pcie.comm.active);
-    assert!(p_pcie.comm.reason.contains("NVLink"));
+    assert!(p_pcie.comm.reason.contains("direct P2P"));
+    assert!(p_pcie.comm.reason.contains("host mapping"));
 
     // Non-SM70 GPU falls back cleanly to cuBLASLt + NCCL with explicit reasons.
     let mut sm80 = full_mesh_v100s(2);

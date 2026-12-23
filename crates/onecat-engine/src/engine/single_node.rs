@@ -1,10 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Single-Node TP1/TP2/TP4 CPU-GPU Async Overlap Coordinator Loop & Sleep/Wake.
-//
-// Overlaps Step N-1 CPU detokenization, SSE emission, non-zero TP rank ack draining,
-// MtpSync ack draining, throttled stats publishing, and lock-free incoming request intake
-// concurrently with GPU execution of Step N, while coordinating lockstep Sleep/Wake VRAM release
-// and isolated GPU hidden-state embedding extraction.
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+//! Single-node coordinator. Overlap CPU work with the next step and drain all ranks for sleep.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
@@ -13,10 +9,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use onecat_models::MtpSyncInput;
+use onecat_plan::PrefillLaneTier;
 use parking_lot::Mutex;
+#[cfg(test)]
 use tokenizers::Tokenizer;
 
 use crate::scheduler::{ContinuousScheduler, DeferredToken, ScheduledWork};
+use crate::tokenizer::TokenizerDecode;
 
 use super::lane_boot::{
     CapturedGraphTracker, LanePumpCtx, LanePumpOpts, MainStreamDirty, prepare_main_dispatch_stream,
@@ -29,21 +28,37 @@ use super::single_node_control::{
 };
 use super::single_node_dispatch::{
     DispatchOpts, InFlightWork, LookaheadCtx, RoundWakePacer, broadcast_cmd, commit_standard_step,
-    dispatch_work, plan_lookahead, recv_rank0_mtp_round_paced, recv_rank0_tokens_with_adoption,
+    dispatch_work, flush_deferred_sync, plan_lookahead, recv_rank0_mtp_round_paced,
+    recv_rank0_tokens_with_adoption,
 };
 use super::types::{
     BtRecyclePool, LoopMetrics, SchedulerRebuildConfig, SharedState, WorkerCmd, WorkerResult,
     drain_incoming_fast, reject_incoming_fast,
 };
 
+// A second request can immediately restore this checkpoint on the Lane.
+// Restricted Main and Lane use separate streams. Each Standard reply follows
+// that rank's prefill and checkpoint write. Primary already drains on handoff.
+fn finish_standard_tail(
+    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
+    pending: &mut VecDeque<PendingAck>,
+    on_primary: bool,
+    step: &crate::scheduler::ScheduledStep,
+) -> bool {
+    if worker_done_rxs.len() > 1 {
+        pending.push_back(PendingAck::StandardTail);
+    }
+    on_primary || step.pending_gdn_saves.is_empty() || drain_pending_acks(worker_done_rxs, pending)
+}
+
 const STATS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn coordinator_loop(
+pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
     mut scheduler: ContinuousScheduler,
     sched_cfg: SchedulerRebuildConfig,
     shared: Arc<SharedState>,
-    tokenizer: Arc<Tokenizer>,
+    tokenizer: Arc<T>,
     worker_txs: Vec<std_mpsc::Sender<WorkerCmd>>,
     worker_done_rxs: Vec<std_mpsc::Receiver<Result<WorkerResult>>>,
     mut graph_buckets: Vec<usize>,
@@ -70,6 +85,7 @@ pub(super) fn coordinator_loop(
     let mut is_sleeping = false;
     let mut main_dirty = MainStreamDirty::default();
     let mut captured_graphs = CapturedGraphTracker::default();
+    let mut last_kv_overflow_active = false;
     let mut fatal_exit = false;
     let world_size = worker_done_rxs.len();
     let mut mtp_pacer = RoundWakePacer::default();
@@ -77,22 +93,14 @@ pub(super) fn coordinator_loop(
     let mut deferred_mtp_sync: Option<(Arc<MtpSyncInput>, bool)> = None;
 
     macro_rules! flush_deferred_sync {
-        () => {{
-            if let Some((sync_arc, sync_restricted)) = deferred_mtp_sync.take() {
-                if !broadcast_cmd(&worker_txs, "MtpSync", || WorkerCmd::MtpSync {
-                    input: Arc::clone(&sync_arc),
-                    use_restricted_stream: sync_restricted,
-                }) {
-                    false
-                } else {
-                    main_dirty.mark(!sync_restricted);
-                    pending_acks.push_back(PendingAck::MtpSyncAll);
-                    true
-                }
-            } else {
-                true
-            }
-        }};
+        () => {
+            flush_deferred_sync(
+                &mut deferred_mtp_sync,
+                &worker_txs,
+                &mut pending_acks,
+                &mut main_dirty,
+            )
+        };
     }
 
     macro_rules! pump_lane {
@@ -109,7 +117,7 @@ pub(super) fn coordinator_loop(
                 let opts = LanePumpOpts {
                     allow_admit,
                     allow_demote,
-                    main_in_flight_on_primary: $on_prim,
+                    primary_reserved: $on_prim,
                     main_has_in_flight: $has_inf,
                     can_drain_primary: $can_drain,
                 };
@@ -121,6 +129,7 @@ pub(super) fn coordinator_loop(
                     worker_txs: &worker_txs,
                     worker_done_rxs: &worker_done_rxs,
                     pending_acks: &mut pending_acks,
+                    deferred_mtp_sync: &mut deferred_mtp_sync,
                     main_dirty: &mut main_dirty,
                 };
                 let ok = pump_prefill_lane(&mut lctx, opts);
@@ -150,12 +159,19 @@ pub(super) fn coordinator_loop(
                 } else {
                     None
                 };
-                let needs_excl = captured_graphs.needs_exclusive_primary(
+                let dirty_kv_generations = scheduler.drain_dirty_kv_generations();
+                let kv_overflow_active = scheduler.has_active_kv_overflow();
+                let mut needs_excl = captured_graphs.needs_exclusive_primary(
                     &$work,
                     &graph_buckets,
                     &mtp_graph_buckets,
                     graph_max_kv_len,
                 );
+                if kv_overflow_active != last_kv_overflow_active {
+                    last_kv_overflow_active = kv_overflow_active;
+                    captured_graphs.reset();
+                    needs_excl = true;
+                }
                 let use_restricted = prepare_main_dispatch_stream(
                     &mut lane_pool,
                     &mut scheduler,
@@ -173,6 +189,11 @@ pub(super) fn coordinator_loop(
                 };
                 let is_prefill =
                     matches!(&$work, ScheduledWork::Standard(s) if !s.input.is_pure_decode);
+                // Releases already handed to a Main worker must also precede Lane reuse.
+                let releases = match &$work {
+                    ScheduledWork::Standard(s) => !s.released_gdn_slots.is_empty(),
+                    ScheduledWork::MtpRound(s) => !s.released_gdn_slots.is_empty(),
+                };
                 inflight = dispatch_work(
                     $work,
                     &worker_txs,
@@ -183,10 +204,12 @@ pub(super) fn coordinator_loop(
                         use_restricted_stream: use_restricted,
                         prev_sync,
                         bt_recycle: is_mtp.then(|| Arc::clone(&bt_recycle)),
+                        dirty_kv_generations,
+                        kv_overflow_active,
                     },
                 );
                 if let Some(ref inf) = inflight {
-                    main_dirty.mark(inf.on_primary);
+                    main_dirty.mark(inf.on_primary || releases);
                     if is_prefill || metrics.last_published_running == 0 {
                         metrics.publish(&shared, &scheduler, mtp_steps);
                     }
@@ -236,12 +259,17 @@ pub(super) fn coordinator_loop(
                 if !is_sleeping {
                     main_dirty.clear();
                     captured_graphs.reset();
+                    last_kv_overflow_active = false;
                 }
                 continue;
             }
 
             let awake = pending_controls.sleep.is_none();
-            if !pump_lane!(awake, awake, false, false, true) {
+            // Give admitted Main work first dispatch after Full, across both Lane polls.
+            let handoff = scheduler.running_count() != 0
+                && lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier)
+                    == Some(PrefillLaneTier::Full);
+            if !pump_lane!(awake, awake && !handoff, handoff, false, true) {
                 fatal_exit = true;
                 break;
             }
@@ -309,7 +337,7 @@ pub(super) fn coordinator_loop(
                 break;
             }
             let awake = pending_controls.sleep.is_none();
-            if !pump_lane!(awake, awake, false, false, true) {
+            if !pump_lane!(awake, awake && !handoff, handoff, false, true) {
                 fatal_exit = true;
                 break;
             }
@@ -322,7 +350,9 @@ pub(super) fn coordinator_loop(
             if let Some(buf) = bt_recycle.lock().pop() {
                 scheduler.recycle_mtp_block_table(buf);
             }
-            let Some(work) = scheduler.schedule_next() else {
+            let tier = lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier);
+            let Some(work) = scheduler.schedule_with_lane(tier) else {
+                let deadline = pending_controls.sleep.as_ref().map(|(d, _)| *d);
                 if scheduler.running_count() == 0
                     && scheduler.waiting_count() > 0
                     && !scheduler.has_active_lane_jobs()
@@ -335,6 +365,7 @@ pub(super) fn coordinator_loop(
                 if metrics.dirty {
                     metrics.publish(&shared, &scheduler, mtp_steps);
                 }
+                LaneWorkerPool::wait_chunk(&lane_pool, &shared, deadline);
                 continue;
             };
             if !dispatch_next!(work) {
@@ -380,7 +411,6 @@ pub(super) fn coordinator_loop(
             break;
         }
 
-        // Phase A (Fast Commit & Zero-Bubble OverlapScheduler v2 Continuation / Next-Step Dispatch)
         match cur.work {
             ScheduledWork::Standard(scheduled) => {
                 mtp_pacer.reset();
@@ -397,8 +427,14 @@ pub(super) fn coordinator_loop(
                     break;
                 };
                 shared.gpu_step_tokens.store(0, Ordering::Release);
-                if world_size > 1 {
-                    pending_acks.push_back(PendingAck::StandardTail);
+                if !finish_standard_tail(
+                    &worker_done_rxs,
+                    &mut pending_acks,
+                    cur.on_primary,
+                    &scheduled,
+                ) {
+                    fatal_exit = true;
+                    break;
                 }
                 if let Some((sampled_tokens, step_logprobs, lookahead_launched)) = reply {
                     commit_standard_step(
@@ -524,15 +560,23 @@ pub(super) fn coordinator_loop(
                                         }
                                     }
                                     Some(ScheduledWork::MtpRound(mut mtp)) => {
+                                        scheduler.requeue_tail_saves(&mtp.tail_saves);
                                         scheduler
                                             .requeue_released_gdn_slots(&mtp.released_gdn_slots);
                                         scheduler.requeue_hicache_ops(
                                             &mtp.hicache_evict_ops,
                                             &mtp.hicache_prefetch_ops,
                                         );
+                                        scheduler.requeue_state_l2_ops(
+                                            &mtp.state_l2_demote_ops,
+                                            &mtp.state_l2_promote_ops,
+                                        );
                                         mtp.released_gdn_slots.clear();
+                                        mtp.tail_saves.clear();
                                         mtp.hicache_evict_ops.clear();
                                         mtp.hicache_prefetch_ops.clear();
+                                        mtp.state_l2_demote_ops.clear();
+                                        mtp.state_l2_promote_ops.clear();
                                     }
                                     None => {}
                                 }
@@ -583,10 +627,17 @@ pub(super) fn coordinator_loop(
                     pending_emissions.extend(deferred);
                     (cs, sync)
                 };
-                if !cur.on_primary && commit_stats.finished_seqs > 0 && lane_pool.is_some() {
-                    // If a sequence finished on `main_restricted` while an overlapped MTP_SYNC_GRAPH
-                    // is still reading/writing its KV blocks on GPU, force a main-stream drain
-                    // before the Prefill Lane can allocate those freshly-freed blocks.
+                if !cur.on_primary
+                    && lane_pool.is_some()
+                    && (commit_stats.finished_seqs > 0
+                        || commit_stats.rolled_back_kv_blocks
+                        || commit_stats.freed_gdn_slots)
+                {
+                    // If a sequence finished, rolled back KV blocks, or recycled physical GDN/GDP
+                    // slots on `main_restricted` while an overlapped `MTP_SYNC_GRAPH` (or
+                    // stochastic `MtpSync`) may still be reading/writing them on GPU, force a
+                    // main-stream drain before the Prefill Lane can allocate those freshly-freed
+                    // resources onto `part_restricted`.
                     main_dirty.mark(true);
                 }
                 if let Some(sync_input) = maybe_sync {
@@ -595,21 +646,13 @@ pub(super) fn coordinator_loop(
                         && (!cur.on_primary
                             || lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy)
                             || scheduler.has_active_lane_jobs());
+                    deferred_mtp_sync = Some((sync_arc, sync_restricted));
+                    scheduler.start_sync_sample(&scheduled_mtp, cur.started_at);
                     if reply.sync_launched_in_round {
-                        scheduler.start_sync_sample(&scheduled_mtp, cur.started_at);
                         scheduler.retire_sync_sample();
-                        deferred_mtp_sync = Some((sync_arc, sync_restricted));
-                    } else {
-                        if !broadcast_cmd(&worker_txs, "MtpSync", || WorkerCmd::MtpSync {
-                            input: Arc::clone(&sync_arc),
-                            use_restricted_stream: sync_restricted,
-                        }) {
-                            fatal_exit = true;
-                            break;
-                        }
-                        main_dirty.mark(!sync_restricted);
-                        scheduler.start_sync_sample(&scheduled_mtp, cur.started_at);
-                        pending_acks.push_back(PendingAck::MtpSyncAll);
+                    } else if !flush_deferred_sync!() {
+                        fatal_exit = true;
+                        break;
                     }
                 }
                 let round_s = cur.started_at.elapsed().as_secs_f64();
@@ -690,7 +733,8 @@ pub(super) fn coordinator_loop(
         if let Some(buf) = bt_recycle.lock().pop() {
             scheduler.recycle_mtp_block_table(buf);
         }
-        if let Some(next_work) = scheduler.schedule_next()
+        let tier = lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier);
+        if let Some(next_work) = scheduler.schedule_with_lane(tier)
             && !dispatch_next!(next_work)
         {
             fatal_exit = true;
@@ -741,3 +785,7 @@ mod lane_stats_tests;
 #[cfg(test)]
 #[path = "single_node_lane_wake_tests.rs"]
 mod lane_wake_tests;
+
+#[cfg(test)]
+#[path = "single_node_lane_pool_tests.rs"]
+mod lane_pool_tests;

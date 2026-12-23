@@ -1,5 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Jinja2 chat template renderer (minijinja) with HF auto-load, tools & multimodal extraction.
+
+#[path = "mistral_chat.rs"]
+pub(crate) mod mistral_chat;
+#[path = "muse_glimmer_chat.rs"]
+mod muse_glimmer_chat;
 
 use std::fs;
 use std::path::Path;
@@ -8,6 +14,10 @@ use minijinja::{Environment, Error as MiniJinjaError, ErrorKind, UndefinedBehavi
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tracing::{debug, warn};
+
+use self::mistral_chat::{is_mistral_ident, render_mistral5_chat};
+use self::muse_glimmer_chat::render_muse_glimmer_chat;
+use crate::parsers::muse_glimmer::is_muse_glimmer_ident;
 
 use crate::chat_template_pycompat::pycompat_unknown_method;
 use crate::chat_templates_builtin::{
@@ -38,6 +48,8 @@ pub enum TemplateFamily {
     Inkling2,
     Llama3,
     Gemma4,
+    Mistral5,
+    MuseGlimmer,
 }
 
 impl TemplateFamily {
@@ -54,6 +66,10 @@ impl TemplateFamily {
             Some(Self::Gemma4)
         } else if s.contains("inkling") {
             Some(Self::Inkling2)
+        } else if is_mistral_ident(&s) {
+            Some(Self::Mistral5)
+        } else if is_muse_glimmer_ident(&s) {
+            Some(Self::MuseGlimmer)
         } else if s.contains("llama") {
             Some(Self::Llama3)
         } else if s.contains("qwen4") {
@@ -83,6 +99,8 @@ impl TemplateFamily {
             Self::Inkling2 => "inkling2",
             Self::Llama3 => "llama3",
             Self::Gemma4 => "gemma4",
+            Self::Mistral5 => "mistral5",
+            Self::MuseGlimmer => "muse_glimmer",
         }
     }
 
@@ -95,6 +113,8 @@ impl TemplateFamily {
             Self::Inkling2 => "builtin_inkling2",
             Self::Llama3 => "builtin_llama3",
             Self::Gemma4 => "builtin_gemma4",
+            Self::Mistral5 => "builtin_mistral5",
+            Self::MuseGlimmer => "builtin_muse_glimmer",
         }
     }
 }
@@ -321,6 +341,14 @@ impl ChatTemplateRenderer {
             self.render_fallback(&fb_ctx, messages, &plan, is_reordered, opts)
         };
 
+        // Muse-Glimmer's template escapes every `<|` in message text (`< |`), the media
+        // placeholders included; put them back so the pictures are found and expanded.
+        let text = if self.fallback_family == TemplateFamily::MuseGlimmer && image_count > 0 {
+            text.replace(&VISION_PLACEHOLDER.replace("<|", "< |"), VISION_PLACEHOLDER)
+                .replace(&VIDEO_PLACEHOLDER.replace("<|", "< |"), VIDEO_PLACEHOLDER)
+        } else {
+            text
+        };
         let implicit_thinking = detect_implicit_thinking(&text);
         RenderedPrompt {
             text,
@@ -396,8 +424,15 @@ impl ChatTemplateRenderer {
                 map.insert(k.clone(), v.clone());
             }
         }
-        if self.fallback_family == TemplateFamily::Inkling2
-            && map.get("enable_thinking") == Some(&Value::Bool(false))
+        if self.fallback_family == TemplateFamily::MuseGlimmer
+            && (map.get("enable_thinking") == Some(&Value::Bool(false))
+                || map.get("reasoning_effort").and_then(Value::as_str) == Some("none"))
+        {
+            map.insert("reasoning_effort".to_string(), Value::String("low".into()));
+        } else if matches!(
+            self.fallback_family,
+            TemplateFamily::Inkling2 | TemplateFamily::Mistral5
+        ) && map.get("enable_thinking") == Some(&Value::Bool(false))
         {
             map.insert("reasoning_effort".to_string(), Value::String("none".into()));
         }
@@ -429,6 +464,12 @@ impl ChatTemplateRenderer {
             TemplateFamily::DeepSeekV32 => {
                 let (text, order) = render_deepseek_v32_chat(messages, opts);
                 return (text, Some(order));
+            }
+            TemplateFamily::Mistral5 => {
+                return (render_mistral5_chat(messages, opts), None);
+            }
+            TemplateFamily::MuseGlimmer => {
+                return (render_muse_glimmer_chat(messages, opts), None);
             }
             _ => {}
         }
@@ -508,6 +549,7 @@ fn make_env<'s>() -> Environment<'s> {
 pub fn detect_implicit_thinking(prompt: &str) -> bool {
     let tail = prompt.trim_end();
     if tail.ends_with("<think>")
+        || tail.ends_with("[THINK]")
         || tail.ends_with("<|content_thinking|>")
         || tail.ends_with("<|channel>thought")
     {
@@ -519,6 +561,7 @@ pub fn detect_implicit_thinking(prompt: &str) -> bool {
         "<|message_model|>",
         "<|turn>model",
         "<|start_header_id|>assistant<|end_header_id|>",
+        "[/INST]",
     ];
     let Some(gen_anchor) = GEN_ANCHORS.iter().filter_map(|a| prompt.rfind(a)).max() else {
         return false;
@@ -534,6 +577,9 @@ pub fn detect_implicit_thinking(prompt: &str) -> bool {
             .chain(after_gen.rfind("<|content_text|>"))
             .max();
         return closed.is_none_or(|c| o > c);
+    }
+    if let Some(o) = after_gen.rfind("[THINK]") {
+        return after_gen.rfind("[/THINK]").is_none_or(|c| o > c);
     }
     match (after_gen.rfind("<think>"), after_gen.rfind("</think>")) {
         (Some(o), Some(c)) => o > c,

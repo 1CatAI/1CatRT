@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Qwen4-MoE weight, state, and metadata descriptor types (safe Rust).
 
 use std::cell::Cell;
@@ -451,6 +452,7 @@ pub(super) struct DFlash2State {
     pub(super) d_draft_residual: DeviceBuffer, // FP32 range-preserving BF16 residual stream!
     pub(super) d_draft_embed_fp16: DeviceBuffer, // FP16 input embeddings [max_df_toks, H]
     pub(super) d_draft_row_scales: DeviceBuffer, // FP32 per-row MLP power-of-2 scales [max_df_toks]
+    pub(super) d_draft_silu_scratch: DeviceBuffer, // caller-owned scratch of the SwiGLU
     pub(super) d_draft_hidden: DeviceBuffer,
     pub(super) d_draft_conv_delta: DeviceBuffer,
     pub(super) d_draft_conv_out: DeviceBuffer,
