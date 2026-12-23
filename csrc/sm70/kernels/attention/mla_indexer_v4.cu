@@ -3,91 +3,22 @@
 // 1Cat-vLLM 2.3.0 — L2 Attention: DCP-Sharded INT8 HMMA884 MLA Indexer Scorer
 // (Mode A Full DCP + Mode B Candidate Block Pruning 2048x8, SM70 Volta AOT).
 // Local/Global Radix Top-K live in `mla_indexer_topk.cu`.
+// The Turing library (ONECAT_TARGET_SM75) scores with the mma.m16n8k8 kernels of
+// `mla_indexer_v4_sm75.cu` instead: the scorers below never launch there.
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 
 #include "kernels/attention/mla_common.cuh"
+#include "kernels/attention/mla_indexer_v4_common.cuh"
+#if defined(ONECAT_TARGET_SM75)
+#include "kernels/attention/mla_indexer_v4_sm75.h"
+#endif
 #include <atomic>
 
 namespace {
 
-__host__ __device__ __forceinline__ int32_t idx_dcp_pow2_shift(int32_t x) {
-  int32_t s = 0;
-  while ((1 << s) < x && s < 16) {
-    ++s;
-  }
-  return s;
-}
-
-__device__ __forceinline__ int32_t idx_dcp_filter_block(
-    int32_t vb, int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
-    int32_t virtual_dummy_block, int32_t phys_dummy_block) {
-  if (vb < 0) return -1;
-  if (virtual_dummy_block > 0 && vb == virtual_dummy_block) {
-    return phys_dummy_block;
-  }
-  if (dcp_mask == 0) return vb;
-  if ((vb & dcp_mask) == dcp_rank) return vb >> dcp_shift;
-  return -1;
-}
-
-__device__ __forceinline__ uint4 idx_dequant_i8x8_to_h2x4(uint2 raw8,
-                                                          float scale) {
-  const int32_t w0 = static_cast<int32_t>(raw8.x);
-  const int32_t w1 = static_cast<int32_t>(raw8.y);
-  const half2 h0 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>(w0 & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFF)) * scale);
-  const half2 h1 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFF)) * scale);
-  const half2 h2 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>(w1 & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFF)) * scale);
-  const half2 h3 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFF)) * scale);
-  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                    *reinterpret_cast<const uint32_t*>(&h1),
-                    *reinterpret_cast<const uint32_t*>(&h2),
-                    *reinterpret_cast<const uint32_t*>(&h3));
-}
-
-// Fast zero-I2F PRMT + FP16 HADD2/HMUL2 dequant of 8 signed int8s -> 4x half2.
-// Exact for all int8 in [-128, 127]: (u8 ^ 0x80) placed into FP16 1024.0 mantissa,
-// minus 1152.0 (0xE480), times FP16 scale. Extreme scales fall back to FP32 path.
-__device__ __forceinline__ uint4 idx_dequant_i8x8_fast(uint2 raw8,
-                                                       float scale) {
-  const float asc = fabsf(scale);
-  if (asc >= 1e-4f && asc <= 511.75f) {
-    const uint32_t u0 = raw8.x ^ 0x80808080u;
-    const uint32_t u1 = raw8.y ^ 0x80808080u;
-    const uint32_t exp1024 = 0x64006400u;
-    uint32_t p0, p1, p2, p3;
-    asm("prmt.b32 %0, %1, %2, 0x7170;" : "=r"(p0) : "r"(u0), "r"(exp1024));
-    asm("prmt.b32 %0, %1, %2, 0x7372;" : "=r"(p1) : "r"(u0), "r"(exp1024));
-    asm("prmt.b32 %0, %1, %2, 0x7170;" : "=r"(p2) : "r"(u1), "r"(exp1024));
-    asm("prmt.b32 %0, %1, %2, 0x7372;" : "=r"(p3) : "r"(u1), "r"(exp1024));
-    const half2 bias = __half2half2(__ushort_as_half(0xE480u));
-    const half2 sc2 = __float2half2_rn(scale);
-    const half2 h0 =
-        __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p0), bias), sc2);
-    const half2 h1 =
-        __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p1), bias), sc2);
-    const half2 h2 =
-        __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p2), bias), sc2);
-    const half2 h3 =
-        __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p3), bias), sc2);
-    return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                      *reinterpret_cast<const uint32_t*>(&h1),
-                      *reinterpret_cast<const uint32_t*>(&h2),
-                      *reinterpret_cast<const uint32_t*>(&h3));
-  }
-  return idx_dequant_i8x8_to_h2x4(raw8, scale);
-}
-
-__device__ __forceinline__ __half idx_neg_inf_half() {
-  return __ushort_as_half(0xFC00u);
-}
+using onecat::mla_index::idx_dcp_filter_block;
+using onecat::mla_index::idx_dcp_pow2_shift;
+using onecat::mla_index::idx_neg_inf_half;
 
 #define MLA_IDX4_MMA_8N8K4(C, A0, A1, B0, B1)                       \
   asm volatile(                                                     \
@@ -438,9 +369,9 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
               const int j = i >> 3;
               const int c = (i & 7) << 4;
               if (ok_buf[u]) {
-                *reinterpret_cast<uint4*>(&ks[j][c]) = idx_dequant_i8x8_fast(
+                *reinterpret_cast<uint4*>(&ks[j][c]) = onecat::mla_detail::dequant_i8x8_fast(
                     make_uint2(raw_buf[u].x, raw_buf[u].y), sc_buf[u]);
-                *reinterpret_cast<uint4*>(&ks[j][c + 8]) = idx_dequant_i8x8_fast(
+                *reinterpret_cast<uint4*>(&ks[j][c + 8]) = onecat::mla_detail::dequant_i8x8_fast(
                     make_uint2(raw_buf[u].z, raw_buf[u].w), sc_buf[u]);
               } else {
                 *reinterpret_cast<uint4*>(&ks[j][c]) = make_uint4(0u, 0u, 0u, 0u);
@@ -762,9 +693,9 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_h4_kernel(
       const int swz = (j & 3) | ((j & 8) >> 1);
       uint4 lo = make_uint4(0u, 0u, 0u, 0u), hi = make_uint4(0u, 0u, 0u, 0u);
       if (ok_buf[u]) {
-        lo = idx_dequant_i8x8_fast(make_uint2(raw_buf[u].x, raw_buf[u].y),
+        lo = onecat::mla_detail::dequant_i8x8_fast(make_uint2(raw_buf[u].x, raw_buf[u].y),
                                    sc_buf[u]);
-        hi = idx_dequant_i8x8_fast(make_uint2(raw_buf[u].z, raw_buf[u].w),
+        hi = onecat::mla_detail::dequant_i8x8_fast(make_uint2(raw_buf[u].z, raw_buf[u].w),
                                    sc_buf[u]);
       }
       s_ks_u4[(j << 4) | ((c_u4 | flip) ^ swz)] = flip ? hi : lo;
@@ -1201,9 +1132,9 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
         for (int u = 0; u < 2; ++u) {
           const int i = tid + u * 256, j = i >> 3, c = (i & 7) << 4;
           if (ok_buf[u]) {
-            *reinterpret_cast<uint4*>(&ks[j][c]) = idx_dequant_i8x8_fast(
+            *reinterpret_cast<uint4*>(&ks[j][c]) = onecat::mla_detail::dequant_i8x8_fast(
                 make_uint2(raw_buf[u].x, raw_buf[u].y), sc_buf[u]);
-            *reinterpret_cast<uint4*>(&ks[j][c + 8]) = idx_dequant_i8x8_fast(
+            *reinterpret_cast<uint4*>(&ks[j][c + 8]) = onecat::mla_detail::dequant_i8x8_fast(
                 make_uint2(raw_buf[u].z, raw_buf[u].w), sc_buf[u]);
           } else {
             *reinterpret_cast<uint4*>(&ks[j][c]) = make_uint4(0u, 0u, 0u, 0u);
@@ -1310,12 +1241,16 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   const bool mode_b = (desc->cand_blocks != nullptr);
   const bool reuse_owned = ((desc->q_is_ag_layout & 0x10) != 0);
   const int32_t q_layout = desc->q_is_ag_layout & 0xF;
+  // Ratio 4 (pool of 4 tokens) is only qualified for Mode A: Mode B needs
+  // page_size_comp % 8 == 0 and has no ratio-4 test.
+  const bool ratio_supported = desc->ratio == 1 || desc->ratio == 2 ||
+                               (desc->ratio == 4 && !mode_b);
   if (!desc->q_idx_fp16 || !desc->k_idx_cache_i8 || !desc->k_idx_scales_fp32 ||
       !desc->q_weights_fp32 || !desc->block_table || !desc->token_to_seq ||
       !desc->positions || !desc->out_scores_fp16 ||
       (desc->idx_heads != 4 && desc->idx_heads != 8 && desc->idx_heads != 32) ||
       desc->page_size_comp <= 0 || desc->max_blocks_per_seq <= 0 ||
-      (desc->ratio != 1 && desc->ratio != 2) ||
+      !ratio_supported ||
       (dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
       desc->dcp_rank >= dcp_size ||
       (q_layout != 0 && dcp_size > 1 && (desc->idx_heads % dcp_size) != 0)) {
@@ -1358,6 +1293,9 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     const dim3 grid(
         static_cast<unsigned int>(std::min<int32_t>(max_x, target_x)),
         static_cast<unsigned int>(std::min<int32_t>(desc->num_rows, 65535)));
+#if defined(ONECAT_TARGET_SM75)
+    return onecat::sm75::mla_index_score_mode_b_launch(*desc, grid, cu_stream);
+#else
     auto launch_b = [&](auto fn) {
       fn<<<grid, 256, 0, cu_stream>>>(
           static_cast<const __half*>(desc->q_idx_fp16),
@@ -1379,6 +1317,7 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     }
     return onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_attn_mla_index_score_int8_dcp(mode_b)");
+#endif
   }
 
   // Mode A Step 0: Compact DCP-owned logical blocks per sequence (skip when reused!).
@@ -1397,6 +1336,7 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     if (st != ONECAT_OK) return st;
   }
 
+#if !defined(ONECAT_TARGET_SM75)
   static std::atomic<uint32_t> mode_a_carve_mask{0u};
   const uint32_t dbit =
       (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
@@ -1430,12 +1370,11 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
       mode_a_carve_mask.fetch_or(dbit, std::memory_order_relaxed);
     }
   }
+#endif
 
   // Split Y per sequence for multi-seq decode (M<=64) so each CTA loads `ks` ONCE;
   // for H=4 fast path with M<=16, raise gx cap to 320 so 128K-135K owned keys
   // (<=264 tiles of 128) run 1 tile/CTA with zero 2nd-wave tail imbalance!
-  const bool use_h4_fast =
-      (desc->idx_heads == 4 && (q_layout == 0 || dcp_size <= 1));
   const int32_t t_tile =
       (desc->num_rows <= 64 && desc->num_seqs > 1)
           ? std::max<int32_t>(
@@ -1450,6 +1389,11 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   const int32_t gy = std::max<int32_t>(
       1, std::min<int32_t>((desc->num_rows + t_tile - 1) / t_tile, 65535));
   const dim3 grid(static_cast<unsigned int>(gx), static_cast<unsigned int>(gy));
+#if defined(ONECAT_TARGET_SM75)
+  return onecat::sm75::mla_index_score_mode_a_launch(*desc, grid, t_tile, cu_stream);
+#else
+  const bool use_h4_fast =
+      (desc->idx_heads == 4 && (q_layout == 0 || dcp_size <= 1));
   const bool emit_bm = (desc->out_blk_max_fp16 != nullptr);
   auto launch_a = [&](auto fn, __half* bm_ptr) {
     fn<<<grid, 256, 0, cu_stream>>>(
@@ -1479,6 +1423,7 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   }
   return onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_attn_mla_index_score_int8_dcp(mode_a)");
+#endif
 }
 
 }  // extern "C"
