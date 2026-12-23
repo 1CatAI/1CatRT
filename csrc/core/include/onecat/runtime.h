@@ -91,9 +91,9 @@ OnecatStatus onecat_pinned_ring_sync_all(OnecatPinnedRing ring);
 // metadata.
 OnecatStatus onecat_pinned_alloc(void** out_ptr, size_t bytes);
 OnecatStatus onecat_pinned_free(void* ptr);
-// The same, zeroed, for big blocks taken while GPUs work: the pages are touched before the driver
-// registers them, so running kernels wait for the registration only. For copies, not for kernels
-// that read host memory. Freed by onecat_pinned_free.
+// The same, zeroed, for big blocks: the pages are touched before the driver registers them, by several
+// threads from 512 MiB on, so running kernels wait for the registration only and a pool of 100 GB
+// takes seconds instead of most of a minute. Kernels may use the pointer. Freed by onecat_pinned_free.
 OnecatStatus onecat_pinned_alloc_prefault(int32_t device_id, void** out_ptr,
                                           size_t bytes);
 

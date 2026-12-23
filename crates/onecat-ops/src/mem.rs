@@ -305,8 +305,8 @@ impl<T: Copy + Send> PinnedBuf<T> {
         })
     }
 
-    /// Zeroed memory whose pages are touched before the driver registers them, so that kernels which
-    /// run meanwhile hardly wait. For big blocks that are only a source or target of copies.
+    /// Zeroed memory whose pages are touched before the driver registers them, by several threads when
+    /// the block is big: it takes a fraction of the time, and kernels that run meanwhile hardly wait.
     pub fn prefaulted(device_id: i32, len: usize) -> Result<Self> {
         let bytes = len
             .checked_mul(size_of::<T>())

@@ -6,9 +6,12 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -186,6 +189,36 @@ std::unordered_map<void*, size_t>& prefaulted_blocks() {
   static auto* blocks = new std::unordered_map<void*, size_t>();
   return *blocks;
 }
+
+// One write a page is enough: the kernel hands them out zeroed. A big block (a KV pool in host RAM) is
+// shared out, because on a host whose RAM is full of cached files each page has to be taken back from
+// the page cache first. New threads keep the caller's NUMA policy.
+void touch_pages(char* base, size_t bytes, size_t page) {
+  constexpr size_t kShare = size_t{256} << 20;
+  constexpr size_t kMaxThreads = 8;
+  const auto touch = [base, page](size_t from, size_t to) {
+    for (size_t at = from; at < to; at += page) {
+      static_cast<volatile char*>(base)[at] = 0;
+    }
+  };
+  const size_t n = std::clamp<size_t>(bytes / kShare, 1, kMaxThreads);
+  const size_t share = bytes / n / page * page;
+  size_t from = 0;
+  std::vector<std::thread> helpers;
+  try {
+    helpers.reserve(n);
+    for (size_t i = 1; i < n; ++i) {
+      helpers.emplace_back(touch, from, from + share);
+      from += share;
+    }
+  } catch (const std::exception&) {
+    // No more threads to be had: the rest is done here.
+  }
+  touch(from, bytes);
+  for (auto& helper : helpers) {
+    helper.join();
+  }
+}
 }  // namespace
 
 namespace onecat::detail {
@@ -230,10 +263,7 @@ extern "C" OnecatStatus onecat_pinned_alloc_prefault(int32_t device_id,
     onecat::detail::set_last_error("onecat_pinned_alloc_prefault: mmap failed");
     return ONECAT_ERR_OOM;
   }
-  // One write a page is enough: the kernel hands them out zeroed, under the thread's NUMA policy.
-  for (size_t at = 0; at < mapped; at += page) {
-    static_cast<volatile char*>(p)[at] = 0;
-  }
+  touch_pages(static_cast<char*>(p), mapped, page);
   cudaError_t err;
   {
     onecat::detail::ScopedDevice sd(device_id);
@@ -241,6 +271,13 @@ extern "C" OnecatStatus onecat_pinned_alloc_prefault(int32_t device_id,
               ? sd.err
               : cudaHostRegister(p, mapped,
                                  cudaHostRegisterPortable | cudaHostRegisterMapped);
+    void* on_gpu = nullptr;
+    if (err == cudaSuccess &&
+        (cudaHostGetDevicePointer(&on_gpu, p, 0) != cudaSuccess || on_gpu != p)) {
+      // Kernels are given the host pointer, so it has to be the GPUs' pointer too.
+      (void)cudaHostUnregister(p);
+      err = cudaErrorNotSupported;
+    }
   }
   if (err != cudaSuccess) {
     (void)munmap(p, mapped);

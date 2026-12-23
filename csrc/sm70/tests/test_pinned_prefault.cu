@@ -79,6 +79,46 @@ void round_trip(int device, size_t bytes) {
   (void)cudaGetLastError();
 }
 
+__global__ void count_kernel(uint32_t* p, size_t n, size_t stride) {
+  for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    p[i * stride] += static_cast<uint32_t>(i);
+  }
+}
+
+// A block for several touching threads (a KV pool in host RAM): all of it there and zero, and every
+// GPU's kernels read and write it through the host pointer.
+void big_block() {
+  constexpr size_t kBytes = (size_t{1300} << 20) + 4100, kStride = 1024;
+  void* h = nullptr;
+  auto t = Clock::now();
+  OK(onecat_pinned_alloc_prefault(0, &h, kBytes));
+  const double took = ms_since(t);
+  if (h == nullptr) return;
+  const auto* w = static_cast<const uint64_t*>(h);
+  size_t dirty = 0;
+  for (size_t i = 0; i < kBytes / 8; ++i) dirty += w[i] != 0;
+  CHECK(dirty == 0, "%zu words of the big block are not zero", dirty);
+  int n = 0;
+  cudaGetDeviceCount(&n);
+  const size_t pages = kBytes / 4 / kStride;
+  for (int d = 0; d < n; ++d) {
+    cudaSetDevice(d);
+    count_kernel<<<256, 256>>>(static_cast<uint32_t*>(h), pages, kStride);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess, "device %d: a kernel on the host pointer", d);
+  }
+  const auto* p = static_cast<const uint32_t*>(h);
+  size_t bad = 0;
+  for (size_t i = 0; i < pages; ++i) bad += p[i * kStride] != static_cast<uint32_t>(i) * n;
+  CHECK(bad == 0, "%zu of %zu pages differ after the kernels", bad, pages);
+  cudaSetDevice(0);
+  OK(onecat_pinned_free(h));
+  void* plain = nullptr;
+  t = Clock::now();
+  OK(onecat_pinned_alloc(&plain, kBytes));
+  std::printf("1.3 GiB: cudaHostAlloc %.0f ms, touched first %.0f ms\n", ms_since(t), took);
+  OK(onecat_pinned_free(plain));
+}
+
 // The longest kernel round on GPU 0 while another thread takes one chunk.
 double stall_ms(bool prefault, double* took) {
   float* d = nullptr;
@@ -125,6 +165,7 @@ int main() {
   CHECK(none == nullptr, "zero bytes must give no memory");
   CHECK(onecat_pinned_alloc_prefault(0, nullptr, 4096) == ONECAT_ERR_INVALID_ARG, "null out_ptr");
   for (size_t bytes : {size_t{1}, size_t{4097}, (size_t{2} << 20) + 5, size_t{43} << 20}) round_trip(n - 1, bytes);
+  big_block();
   double plain_took = 0, took = 0;
   const double plain = stall_ms(false, &plain_took), touched = stall_ms(true, &took);
   std::printf("172 MiB: cudaHostAlloc %.1f ms, longest kernel round %.2f ms; touched first %.1f ms, %.2f ms\n",
