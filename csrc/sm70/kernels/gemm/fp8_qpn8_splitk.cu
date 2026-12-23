@@ -5,6 +5,10 @@
 
 #include "fp8_gemm_common.cuh"
 
+#if defined(ONECAT_TARGET_SM75)
+#include "fp8_qpn8_gen_k_sm75.h"
+#endif
+
 namespace {
 
 using onecat::sm70::check_kernel_launch;
@@ -164,7 +168,7 @@ void int8_qpn8_tile16_k1024_kernel(
 // Exact K=1536 M<=8 kernel (Tile=16, Warps=6 -> exact 12 K=128 splits, hoisted
 // scales into SMEM, 0 warp load imbalance for Draft o_proj & down_proj!).
 template <bool kSplitOut>
-__global__ __launch_bounds__(192, 6) void int8_qpn8_tile16_k1536_m8_kernel(
+__global__ __launch_bounds__(192, onecat::sm70::min_blocks_per_sm(192, 6)) void int8_qpn8_tile16_k1536_m8_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
     const half* __restrict__ input, half* __restrict__ output,
     SplitOutPod split_pod, int n, int m, float alpha) {
@@ -1204,8 +1208,15 @@ OnecatStatus launch_int8_qpn8_non2048(const half* ah, const uint8_t* cw,
     return check_kernel_launch("int8_qpn8_splitk_cta_sm70_kernel(fc)");
   }
 
-  const int k_blocks = k >> 7;
-  const bool use_w8 = (k_blocks >= 16);
+#if defined(ONECAT_TARGET_SM75)
+  // Turing: the native mma.m16n8k8 kernel (same weight pre-pack, scales and
+  // outputs). The public launcher sends M >= 9 to the WMMA and tiled kernels
+  // before this point, so M is 1..8 here.
+  return onecat::sm75::launch_int8_qpn8_gen_k(ah, cw, sc, out0, pod, total_n,
+                                              m, k, alpha, split_out,
+                                              cu_stream);
+#else
+  const bool use_w8 = (qpn8_gen_k_warps(k >> 7) == 8);
 #define LAUNCH_QPN8_GEN(RG, W)                                                \
   do {                                                                        \
     const unsigned int gy =                                                   \
@@ -1240,6 +1251,7 @@ OnecatStatus launch_int8_qpn8_non2048(const half* ah, const uint8_t* cw,
   }
 #undef LAUNCH_QPN8_GEN
   return check_kernel_launch("int8_qpn8_tile16_gen_k_kernel");
+#endif
 }
 
 }  // namespace onecat::sm70::fp8_detail
