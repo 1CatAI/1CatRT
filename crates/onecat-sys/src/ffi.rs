@@ -7067,6 +7067,12 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatHcCollapseExpandDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_hc_mixes_collapse_norm_fp16(
+        mixes: *const OnecatHcMixesDesc,
+        norm_w_fp16: *const c_void,
+        out_fp16: *mut c_void,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_hc_expand_fp32(
         desc: *const OnecatHcCollapseExpandDesc,
         stream: OnecatStream,
@@ -8010,6 +8016,13 @@ crate::onecat_ffi_dispatch! {
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_spec_scatter_draft_tokens(
+        draft_ids: *const i32,
+        ver_tokens: *mut i32,
+        num_seqs: i32,
+        k: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_spec_scatter_draft_tokens_stepmajor(
         draft_ids: *const i32,
         ver_tokens: *mut i32,
         num_seqs: i32,
