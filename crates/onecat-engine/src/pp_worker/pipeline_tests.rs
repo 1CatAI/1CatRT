@@ -23,7 +23,7 @@ use super::wire::{
 };
 
 #[allow(clippy::too_many_arguments)]
-fn make_test_step(
+pub(super) fn make_test_step(
     is_pure_decode: bool,
     state_slots: Vec<i32>,
     reset_state_slots: Vec<i32>,
@@ -62,6 +62,7 @@ fn make_test_step(
             vision_inputs: Vec::new(),
             mrope_positions: None,
             rope_pos_deltas: Vec::new(),
+            full_depth_from: Vec::new(),
         },
         graph_bucket: if is_pure_decode {
             Some(num_seqs as usize)

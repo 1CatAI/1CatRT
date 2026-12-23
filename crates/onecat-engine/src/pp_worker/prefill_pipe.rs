@@ -394,6 +394,12 @@ fn build_prefill_sub_step(
         .copied()
         .map(|d| vec![d])
         .unwrap_or_default();
+    let full_depth_from = step
+        .input
+        .full_depth_from
+        .get(s)
+        .map(|&from| vec![from])
+        .unwrap_or_default();
     let restore_state_copies = if item.is_seq_first {
         step.restore_state_copies
             .iter()
@@ -505,6 +511,7 @@ fn build_prefill_sub_step(
             vision_inputs: chunk_vision_inputs,
             mrope_positions: chunk_mrope,
             rope_pos_deltas,
+            full_depth_from,
         },
         graph_bucket: None,
         temperatures,
@@ -524,5 +531,42 @@ fn build_prefill_sub_step(
         all_greedy: sub_greedy,
         seeds: vec![step.seeds.get(s).copied().unwrap_or(0)],
         step_offset: step.step_offset,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pipeline_tests::make_test_step;
+    use super::{PrefillSubChunk, build_prefill_sub_step};
+
+    #[test]
+    fn a_part_of_a_prompt_pass_knows_where_its_prompt_needs_every_layer() {
+        let positions = (0..8).chain(100..108).collect();
+        let mut step = make_test_step(
+            false,
+            vec![0, 1],
+            Vec::new(),
+            positions,
+            vec![8, 108],
+            vec![0, 8, 16],
+            vec![0, 0],
+            1,
+            Vec::new(),
+        );
+        step.input.full_depth_from = vec![0, 106];
+        let part = PrefillSubChunk {
+            seq_idx: 1,
+            range: 12..16,
+            is_seq_first: false,
+            is_seq_last: true,
+            emits_output: true,
+        };
+        let sub = build_prefill_sub_step(&step, &part, 1);
+        assert_eq!(sub.input.positions, vec![104, 105, 106, 107]);
+        assert_eq!(sub.input.full_depth_from, vec![106]);
+
+        step.input.full_depth_from.clear();
+        let sub = build_prefill_sub_step(&step, &part, 1);
+        assert!(sub.input.full_depth_from.is_empty());
     }
 }

@@ -12,6 +12,7 @@ use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatPagedLatentInt8WriteDesc, 
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
+use super::prompt_skip::KeptRows;
 use super::types::{DSV41_CAND_TOPK_BLOCKS, PP_RING_SLOTS};
 
 /// Fail-closed stage boundary validation so a mis-packed or mis-rebalanced PP stage fails
@@ -45,6 +46,9 @@ pub(super) fn validate_pp_stage_boundaries(
     }
     Ok(())
 }
+
+/// `d_pre_a` and its room in a payload: 4 FP32.
+const PRE_ROW_BYTES: usize = 4 * 4;
 
 impl DeepseekV41Rank {
     #[inline]
@@ -319,18 +323,20 @@ impl DeepseekV41Rank {
     }
 
     /// Unpacks upstream PP boundary payload (`hidden_fp32`, `pre_a`, optional mirrored KV & topk).
+    /// Every part has room for all `num_tokens`. Behind layer 20 only the mirrored KV has that many
+    /// rows, the others have the `kept` ones, and the step goes on with those.
     pub(super) fn unpack_pp_ingress(
         &mut self,
         comm: Option<&Comm>,
         num_tokens: i32,
+        kept: Option<&KeptRows>,
         max_blocks_per_seq: i32,
-        hidden_fp32_bytes: usize,
-        pre_bytes: usize,
         stream: OnecatStream,
     ) -> Result<()> {
         if !self.pp_external_io && self.pp_size > 1 {
             self.pp_recv_before_forward(comm, num_tokens, stream)?;
         }
+        let rows = kept.map_or(num_tokens, |k| k.num_tokens);
         if !self.d_pp_recv.is_empty() {
             let mut off = 0usize;
             let num_hc_rows = num_tokens * self.hc_count;
@@ -340,7 +346,7 @@ impl DeepseekV41Rank {
                 DevicePtr::from_buf_offset(&self.d_pp_recv, off),
                 DevicePtr::from_buf_offset(&self.d_pp_recv, off + hidden_fp16_bytes),
                 DeviceMutPtr::from_buf(&self.d_hidden_fp32),
-                num_hc_rows,
+                rows * self.hc_count,
                 self.hidden_size,
                 stream,
             )?;
@@ -348,10 +354,10 @@ impl DeepseekV41Rank {
             ops_mem::memcpy_d2d_async(
                 DeviceMutPtr::from_buf(&self.d_pre_a),
                 DevicePtr::from_buf_offset(&self.d_pp_recv, off),
-                pre_bytes,
+                (rows as usize) * PRE_ROW_BYTES,
                 stream,
             )?;
-            off += pre_bytes;
+            off += (num_tokens as usize) * PRE_ROW_BYTES;
             if let Some((imp_layer, ratio, comp_slot, idx_slot)) = self.import_kv_source {
                 let kv_bytes = (num_tokens as usize) * 512 * 2;
                 let ik_bytes = (num_tokens as usize) * 128 * 2;
@@ -427,17 +433,17 @@ impl DeepseekV41Rank {
                 off += ik_bytes;
             }
             if self.import_topk {
-                let tk_bytes = (num_tokens as usize) * (self.idx_topk as usize) * 4;
+                let tk_row_bytes = (self.idx_topk as usize) * 4;
                 ops_mem::memcpy_d2d_async(
                     DeviceMutPtr::from_buf(&self.d_idx_topk),
                     DevicePtr::from_buf_offset(&self.d_pp_recv, off),
-                    tk_bytes,
+                    (rows as usize) * tk_row_bytes,
                     stream,
                 )?;
-                off += tk_bytes;
+                off += (num_tokens as usize) * tk_row_bytes;
             }
             if self.import_cand_blocks {
-                let cb_bytes = (num_tokens as usize) * (DSV41_CAND_TOPK_BLOCKS as usize) * 4;
+                let cb_bytes = (rows as usize) * (DSV41_CAND_TOPK_BLOCKS as usize) * 4;
                 ops_mem::memcpy_d2d_async(
                     DeviceMutPtr::from_buf(&self.d_cand_blocks),
                     DevicePtr::from_buf_offset(&self.d_pp_recv, off),
@@ -446,15 +452,21 @@ impl DeepseekV41Rank {
                 )?;
             }
         } else {
+            let hidden_row_bytes = (self.hc_count as usize) * (self.hidden_size as usize) * 4;
             ops_mem::memset_async(
                 DeviceMutPtr::from_buf(&self.d_hidden_fp32),
                 0,
-                hidden_fp32_bytes,
+                (rows as usize) * hidden_row_bytes,
                 stream,
             )?;
-            ops_mem::memset_async(DeviceMutPtr::from_buf(&self.d_pre_a), 0, pre_bytes, stream)?;
+            ops_mem::memset_async(
+                DeviceMutPtr::from_buf(&self.d_pre_a),
+                0,
+                (rows as usize) * PRE_ROW_BYTES,
+                stream,
+            )?;
             if self.import_topk {
-                let tk_bytes = (num_tokens as usize) * (self.idx_topk as usize) * 4;
+                let tk_bytes = (rows as usize) * (self.idx_topk as usize) * 4;
                 ops_mem::memset_async(
                     DeviceMutPtr::from_buf(&self.d_idx_topk),
                     0,
@@ -463,7 +475,7 @@ impl DeepseekV41Rank {
                 )?;
             }
             if self.import_cand_blocks {
-                let cb_bytes = (num_tokens as usize) * (DSV41_CAND_TOPK_BLOCKS as usize) * 4;
+                let cb_bytes = (rows as usize) * (DSV41_CAND_TOPK_BLOCKS as usize) * 4;
                 ops_mem::memset_async(
                     DeviceMutPtr::from_buf(&self.d_cand_blocks),
                     0xFF,
@@ -472,15 +484,18 @@ impl DeepseekV41Rank {
                 )?;
             }
         }
+        if let Some(kept) = kept {
+            self.switch_step_to(kept, stream)?;
+        }
         Ok(())
     }
 
     /// Packs this stage's egress payload into `d_pp_send` (rank 0) and sends if internal I/O.
+    /// `rows` of the `num_tokens` are still computed (`unpack_pp_ingress` has the layout).
     pub(super) fn pack_pp_egress(
         &mut self,
         num_tokens: i32,
-        _hidden_fp32_bytes: usize,
-        pre_bytes: usize,
+        rows: i32,
         stream: OnecatStream,
     ) -> Result<()> {
         if !self.d_pp_send.is_empty() && self.rank == 0 {
@@ -492,7 +507,7 @@ impl DeepseekV41Rank {
                 DevicePtr::from_buf(&self.d_hidden_fp32),
                 DeviceMutPtr::from_buf_offset(&self.d_pp_send, off),
                 DeviceMutPtr::from_buf_offset(&self.d_pp_send, off + hidden_fp16_bytes),
-                num_hc_rows,
+                rows * self.hc_count,
                 self.hidden_size,
                 stream,
             )?;
@@ -500,10 +515,10 @@ impl DeepseekV41Rank {
             ops_mem::memcpy_d2d_async(
                 DeviceMutPtr::from_buf_offset(&self.d_pp_send, off),
                 DevicePtr::from_buf(&self.d_pre_a),
-                pre_bytes,
+                (rows as usize) * PRE_ROW_BYTES,
                 stream,
             )?;
-            off += pre_bytes;
+            off += (num_tokens as usize) * PRE_ROW_BYTES;
             if self.export_kv_source.is_some() {
                 let kv_bytes = (num_tokens as usize) * 512 * 2;
                 let ik_bytes = (num_tokens as usize) * 128 * 2;
@@ -523,17 +538,17 @@ impl DeepseekV41Rank {
                 off += ik_bytes;
             }
             if self.export_topk {
-                let tk_bytes = (num_tokens as usize) * (self.idx_topk as usize) * 4;
+                let tk_row_bytes = (self.idx_topk as usize) * 4;
                 ops_mem::memcpy_d2d_async(
                     DeviceMutPtr::from_buf_offset(&self.d_pp_send, off),
                     DevicePtr::from_buf(&self.d_idx_topk),
-                    tk_bytes,
+                    (rows as usize) * tk_row_bytes,
                     stream,
                 )?;
-                off += tk_bytes;
+                off += (num_tokens as usize) * tk_row_bytes;
             }
             if self.export_cand_blocks {
-                let cb_bytes = (num_tokens as usize) * (DSV41_CAND_TOPK_BLOCKS as usize) * 4;
+                let cb_bytes = (rows as usize) * (DSV41_CAND_TOPK_BLOCKS as usize) * 4;
                 ops_mem::memcpy_d2d_async(
                     DeviceMutPtr::from_buf_offset(&self.d_pp_send, off),
                     DevicePtr::from_buf(&self.d_cand_blocks),

@@ -15,12 +15,14 @@ const EXT_LOGPROBS: u8 = 1 << 2;
 const EXT_STATE_COPIES: u8 = 1 << 3;
 const EXT_BLOCK_TABLE_DELTA: u8 = 1 << 4;
 const EXT_PENALTY_SEEDS: u8 = 1 << 5;
+const EXT_FULL_DEPTH_FROM: u8 = 1 << 6;
 const EXT_KNOWN_MASK: u8 = EXT_LOGIT_BIAS
     | EXT_TOKEN_MASK
     | EXT_LOGPROBS
     | EXT_STATE_COPIES
     | EXT_BLOCK_TABLE_DELTA
-    | EXT_PENALTY_SEEDS;
+    | EXT_PENALTY_SEEDS
+    | EXT_FULL_DEPTH_FROM;
 
 /// Result of one coordinated PP step (standard prefill/decode, Jump-Forward, or DSpark5 verify).
 #[derive(Debug, Clone)]
@@ -52,6 +54,7 @@ pub(super) struct StepWireExtensions {
     pub(super) save_state_copies: Vec<(i32, i32)>,
     pub(super) block_table_deltas: Vec<BlockTableDelta>,
     pub(super) penalty_history_seeds: Vec<(i32, Vec<(i32, i32)>)>,
+    pub(super) full_depth_from: Vec<i32>,
 }
 
 pub(super) fn step_extensions_wire_capacity(
@@ -90,11 +93,15 @@ pub(super) fn step_extensions_wire_capacity(
             .map(|(_, entries)| 8 + entries.len() * 8)
             .sum::<usize>();
     }
+    if !s.input.full_depth_from.is_empty() {
+        cap += 4 + s.input.full_depth_from.len() * 4;
+    }
     if cap > 0 { cap + 1 } else { 0 }
 }
 
 /// Appends optional trailing `PpStepWire` extension sections (`logit_bias`, `token_mask_bitmasks`,
-/// `want_logprobs`/`top_logprobs`, `restore_state_copies`/`save_state_copies`, `block_table_deltas`).
+/// `want_logprobs`/`top_logprobs`, `restore_state_copies`/`save_state_copies`, `block_table_deltas`,
+/// `penalty_history_seeds`, `input.full_depth_from`).
 /// Writes 0 extra bytes when all extension vectors are empty.
 pub(super) fn encode_step_extensions(
     w: &mut WireWriter,
@@ -119,6 +126,9 @@ pub(super) fn encode_step_extensions(
     }
     if !s.penalty_history_seeds.is_empty() {
         flags |= EXT_PENALTY_SEEDS;
+    }
+    if !s.input.full_depth_from.is_empty() {
+        flags |= EXT_FULL_DEPTH_FROM;
     }
     if flags == 0 {
         return;
@@ -189,6 +199,9 @@ pub(super) fn encode_step_extensions(
                 w.i32(cnt);
             }
         }
+    }
+    if flags & EXT_FULL_DEPTH_FROM != 0 {
+        w.vec_i32(&s.input.full_depth_from);
     }
 }
 
@@ -354,6 +367,10 @@ pub(super) fn decode_step_extensions(r: &mut WireReader<'_>) -> Result<StepWireE
             seeds.push((slot, entries));
         }
         ext.penalty_history_seeds = seeds;
+    }
+
+    if flags & EXT_FULL_DEPTH_FROM != 0 {
+        ext.full_depth_from = r.vec_i32()?;
     }
 
     Ok(ext)

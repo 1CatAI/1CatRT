@@ -30,6 +30,7 @@ fn dummy_step(num_seqs: i32, is_pure_decode: bool) -> ScheduledWork {
             mrope_positions: None,
             rope_pos_deltas: Vec::new(),
             lora_adapter_ids: Vec::new(),
+            full_depth_from: Vec::new(),
         },
         next_tokens: Vec::new(),
         seqs: Vec::new(),

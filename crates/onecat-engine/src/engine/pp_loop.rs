@@ -306,6 +306,7 @@ pub(super) fn pp_coordinator_loop(
             vision_inputs: Vec::new(),
             mrope_positions: None,
             rope_pos_deltas: Vec::new(),
+            full_depth_from: Vec::new(),
         };
         let wire_input = std::mem::replace(&mut scheduled.input, stub);
         let wire = Arc::new(PpStepWire {

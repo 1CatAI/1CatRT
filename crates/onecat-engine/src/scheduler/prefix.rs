@@ -1214,6 +1214,7 @@ impl ContinuousScheduler {
             .checkpoint_targets
             .binary_search(&end_len)
             .is_err()
+            || !self.running[seq_idx].has_full_depth_state(end_len, self.full_depth_tail)
         {
             return;
         }

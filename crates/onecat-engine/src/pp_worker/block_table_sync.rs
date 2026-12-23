@@ -242,6 +242,7 @@ mod tests {
             vision_inputs: Vec::new(),
             mrope_positions: None,
             rope_pos_deltas: Vec::new(),
+            full_depth_from: Vec::new(),
         }
     }
 

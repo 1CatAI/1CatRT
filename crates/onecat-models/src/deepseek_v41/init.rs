@@ -793,6 +793,7 @@ impl DeepseekV41Rank {
             ev_shared_done,
             _owned_bias_vl: owned_bias_vl,
             step_image_runs: Vec::new(),
+            prompt_skip: super::prompt_skip::PromptSkip::new(sess, max_step_tokens, max_batch)?,
             dsv41_vision,
         })
     }

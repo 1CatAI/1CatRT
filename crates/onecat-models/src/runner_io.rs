@@ -66,6 +66,10 @@ pub struct StepInput {
     /// Optional per-sequence active LoRA adapter slot IDs (`len == num_seqs`; `-1` = base model).
     /// Empty when no request in this step uses a LoRA adapter (zero H2D overhead).
     pub lora_adapter_ids: Vec<i32>,
+    /// Per sequence, the first KV position that has to run through every layer; the tokens before
+    /// it are only needed for the KV cache the later ones read (`full_depth_prompt_tail`).
+    /// Empty when every token has to.
+    pub full_depth_from: Vec<i32>,
 }
 
 impl StepInput {

@@ -30,6 +30,7 @@ mod mla_proj;
 mod moe;
 mod pd_kv;
 mod pp_io;
+mod prompt_skip;
 mod types;
 mod verify;
 mod weights;
@@ -217,6 +218,7 @@ pub struct DeepseekV41Rank {
     ev_shared_done: Event,
     _owned_bias_vl: Vec<DeviceBuffer>,
     step_image_runs: Vec<(i32, i32, bool)>,
+    prompt_skip: prompt_skip::PromptSkip,
     dsv41_vision: Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>,
 }
 

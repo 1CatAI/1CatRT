@@ -312,6 +312,7 @@ mod tests {
             vision_inputs: Vec::new(),
             mrope_positions: None,
             rope_pos_deltas: Vec::new(),
+            full_depth_from: Vec::new(),
         }
     }
 
@@ -444,6 +445,40 @@ mod tests {
 
         // Truncated extension payload must fail closed.
         assert!(PpWireFrame::decode(&encoded[..encoded.len() - 3]).is_err());
+    }
+
+    #[test]
+    fn a_frame_carries_where_each_prompt_needs_every_layer() {
+        let mut frame = PpWireFrame {
+            step: super::super::pipeline_tests::make_test_step(
+                false,
+                vec![0, 1],
+                Vec::new(),
+                (0..8).collect(),
+                vec![4, 4],
+                vec![0, 4, 8],
+                vec![0, 0],
+                1,
+                Vec::new(),
+            ),
+            mode: STEP_MODE_STANDARD,
+            micro_batch_id: 0,
+            commit_slots: Vec::new(),
+            commit_accept_idx: Vec::new(),
+            kv_copy_src: Vec::new(),
+            kv_copy_dst: Vec::new(),
+            prefix_deltas: Vec::new(),
+        };
+        let every_layer = frame.encode();
+        let dec = PpWireFrame::decode(&every_layer).unwrap();
+        assert!(dec.step.input.full_depth_from.is_empty());
+
+        frame.step.input.full_depth_from = vec![0, 3];
+        let bytes = frame.encode();
+        let dec = PpWireFrame::decode(&bytes).unwrap();
+        assert_eq!(dec.step.input.full_depth_from, vec![0, 3]);
+        assert!(PpWireFrame::decode(&bytes[..bytes.len() - 1]).is_err());
+        assert!(every_layer.len() < bytes.len());
     }
 
     #[test]

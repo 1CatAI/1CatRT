@@ -288,6 +288,7 @@ mod tests {
             mrope_positions: None,
             rope_pos_deltas: vec![],
             lora_adapter_ids: vec![],
+            full_depth_from: vec![],
         };
         drafter.observe_prefill(&step, &[]);
 

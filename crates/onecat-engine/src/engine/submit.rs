@@ -498,6 +498,7 @@ pub(crate) fn build_ngram_seed_step(seeds: &[(i32, Vec<i32>)]) -> onecat_models:
         mrope_positions: None,
         rope_pos_deltas: Vec::new(),
         lora_adapter_ids: Vec::new(),
+        full_depth_from: Vec::new(),
     }
 }
 

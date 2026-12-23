@@ -27,7 +27,7 @@ use super::types::{
 
 impl DeepseekV41Rank {
     #[allow(clippy::too_many_arguments)]
-    fn run_mla_compressor(
+    pub(super) fn run_mla_compressor(
         &self,
         sess: &Session,
         comm: Option<&Comm>,
@@ -307,6 +307,7 @@ impl DeepseekV41Rank {
         softmax_scale: f32,
         hidden_elems: usize,
         skip_output_ar: bool,
+        compressor_done: bool,
         precompact_valid_ratio: &mut i32,
         mode_a_compacted: &mut bool,
         stream: OnecatStream,
@@ -390,7 +391,9 @@ impl DeepseekV41Rank {
             ops_mla::attn_mla_ring_prep_fp16(&ring_prep_desc, stream)?;
         }
 
-        if let Some(comp) = &layer.compressor {
+        if let Some(comp) = &layer.compressor
+            && !compressor_done
+        {
             self.run_mla_compressor(
                 sess,
                 comm,

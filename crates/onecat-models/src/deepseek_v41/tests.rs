@@ -174,6 +174,7 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
                         mrope_positions: None,
                         rope_pos_deltas: Vec::new(),
                         lora_adapter_ids: Vec::new(),
+                        full_depth_from: Vec::new(),
                     };
                     runner.prepare_verify_replay(&sess, &step, vb, 6, stream)?;
                     for _ in 0..5 {

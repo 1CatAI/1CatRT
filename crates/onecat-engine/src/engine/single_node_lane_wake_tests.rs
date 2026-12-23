@@ -52,6 +52,7 @@ fn dummy_lane_chunk() -> PrefillLaneChunkInput {
             mrope_positions: None,
             rope_pos_deltas: Vec::new(),
             lora_adapter_ids: Vec::new(),
+            full_depth_from: Vec::new(),
         },
         restore_gdn_copies: Vec::new(),
         save_gdn_copies: Vec::new(),

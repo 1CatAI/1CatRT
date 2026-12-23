@@ -36,6 +36,7 @@ fn make_single_token_step(token_id: i32, pos: i32, slot: i32) -> StepInput {
         mrope_positions: None,
         rope_pos_deltas: Vec::new(),
         lora_adapter_ids: Vec::new(),
+        full_depth_from: Vec::new(),
     }
 }
 

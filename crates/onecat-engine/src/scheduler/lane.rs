@@ -291,6 +291,7 @@ impl ContinuousScheduler {
                 && job.computed_tokens > 0,
             pending_gdn_restore: job.pending_gdn_restore,
             restored_prefix_hash: job.restored_prefix_hash,
+            full_depth_from: 0,
             checkpoint_targets: job.checkpoint_targets,
             periodic_checkpoints: job.periodic_checkpoints,
             split_checkpoints: job.split_checkpoints,
@@ -792,6 +793,7 @@ impl ContinuousScheduler {
             mrope_positions: None,
             rope_pos_deltas: Vec::new(),
             lora_adapter_ids: Vec::new(),
+            full_depth_from: Vec::new(),
         };
         job.in_flight = true;
         Some(LaneChunkTask {

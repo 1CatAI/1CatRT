@@ -528,6 +528,7 @@ impl PpWireFrame {
                         vision_inputs: Vec::new(),
                         mrope_positions: None,
                         rope_pos_deltas,
+                        full_depth_from: ext.full_depth_from,
                     },
                     graph_bucket,
                     temperatures,

@@ -206,6 +206,19 @@ impl ModelFamily {
         }
     }
 
+    /// How many tokens in front of the end of a prompt, or of a saved prefix state, have to run
+    /// through every layer. 0: all of them.
+    ///
+    /// DeepSeek V4.1 reads older tokens only through the compressed KV of its layers up to 20 and
+    /// through a window of 128 tokens in each layer. So layer 39 needs the 127 tokens before the last
+    /// 128 from layer 38, that one 127 more from layer 37, and so on down to layer 20.
+    pub const fn full_depth_prompt_tail(self) -> usize {
+        match self {
+            Self::DeepseekV41 => 19 * 127 + 128,
+            _ => 0,
+        }
+    }
+
     pub const fn has_non_gdn_recurrent_prefix_state(self) -> bool {
         self.capabilities().has_non_gdn_recurrent_prefix_state
     }

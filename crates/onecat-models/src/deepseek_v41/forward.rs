@@ -22,7 +22,8 @@ use crate::{
 
 use super::DeepseekV41Rank;
 use super::types::{
-    DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID, DSV41_RMS_EPS,
+    DSV41_CAND_SOURCE_LAYER, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID,
+    DSV41_RMS_EPS,
 };
 
 impl DeepseekV41Rank {
@@ -213,19 +214,16 @@ impl DeepseekV41Rank {
     ) -> Result<ForwardOutcome> {
         let GraphCaptureDims {
             num_seqs,
-            num_tokens,
-            max_q_len,
+            mut num_tokens,
+            mut max_q_len,
             max_kv_len,
             max_blocks_per_seq,
         } = dims;
+        let kept = self.prompt_skip.kept.take();
         // Cooperative abort is enabled ONLY for single-stage runs (never breaks PP stage lockstep).
         let single_stage = self.is_first_stage() && self.is_last_stage();
         let mut pacer = LayerCancelPacer::new(single_stage.then_some(cancel).flatten(), num_tokens);
         let softmax_scale = 1.0f32 / (self.head_dim as f32).sqrt();
-        let hidden_elems = (num_tokens as usize) * (self.hidden_size as usize);
-        let hidden_fp32_bytes =
-            (num_tokens as usize) * (self.hc_count as usize) * (self.hidden_size as usize) * 4;
-        let pre_bytes = (num_tokens as usize) * 4 * 4;
 
         // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
@@ -277,14 +275,11 @@ impl DeepseekV41Rank {
                     stream,
                 )?;
             } else {
-                self.unpack_pp_ingress(
-                    comm,
-                    num_tokens,
-                    max_blocks_per_seq,
-                    hidden_fp32_bytes,
-                    pre_bytes,
-                    stream,
-                )?;
+                let kept = kept.as_ref().filter(|_| self.starts_after_prompt_skip());
+                self.unpack_pp_ingress(comm, num_tokens, kept, max_blocks_per_seq, stream)?;
+                if let Some(kept) = kept {
+                    (num_tokens, max_q_len) = (kept.num_tokens, kept.max_q_len);
+                }
             }
         }
 
@@ -294,7 +289,11 @@ impl DeepseekV41Rank {
         let mut precompact_valid_ratio = -1i32;
         let mut mode_a_compacted = false;
         let num_layers = self.layers.len();
-        let end_clamped = end_li.min(num_layers);
+        let end_clamped = if num_tokens > 0 {
+            end_li.min(num_layers)
+        } else {
+            start_li
+        };
         for li in start_li..end_clamped {
             let layer = &self.layers[li];
             if pacer.before_layer(li)? {
@@ -355,6 +354,21 @@ impl DeepseekV41Rank {
                 )?;
             }
 
+            // ---- Prompt rows nothing reads past layer 20 end here, once it has stored their KV ----
+            let mut compressor_done = false;
+            if layer.global_id == DSV41_CAND_SOURCE_LAYER
+                && let Some(kept) = &kept
+            {
+                self.end_prompt_rows(sess, comm, li, kept, dims, stream)?;
+                (num_tokens, max_q_len) = (kept.num_tokens, kept.max_q_len);
+                if num_tokens == 0 {
+                    break;
+                }
+                compressor_done = true;
+            }
+            let layer = &self.layers[li];
+            let hidden_elems = (num_tokens as usize) * (self.hidden_size as usize);
+
             // ---- MLA Attention (Q/KV + Compressor + Indexer + Window Ring/DCP INT8 Attn + wo_a/wo_b) ----
             let fuse_ll_ar_mhc = self.can_fuse_ll_ar_mhc(comm, num_tokens);
             let fused_ar_comm = fuse_ll_ar_mhc.then_some(comm).flatten();
@@ -370,6 +384,7 @@ impl DeepseekV41Rank {
                 softmax_scale,
                 hidden_elems,
                 fuse_ll_ar_mhc,
+                compressor_done,
                 &mut precompact_valid_ratio,
                 &mut mode_a_compacted,
                 stream,
@@ -483,9 +498,12 @@ impl DeepseekV41Rank {
 
         // 2. Stage egress: non-last PP stage packs boundary payload into `d_pp_send` (rank 0 sends).
         if !self.is_last_stage() {
-            self.pack_pp_egress(num_tokens, hidden_fp32_bytes, pre_bytes, stream)?;
+            self.pack_pp_egress(dims.num_tokens, num_tokens, stream)?;
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
+        let logit_token_indices = kept
+            .as_ref()
+            .map_or(logit_token_indices, |k| Some(&k.logit_rows));
 
         // 3. Last PP stage: exact delayed collapse_hc(hidden, pre, norm.weight) -> lm_head.
         Ok(ForwardOutcome::Completed(self.run_final_stage_lm_head(
@@ -549,7 +567,8 @@ impl ModelRunner for DeepseekV41Rank {
         // Overlap CPU Engram pread with Layer 0 GPU compute during eager prefill (M > 32)!
         let async_engram = input.num_tokens > 32;
         self.prepare_engram_rows(input, input.num_tokens as usize, async_engram, stream)?;
-        self.step_io.upload_step(input, |s| s, stream)
+        self.step_io.upload_step(input, |s| s, stream)?;
+        self.prepare_prompt_skip(input, stream)
     }
 
     fn prepare_graph_capture(

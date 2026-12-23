@@ -41,6 +41,10 @@ impl DeepseekV41Rank {
         let Some(dspark) = &mut self.dspark else {
             return Ok((Vec::new(), Vec::new()));
         };
+        // The features come from layers past 20, so their rows are numbered like the kept ones.
+        let kept = self.prompt_skip.kept.as_ref();
+        let ends = kept.map_or(&input.query_start_loc[..], |k| k.query_start_loc());
+        let positions = kept.map_or(&input.positions[..], |k| k.positions());
         let mut src_indices = Vec::new();
         let mut ctx_slots = Vec::new();
         let mut ctx_positions = Vec::new();
@@ -48,8 +52,8 @@ impl DeepseekV41Rank {
             .min(DSV41_SLIDING_WINDOW as usize)
             .max(1);
         for s in 0..(input.num_seqs as usize) {
-            let first = input.query_start_loc[s] as usize;
-            let end = input.query_start_loc[s + 1] as usize;
+            let first = ends[s] as usize;
+            let end = ends[s + 1] as usize;
             if end <= first {
                 continue;
             }
@@ -59,13 +63,7 @@ impl DeepseekV41Rank {
                 .copied()
                 .unwrap_or(self.dummy_state_slot);
             let keep_start = end.saturating_sub(per_seq_cap).max(first);
-            for (tok, &pos) in input
-                .positions
-                .iter()
-                .enumerate()
-                .take(end)
-                .skip(keep_start)
-            {
+            for (tok, &pos) in positions.iter().enumerate().take(end).skip(keep_start) {
                 if src_indices.len() >= DSPARK_AUX_MAX_TOKS {
                     break;
                 }

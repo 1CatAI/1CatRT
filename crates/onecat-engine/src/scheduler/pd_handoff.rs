@@ -488,6 +488,7 @@ impl ContinuousScheduler {
             needs_ngram_prefix_seed: false,
             pending_gdn_restore: None,
             restored_prefix_hash: None,
+            full_depth_from: 0,
             checkpoint_targets: Vec::new(),
             periodic_checkpoints: Vec::new(),
             split_checkpoints: Default::default(),

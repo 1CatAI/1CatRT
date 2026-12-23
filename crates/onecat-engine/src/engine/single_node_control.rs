@@ -496,6 +496,7 @@ pub(super) fn execute_embed_request(
                     vision_inputs: Vec::new(),
                     mrope_positions: None,
                     rope_pos_deltas: Vec::new(),
+                    full_depth_from: Vec::new(),
                 });
                 let evict_ops = std::mem::take(&mut first_evict_ops);
                 for tx in worker_txs {

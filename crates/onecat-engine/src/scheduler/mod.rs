@@ -21,6 +21,7 @@ mod preempt;
 pub(crate) mod prefix;
 mod prefix_boundaries;
 mod prompt_keys;
+mod prompt_tail;
 mod spec_cost;
 mod tail_snapshot;
 mod vision_prefix;
@@ -114,6 +115,8 @@ pub(super) struct ActiveSequence {
     /// Parent checkpoint block hash restored at admission (persists past first prefill chunk so
     /// committing the new terminal Endpoint can demote obsolete linear-parent turns).
     pub(super) restored_prefix_hash: Option<u64>,
+    /// Position after the last token that did not run through every layer (`prompt_tail.rs`); 0 = none.
+    pub(super) full_depth_from: usize,
     /// Sorted token offsets (shared-prefix RadixTree splits + replay + periodic) for sparse GDN save.
     pub(super) checkpoint_targets: Vec<usize>,
     /// Subset of `checkpoint_targets` that are interior periodic checkpoints (`CheckpointTier::Periodic`).
@@ -290,6 +293,8 @@ pub struct ContinuousScheduler {
     pub(super) decode_frontier_checkpoints: bool,
     /// Tokens a prompt pass may run past a checkpoint it saves on the way (`split_save`); 0 = never.
     pub(super) split_saves: usize,
+    /// `full_depth_prompt_tail` of the served model.
+    pub(super) full_depth_tail: usize,
     pub(super) pending_tail_saves: Vec<(i32, i32, i32)>,
     pub(super) pending_tail_save_pins: Vec<(i32, u64, bool)>,
     /// Active source slots `(src_slot, dst_prefix_slot, call_runner_release)` held until their
@@ -380,6 +385,7 @@ impl ContinuousScheduler {
             pending_released_gdn_slots: Vec::new(),
             tail_snapshots: false,
             decode_frontier_checkpoints: false,
+            full_depth_tail: 0,
             split_saves: 0,
             pending_tail_saves: Vec::new(),
             pending_tail_save_pins: Vec::new(),
@@ -440,6 +446,7 @@ impl ContinuousScheduler {
         let caps = family.capabilities();
         self.uses_physical_kv_positions = caps.uses_physical_kv_positions;
         self.supports_dynamic_k = caps.supports_dynamic_k;
+        self.full_depth_tail = family.full_depth_prompt_tail();
         self
     }
 
@@ -1212,6 +1219,7 @@ impl ContinuousScheduler {
                     && plan.cached_tokens > 0,
                 pending_gdn_restore: plan.pending_gdn_restore,
                 restored_prefix_hash,
+                full_depth_from: 0,
                 checkpoint_targets: plan.checkpoint_targets,
                 periodic_checkpoints: plan.periodic_checkpoints,
                 split_checkpoints: plan.split_checkpoints,

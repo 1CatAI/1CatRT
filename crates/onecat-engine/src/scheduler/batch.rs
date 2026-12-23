@@ -29,6 +29,8 @@ impl ContinuousScheduler {
         let mut mtp_produces_output = Vec::new();
         let mut engram_prefix_seeds = Vec::new();
         let mut has_engram_seed = false;
+        let mut full_depth_from = Vec::new();
+        let mut ends_early = false;
         let mut vision_inputs: Vec<VisionStepInput> = Vec::new();
         let mut mrope_positions: Vec<[i32; 3]> = Vec::new();
         let mut has_mrope = false;
@@ -103,6 +105,9 @@ impl ContinuousScheduler {
             };
 
             let end = start + chunk;
+            let from = self.plan_full_depth_from(idx, start, end);
+            ends_early |= from > start;
+            full_depth_from.push(from as i32);
             let produces_output = end == prompt_len;
             let raw_prefix = self
                 .detok_states
@@ -312,6 +317,11 @@ impl ContinuousScheduler {
                     None
                 },
                 rope_pos_deltas: Vec::new(),
+                full_depth_from: if ends_early {
+                    full_depth_from
+                } else {
+                    Vec::new()
+                },
             },
             seqs,
             penalty_csr,
@@ -559,6 +569,7 @@ impl ContinuousScheduler {
                 } else {
                     Vec::new()
                 },
+                full_depth_from: Vec::new(),
             },
             seqs,
             penalty_csr: None,
@@ -743,6 +754,7 @@ impl ContinuousScheduler {
                 } else {
                     Vec::new()
                 },
+                full_depth_from: Vec::new(),
             },
             seqs,
             penalty_csr,
