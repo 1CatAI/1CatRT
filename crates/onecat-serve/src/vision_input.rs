@@ -732,8 +732,7 @@ pub async fn prepare_multimodal_prompt_async(
     prepare_media_prompt_async(state, &media_parts, rendered_text, request_bounds).await
 }
 
-/// Rejects image/video media parts upfront when the running model did not load a vision tower
-/// (avoids unnecessary fetches/decodes and prevents invalid multimodal inputs from reaching PP/TP workers).
+/// Rejects image/video media parts when the running model has no vision tower.
 pub fn validate_media_support(
     media_parts: &[MediaPart],
     has_vision_tower: bool,
@@ -750,9 +749,7 @@ pub fn validate_media_support(
     Ok(())
 }
 
-/// Non-blocking async preparation for mixed `MediaPart` lists (static images + multi-frame videos)
-/// with bounded fetch concurrency, `MAX_REQUEST_DECODED_BYTES` OOM protection, and zero hardcoded
-/// cap on image/frame count.
+/// Non-blocking async preparation for mixed `MediaPart` lists with bounded fetch concurrency.
 pub async fn prepare_media_prompt_async(
     state: &ServeState,
     media_parts: &[MediaPart],
@@ -781,8 +778,7 @@ pub async fn prepare_media_prompt_async(
     expand_decoded_media_async(state, decoded_media, rendered_text, request_bounds).await
 }
 
-/// Backward-compatible wrapper returning `(prompt_tokens, Vec<VisionImageInput>)`, backed by
-/// the bounded async decode/resize pool (`prepare_multimodal_prompt_async`).
+/// Backward-compatible wrapper returning `(prompt_tokens, Vec<VisionImageInput>)`.
 pub async fn prepare_multimodal_prompt(
     state: &ServeState,
     msgs: &[TemplateMessage],
@@ -795,9 +791,8 @@ pub async fn prepare_multimodal_prompt(
 }
 
 #[cfg(test)]
-#[path = "vision_input_tests.rs"]
-mod tests;
-
-#[cfg(test)]
 #[path = "picture_cache_tests.rs"]
 mod picture_cache_tests;
+#[cfg(test)]
+#[path = "vision_input_tests.rs"]
+mod tests;
