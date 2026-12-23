@@ -22,6 +22,7 @@ impl Qwen4MoeRank {
         stream: OnecatStream,
     ) -> Result<Option<Vec<f32>>> {
         self.prepare_step(sess, step, stream)?;
+        self.vision.encode_staged(sess, comm, stream)?;
         let dims = step.forward_dims();
         self.forward_target_layers(
             sess,
