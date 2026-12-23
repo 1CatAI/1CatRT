@@ -491,6 +491,20 @@ Resource usage:
     }
 
     #[test]
+    fn allows_the_picture_encoder_attention_only_without_a_spill() {
+        let dump = "\
+ Function _ZN6onecat13vision_detail24varlen_flash_sdpa_kernelILi128EEEv:
+  REG:255 STACK:0 SHARED:0 LOCAL:0
+ Function _ZN6onecat13vision_detail24varlen_flash_sdpa_kernelILi72EEEv:
+  REG:244 STACK:16 SHARED:0 LOCAL:0
+";
+        let rows = parse_resource_usage(dump, 128, 0);
+        assert_eq!(rows[0].status, "ALLOW", "{}", rows[0].reason);
+        assert_eq!(rows[1].status, "FAIL");
+        assert!(rows[1].reason.contains("16B > 0B"));
+    }
+
+    #[test]
     fn extracts_sm_arches_and_enforces_sm70_only_strict_gate() {
         let elf_ok = "ELF file    1: lib1cat_sm70.1.sm_70.cubin\nELF file    2: lib1cat_sm70.2.sm_70.cubin\n";
         let sms = extract_sm_arches(elf_ok);
