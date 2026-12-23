@@ -560,3 +560,45 @@ pub(super) struct TargetStepPtrs {
     pub(super) gdn_rmap: DevicePtr,
     pub(super) out_state_slots: DevicePtr,
 }
+
+/// Extra post-KV physical VRAM headroom for Qwen4 allocations created after the KV arena:
+/// - DFlash2 RoPE cos/sin table (`(max_ctx.max(4096) + 16) * df_head_dim * 4`, 512 MiB at 1M)
+/// - Lazy `VisionWorkspace` scratch (`384 MiB` when `visual.*` tensors exist in the pack)
+#[inline]
+pub(super) fn qwen4_extra_post_kv_headroom_bytes_raw(
+    max_context: usize,
+    df_head_dim: Option<usize>,
+    has_vision_weights: bool,
+) -> usize {
+    let df_cos_sin = df_head_dim.map_or(0, |d| {
+        (max_context.max(4096) + 16)
+            .saturating_mul(d)
+            .saturating_mul(4)
+    });
+    let vision_ws = if has_vision_weights {
+        384 * 1024 * 1024
+    } else {
+        0
+    };
+    df_cos_sin.saturating_add(vision_ws)
+}
+
+#[inline]
+pub(super) fn qwen4_extra_post_kv_headroom_bytes(
+    max_context: usize,
+    df_meta_early: Option<&[i32]>,
+    arena: &onecat_weights::WeightArena,
+) -> usize {
+    let has_vis = arena
+        .manifest
+        .tensors
+        .iter()
+        .any(|t| t.name.starts_with("visual."));
+    qwen4_extra_post_kv_headroom_bytes_raw(
+        max_context,
+        df_meta_early
+            .and_then(|m| m.get(5).copied())
+            .map(|d| d as usize),
+        has_vis,
+    )
+}
