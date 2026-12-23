@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define ONECAT_ABI_VERSION 20305u
+#define ONECAT_ABI_VERSION 20310u
 
 typedef enum OnecatStatus {
   ONECAT_OK = 0,
@@ -87,7 +87,8 @@ typedef enum OnecatQuantLayout {
   ONECAT_LAYOUT_MXFP4_V41 = 6,        // DeepSeek-V4.1 UE8M0 MXFP4
   ONECAT_LAYOUT_AWQ_QPN = 7,          // WNA16 (AWQ/GPTQ/W8A16) SM70 QPN
   ONECAT_LAYOUT_MARLIN = 8,           // WNA16 SM70 Marlin packed
-  ONECAT_LAYOUT_GGUF_NATIVE = 9       // Native raw GGML block stream
+  ONECAT_LAYOUT_GGUF_NATIVE = 9,      // Native raw GGML block stream
+  ONECAT_LAYOUT_NVFP4_FRAG75 = 10     // NVFP4 MoE, Turing (sm_75) mma fragment order
 } OnecatQuantLayout;
 
 typedef enum OnecatMoeActivation {
@@ -110,7 +111,7 @@ typedef struct OnecatDeviceInfo {
   char name[64];
 } OnecatDeviceInfo;
 
-// Opaque C handles owned by lib1cat_sm70.so.
+// Opaque C handles owned by the backend library.
 typedef struct OnecatSessionImpl* OnecatSession;
 typedef struct OnecatStreamImpl* OnecatStream;
 typedef struct OnecatEventImpl* OnecatEvent;
@@ -123,7 +124,7 @@ typedef struct OnecatCommImpl* OnecatComm;
 typedef struct OnecatHcPeerPoolImpl* OnecatHcPeerPool;
 typedef struct OnecatSmPartitionImpl* OnecatSmPartition;
 
-// Returns ABI version compiled into lib1cat_sm70.so.
+// Returns ABI version compiled into the backend library.
 uint32_t onecat_abi_version(void);
 
 // Returns human-readable error message for the last failure on this thread.
