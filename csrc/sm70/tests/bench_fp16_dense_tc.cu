@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — FP16 decode GEMM of 2..8 tokens (SM70 real silicon): check and benchmark.
+// 1Cat-vLLM 2.3.0 — FP16 GEMM of 1..8 decode tokens and of prefill rows up to 1024 (SM70 / SM75
+// real silicon): check and benchmark.
 //
 // onecat_gemm_fp16 over the FP16 projections of the models (Qwen4-35B-A3B, DeepSeek-V4.1,
-// GLM-5.3, Qwen3.8-27B, a dense layer) at M = 2..8 rows: every call is judged against a double
+// GLM-5.3, Qwen3.8-27B, a dense layer) at M = 1..8 and 9..1024 rows: every call of up to eight
+// rows, and every larger call the tensor cores serve (`judged_route`), is judged against a double
 // precision host reference (half an FP16 ulp of every result for FP16 output, the FP32
 // accumulation for FP32 output), and timed as a CUDA graph of calls over rotating copies of the
 // weights (the weight stream, not the L2, is what the decode GEMM costs).
@@ -17,6 +19,7 @@
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
+#include "kernels/gemm/fp16_dense_tc.h"
 #include "runtime/internal.hpp"
 
 #include <cuda_fp16.h>
@@ -57,12 +60,19 @@ namespace {
 
 constexpr int kRounds = 6;
 constexpr int kReplays = 15;
+// Calls of a timed graph: kCallsPerGraph, fewer for a call of more than kProductsPerGraph / 84
+// products (M * N * K), down to kMinCallsPerGraph.
 constexpr int kCallsPerGraph = 84;
+constexpr int kMinCallsPerGraph = 3;
+constexpr double kProductsPerGraph = 2e10;
 // The reference of a call costs M * N * K double products; large calls are checked on every
 // `stride`-th column.
 constexpr double kReferenceProducts = 2e8;
 // FP32 accumulation over K products on top of the half-ulp rounding of the output.
 constexpr double kAccumulationMargin = 2.0;
+// Bytes behind each output that a call must leave untouched (a 16-row tile of a kernel that
+// lost its column guard writes up to 15 elements of FP32 past the end of the last token).
+constexpr size_t kOutputGuardBytes = 256;
 
 struct Rng {
   uint64_t s;
@@ -93,15 +103,24 @@ using Enqueue = std::function<void(cudaStream_t, int slot)>;
 struct Case {
   std::string name;
   int slots = 1;
+  int calls_per_graph = kCallsPerGraph;
   Enqueue enqueue;
   std::function<std::string()> verify;  // reads the output of slot 0; empty text = in bound
   std::function<void()> clear_output;
-  bool in_bound = true;
 };
 
-cudaGraphExec_t capture(cudaStream_t s, const Enqueue& e, int slots) {
+// Whether a miss of the bound fails the run: for every call of up to eight rows, and beyond them
+// where the tensor cores serve the call. The older routes of a larger call (cuBLAS, with FP16
+// accumulation if the caller did not ask for FP32; the tiny-N kernels) are timed and their error
+// printed, not judged: their bound is the one of test_fp16_gemm_accuracy.
+bool judged_route(const OnecatGemmFp16Desc& d) {
+  return d.m <= onecat::sm70::fp16_detail::kTcMaxTokens ||
+         onecat::sm70::fp16_detail::fp16_tc_decode_served(&d);
+}
+
+cudaGraphExec_t capture(cudaStream_t s, const Case& c) {
   CHECK_CU(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
-  for (int i = 0; i < kCallsPerGraph; ++i) e(s, i % slots);
+  for (int i = 0; i < c.calls_per_graph; ++i) c.enqueue(s, i % c.slots);
   cudaGraph_t graph = nullptr;
   CHECK_CU(cudaStreamEndCapture(s, &graph));
   cudaGraphExec_t exec = nullptr;
@@ -110,7 +129,7 @@ cudaGraphExec_t capture(cudaStream_t s, const Enqueue& e, int slots) {
   return exec;
 }
 
-double replay_us(cudaStream_t s, cudaGraphExec_t exec) {
+double replay_us(cudaStream_t s, cudaGraphExec_t exec, int calls) {
   cudaEvent_t a, b;
   CHECK_CU(cudaEventCreate(&a));
   CHECK_CU(cudaEventCreate(&b));
@@ -122,7 +141,7 @@ double replay_us(cudaStream_t s, cudaGraphExec_t exec) {
   CHECK_CU(cudaEventElapsedTime(&ms, a, b));
   CHECK_CU(cudaEventDestroy(a));
   CHECK_CU(cudaEventDestroy(b));
-  return 1000.0 * ms / kCallsPerGraph;
+  return 1000.0 * ms / calls;
 }
 
 double median(std::vector<double> v) {
@@ -132,12 +151,12 @@ double median(std::vector<double> v) {
 
 // Median per-call time.
 double time_call(cudaStream_t s, const Case& c) {
-  cudaGraphExec_t exec = capture(s, c.enqueue, c.slots);
-  replay_us(s, exec);
+  cudaGraphExec_t exec = capture(s, c);
+  replay_us(s, exec, c.calls_per_graph);
   std::vector<double> rounds;
   for (int round = 0; round < kRounds; ++round) {
     std::vector<double> reps;
-    for (int r = 0; r < kReplays; ++r) reps.push_back(replay_us(s, exec));
+    for (int r = 0; r < kReplays; ++r) reps.push_back(replay_us(s, exec, c.calls_per_graph));
     rounds.push_back(median(reps));
   }
   CHECK_CU(cudaGraphExecDestroy(exec));
@@ -171,15 +190,41 @@ const Shape kShapes[] = {
     {"glm indexer wq_b", 4096, 2048, false, 1.0f},
     {"glm indexer wk/gate", 128, 4096, false, 1.0f},
     {"27b b+a", 96, 5120, false, 1.0f},
+    {"gdn in_proj_ba", 24, 5120, false, 1.0f},
+    {"N 64, K 8192", 64, 8192, false, 1.0f},
     {"dense small", 2048, 2048, false, 1.0f},
     {"dense mlp", 11008, 4096, false, 1.0f},
     {"narrow N 288, K 1536", 288, 1536, false, 1.0f},
     {"N 1001 (not a multiple of 8), K 1536", 1001, 1536, false, 1.0f},
     {"glm kda bfg_a, accumulate_fp32 off", 320, 4096, false, 1.0f, false},
     {"dsv4.1 router, accumulate_fp32 off", 256, 4096, true, 1.0f, false},
+    // Edges of the tensor-core route: one K window, an output tile (8 or 16 rows) that is empty
+    // or half empty, a long K split over 16 warps with and without FP32 accumulation requested.
+    {"one K window (K 64)", 96, 64, false, 1.0f},
+    {"N 1000 (last 16-row tile half empty)", 1000, 1536, false, 1.0f},
+    {"N 1001, accumulate_fp32 off", 1001, 1536, false, 1.0f, false},
+    {"N 1017 (not a multiple of 8), K 3072", 1017, 3072, false, 1.0f},
+    {"long K 16384, accumulate_fp32 off", 320, 16384, false, 1.0f, false},
+    {"fp32 output, N 1001, alpha 0.5", 1001, 1536, true, 0.5f},
+    // Turing splits K over CTAs for a few tiles on a long K: FP32 output, and a last tile and a
+    // last K slice that are not full (65 K windows in 9 slices).
+    {"narrow fp32 output (N 96, K 4096)", 96, 4096, true, 1.0f},
+    {"N 100, K 4160 (ragged tile and K slice)", 100, 4160, false, 1.0f},
+    // The session scratch caps the slices: 14 tiles x 256 K windows take 18 slices, not 32.
+    {"N 224, K 16384 (slices capped by the scratch)", 224, 16384, false, 1.0f},
+    // The CTA shapes Turing picks by K that no call above takes: 8 warps (K 512), 16 warps on a
+    // short K (K 768), 4 warps on a K around 1024 and for one wave of 4-warp CTAs.
+    {"N 320, K 512", 320, 512, false, 1.0f},
+    {"N 320, K 768", 320, 768, false, 1.0f},
+    {"N 320, K 1024", 320, 1024, false, 1.0f},
+    {"fp32 output, N 2048, K 2048", 2048, 2048, true, 1.0f},
 };
 
-constexpr int kRows[] = {2, 3, 4, 5, 6, 7, 8};
+// M = 1 is not served by the tensor cores (one token wastes seven of the eight MMA columns); it
+// keeps the CUDA-core GEMV and must stay in bound next to the calls that are. Beyond the eight
+// tokens of one MMA column group a call is token groups: a second group of one row and a full one,
+// a third of one row, and the rows of prefill chunks.
+constexpr int kRows[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 64, 256, 1024};
 
 Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int m) {
   const size_t weight_elems = static_cast<size_t>(sh.n) * sh.k;
@@ -207,14 +252,17 @@ Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int
   const size_t out_elems = static_cast<size_t>(m) * sh.n;
   const size_t out_bytes = out_elems * (sh.out_fp32 ? sizeof(float) : sizeof(__half));
   void* d_out = nullptr;
-  CHECK_CU(cudaMalloc(&d_out, out_bytes));
+  CHECK_CU(cudaMalloc(&d_out, out_bytes + kOutputGuardBytes));
 
   Case c;
   c.name = std::string(sh.name) + " M=" + std::to_string(m) + " N=" + std::to_string(sh.n) +
            " K=" + std::to_string(sh.k) + (sh.out_fp32 ? " f32" : "");
   c.slots = slots;
+  c.calls_per_graph = static_cast<int>(
+      std::clamp(kProductsPerGraph / (static_cast<double>(m) * static_cast<double>(weight_elems)),
+                 static_cast<double>(kMinCallsPerGraph), static_cast<double>(kCallsPerGraph)));
   const bool out_fp32 = sh.out_fp32;
-  c.enqueue = [=, &d_w](cudaStream_t, int slot) {
+  const auto desc_of = [=, &d_w](int slot) {
     OnecatGemmFp16Desc d{};
     d.a = d_x;
     d.b = d_w[slot];
@@ -226,12 +274,20 @@ Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int
     d.beta = 0.0f;
     d.out_fp32 = out_fp32;
     d.accumulate_fp32 = sh.accumulate_fp32;
+    return d;
+  };
+  const bool judged = judged_route(desc_of(0));
+  c.enqueue = [=](cudaStream_t, int slot) {
+    const OnecatGemmFp16Desc d = desc_of(slot);
     CHECK_OK(onecat_gemm_fp16(session, &d, stream));
   };
-  c.clear_output = [=] { CHECK_CU(cudaMemset(d_out, 0xFF, out_bytes)); };
+  c.clear_output = [=] { CHECK_CU(cudaMemset(d_out, 0xFF, out_bytes + kOutputGuardBytes)); };
   c.verify = [=, &w, x = std::move(x)]() -> std::string {
-    std::vector<uint8_t> out(out_bytes);
-    CHECK_CU(cudaMemcpy(out.data(), d_out, out_bytes, cudaMemcpyDeviceToHost));
+    std::vector<uint8_t> out(out_bytes + kOutputGuardBytes);
+    CHECK_CU(cudaMemcpy(out.data(), d_out, out.size(), cudaMemcpyDeviceToHost));
+    for (size_t i = out_bytes; i < out.size(); ++i) {
+      if (out[i] != 0xFF) return "wrote behind the output  FAILED";
+    }
     const int stride =
         std::max(1, static_cast<int>(static_cast<double>(out_elems) * sh.k / kReferenceProducts));
     std::vector<double> ref(out_elems, 0.0);
@@ -266,9 +322,10 @@ Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int
         worst = std::isnan(error) ? HUGE_VAL : std::max(worst, error / bound);
       }
     }
+    const char* miss = judged ? "  FAILED" : "  (older route, not judged)";
     char text[96];
     std::snprintf(text, sizeof text, "worst error %6.2f of the bound against FP64%s", worst,
-                  worst <= kAccumulationMargin ? "" : "  FAILED");
+                  worst <= kAccumulationMargin ? "" : miss);
     return text;
   };
   return c;
@@ -294,10 +351,15 @@ int main(int argc, char** argv) {
   for (const Shape& sh : kShapes) {
     for (const int m : kRows) {
       const Case c = build_case(session, stream, sh, m);
-      c.clear_output();
-      c.enqueue(cu, 0);
-      CHECK_CU(cudaDeviceSynchronize());
-      const std::string verdict = c.verify();
+      // Two calls, each into a cleared output: a kernel that leaves state behind in the session
+      // (the counters of a split-K reduction) fails the second.
+      std::string verdict;
+      for (int call = 0; call < 2 && verdict.find("FAILED") == std::string::npos; ++call) {
+        c.clear_output();
+        c.enqueue(cu, call);
+        CHECK_CU(cudaDeviceSynchronize());
+        verdict = c.verify();
+      }
       ok &= verdict.find("FAILED") == std::string::npos;
       if (bench) {
         std::printf("%-44s %8.2f us  %s\n", c.name.c_str(), time_call(cu, c), verdict.c_str());

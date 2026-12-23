@@ -2,24 +2,45 @@
 // Selection and launches of the FP16 tensor-core decode GEMM (kernel: fp16_dense_tc_kernels.cuh;
 // design: fp16_dense_tc.h). STRICT HYGIENE: Zero Torch / Python / getenv. lmem == 0.
 
-// Volta only (see fp16_hmma_decode.cu): the Turing library does not build this route.
-#if !defined(ONECAT_TARGET_SM75)
+// Which calls the tensor cores serve is decided here for both libraries; the CTA shapes and the
+// launches are the architecture's: below for Volta, fp16_dense_tc_sm75.cu for Turing.
 
 #include <atomic>
 #include <cstdint>
 
 #include "fp16_dense_tc.h"
+#include "runtime/internal.hpp"
+#if !defined(ONECAT_TARGET_SM75)
 #include "fp16_dense_tc_kernels.cuh"
+#endif
 
 namespace onecat::sm70::fp16_detail {
 
-namespace {
+bool fp16_tc_decode_served(const OnecatGemmFp16Desc* desc) {
+  const bool aligned16 = ((reinterpret_cast<uintptr_t>(desc->a) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(desc->b) & 15u) == 0u);
+  const bool admissible = desc->m >= 2 && desc->k % kTcKWindow == 0 && aligned16 &&
+                          desc->beta == 0.0f && desc->bias == nullptr;
+  if (!admissible) return false;
+#if defined(ONECAT_TARGET_SM75)
+  cudaError_t err = cudaSuccess;
+  const int sm_count = fp16_tc_sm_count_of_current_device(&err);
+  // A failed device query is the launch's to report (launch_fp16_tc_decode repeats it).
+  if (err != cudaSuccess) return true;
+  if (desc->m > kTcMaxTokens) {
+    return tc_rows_beat_old_route_sm75(desc->n, desc->k, sm_count,
+                                       static_cast<int>(onecat::detail::kFp16TinyNDoneElems),
+                                       static_cast<int>(onecat::detail::kFp16TinyNPartialElems));
+  }
+  return tc_beats_old_route_sm75(desc->m, desc->n, desc->k, desc->out_fp32, sm_count);
+#else
+  return desc->m <= kTcMaxTokens &&
+         tc_beats_old_route(desc->m, desc->n, desc->k, desc->out_fp32);
+#endif
+}
 
-constexpr int kMaxDevices = 64;
-constexpr int kLongK = 2048;  // K from which splitting K over 16 warps pays for a narrow call
-
-// SMs of the current device, queried once per device (the CTA shape depends on it).
-int sm_count_of_current_device(cudaError_t* err) {
+int fp16_tc_sm_count_of_current_device(cudaError_t* err) {
+  constexpr int kMaxDevices = 64;
   static std::atomic<int> cache[kMaxDevices];
   int device = 0;
   *err = cudaGetDevice(&device);
@@ -34,15 +55,13 @@ int sm_count_of_current_device(cudaError_t* err) {
   return count;
 }
 
-}  // namespace
+#if !defined(ONECAT_TARGET_SM75)
 
-bool fp16_tc_decode_served(const OnecatGemmFp16Desc* desc) {
-  const bool aligned16 = ((reinterpret_cast<uintptr_t>(desc->a) & 15u) == 0u) &&
-                         ((reinterpret_cast<uintptr_t>(desc->b) & 15u) == 0u);
-  return desc->m >= 2 && desc->m <= kTcMaxTokens && desc->k % kVoltaWindow == 0 && aligned16 &&
-         desc->beta == 0.0f && desc->bias == nullptr &&
-         tc_beats_old_route(desc->m, desc->n, desc->k, desc->out_fp32);
-}
+namespace {
+
+constexpr int kLongK = 2048;  // K from which splitting K over 16 warps pays for a narrow call
+
+}  // namespace
 
 Fp16TcShape select_fp16_tc_shape(const OnecatGemmFp16Desc* desc, int sm_count) {
   const int ctas = ceil_div(desc->n, 8);
@@ -52,9 +71,10 @@ Fp16TcShape select_fp16_tc_shape(const OnecatGemmFp16Desc* desc, int sm_count) {
   return {warps, two_windows ? 2 : 1};
 }
 
-OnecatStatus launch_fp16_tc_decode(const OnecatGemmFp16Desc* desc, cudaStream_t stream) {
+OnecatStatus launch_fp16_tc_decode(OnecatSession, const OnecatGemmFp16Desc* desc,
+                                   cudaStream_t stream) {
   cudaError_t err = cudaSuccess;
-  const int sm_count = sm_count_of_current_device(&err);
+  const int sm_count = fp16_tc_sm_count_of_current_device(&err);
   if (err != cudaSuccess) {
     return onecat::detail::check_cuda(err, "fp16 tensor-core decode (device query)");
   }
@@ -67,6 +87,6 @@ OnecatStatus launch_fp16_tc_decode(const OnecatGemmFp16Desc* desc, cudaStream_t 
                           : launch_fp16_tc_kernel<4, 2>(desc, stream);
 }
 
-}  // namespace onecat::sm70::fp16_detail
-
 #endif  // !ONECAT_TARGET_SM75
+
+}  // namespace onecat::sm70::fp16_detail
