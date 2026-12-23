@@ -5,6 +5,7 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 
 #include "kernels/attention/mla_common.cuh"
+#include "kernels/common/sm70_common.cuh"
 
 namespace {
 
@@ -730,7 +731,7 @@ __device__ __forceinline__ uint32_t half_to_ordered_u16(__half h) {
 }
 
 template <bool ScoresFp16>
-__global__ __launch_bounds__(256, 6) void v41_mla_index_topk_causal_kernel(
+__global__ __launch_bounds__(256, onecat::sm70::min_blocks_per_sm(256, 6)) void v41_mla_index_topk_causal_kernel(
     const void* __restrict__ scores, const int32_t* __restrict__ positions,
     int32_t* __restrict__ out_topk, int32_t ratio, int32_t max_comp_len,
     int32_t max_pages_cap, int32_t topk) {
@@ -1061,7 +1062,7 @@ OnecatStatus onecat_attn_paged_latent_write_fp16(
   if (!desc->src_fp16 || !desc->kv_cache_fp16 || !desc->block_table ||
       !desc->token_to_seq || !desc->positions ||
       desc->max_blocks_per_seq <= 0 || desc->block_size <= 0 ||
-      (desc->ratio != 1 && desc->ratio != 2) ||
+      (desc->ratio != 1 && desc->ratio != 2 && desc->ratio != 4) ||
       (desc->block_size % desc->ratio) != 0 || desc->dim <= 0 ||
       (desc->dim & 7) != 0) {
     onecat::detail::set_last_error(
