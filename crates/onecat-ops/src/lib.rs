@@ -7,6 +7,7 @@
 // pinned buffer, and NVLink/NCCL collective with zero `unsafe` and zero `extern "C"`.
 
 pub mod attention;
+pub mod av_vae;
 pub mod comm;
 pub mod host;
 pub mod linear;
@@ -38,7 +39,8 @@ pub use runtime::{
 /// Configures `CUDA_MODULE_LOADING=EAGER` once before the first CUDA driver/runtime call when
 /// the caller did not already specify `CUDA_MODULE_LOADING`.
 ///
-/// Single-node TP (`pp == 1`) calls this before `probe_all_devices()` / `Session::new()` so
+/// ABI verification can call `cuInit` during backend detection. Single-node TP
+/// (`pp == 1`) must select the loading mode before that first driver call so
 /// CUDA 12 lazy module loading (`cuLibraryGetModule`) never acquires `libcudart`/context locks
 /// while concurrent TP or Mini-PD NVLink P2P collectives are spinning on the same GPU.
 /// Intentionally skipped for multi-node `pp > 1` (which dynamically loads `libnccl.so.2`).
@@ -55,7 +57,8 @@ pub fn ensure_eager_cuda_module_loading() {
 }
 
 pub use onecat_sys::ffi::{
-    ONECAT_NCCL_ID_BYTES, OnecatAttnResStackDesc, OnecatBoundedLmHeadDesc, OnecatC2PoolNormDesc,
+    ONECAT_NCCL_ID_BYTES, OnecatAttnResStackDesc, OnecatAudioConv1dDesc,
+    OnecatAudioConvTranspose1dDesc, OnecatBoundedLmHeadDesc, OnecatC2PoolNormDesc,
     OnecatCommMoeRouteSumRmsNormDesc, OnecatCommRmsNormDesc, OnecatCommSandwichNormDesc,
     OnecatCommSegmentRmsDesc, OnecatCommWideResDesc, OnecatConcat5WayDesc, OnecatDcpLseCombineDesc,
     OnecatDcpMqaKvWriteDesc, OnecatDcpPagedLseDesc, OnecatDcpSlotMapDesc,
@@ -83,21 +86,22 @@ pub use onecat_sys::ffi::{
     OnecatMtpPrepRoundDesc, OnecatNgramDilatedConvDesc, OnecatNgramGateDesc,
     OnecatNvfp4ArgmaxRemapDesc, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc,
     OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatP2pArConvRmsNormDesc,
-    OnecatPagedAttnDesc, OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc,
-    OnecatPenaltyMaskDesc, OnecatQkNormMropeKvDesc, OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc,
-    OnecatQsaDenseDecodeDesc, OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc,
-    OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatQuantLayout, OnecatQuantizeNvfp4Desc,
-    OnecatRelPagedAttnDesc, OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatSampleDesc,
-    OnecatSconvDynamicDesc, OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatSliceCopyDesc,
-    OnecatSpecConvPrepareDesc, OnecatSpecCtxKvWriteDesc, OnecatSpecDraftAttnDesc,
-    OnecatSpecDraftPrepDesc, OnecatSpecGateUpSiluDesc, OnecatSpecGemmWmmaDesc,
-    OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc, OnecatSpecMixRmsNormDesc,
-    OnecatSpecPagedGqaDesc, OnecatSpecRejectionTopkDesc, OnecatSpecRmsNormResDesc,
-    OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSplit4WayDesc, OnecatStatus,
-    OnecatStream, OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc,
-    OnecatTieredKvWriteDesc, OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc,
-    OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc, OnecatVisionSdpaDesc,
-    OnecatVisionSpatialMergeDesc, OnecatWideResDesc,
+    OnecatPad3dIm2colDesc, OnecatPagedAttnDesc, OnecatPagedLatentInt8WriteDesc,
+    OnecatPagedLatentWriteDesc, OnecatPenaltyMaskDesc, OnecatQkNormMropeKvDesc,
+    OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc,
+    OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc,
+    OnecatQsaTopkPagesDesc, OnecatQuantLayout, OnecatQuantizeNvfp4Desc, OnecatRelPagedAttnDesc,
+    OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatSampleDesc, OnecatSconvDynamicDesc,
+    OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatSliceCopyDesc, OnecatSpecConvPrepareDesc,
+    OnecatSpecCtxKvWriteDesc, OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc,
+    OnecatSpecGateUpSiluDesc, OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc,
+    OnecatSpecMarkovDesc, OnecatSpecMixRmsNormDesc, OnecatSpecPagedGqaDesc,
+    OnecatSpecRejectionTopkDesc, OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc,
+    OnecatSpecSelectorDesc, OnecatSplit4WayDesc, OnecatStatus, OnecatStream,
+    OnecatTemporalGnSiluDesc, OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc,
+    OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc, OnecatTpMergeSampleDesc,
+    OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc,
+    OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc, OnecatWideResDesc,
 };
 
 #[cfg(test)]

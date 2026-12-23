@@ -14,6 +14,7 @@ mod preflight;
 mod verify_ci;
 mod verify_prefix;
 mod verify_prefix_fixture;
+mod video;
 
 use std::sync::Arc;
 
@@ -44,7 +45,6 @@ use crate::verify_ci::{VerifyArgs, run_verify};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    onecat_ops::verify_abi_version()?;
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -59,8 +59,10 @@ async fn main() -> Result<()> {
     ) {
         onecat_ops::ensure_eager_cuda_module_loading();
     }
+    onecat_ops::verify_abi_version()?;
     match cli.command {
         Commands::Image(args) => image::run(args),
+        Commands::Video(args) => video::run(args),
         Commands::Doctor { min_sm_clock, json } => run_doctor(min_sm_clock, json),
         Commands::Engram {
             model,

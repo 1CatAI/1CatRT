@@ -119,10 +119,10 @@ impl OnecatEngine {
         let t_total = Instant::now();
         let t_boot = Instant::now();
 
-        let abi = verify_abi_version()?;
         if config.pp_size <= 1 {
             onecat_ops::ensure_eager_cuda_module_loading();
         }
+        let abi = verify_abi_version()?;
         let hw_infos = probe_all_devices()?;
         let model_cfg = ModelConfig::from_engine_config(&config)?;
         let mut plan = SM70ExecutionPlan::resolve_with_scheduler_config(
@@ -350,7 +350,8 @@ impl OnecatEngine {
             .min()
             .unwrap_or(usable_kv_blocks)
             .min(usable_kv_blocks);
-        let prefix_hicache_bytes = effective_prefix_hicache_bytes(&plan, world_size);
+        let prefix_hicache_bytes =
+            effective_prefix_hicache_bytes(&plan, world_size, l1_hot_kv_blocks < usable_kv_blocks);
         plan.reconcile_context(&config, usable_kv_blocks)?;
         let usable_gdn_slots = reports
             .iter()

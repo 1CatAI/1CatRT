@@ -317,7 +317,12 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
 
         // Start optional rank-local sidecar page-cache warm-up BEFORE WeightArena loading
         // so large host sidecar warm-up overlaps 100% with parallel `.1cw` H2D load.
-        start_rank_sidecar_prefetch(&ctx.model_cfg, &ctx.config.pack_dir, ctx.rank);
+        start_rank_sidecar_prefetch(
+            &ctx.model_cfg,
+            &ctx.config.pack_dir,
+            ctx.rank,
+            ctx.plan.host_kv.total_host_ram_bytes,
+        );
 
         let load_opts = LoadOptions {
             loader_threads: ctx.config.loader_threads,
@@ -596,6 +601,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         prefix_hicache_bytes_per_rank: super::host_kv_slab::effective_prefix_hicache_bytes(
             &ctx.plan,
             ctx.world_size,
+            runner.l1_hot_kv_blocks() < runner.usable_kv_blocks(),
         ),
         l2_state_slots: state_slab.as_ref().map_or(0, HostStateSlab::max_slots),
         supports_embeddings: runner.supports_embeddings(),
