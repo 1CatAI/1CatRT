@@ -267,6 +267,8 @@ pub struct DpSchedulerSnapshot {
     pub prefix_cache_lookups: u64,
     pub spec_rounds: u64,
     pub spec_accepted_tokens: u64,
+    pub spec_draft_proposed: u64,
+    pub decode_batch_steps: u64,
     pub migrations_planned: u64,
     pub live_rebalances: u64,
     pub hol_bypasses: u64,

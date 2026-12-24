@@ -384,6 +384,15 @@ fn publish_dp_stats(
     if snap.spec_rounds > 0 {
         st.avg_accept_len = snap.spec_accepted_tokens as f64 / snap.spec_rounds as f64;
     }
+    let draft_accepted = snap.spec_accepted_tokens.saturating_sub(snap.spec_rounds);
+    st.spec.spec_batch_rounds = snap.decode_batch_steps;
+    st.spec.spec_seq_rounds = snap.spec_rounds;
+    st.spec.spec_round_wall_us = snap.decode_time_us;
+    st.spec.draft_proposed = snap.spec_draft_proposed;
+    st.spec.draft_accepted = draft_accepted;
+    st.spec.draft_delivered = draft_accepted;
+    st.spec.delivered_tokens = snap.spec_accepted_tokens;
+    st.spec.verified_tokens = snap.spec_draft_proposed.saturating_add(snap.spec_rounds);
     st.last_queue_wait_ms = snap.last_queue_wait_ms;
     st.avg_queue_wait_ms = snap.avg_queue_wait_ms;
     let total_us = snap.prefill_time_us.saturating_add(snap.decode_time_us);

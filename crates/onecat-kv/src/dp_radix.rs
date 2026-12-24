@@ -532,6 +532,7 @@ impl DpPrefixDirectory {
                 hits[a]
                     .cmp(&hits[b])
                     .then_with(|| dp_loads[b].cmp(&dp_loads[a]))
+                    .then_with(|| b.cmp(&a))
             })
             .unwrap_or(least_loaded_dp);
         let best_hits = hits[best_hit_dp];
@@ -577,6 +578,7 @@ impl DpPrefixDirectory {
                 hits[a]
                     .cmp(&hits[b])
                     .then_with(|| dp_loads[b].cmp(&dp_loads[a]))
+                    .then_with(|| b.cmp(&a))
             })
             .unwrap_or(least_loaded_dp);
         Some(DpRoutingDecision::DirectAdmit {
@@ -693,5 +695,23 @@ mod tests {
         assert_eq!(demotes, vec![0x9000]);
         dir.mark_l2_mirrored(0, 0x9000);
         assert_eq!(dir.plan_idle_demotes(0, 4), vec![0x0500]);
+    }
+
+    #[test]
+    fn route_tie_breaks_equal_hits_and_loads_to_dp0() {
+        let mut dir = DpPrefixDirectory::new(DpRoutingPolicy::new(2, 512));
+        let prompt: Vec<i32> = (1..=1024).collect();
+        let key = PrefixKey::from_tokens(&prompt, 512);
+        dir.record_resident(0, &key.block_hashes);
+        dir.record_resident(1, &key.block_hashes);
+
+        let dec = dir.route(&prompt, 0, &[0, 0], 128).expect("route decision");
+        assert_eq!(
+            dec,
+            DpRoutingDecision::DirectAdmit {
+                dp_rank: 0,
+                matched_blocks: 2,
+            }
+        );
     }
 }

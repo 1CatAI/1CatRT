@@ -132,6 +132,8 @@ pub struct DpLockstepScheduler {
     prefix_cache_lookups: u64,
     pub(super) spec_rounds: u64,
     pub(super) spec_accepted_tokens: u64,
+    pub(super) spec_draft_proposed: u64,
+    pub(super) decode_batch_steps: u64,
     pub(super) live_rebalances: u64,
     hol_bypasses: u64,
     idle_offloads_planned: u64,
@@ -190,6 +192,8 @@ impl DpLockstepScheduler {
             prefix_cache_lookups: 0,
             spec_rounds: 0,
             spec_accepted_tokens: 0,
+            spec_draft_proposed: 0,
+            decode_batch_steps: 0,
             live_rebalances: 0,
             hol_bypasses: 0,
             idle_offloads_planned: 0,
@@ -283,6 +287,8 @@ impl DpLockstepScheduler {
             prefix_cache_lookups: self.prefix_cache_lookups,
             spec_rounds: self.spec_rounds,
             spec_accepted_tokens: self.spec_accepted_tokens,
+            spec_draft_proposed: self.spec_draft_proposed,
+            decode_batch_steps: self.decode_batch_steps,
             migrations_planned: self.prefix_dir.total_migrations_planned(),
             live_rebalances: self.live_rebalances,
             hol_bypasses: self.hol_bypasses,
@@ -477,8 +483,9 @@ impl DpLockstepScheduler {
                 break;
             };
             let target_dp = decision.target_dp();
-            let prompt_blocks = req_ref.prompt_tokens.len().div_ceil(self.cfg.block_size);
-            if self.partitions[target_dp].kv_pool.free_blocks() < prompt_blocks.min(4) {
+            let uncached_blocks = key.uncached_tokens.div_ceil(self.cfg.block_size).max(1);
+            let needed_blocks = uncached_blocks.min(self.cfg.usable_kv_pages_per_dp.max(1));
+            if self.partitions[target_dp].kv_pool.free_blocks() < needed_blocks {
                 continue;
             }
             let Some(req_slot) = self.partitions[target_dp].alloc_slot() else {

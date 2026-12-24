@@ -40,6 +40,9 @@ impl DpLockstepScheduler {
                 self.prefill_time_us = self.prefill_time_us.saturating_add(us);
             } else {
                 self.decode_time_us = self.decode_time_us.saturating_add(us);
+                if !outcome.outputs.is_empty() {
+                    self.decode_batch_steps = self.decode_batch_steps.saturating_add(1);
+                }
             }
         }
         if outcome.comm_ms.is_finite() && outcome.comm_ms >= 0.0 {
@@ -69,6 +72,9 @@ impl DpLockstepScheduler {
             if out.draft_proposed > 0 {
                 self.spec_rounds = self.spec_rounds.saturating_add(1);
                 self.spec_accepted_tokens = self.spec_accepted_tokens.saturating_add(n_acc as u64);
+                self.spec_draft_proposed = self
+                    .spec_draft_proposed
+                    .saturating_add(out.draft_proposed as u64);
                 seq.detok
                     .record_spec_round(out.draft_proposed as usize, n_acc.saturating_sub(1));
             }
