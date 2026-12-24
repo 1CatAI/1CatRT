@@ -189,11 +189,18 @@ fn serialize_tool_arguments(val: &Value) -> String {
 }
 
 /// Renders chat messages in Mistral 5 (`NemoChonk`) Tekken `v15` wire format:
-/// `<s>` + optional `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]` blocks
-/// + optional `[AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]`
+/// `<s>` + `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]` blocks for all system/developer
+/// messages + optional `[AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]`
 /// + optional `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]`
 /// + alternating `[INST]...[/INST]`, assistant (`[THINK]...[/THINK]` + content +
 ///   `[TOOL_CALLS]name[ARGS]{...}` + `</s>`), and `[TOOL_RESULTS]...[/TOOL_RESULTS]`.
+///
+/// System/developer messages are folded into the leading system section in their
+/// original order, even when they appear mid-conversation or at the end of the
+/// request (as Anthropic clients such as Claude Code send them). Tekken v15 only
+/// treats `[SYSTEM_PROMPT]` as a prompt preamble; emitting it between turns or
+/// immediately before generation causes NemoChonk to omit the `[TOOL_CALLS]`
+/// marker and leak raw `ToolName[ARGS]{...}` syntax as plain text.
 ///
 /// Tekken v13 and later (v15 included) do not encode call ids: mistral-common's
 /// `InstructTokenizerV13` writes neither `[CALL_ID]` in a tool call nor `[CALL_ID]` /
@@ -207,12 +214,19 @@ pub(crate) fn render_mistral5_chat(
     let mut out = String::with_capacity(256);
     out.push_str("<s>");
 
-    let mut idx = 0usize;
-    while idx < messages.len() && matches!(messages[idx].role.as_str(), "system" | "developer") {
+    let mut system_messages = Vec::new();
+    let mut turns = Vec::with_capacity(messages.len());
+    for msg in messages {
+        if matches!(msg.role.as_str(), "system" | "developer") {
+            system_messages.push(msg);
+        } else {
+            turns.push(msg);
+        }
+    }
+    for msg in system_messages {
         out.push_str("[SYSTEM_PROMPT]");
-        out.push_str(&messages[idx].content);
+        out.push_str(&msg.content);
         out.push_str("[/SYSTEM_PROMPT]");
-        idx += 1;
     }
 
     if let Some(tools) = opts.tools
@@ -229,22 +243,17 @@ pub(crate) fn render_mistral5_chat(
         out.push_str("\"}[/MODEL_SETTINGS]");
     }
 
-    let mut pos = idx;
-    while pos < messages.len() {
-        let msg = &messages[pos];
-        let is_last = pos + 1 == messages.len();
+    let mut pos = 0usize;
+    while pos < turns.len() {
+        let msg = turns[pos];
+        let is_last = pos + 1 == turns.len();
         match msg.role.as_str() {
-            "system" | "developer" => {
-                out.push_str("[SYSTEM_PROMPT]");
-                out.push_str(&msg.content);
-                out.push_str("[/SYSTEM_PROMPT]");
-            }
             "user" => {
                 let mut content = msg.content.clone();
-                while pos + 1 < messages.len() && messages[pos + 1].role == "user" {
+                while pos + 1 < turns.len() && turns[pos + 1].role == "user" {
                     pos += 1;
                     content.push_str("\n\n");
-                    content.push_str(&messages[pos].content);
+                    content.push_str(&turns[pos].content);
                 }
                 out.push_str("[INST]");
                 out.push_str(&content);
@@ -483,6 +492,92 @@ mod tests {
             "\"not json\""
         );
         assert_eq!(serialize_tool_arguments(&json!({"a": 1})), "{\"a\": 1}");
+    }
+
+    #[test]
+    fn mistral5_folds_mid_and_trailing_system_messages_into_leading_prompt() {
+        let renderer =
+            ChatTemplateRenderer::from_template_str(None, "<s>", "</s>", TemplateFamily::Mistral5);
+        let tools = vec![json!({"name": "get_weather", "parameters": {}})];
+
+        let mut assistant_call = TemplateMessage::simple("assistant", "");
+        assistant_call.tool_calls = Some(vec![TemplateToolCall {
+            id: "call_1".to_string(),
+            kind: "function".to_string(),
+            function: TemplateFunctionCall {
+                name: "get_weather".to_string(),
+                arguments: json!({"city": "Paris"}),
+            },
+        }]);
+        let mut tool_result = TemplateMessage::simple("tool", "{\"temp_c\":18}");
+        tool_result.tool_call_id = Some("call_1".to_string());
+
+        let msgs = vec![
+            TemplateMessage::simple("system", "base"),
+            TemplateMessage::simple("user", "Weather?"),
+            assistant_call,
+            tool_result,
+            TemplateMessage::simple("user", "Umbrella?"),
+            TemplateMessage::simple("system", "style reminder"),
+            TemplateMessage::simple("developer", "later reminder"),
+        ];
+        let rendered = renderer.render(
+            &msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                tools: Some(&tools),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            rendered.text,
+            "<s>[SYSTEM_PROMPT]base[/SYSTEM_PROMPT][SYSTEM_PROMPT]style reminder[/SYSTEM_PROMPT][SYSTEM_PROMPT]later reminder[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"\", \"parameters\": {}}}][/AVAILABLE_TOOLS][INST]Weather?[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>[TOOL_RESULTS]{\"temp_c\":18}[/TOOL_RESULTS][INST]Umbrella?[/INST]"
+        );
+        let first_inst = rendered
+            .text
+            .find("[INST]")
+            .expect("rendered prompt has turns");
+        assert!(!rendered.text[first_inst..].contains("[SYSTEM_PROMPT]"));
+
+        // System messages between consecutive users are folded out before user merging.
+        let merge_msgs = vec![
+            TemplateMessage::simple("user", "u1"),
+            TemplateMessage::simple("system", "mid reminder"),
+            TemplateMessage::simple("user", "u2"),
+        ];
+        let merged = renderer.render(
+            &merge_msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            merged.text,
+            "<s>[SYSTEM_PROMPT]mid reminder[/SYSTEM_PROMPT][INST]u1\n\nu2[/INST]"
+        );
+
+        // A trailing system message must not close an assistant prefill.
+        let prefill_msgs = vec![
+            TemplateMessage::simple("user", "Solve"),
+            TemplateMessage::simple("assistant", "[THINK]Step 1"),
+            TemplateMessage::simple("system", "trailing reminder"),
+        ];
+        let prefill = renderer.render(
+            &prefill_msgs,
+            &RenderOptions {
+                add_generation_prompt: false,
+                enable_thinking: Some(false),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            prefill.text,
+            "<s>[SYSTEM_PROMPT]trailing reminder[/SYSTEM_PROMPT][INST]Solve[/INST][THINK]Step 1"
+        );
+        assert!(prefill.implicit_thinking);
     }
 
     #[test]
