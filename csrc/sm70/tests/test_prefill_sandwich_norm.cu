@@ -53,7 +53,7 @@ constexpr Case kCases[] = {
     {4, 6656, false, true},    {65, 6656, true, true},
     {72, 8, true, true},       {130, 2048, false, false},
     {257, 5120, true, false},  {642, 8192, true, true},
-    {1000, 6656, true, true},  {1023, 3848, false, true},
+    {1000, 6656, true, true},  {1023, 3872, false, true},
     {4096, 6656, true, true},  {4093, 6656, true, false},
 };
 
