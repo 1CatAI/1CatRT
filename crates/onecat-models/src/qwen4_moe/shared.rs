@@ -17,6 +17,7 @@ use crate::blocks::{
     DcpAttentionState, HybridGdnPool, PagedKvArena, TieredKvLaneScratch, TieredKvShared,
     UnifiedLmHead, VisionBridge, VocabParallelEmbed,
 };
+use crate::hostkv_view::HostKvViews;
 
 use super::mtp_weights::{Qwen4MtpShared, Qwen4MtpState};
 use super::types::{
@@ -77,6 +78,8 @@ pub(super) struct Qwen4Shared {
     pub(super) cos_sin_cache: DeviceBuffer,
     pub(super) kv_arena: PagedKvArena,
     pub(super) tiered_kv: Option<TieredKvShared>,
+    /// High-capacity host KV. The native arenas then have no layers.
+    pub(super) hostkv: Option<crate::HostKvDevice>,
     pub(super) gdn_pool: HybridGdnPool,
     pub(super) k_idx_caches: Vec<DeviceBuffer>,
     pub(super) qsa_raw_k_rings: Vec<DeviceBuffer>,
@@ -263,6 +266,8 @@ pub(super) struct Qwen4ExecView<'a> {
     pub(super) shared: &'a Qwen4Shared,
     pub(super) scratch: &'a Qwen4Scratch,
     pub(super) tiered_scratch: Option<&'a TieredKvLaneScratch>,
+    pub(super) hostkv: Option<&'a dyn HostKvViews>,
+    pub(super) prefill: bool,
     pub(super) dcp: Option<&'a DcpAttentionState>,
     pub(super) d_block_table: &'a DeviceBuffer,
     pub(super) max_step_tokens: usize,

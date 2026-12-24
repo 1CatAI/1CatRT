@@ -11,6 +11,15 @@ use onecat_plan::{
     ShortPromptChunking, TopologyConfig,
 };
 
+/// Where active KV lives (`--kv-backend`).
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KvBackend {
+    /// Upstream GPU KV with the optional `--hicache-gb` tiers.
+    Native,
+    /// High-capacity Host KV with its own RAM budget; turns off all native host pools.
+    Hostkv,
+}
+
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
 #[derive(Args, Debug, Clone)]
 pub(crate) struct SchedulerCliArgs {
@@ -37,9 +46,25 @@ pub(crate) struct SchedulerCliArgs {
     /// Keeps the existing hardware requirements and restricted chunk size.
     #[arg(long)]
     pub(crate) compact_prefill_lane: bool,
-    /// QSA page index storage: `replicated-fp16` (default), `sharded-fp16`, or `sharded-int8`.
-    /// Shards need TP2 or TP4 and free index VRAM for KV. INT8 also rounds the index.
-    #[arg(long, default_value = "replicated-fp16")]
+    /// KV storage backend. `hostkv` cannot be combined with a positive `--hicache-gb`.
+    #[arg(long, value_enum, default_value_t = KvBackend::Native)]
+    pub(crate) kv_backend: KvBackend,
+    /// Host RAM cap in GiB for `--kv-backend hostkv`, all ranks together (omitted or 0: auto).
+    #[arg(long)]
+    pub(crate) hostkv_ram_gb: Option<f64>,
+    /// Copy Host KV prefix saves to RAM from one GPU at a time. Needs `--kv-backend hostkv`.
+    /// Helps where concurrent GPU-to-host copies slow each other down. Slower where every GPU
+    /// has its own path to the host.
+    #[arg(long)]
+    pub(crate) hostkv_serial_save: bool,
+    /// QSA page index storage: sharded-fp16 for --kv-backend hostkv, replicated-fp16 otherwise.
+    /// Shards need TP2 or TP4. The optional sharded-int8 also rounds the index.
+    #[arg(
+        long,
+        default_value = "replicated-fp16",
+        default_value_if("kv_backend", "hostkv", "sharded-fp16"),
+        hide_default_value = true
+    )]
     pub(crate) qsa_index: String,
     /// Disable the Same-GPU Mini-PD Prefill Lane and prefill every prompt on the main stream.
     #[arg(long)]
@@ -54,6 +79,10 @@ pub(crate) struct SchedulerCliArgs {
     /// pieces; needs --short-prompt-chunk.
     #[arg(long)]
     pub(crate) short_prompt_threshold: Option<usize>,
+    /// Try a compact Flash-Next TP4 lane on PCIe. Requires verified direct GPU
+    /// peer access on both communicators at startup.
+    #[arg(long, conflicts_with = "no_prefill_lane")]
+    pub(crate) pcie_prefill_lane: bool,
     /// Lockstep Attention Data-Parallel replica groups (`1` = standard TP, `2` = DP2xTP4).
     #[arg(long, default_value_t = 1)]
     pub(crate) dp: usize,
@@ -86,6 +115,13 @@ impl SchedulerCliArgs {
         {
             anyhow::bail!("--hicache-gb must be a finite non-negative value, got {v}");
         }
+        let hostkv_ram_gb = match self.kv_backend {
+            KvBackend::Hostkv => Some(self.hostkv_ram_gb.unwrap_or(0.0)),
+            KvBackend::Native if self.hostkv_ram_gb.is_some() => {
+                anyhow::bail!("--hostkv-ram-gb requires --kv-backend hostkv")
+            }
+            KvBackend::Native => None,
+        };
         // Omitting `--hicache-gb` keeps lazy-pinned State-Only L2 auto-enabled; passing
         // `--hicache-gb 0` explicitly disables ALL L2 offload (both KV and prefix state).
         let auto_l2_state_pool = !matches!(hicache_gb, Some(v) if v <= 0.0);
@@ -106,6 +142,9 @@ impl SchedulerCliArgs {
                 self.short_prompt_chunk,
                 self.short_prompt_threshold,
             )?,
+            hostkv_ram_gb,
+            hostkv_serial_save: self.hostkv_serial_save,
+            pcie_prefill_lane: self.pcie_prefill_lane,
             topology: TopologyConfig {
                 dp_size: self.dp,
                 ep_size: self.ep,
@@ -116,7 +155,7 @@ impl SchedulerCliArgs {
             },
         };
         cfg.validate()?;
-        Ok(cfg)
+        cfg.resolve_kv_backend(hicache_gb.unwrap_or(0.0))
     }
 }
 

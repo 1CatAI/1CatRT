@@ -581,3 +581,168 @@ fn invalid_short_prompt_flag_combinations_are_startup_errors() {
         }
     }
 }
+
+#[test]
+fn kv_backend_flags_cover_every_hicache_entry_point() {
+    // Expected Ok((hostkv_ram_gb, auto_l2_state_pool)); Err holds the message fragment.
+    type Case = (
+        &'static [&'static str],
+        Result<(Option<f64>, bool), &'static str>,
+    );
+    let cases: &[Case] = &[
+        (&[], Ok((None, true))),
+        (&["--hicache-gb", "0"], Ok((None, false))),
+        (&["--hicache-gb", "64"], Ok((None, true))),
+        (&["--kv-backend", "native"], Ok((None, true))),
+        (&["--kv-backend", "hostkv"], Ok((Some(0.0), false))),
+        (
+            &["--kv-backend", "hostkv", "--hostkv-ram-gb", "0"],
+            Ok((Some(0.0), false)),
+        ),
+        (
+            &[
+                "--kv-backend",
+                "hostkv",
+                "--hostkv-ram-gb",
+                "144",
+                "--hicache-gb",
+                "0",
+            ],
+            Ok((Some(144.0), false)),
+        ),
+        (
+            &["--kv-backend", "hostkv", "--hicache-gb", "64"],
+            Err("conflicts with --kv-backend hostkv"),
+        ),
+        (
+            &["--hostkv-ram-gb", "0"],
+            Err("requires --kv-backend hostkv"),
+        ),
+        (
+            &["--kv-backend", "native", "--hostkv-ram-gb", "144"],
+            Err("requires --kv-backend hostkv"),
+        ),
+        (
+            &["--kv-backend", "hostkv", "--hostkv-ram-gb=-1"],
+            Err("--hostkv-ram-gb must be in"),
+        ),
+        (
+            &["--kv-backend", "hostkv", "--hostkv-ram-gb", "nan"],
+            Err("--hostkv-ram-gb must be in"),
+        ),
+        (
+            &["--kv-backend", "hostkv", "--hicache-gb", "nan"],
+            Err("--hicache-gb must be a finite"),
+        ),
+    ];
+    for sub in ["plan", "bench", "serve"] {
+        for (flags, want) in cases {
+            let args = ["onecat", sub, "--model", "/m"];
+            let cli = Cli::try_parse_from(args.iter().chain(flags.iter())).unwrap();
+            let got = match cli.command {
+                Commands::Plan {
+                    scheduler,
+                    hicache_gb,
+                    ..
+                }
+                | Commands::Bench {
+                    scheduler,
+                    hicache_gb,
+                    ..
+                }
+                | Commands::Serve {
+                    scheduler,
+                    hicache_gb,
+                    ..
+                } => scheduler.into_policy_config_with_hicache(hicache_gb),
+                _ => unreachable!(),
+            };
+            match (got, want) {
+                (Ok(cfg), Ok((ram, auto))) => {
+                    assert_eq!(cfg.hostkv_ram_gb, *ram, "{sub} {flags:?}");
+                    assert_eq!(cfg.auto_l2_state_pool, *auto, "{sub} {flags:?}");
+                }
+                (Err(err), Err(part)) => {
+                    assert!(err.to_string().contains(part), "{sub} {flags:?}: {err}");
+                }
+                (got, _) => panic!("{sub} {flags:?}: unexpected {got:?}"),
+            }
+        }
+    }
+    let bad = [
+        "onecat",
+        "serve",
+        "--model",
+        "/m",
+        "--kv-backend",
+        "unified",
+    ];
+    assert!(Cli::try_parse_from(bad).is_err());
+}
+
+#[test]
+fn qsa_index_defaults_to_sharding_only_for_hostkv() {
+    use onecat_plan::QsaIndexMode::{ReplicatedFp16, ShardedFp16, ShardedInt8};
+
+    for sub in ["plan", "bench", "serve"] {
+        let index = |flags: &[&str]| {
+            let args = ["onecat", sub, "--model", "/m"];
+            let cli = Cli::try_parse_from(args.iter().chain(flags)).unwrap();
+            let scheduler = match cli.command {
+                Commands::Plan { scheduler, .. }
+                | Commands::Bench { scheduler, .. }
+                | Commands::Serve { scheduler, .. } => scheduler,
+                _ => unreachable!(),
+            };
+            scheduler.into_policy_config().unwrap().qsa_index
+        };
+        assert_eq!(index(&["--hicache-gb", "64"]), ReplicatedFp16);
+        assert_eq!(index(&["--kv-backend", "hostkv"]), ShardedFp16);
+        for mode in [ReplicatedFp16, ShardedInt8] {
+            assert_eq!(
+                index(&["--kv-backend", "hostkv", "--qsa-index", mode.as_str()]),
+                mode
+            );
+        }
+    }
+}
+
+#[test]
+fn serial_saves_need_the_hostkv_backend() {
+    let hostkv = ["--kv-backend", "hostkv"];
+    for command in ["plan", "bench", "serve"] {
+        for (backend, on) in [(&hostkv[..], false), (&hostkv, true), (&[], true)] {
+            let flag = on.then_some("--hostkv-serial-save");
+            let args = ["onecat", command, "--model", "m"].into_iter();
+            let args = args.chain(backend.iter().copied()).chain(flag);
+            let scheduler = match Cli::try_parse_from(args).unwrap().command {
+                Commands::Plan { scheduler, .. }
+                | Commands::Bench { scheduler, .. }
+                | Commands::Serve { scheduler, .. } => scheduler,
+                other => panic!("unexpected {other:?}"),
+            };
+            match scheduler.into_policy_config_with_hicache(None) {
+                Ok(policy) => assert_eq!(
+                    (policy.hostkv_serial_save, policy.is_hostkv()),
+                    (on, true),
+                    "{command}"
+                ),
+                Err(error) => {
+                    assert!(backend.is_empty());
+                    assert!(error.to_string().contains("requires --kv-backend hostkv"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pcie_prefill_lane_is_opt_in_on_every_scheduler_command() {
+    for cmd in ["plan", "bench", "serve"] {
+        assert!(!scheduler_policy_of(cmd, &[]).unwrap().pcie_prefill_lane);
+        let opt = scheduler_policy_of(cmd, &["--pcie-prefill-lane"]).unwrap();
+        assert!(opt.prefill_lane && opt.pcie_prefill_lane);
+        assert!(!opt.compact_prefill_lane);
+        assert!(scheduler_policy_of(cmd, &["--pcie-prefill-lane", "--no-prefill-lane"]).is_err());
+    }
+}

@@ -13,6 +13,12 @@ use crate::request::{GenerateRequest, VisionImageInput};
 use super::ContinuousScheduler;
 use super::prompt_keys::PromptKeys;
 
+#[cfg(test)]
+thread_local! {
+    /// Blocks materialized by `admission_prefix_key`, for tests of repeated work.
+    pub(super) static KEY_BLOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[inline]
 pub(super) fn image_spans(images: &[VisionImageInput]) -> Vec<(usize, usize, u64)> {
     images.iter().map(VisionImageInput::token_span).collect()
@@ -249,12 +255,23 @@ impl ContinuousScheduler {
         tenant: u64,
         max_blocks: usize,
     ) -> PrefixKey {
-        if max_blocks == 0 {
+        let bs = self.kv_pool.block_size();
+        if bs == 0 || max_blocks == 0 || prompt_tokens.len() <= bs {
             return PrefixKey::default();
         }
-        self.with_admission_keys(prompt_tokens, images, tenant, |keys| PrefixKey {
-            block_hashes: keys[..max_blocks.min(keys.len())].to_vec(),
-        })
+        let end = ((prompt_tokens.len() - 1) / bs).min(max_blocks) * bs;
+        #[cfg(test)]
+        KEY_BLOCKS.with(|n| n.set(n.get() + end / bs));
+        self.prompt_keys.with(
+            tokens_for_keys(prompt_tokens, end, self.mtp_prefix_next),
+            images,
+            tenant,
+            bs,
+            self.mtp_prefix_next,
+            |keys| PrefixKey {
+                block_hashes: keys.to_vec(),
+            },
+        )
     }
 
     pub(super) fn register_kv_prefix(

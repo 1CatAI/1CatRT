@@ -10,6 +10,48 @@ use crate::request::{FinishReason, TokenOutput};
 
 use super::{ContinuousScheduler, WaitingRequest};
 impl ContinuousScheduler {
+    /// Defensive deadlock breaker: if the engine is idle yet `waiting` cannot be admitted,
+    /// rejects blocking head-of-line requests with `FinishReason::CapacityExceeded`.
+    pub fn reject_unadmittable_waiting(&mut self) -> usize {
+        let mut rejected = 0usize;
+        while let Some(victim_idx) = self.idle_capacity_victim() {
+            let Some(entry) = self.waiting.remove(victim_idx) else {
+                break;
+            };
+            let seq_id = entry.req.id;
+            warn!(
+                seq_id,
+                prompt_len = entry.req.prompt_tokens.len(),
+                free_blocks = self.kv_pool.free_blocks(),
+                total_blocks = self.kv_pool.total_blocks(),
+                free_gdn_slots = self.free_gdn_slots.len(),
+                "rejecting un-admittable waiting request on idle engine to prevent deadlock"
+            );
+            let (prompt_tokens, cached_tokens, text_delta) = self
+                .detok_states
+                .remove(&seq_id)
+                .map_or((entry.req.prompt_tokens.len(), 0, String::new()), |d| {
+                    let tail = d.decoded_text[d.emitted_len..].to_string();
+                    (d.prompt_len, d.cached_tokens, tail)
+                });
+            let _ = entry.req.tx.send(TokenOutput {
+                token_id: -1,
+                text_delta,
+                finish_reason: Some(FinishReason::CapacityExceeded),
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens: entry.preempted_generated_tokens.len(),
+                logprob_info: None,
+                matched_stop: None,
+                telemetry: None,
+            });
+            self.fail_pending_pd_hold(seq_id, "capacity exceeded on idle engine");
+            self.promote_prefix_leader_followers(seq_id);
+            rejected += 1;
+        }
+        rejected
+    }
+
     /// Preempts `self.running[idx]` back to the front of `self.waiting`, freeing its KV blocks,
     /// GDN slot, and MTP slot while preserving any tokens already generated.
     pub(super) fn preempt_running_at(&mut self, idx: usize) {
@@ -17,6 +59,7 @@ impl ContinuousScheduler {
             return;
         }
         let victim = self.running.remove(idx);
+        self.hostkv_cancel_save(victim.req.id);
         self.policy.record_preemption();
         warn!(
             seq_id = victim.req.id,
@@ -33,7 +76,9 @@ impl ContinuousScheduler {
         req.prompt_tokens = victim.all_tokens;
         let cycle = self.enqueue_seq;
         self.enqueue_seq += 1;
+        let ram = self.hostkv_requeue(req.id);
         self.waiting.push_front(WaitingRequest {
+            ram,
             req,
             enqueued_at_cycle: cycle,
             enqueued_at: Instant::now(),
@@ -159,6 +204,17 @@ impl ContinuousScheduler {
     }
 
     pub(super) fn make_decode_space(&mut self) -> Option<()> {
+        if self.hostkv.is_some() {
+            let need = self
+                .running
+                .iter()
+                .map(|s| self.extra_kv_blocks_needed(s.req.id, s.kv_len, 1))
+                .sum();
+            if self.hostkv_make_native_space(need) {
+                // Decode construction can still dispatch rows whose next token fits.
+                return Some(());
+            }
+        }
         // Ensure aggregate KV block demand fits; preempt newest running sequence under OOM pressure.
         while self.running.len() > 1 {
             let total_extra_blocks: usize = self
@@ -196,6 +252,8 @@ impl ContinuousScheduler {
 
     /// Immediately evicts any cancelled or disconnected requests from both queues (<10ms).
     pub fn evict_cancelled(&mut self) {
+        self.hostkv_poll_save_cancellations();
+        let before = self.waiting.len();
         let mut w_idx = 0;
         while w_idx < self.waiting.len() {
             if self.waiting[w_idx].req.cancel.is_cancelled()
@@ -211,15 +269,19 @@ impl ContinuousScheduler {
             }
         }
 
+        if self.waiting.len() != before {
+            self.hostkv_prune_waiters();
+        }
         self.evict_cancelled_running();
         let _ = self.cancel_idle_lane_jobs();
     }
 
-    fn evict_cancelled_running(&mut self) {
+    pub(super) fn evict_cancelled_running(&mut self) {
         let mut i = 0;
         while i < self.running.len() {
             if self.running[i].req.cancel.is_cancelled() || self.running[i].req.tx.is_closed() {
                 let seq = self.running.remove(i);
+                self.hostkv_cancel_save(seq.req.id);
                 if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
                 }
@@ -248,11 +310,13 @@ impl ContinuousScheduler {
             self.detok_states.remove(&entry.req.id);
             aborted += 1;
         }
+        self.hostkv_prune_waiters();
         let running_ids: Vec<u64> = self.running.iter().map(|s| s.req.id).collect();
         for seq in &self.running {
             seq.req.cancel.cancel();
         }
         for &id in &running_ids {
+            self.hostkv_cancel_save(id);
             self.detok_states.remove(&id);
         }
         self.free_finished_seqs(&running_ids);
@@ -260,66 +324,5 @@ impl ContinuousScheduler {
         aborted += self.abort_all_pd_state();
         self.detok_states.clear();
         aborted
-    }
-
-    /// Defensive deadlock breaker: if the engine is idle yet `waiting` cannot be admitted,
-    /// rejects blocking head-of-line requests with `FinishReason::CapacityExceeded`.
-    pub fn reject_unadmittable_waiting(&mut self) -> usize {
-        if !self.running.is_empty() || self.has_active_lane_jobs() || self.waiting.is_empty() {
-            return 0;
-        }
-        if !self.free_gdn_slots.is_empty() && self.select_next_waiting_idx().is_some() {
-            return 0;
-        }
-        let mut rejected = 0usize;
-        while !self.waiting.is_empty() {
-            let victim_idx = self
-                .waiting
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| w.wait_steps >= self.lpm_max_wait_steps)
-                .min_by_key(|(_, w)| w.enqueued_at_cycle)
-                .map_or(0, |(idx, _)| idx);
-            let Some(entry) = self.waiting.remove(victim_idx) else {
-                break;
-            };
-            let seq_id = entry.req.id;
-            warn!(
-                seq_id,
-                prompt_len = entry.req.prompt_tokens.len(),
-                free_blocks = self.kv_pool.free_blocks(),
-                total_blocks = self.kv_pool.total_blocks(),
-                free_gdn_slots = self.free_gdn_slots.len(),
-                "rejecting un-admittable waiting request on idle engine to prevent deadlock"
-            );
-            let (prompt_tokens, cached_tokens, text_delta) = self
-                .detok_states
-                .remove(&seq_id)
-                .map_or((entry.req.prompt_tokens.len(), 0, String::new()), |d| {
-                    let tail = d.decoded_text[d.emitted_len..].to_string();
-                    (d.prompt_len, d.cached_tokens, tail)
-                });
-            let _ = entry.req.tx.send(TokenOutput {
-                token_id: -1,
-                text_delta,
-                finish_reason: Some(FinishReason::CapacityExceeded),
-                prompt_tokens,
-                cached_tokens,
-                completion_tokens: entry.preempted_generated_tokens.len(),
-                logprob_info: None,
-                matched_stop: None,
-                telemetry: None,
-            });
-            self.fail_pending_pd_hold(seq_id, "capacity exceeded on idle engine");
-            self.promote_prefix_leader_followers(seq_id);
-            rejected += 1;
-            if !self.waiting.is_empty()
-                && !self.free_gdn_slots.is_empty()
-                && self.select_next_waiting_idx().is_some()
-            {
-                break;
-            }
-        }
-        rejected
     }
 }

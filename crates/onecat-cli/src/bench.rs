@@ -17,6 +17,7 @@ use crate::bench_report::{
     format_bench_spec_tag, format_decode_breakdown_line, format_kv_startup_lines,
     format_mtp_summary_line, format_spec_detail_line, format_spec_gpu_steady_line,
     format_spec_gpu_timing_line, format_spec_steady_line, format_stream_concurrency_line,
+    wait_settled_stats,
 };
 use crate::cli_args::BenchPrefixMode;
 
@@ -641,6 +642,13 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
         let prefill = compute_prefill_metrics(&timings, decode.ttft_s)?;
 
         let stats_after = wait_settled_stats(&engine).await;
+        if let Some(traffic) = &stats_after.hostkv
+            && let (Some(bytes), Some(writes)) = (traffic.page_in_bytes, traffic.write_back_bytes)
+        {
+            eprintln!(
+                "hostkv_idle page_in_bytes={bytes} write_back_bytes={writes} cumulative=true"
+            );
+        }
         let tier_spec = stats_after.spec.delta(&stats_before.spec);
         let tier_round_samples = if st.mtp_steps > 0 {
             engine.drain_spec_round_samples()
@@ -781,17 +789,6 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
     }
 
     Ok(())
-}
-
-async fn wait_settled_stats(engine: &OnecatEngine) -> onecat_engine::EngineStats {
-    let deadline = Instant::now() + std::time::Duration::from_millis(50);
-    loop {
-        let st = engine.stats();
-        if st.running_reqs == 0 || Instant::now() >= deadline {
-            return st;
-        }
-        tokio::task::yield_now().await;
-    }
 }
 
 #[cfg(test)]

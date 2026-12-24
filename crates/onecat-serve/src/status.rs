@@ -146,8 +146,7 @@ pub(crate) fn build_throughput_status(st: &EngineStats, metrics: &ServeMetrics) 
     })
 }
 
-/// Builds the `/v1/1cat/status` `startup` payload, preserving all existing timing/bucket fields
-/// while surfacing asynchronous PLE page-cache warm-up observability for routers/load balancers.
+/// Report startup timings, graph buckets and asynchronous PLE page-cache warm-up.
 pub(crate) fn build_startup_status(
     startup: &StartupBreakdown,
     ple_warmup: Option<PleWarmupSnapshot>,
@@ -170,8 +169,7 @@ pub(crate) fn build_startup_status(
     val
 }
 
-/// Builds the `/v1/1cat/status` `kv` payload (preserving all legacy keys while surfacing
-/// post-load resident vs pre-load estimated KV capacity and effective concurrency ceilings).
+/// Report estimated and loaded KV capacity, including the selected backend's counters.
 pub(crate) fn build_kv_status(
     st: &EngineStats,
     startup: &StartupBreakdown,
@@ -180,7 +178,7 @@ pub(crate) fn build_kv_status(
     max_concurrency: usize,
 ) -> Value {
     let kv_capacity_tokens = st.kv_blocks_total.saturating_mul(block_size);
-    json!({
+    let mut kv = json!({
         "block_size": block_size,
         "blocks_free": st.kv_blocks_free,
         "blocks_total": st.kv_blocks_total,
@@ -200,12 +198,14 @@ pub(crate) fn build_kv_status(
         "utilization": st.kv_util,
         "hicache_l2_blocks": st.hicache_l2_blocks,
         "hicache_l2_bytes": st.hicache_l2_bytes,
-    })
+    });
+    if let Some(hostkv) = &st.hostkv {
+        kv["hostkv"] = json!(hostkv);
+    }
+    kv
 }
 
-/// Builds the `/v1/1cat/status` `model.speculative` payload (preserving all legacy fields while
-/// exposing true draft acceptance rate, pre/post-truncation counts, active-K distribution, and
-/// regular non-speculative decode separation).
+/// Report draft acceptance, truncation, active K and ordinary decode separately.
 pub(crate) fn build_speculative_status(
     spec_method: Option<&str>,
     spec_dynamic: bool,

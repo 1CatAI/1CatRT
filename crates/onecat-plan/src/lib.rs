@@ -8,7 +8,10 @@ pub mod capabilities;
 mod capacity;
 pub mod config;
 mod glimmer_budget;
+mod high_capacity;
 pub mod host_kv_budget;
+pub mod host_memory;
+mod hostkv_preflight;
 pub mod inkling2_layout;
 pub mod lane;
 mod lane_policy;
@@ -29,8 +32,9 @@ pub mod vision_switch;
 mod vram_budget;
 
 pub use accel::{
-    AccelDecision, AccelerationProfile, AccelerationRegistry, CommAccelPolicy, GemmAccelPolicy,
-    LmHeadAccelPolicy, LmHeadTop1Policy, MoeAccelPolicy, SpecAccelPolicy, pack_has_dflash2,
+    AccelDecision, AccelerationProfile, AccelerationRegistry, CommAccelPolicy, DFlash2Geometry,
+    GemmAccelPolicy, LmHeadAccelPolicy, LmHeadTop1Policy, MoeAccelPolicy, SpecAccelPolicy,
+    pack_has_dflash2,
 };
 pub use backend::{
     ArchBackend, BackendCapabilities, resolve_backend_library, resolve_backend_library_with_env,
@@ -40,6 +44,9 @@ pub use capacity::{
     VISION_WORKSPACE_HEADROOM_BYTES, dflash2_rope_table_bytes, post_kv_aux_headroom_bytes,
 };
 pub use config::{EngineConfig, KvCodecKind};
+pub use high_capacity::{
+    HostKvBudget, HostKvFit, HostKvLimit, HostKvResources, probe_hostkv_budget,
+};
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
     resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,

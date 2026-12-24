@@ -1,17 +1,8 @@
 // onecat-loc-exempt: Cohesive UnifiedRadixCache tree topology, pin/split, and FlashStates Unit Eviction
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.3.1 — Pure-Rust SGLang-style UnifiedRadixCache with FlashStates Unit Eviction.
-//
-// Safe, arena-backed compressed RadixTree unifying KV block topology and state-anchor liveness:
-// - Block-aligned text (`PrefixToken::Text`) and multimodal (`PrefixToken::ImageHash`) keys
-// - LoRA adapter namespace isolation via `root_prefix_seed(lora_adapter_hash)`
-// - Arbitrary compressed-edge node splitting preserving active `NodeId` handles & state counts
-// - Root-to-leaf reference pinning (`lock_ref`) + Orphan-First Leaf-LRU eviction
-// - SGLang FlashStates Unit Eviction (PR #50951): detaching an evicted state checkpoint
-//   immediately reclaims its exclusive trailing unpinned KV blocks back to the physical block pool
-// - O(matched_blocks) read-only `match_prefix_len` for SGLang LPM scheduler admission
-// - Shared-prefix split boundary detection for sparse recurrent-state checkpointing
+//! Compressed radix tree for block-aligned text and image keys, isolated by LoRA adapter.
+//! Stable node handles, orphan-first LRU and FlashStates unit eviction (SGLang #50951).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -718,9 +709,13 @@ impl UnifiedRadixCache {
         evicted
     }
 
-    /// Fast read-only O(matched_prefix_blocks) query returning contiguous matched prefix blocks
-    /// (used for SGLang LPM scheduler queue sorting).
+    /// Read-only O(matched blocks) query for LPM queue sorting.
     pub fn match_prefix_len(&self, keys: &[u64]) -> usize {
+        self.visit_prefix_blocks(keys, |_| {})
+    }
+
+    /// Inspect canonical blocks without splitting edges, pinning or changing LRU.
+    pub(crate) fn visit_prefix_blocks(&self, keys: &[u64], mut visit: impl FnMut(&[i32])) -> usize {
         let mut cur = ROOT_ID;
         let mut matched = 0usize;
         while matched < keys.len() {
@@ -732,6 +727,7 @@ impl UnifiedRadixCache {
                 break;
             };
             let common = common_prefix_len(&child.keys, &keys[matched..]);
+            visit(&child.blocks[..common]);
             matched += common;
             if common < child.keys.len() {
                 break;
@@ -1107,13 +1103,30 @@ impl UnifiedRadixCache {
     /// Evicts up to `num_blocks` physical KV blocks strictly **leaf-first** in
     /// `(Orphan-First, LRU)` order.
     pub fn evict_blocks(&mut self, num_blocks: usize) -> EvictedBlocks {
+        self.evict_blocks_from(num_blocks, None)
+    }
+
+    /// For targeted eviction the caller supplies a single unpinned leaf
+    /// and at most that leaf's block count.
+    pub(crate) fn evict_blocks_from(
+        &mut self,
+        num_blocks: usize,
+        leaf: Option<NodeId>,
+    ) -> EvictedBlocks {
         let requires = self.requires_state_component;
         let mut block_ids = Vec::with_capacity(num_blocks);
         let mut hashes = Vec::with_capacity(num_blocks);
         let mut remaining = num_blocks;
 
         while remaining > 0 {
-            let Some(&(rank, tick, leaf_id)) = self.evictable_leaves.first() else {
+            let (rank, tick, leaf_id) = if let Some(id) = leaf {
+                let Some(node) = self.node(id) else { break };
+                debug_assert!(node.lock_ref == 0 && node.children.is_empty());
+                debug_assert!(remaining <= node.blocks.len());
+                (self.leaf_evict_rank(node), node.last_access_tick, id)
+            } else if let Some(&next) = self.evictable_leaves.first() {
+                next
+            } else {
                 break;
             };
             self.evictable_leaves.remove(&(rank, tick, leaf_id));

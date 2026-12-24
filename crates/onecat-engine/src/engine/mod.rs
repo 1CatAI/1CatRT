@@ -4,10 +4,15 @@
 // and Full MTP k=1..4 Speculative Decoding.
 
 mod compiled_loop;
+mod history_io;
 mod host_kv_slab;
 mod host_state_slab;
+mod hostkv_fit;
+mod hostkv_lend;
+mod hostkv_progress;
 mod lane_boot;
 mod lane_worker;
+mod loop_metrics;
 mod lora;
 mod pd_api;
 mod pp_loop;
@@ -16,6 +21,7 @@ mod prefix_state_reuse_tests;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
+mod single_node_wake;
 mod submit;
 pub use lora::LoraAdapter;
 mod single_node;
@@ -73,6 +79,31 @@ pub(crate) use self::submit::build_ngram_seed_step;
 const DEFAULT_SLEEP_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 
+// Each local communicator probes its own peer mesh. Check the main group
+// before allocating rank KV, and the second group before creating lane runners.
+fn local_comms(
+    sessions: &[Session],
+    plan: &mut SM70ExecutionPlan,
+    role: &str,
+) -> Result<Vec<Option<Comm>>> {
+    if sessions.len() == 1 {
+        return Ok(vec![None]);
+    }
+    let comms = Comm::create_local_p2p(sessions)?;
+    if plan.prefill_lane.enabled
+        && !plan.nvlink_full_mesh
+        && !comms.iter().all(Comm::has_direct_p2p)
+    {
+        warn!(
+            role,
+            "Skipping PCIe Prefill Lane without verified direct P2P"
+        );
+        plan.prefill_lane
+            .disable(format!("{role} communicator lacks direct PCIe P2P"));
+    }
+    Ok(comms.into_iter().map(Some).collect())
+}
+
 pub struct OnecatEngine {
     loras: lora::Registry,
     config: EngineConfig,
@@ -101,6 +132,7 @@ impl OnecatEngine {
         config: EngineConfig,
         scheduler_policy: SchedulerPolicyConfig,
     ) -> Result<Self> {
+        let scheduler_policy = scheduler_policy.resolve_kv_backend(config.hicache_cpu_gb)?;
         let t_total = Instant::now();
         let t_boot = Instant::now();
 
@@ -208,14 +240,7 @@ impl OnecatEngine {
                 .collect::<Result<Vec<_>>>()?
         };
 
-        let mut comms: Vec<Option<Comm>> = if world_size > 1 {
-            Comm::create_local_p2p(&sessions)?
-                .into_iter()
-                .map(Some)
-                .collect()
-        } else {
-            vec![None]
-        };
+        let mut comms = local_comms(&sessions, &mut plan, "main")?;
         let boot_s = t_boot.elapsed().as_secs_f64();
 
         let graph_barrier = Arc::new(Barrier::new(world_size));
@@ -225,6 +250,7 @@ impl OnecatEngine {
         let mtp_graph_abort = Arc::new(AtomicBool::new(false));
         let lockstep_failed_gen = Arc::new(AtomicU64::new(0));
         let shared_host_kv = SharedHostKvRegistry::new();
+        let hostkv_fit = hostkv_fit::HostKvFitTable::for_plan(&plan);
         let (init_tx, init_rx) = std_mpsc::channel::<Result<RankInitReport>>();
         let mut starting = StartingRanks {
             pp_stage: config.pp_stage,
@@ -257,6 +283,7 @@ impl OnecatEngine {
             let mtp_abort_clone = Arc::clone(&mtp_graph_abort);
             let lockstep_failed_gen_clone = Arc::clone(&lockstep_failed_gen);
             let shared_host_kv_clone = Arc::clone(&shared_host_kv);
+            let hostkv_fit_clone = hostkv_fit.clone();
             let init_tx_clone = init_tx.clone();
 
             let handle = thread::Builder::new()
@@ -280,6 +307,7 @@ impl OnecatEngine {
                         mtp_abort_clone,
                         lockstep_failed_gen_clone,
                         shared_host_kv_clone,
+                        hostkv_fit_clone,
                         init_tx_clone,
                         cmd_rx,
                         done_tx,
@@ -301,6 +329,12 @@ impl OnecatEngine {
             reports.push(rep);
         }
         reports.sort_by_key(|r| r.rank);
+        if let Some(fit) = &hostkv_fit {
+            let common = fit.activate(&mut reports, &starting.txs)?;
+            plan.prefill_lane = common.prefill_lane;
+            plan.vram = common.vram;
+            plan.high_capacity = common.high_capacity;
+        }
         let total_ready_s = t_total.elapsed().as_secs_f64();
         let lazy_buckets = reports[0].lazy_buckets.clone();
         let reported_mtp_steps = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
@@ -374,11 +408,15 @@ impl OnecatEngine {
 
         // The lane is optional. Do not start allocating a second communicator and
         // private scratch if graph capture consumed the planned reserve on any rank.
-        if plan.prefill_lane.enabled
-            && let Some(rank) = reports.iter().min_by_key(|r| r.free_after_capture)
-        {
-            plan.prefill_lane
-                .apply_capture_budget(rank.rank, rank.free_after_capture);
+        if plan.prefill_lane.enabled {
+            if let Some(fit) = &hostkv_fit {
+                if let Err(reason) = fit.admit_lane() {
+                    plan.prefill_lane.disable(format!("{reason:#}"));
+                }
+            } else if let Some(rank) = reports.iter().min_by_key(|r| r.free_after_capture) {
+                plan.prefill_lane
+                    .apply_capture_budget(rank.rank, rank.free_after_capture);
+            }
             if let Some(reason) = &plan.prefill_lane.disabled_reason {
                 warn!(%reason, "Skipping Prefill Lane");
             }
@@ -397,14 +435,16 @@ impl OnecatEngine {
         print_ready_and_kv_banner(&startup, &config, &model_cfg, &plan);
 
         let lane_pool = lane_boot::try_boot_prefill_lane(&mut plan, &devices, &starting.txs);
-        let shared = Arc::new(SharedState::new(EngineStats {
+        let mut shared = SharedState::new(EngineStats {
             ready_secs: total_ready_s,
             kv_blocks_free: usable_kv_blocks,
             kv_blocks_total: usable_kv_blocks,
             mtp_steps: active_mtp_steps,
             prefill_lane_enabled: plan.prefill_lane.enabled,
             ..EngineStats::default()
-        }));
+        });
+        shared.hostkv_fit = hostkv_fit;
+        let shared = Arc::new(shared);
 
         // Enable bit-exact RadixAttention prefix caching for pure-attention models, and for
         // DeepSeek-V4.1 and hybrid GDN/SConv models only when dedicated prefix-snapshot slots exist.
@@ -450,6 +490,7 @@ impl OnecatEngine {
                 kv_host_bytes_per_block,
                 gdn_host_bytes_per_slot,
             )
+            .with_hostkv_main_window(plan.high_capacity.as_ref().map(|h| h.main_window))
             .with_l2_state_cache(l2_state_slots)
             .with_mtp_prefix_next(model_cfg.family.uses_shifted_mtp_prefix(Some(&plan.accel)))
             .with_captured_spec_ks(captured_spec_ks);
@@ -457,6 +498,8 @@ impl OnecatEngine {
             scheduler = scheduler.with_split_saves(max_rows);
         }
 
+        hostkv_progress::configure(&mut scheduler, &reports, lane_pool.is_some())?;
+        shared.stats.write().hostkv = scheduler.hostkv_stats();
         let coord_shared = Arc::clone(&shared);
         let coord_tok = Arc::clone(&tokenizer);
         plan.enable_prefix_cache = scheduler.prefix_reuse_enabled();
@@ -622,53 +665,6 @@ impl OnecatEngine {
             uses_shifted_mtp_prefix: fam.uses_shifted_mtp_prefix(Some(&self.plan.accel)),
             lora_prefix_seeds: self.loras.prefix_seeds(),
         }
-    }
-
-    pub fn embed_token_sequences(
-        &self,
-        token_seqs: &[Vec<i32>],
-        dimensions: Option<usize>,
-    ) -> Result<Vec<(Vec<f32>, usize)>> {
-        if self.config.pp_size > 1 {
-            bail!(
-                "embeddings_unsupported: pp_size={} does not support native embeddings",
-                self.config.pp_size
-            );
-        }
-        if !self.is_alive() {
-            bail!("engine is unavailable");
-        }
-        if self.is_sleeping() {
-            bail!("engine is currently sleeping (GPU weights released)");
-        }
-        let hidden_size = self.model_cfg.hidden_size.max(1);
-        if let Some(dim) = dimensions
-            && (dim == 0 || dim > hidden_size)
-        {
-            bail!("dimensions must be in 1..={hidden_size} (got {dim})");
-        }
-        let (reply_tx, reply_rx) = std_mpsc::channel();
-        self.shared.push_control_cmd(ControlCmd::Embed {
-            token_seqs: token_seqs.to_vec(),
-            pooling: PoolingStrategy::Mean,
-            dimensions,
-            reply_tx,
-        })?;
-        reply_rx
-            .recv()
-            .context("scheduler coordinator stopped while computing embeddings")?
-    }
-
-    pub fn embed_texts(
-        &self,
-        inputs: &[String],
-        dimensions: Option<usize>,
-    ) -> Result<Vec<(Vec<f32>, usize)>> {
-        let mut token_seqs = Vec::with_capacity(inputs.len());
-        for text in inputs {
-            token_seqs.push(self.encode(text)?);
-        }
-        self.embed_token_sequences(&token_seqs, dimensions)
     }
 
     pub fn is_sleeping(&self) -> bool {
