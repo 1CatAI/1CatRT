@@ -6,6 +6,7 @@
 // exporting `compiled_runner.h` (ABI 20400) with zero CUDA assumptions, zero `unsafe`, and
 // full CPU-Device async overlap.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -19,10 +20,12 @@ use tracing::{error, info, warn};
 
 use crate::pd_disagg::PdOrchestrator;
 use crate::prompt_token_cache::PromptTokenCache;
+use crate::request::{FinishReason, GenerateRequest, TokenOutput};
 use crate::scheduler::{DpLockstepScheduler, DpSchedulerConfig, DpSotaPolicyConfig};
 use crate::tokenizer::OnecatTokenizer;
 
 use super::OnecatEngine;
+use super::compiled_vision::CompiledVisionBridge;
 use super::telemetry::{ResidentKvSummary, StartupBreakdown};
 use super::types::{EngineStats, SharedState};
 
@@ -99,11 +102,12 @@ pub(super) fn start_compiled_engine(
         pack_dir,
         l3_nvme_dir,
         recipe_json,
-        flags: if plan.mtp_steps > 0 || model_cfg.mtp_num_hidden_layers > 0 {
-            1 << 1
-        } else {
-            0
-        },
+        flags: (1 << 0)
+            | if plan.mtp_steps > 0 || model_cfg.mtp_num_hidden_layers > 0 {
+                1 << 1
+            } else {
+                0
+            },
     };
 
     let runner = CompiledRunner::create(&create_params)
@@ -201,10 +205,12 @@ pub(super) fn start_compiled_engine(
 
     let coord_shared = Arc::clone(&shared);
     let coord_tok = Arc::clone(&tokenizer);
+    let vision_bridge =
+        CompiledVisionBridge::new(info.vision_ready, &config.model_path, &config.pack_dir);
     let coordinator = thread::Builder::new()
         .name("onecat-compiled-dp-coord".to_owned())
         .spawn(move || {
-            compiled_coordinator_loop(runner, sched_cfg, coord_shared, coord_tok);
+            compiled_coordinator_loop(runner, sched_cfg, vision_bridge, coord_shared, coord_tok);
         })
         .context("failed to spawn compiled DP coordinator thread")?;
 
@@ -242,36 +248,81 @@ pub(super) fn start_compiled_engine(
     })
 }
 
-fn drain_incoming_dp(shared: &SharedState, scheduler: &mut DpLockstepScheduler) {
+fn drain_incoming_dp(
+    shared: &SharedState,
+    scheduler: &mut DpLockstepScheduler,
+    pending_vision: &mut VecDeque<GenerateRequest>,
+) {
     if shared.has_incoming.load(Ordering::Acquire) {
         let mut inc = shared.incoming.lock();
         shared.has_incoming.store(false, Ordering::Release);
         shared.incoming_reqs.store(0, Ordering::Release);
         for req in inc.drain(..) {
-            scheduler.enqueue(req);
+            if req.vision_images.is_empty() {
+                scheduler.enqueue(req);
+            } else {
+                pending_vision.push_back(req);
+            }
         }
+    }
+}
+
+fn process_pending_vision_reqs(
+    runner: &CompiledRunner,
+    vision: &mut CompiledVisionBridge,
+    scheduler: &mut DpLockstepScheduler,
+    pending_vision: &mut VecDeque<GenerateRequest>,
+) {
+    while let Some(req) = pending_vision.pop_front() {
+        if req.cancel.is_cancelled() || req.tx.is_closed() {
+            continue;
+        }
+        if let Err(e) = vision.prepare_and_bind(runner, &req) {
+            warn!(seq_id = req.id, error = %e, "compiled backend vision encode/bind failed");
+            let _ = req.tx.send(TokenOutput {
+                token_id: -1,
+                text_delta: String::new(),
+                finish_reason: Some(FinishReason::CapacityExceeded),
+                prompt_tokens: req.prompt_tokens.len(),
+                cached_tokens: 0,
+                completion_tokens: 0,
+                logprob_info: None,
+                matched_stop: None,
+                telemetry: None,
+            });
+            continue;
+        }
+        scheduler.enqueue(req);
     }
 }
 
 fn compiled_coordinator_loop(
     runner: CompiledRunner,
     sched_cfg: DpSchedulerConfig,
+    mut vision: CompiledVisionBridge,
     shared: Arc<SharedState>,
     tokenizer: Arc<OnecatTokenizer>,
 ) {
     let mut scheduler = DpLockstepScheduler::new(sched_cfg);
+    let mut pending_vision: VecDeque<GenerateRequest> = VecDeque::new();
     let mut last_publish = Instant::now();
     let mut last_running = usize::MAX;
 
     loop {
         if shared.shutdown.load(Ordering::Acquire) {
+            while let Some(req) = pending_vision.pop_front() {
+                req.cancel.cancel();
+            }
             scheduler.abort_all();
             break;
         }
-        drain_incoming_dp(&shared, &mut scheduler);
+        drain_incoming_dp(&shared, &mut scheduler, &mut pending_vision);
+        if !pending_vision.is_empty() {
+            process_pending_vision_reqs(&runner, &mut vision, &mut scheduler, &mut pending_vision);
+        }
 
         let Some(planned) = scheduler.build_next_step() else {
-            if scheduler.has_work() {
+            if scheduler.has_work() || !pending_vision.is_empty() {
                 continue;
             }
             let idle_ops = scheduler.plan_idle_offload();
@@ -308,7 +359,7 @@ fn compiled_coordinator_loop(
         }
 
         // Overlap incoming request intake while device executes the submitted step.
-        drain_incoming_dp(&shared, &mut scheduler);
+        drain_incoming_dp(&shared, &mut scheduler, &mut pending_vision);
 
         let outcome = match runner.wait_step(planned.expected_outputs) {
             Ok(out) => out,

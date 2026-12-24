@@ -15,6 +15,7 @@ use tracing::warn;
 use crate::request::{FinishReason, TokenOutput};
 
 use super::dp_coordinator::{DpLockstepScheduler, WaitingDpItem};
+use super::dp_policy::vision_salted_prefix_tokens;
 
 /// Estimated fixed per-prefix state snapshot bytes (compact hybrid SWA/SSM boundary).
 const EST_STATE_SNAP_BYTES: usize = 6 * 1024 * 1024;
@@ -500,8 +501,11 @@ impl DpLockstepScheduler {
         }
         let bs = self.cfg.block_size.max(1);
         let Some((dp, req_slot, prompt_tokens)) = self.active.get(&seq_id).and_then(|s| {
-            (!s.is_prefilling() && s.req.prompt_tokens.len() >= bs.saturating_mul(3))
-                .then(|| (s.dp_rank, s.req_slot, s.req.prompt_tokens.clone()))
+            (!s.is_prefilling() && s.req.prompt_tokens.len() >= bs.saturating_mul(3)).then(|| {
+                let salted =
+                    vision_salted_prefix_tokens(&s.req.prompt_tokens, &s.req.vision_images, bs);
+                (s.dp_rank, s.req_slot, salted.into_owned())
+            })
         }) else {
             return;
         };

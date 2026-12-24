@@ -124,7 +124,11 @@ impl DpLockstepScheduler {
             b.seqs.push(OnecatDpSeqDesc {
                 seq_id,
                 seed: seq.req.sampling.seed,
-                media_handle: 0,
+                media_handle: if seq.req.vision_images.is_empty() {
+                    0
+                } else {
+                    seq_id
+                },
                 req_slot: seq.req_slot,
                 start_pos: start as i32,
                 token_offset,

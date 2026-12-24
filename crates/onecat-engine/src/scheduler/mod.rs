@@ -1327,6 +1327,8 @@ pub(super) fn pack_block_tables(rows: &[Vec<i32>], max_blocks: usize) -> Vec<i32
 }
 
 #[cfg(test)]
+mod dp_fairness_tests;
+#[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]
 mod hybrid_checkpoint_tests;

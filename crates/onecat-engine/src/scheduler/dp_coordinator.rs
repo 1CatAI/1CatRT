@@ -10,7 +10,7 @@
 //   - Decode-time step-boundary cross-DP skew live rebalance (`CROSS_DP_MIGRATE`)
 //   - TinyLFU short-prompt L1 admission filter, linear turn-chain compaction & idle tier-down.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use onecat_kv::{
@@ -23,8 +23,9 @@ use crate::request::{FinishReason, GenerateRequest, TokenOutput};
 
 use super::detokenizer::SeqDetokState;
 use super::dp_policy::{
-    DpRollingWindow, DpSchedulerSnapshot, DpSotaPolicyConfig, PrefillLane, WaitingOrderKey,
-    classify_prefill_lane, coalesce_window, min_decode_quantum_for, rank_waiting_candidates,
+    DpRollingWindow, DpSotaPolicyConfig, PrefillLane, WaitingOrderKey,
+    can_admit_onto_dp_prefill_wave, classify_prefill_lane, coalesce_window, min_decode_quantum_for,
+    rank_waiting_candidates, sibling_prefix_fingerprint, vision_salted_prefix_tokens,
 };
 use super::dp_tiering::{DpAnchorCache, DpHostL2Dir};
 use super::policy::SchedulerPhase;
@@ -139,21 +140,22 @@ pub struct DpLockstepScheduler {
     pub(super) pending_kv_transfers: Vec<CompiledKvTransfer>,
     pub(super) next_step_id: u64,
     pub(super) decode_quantum_steps: u32,
+    consec_prefill_steps: u32,
     cold_defer_waves: u32,
     pub(super) steps_since_rebalance: u32,
-    phase: SchedulerPhase,
-    total_prompt_tokens: u64,
+    pub(super) phase: SchedulerPhase,
+    pub(super) total_prompt_tokens: u64,
     pub(super) total_completion_tokens: u64,
-    prefix_cache_hit_tokens: u64,
-    prefix_cache_total_prompt_tokens: u64,
-    prefix_cache_hits: u64,
-    prefix_cache_lookups: u64,
+    pub(super) prefix_cache_hit_tokens: u64,
+    pub(super) prefix_cache_total_prompt_tokens: u64,
+    pub(super) prefix_cache_hits: u64,
+    pub(super) prefix_cache_lookups: u64,
     pub(super) spec_rounds: u64,
     pub(super) spec_accepted_tokens: u64,
     pub(super) spec_draft_proposed: u64,
     pub(super) decode_batch_steps: u64,
     pub(super) live_rebalances: u64,
-    hol_bypasses: u64,
+    pub(super) hol_bypasses: u64,
     pub(super) idle_offloads_planned: u64,
     pub(super) preemptions_total: u64,
     pub(super) l2_hits: u64,
@@ -211,6 +213,7 @@ impl DpLockstepScheduler {
             pending_kv_transfers: Vec::new(),
             next_step_id: 1,
             decode_quantum_steps: 0,
+            consec_prefill_steps: 0,
             cold_defer_waves: 0,
             steps_since_rebalance: u32::MAX / 2,
             phase: SchedulerPhase::Idle,
@@ -269,65 +272,6 @@ impl DpLockstepScheduler {
         std::mem::take(&mut self.pending_kv_transfers)
     }
 
-    pub fn snapshot(&self) -> DpSchedulerSnapshot {
-        let kv_blocks_free: usize = self
-            .partitions
-            .iter()
-            .map(|p| p.kv_pool.free_blocks())
-            .sum();
-        let kv_blocks_total: usize = self
-            .partitions
-            .iter()
-            .map(|p| p.kv_pool.total_blocks())
-            .sum();
-        let (qw_p50, qw_p95, _) = self.queue_wait_window.percentiles();
-        let (itl_p50, itl_p95, itl_p99) = self.itl_window.percentiles();
-        DpSchedulerSnapshot {
-            running_reqs: self.active.len(),
-            waiting_reqs: self.waiting.len(),
-            kv_blocks_free,
-            kv_blocks_total,
-            total_prompt_tokens: self.total_prompt_tokens,
-            total_completion_tokens: self.total_completion_tokens,
-            prefix_cache_hit_tokens: self.prefix_cache_hit_tokens,
-            prefix_cache_total_prompt_tokens: self.prefix_cache_total_prompt_tokens,
-            prefix_cache_hits: self.prefix_cache_hits,
-            prefix_cache_lookups: self.prefix_cache_lookups,
-            spec_rounds: self.spec_rounds,
-            spec_accepted_tokens: self.spec_accepted_tokens,
-            spec_draft_proposed: self.spec_draft_proposed,
-            decode_batch_steps: self.decode_batch_steps,
-            migrations_planned: self.prefix_dir.total_migrations_planned(),
-            live_rebalances: self.live_rebalances,
-            hol_bypasses: self.hol_bypasses,
-            tiny_lfu_rejects: self.prefix_dir.tiny_lfu_rejects(),
-            linear_compactions: self.prefix_dir.linear_compactions(),
-            idle_offloads_planned: self.idle_offloads_planned,
-            preemptions_total: self.preemptions_total,
-            l2_hits: self.l2_hits,
-            l3_hits: self.l3_hits,
-            l2_offloads: self.l2_offloads,
-            l3_spills: self.l3_spills,
-            l2_blocks_stored: self.l2_dir.used_blocks(),
-            l2_bytes_used: self.l2_dir.used_bytes(),
-            prefill_time_us: self.prefill_time_us,
-            decode_time_us: self.decode_time_us,
-            last_device_step_ms: self.last_device_step_ms,
-            last_comm_ms: self.last_comm_ms,
-            last_bucket_used: self.last_bucket_used,
-            last_queue_wait_ms: self.queue_wait_window.last_ms(),
-            avg_queue_wait_ms: self.queue_wait_window.avg_ms(),
-            queue_wait_p50_ms: qw_p50,
-            queue_wait_p95_ms: qw_p95,
-            itl_p50_ms: itl_p50,
-            itl_p95_ms: itl_p95,
-            itl_p99_ms: itl_p99,
-            itl_max_ms: self.itl_window.max_ms(),
-            itl_samples: self.itl_window.total_samples(),
-            phase: self.phase,
-        }
-    }
-
     /// Cancels all active and waiting requests cleanly on engine shutdown.
     pub fn abort_all(&mut self) {
         while let Some(item) = self.waiting.pop_front() {
@@ -365,6 +309,15 @@ impl DpLockstepScheduler {
 
         let active_prefilling = self.active.values().any(DpActiveSeq::is_prefilling);
         let active_decoders = self.active.values().filter(|s| !s.is_prefilling()).count();
+        let prefill_cap = self.cfg.sota.max_consec_prefill_with_decoders.max(1);
+        if active_decoders > 0 && active_prefilling && self.consec_prefill_steps >= prefill_cap {
+            self.phase = SchedulerPhase::Decode;
+            let step = self.build_decode_step(&mut kv_transfers);
+            if self.decode_quantum_steps >= min_decode_quantum_for(active_decoders) {
+                self.consec_prefill_steps = 0;
+            }
+            return step;
+        }
         let defer_admit = !active_prefilling
             && active_decoders > 0
             && self.should_defer_admit_for_coalesce(active_decoders);
@@ -378,6 +331,7 @@ impl DpLockstepScheduler {
         let has_prefill = self.active.values().any(DpActiveSeq::is_prefilling);
         if has_prefill {
             self.decode_quantum_steps = 0;
+            self.consec_prefill_steps = self.consec_prefill_steps.saturating_add(1);
             self.phase = SchedulerPhase::PrefillBurst;
             return self.build_prefill_wave(kv_transfers);
         }
@@ -385,8 +339,10 @@ impl DpLockstepScheduler {
             if !defer_admit {
                 self.phase = SchedulerPhase::Decode;
             }
+            self.consec_prefill_steps = 0;
             return self.build_decode_step(&mut kv_transfers);
         }
+        self.consec_prefill_steps = 0;
         self.phase = SchedulerPhase::Idle;
         None
     }
@@ -394,6 +350,10 @@ impl DpLockstepScheduler {
     fn should_defer_admit_for_coalesce(&self, active_decoders: usize) -> bool {
         if self.waiting.is_empty() || active_decoders == 0 {
             return false;
+        }
+        let quantum = min_decode_quantum_for(active_decoders);
+        if self.decode_quantum_steps < quantum {
+            return true;
         }
         let dp_size = self.partitions.len().max(1);
         if self.waiting.len() >= dp_size {
@@ -411,10 +371,6 @@ impl DpLockstepScheduler {
             {
                 return false;
             }
-        }
-        let quantum = min_decode_quantum_for(active_decoders);
-        if self.decode_quantum_steps < quantum {
-            return true;
         }
         let window = coalesce_window(active_decoders);
         let oldest_wait = self
@@ -472,9 +428,12 @@ impl DpLockstepScheduler {
             .iter()
             .enumerate()
             .map(|(idx, item)| {
-                let (matched, grp_hash) = self
-                    .prefix_dir
-                    .estimate_best_match(&item.req.prompt_tokens, 0);
+                let ptoks = vision_salted_prefix_tokens(
+                    &item.req.prompt_tokens,
+                    &item.req.vision_images,
+                    self.cfg.block_size,
+                );
+                let (matched, grp_hash) = self.prefix_dir.estimate_best_match(&ptoks, 0);
                 let uncached = item.req.prompt_tokens.len().saturating_sub(matched);
                 WaitingOrderKey {
                     lane: if item.is_preempted() {
@@ -504,9 +463,30 @@ impl DpLockstepScheduler {
         keys.sort_by_key(|k| !is_preempted_flags[k.fifo_idx]);
 
         let dp_size = self.partitions.len();
+        let chunk_per_dp = self.cfg.prefill_chunk_per_dp.max(1);
+        let sib_min_uncached = (chunk_per_dp / 2).max(1);
+        let bs = self.cfg.block_size.max(1);
         let mut active_decoders_per_dp = vec![0usize; dp_size];
+        let mut dp_prefill_rem = vec![0usize; dp_size];
+        let mut dp_prefill_cnt = vec![0usize; dp_size];
+        let mut active_sibling_fps: HashSet<u64> = HashSet::new();
         for s in self.active.values() {
-            if !s.is_prefilling() && s.dp_rank < dp_size {
+            if s.dp_rank >= dp_size {
+                continue;
+            }
+            if s.is_prefilling() {
+                let rem = s.req.prompt_tokens.len().saturating_sub(s.prompt_processed);
+                dp_prefill_rem[s.dp_rank] = dp_prefill_rem[s.dp_rank].saturating_add(rem);
+                dp_prefill_cnt[s.dp_rank] += 1;
+                if s.req.prompt_tokens.len() >= sib_min_uncached {
+                    let salted =
+                        vision_salted_prefix_tokens(&s.req.prompt_tokens, &s.req.vision_images, bs);
+                    let fp = sibling_prefix_fingerprint(&salted, bs);
+                    if fp != 0 {
+                        active_sibling_fps.insert(fp);
+                    }
+                }
+            } else {
                 active_decoders_per_dp[s.dp_rank] += 1;
             }
         }
@@ -523,43 +503,61 @@ impl DpLockstepScheduler {
             let Some(item_ref) = slots[key.fifo_idx].as_ref() else {
                 continue;
             };
-            let decision = self.prefix_dir.route(
+            let salted = vision_salted_prefix_tokens(
                 &item_ref.req.prompt_tokens,
-                0,
-                &loads,
-                self.cfg.max_slots_per_dp,
+                &item_ref.req.vision_images,
+                bs,
             );
+            let sib_fp = sibling_prefix_fingerprint(&salted, bs);
+            if !is_preempted
+                && sib_fp != 0
+                && key.uncached_tokens >= sib_min_uncached
+                && active_sibling_fps.contains(&sib_fp)
+            {
+                continue;
+            }
+            let decision = self
+                .prefix_dir
+                .route(&salted, 0, &loads, self.cfg.max_slots_per_dp);
             let Some(mut decision) = decision else {
                 break;
             };
             let mut target_dp = decision.target_dp();
-            let prompt_blocks = item_ref
-                .req
-                .prompt_tokens
-                .len()
-                .div_ceil(self.cfg.block_size.max(1))
-                .max(1);
-            let uncached_blocks = key
-                .uncached_tokens
-                .div_ceil(self.cfg.block_size.max(1))
-                .max(1);
+            let prompt_blocks = item_ref.req.prompt_tokens.len().div_ceil(bs).max(1);
+            let uncached_blocks = key.uncached_tokens.div_ceil(bs).max(1);
             let needed_blocks = uncached_blocks.min(max_pool_blocks);
             let reserve = self.dp_decode_reserve(target_dp, active_decoders_per_dp[target_dp]);
+            let wave_ok = is_preempted
+                || can_admit_onto_dp_prefill_wave(
+                    dp_prefill_rem[target_dp],
+                    dp_prefill_cnt[target_dp],
+                    key.uncached_tokens,
+                    chunk_per_dp,
+                );
+            let kv_ok = self.partitions[target_dp].kv_pool.free_blocks()
+                >= needed_blocks.saturating_add(reserve);
 
-            if self.partitions[target_dp].kv_pool.free_blocks()
-                < needed_blocks.saturating_add(reserve)
-            {
-                // Fallback to any peer DP with enough KV headroom & slot capacity so admission never stalls.
+            if !kv_ok || !wave_ok {
+                if !wave_ok && kv_ok && decision.matched_blocks() > 0 {
+                    continue;
+                }
                 let fallback_dp = (0..dp_size)
                     .filter(|&d| {
                         d != target_dp
                             && loads[d] < self.cfg.max_slots_per_dp
+                            && (is_preempted
+                                || can_admit_onto_dp_prefill_wave(
+                                    dp_prefill_rem[d],
+                                    dp_prefill_cnt[d],
+                                    key.uncached_tokens,
+                                    chunk_per_dp,
+                                ))
                             && self.partitions[d].kv_pool.free_blocks()
                                 >= prompt_blocks.saturating_add(
                                     self.dp_decode_reserve(d, active_decoders_per_dp[d]),
                                 )
                     })
-                    .max_by_key(|&d| self.partitions[d].kv_pool.free_blocks());
+                    .min_by_key(|&d| (dp_prefill_rem[d], loads[d]));
                 let Some(fb) = fallback_dp else {
                     continue;
                 };
@@ -586,8 +584,21 @@ impl DpLockstepScheduler {
                 admitted_warm = true;
             }
 
+            let seq_id = item.req.id;
             self.admit_one_seq(item, target_dp, req_slot, decision, &mut transfers);
             loads[target_dp] = self.partitions[target_dp].active_count;
+            if let Some(admitted) = self.active.get(&seq_id) {
+                let rem = admitted
+                    .req
+                    .prompt_tokens
+                    .len()
+                    .saturating_sub(admitted.prompt_processed);
+                dp_prefill_rem[target_dp] = dp_prefill_rem[target_dp].saturating_add(rem);
+                dp_prefill_cnt[target_dp] += 1;
+                if sib_fp != 0 && rem >= sib_min_uncached {
+                    active_sibling_fps.insert(sib_fp);
+                }
+            }
             if loads.iter().all(|&l| l >= self.cfg.max_slots_per_dp) && dp_size > 0 {
                 break;
             }
@@ -641,9 +652,14 @@ impl DpLockstepScheduler {
             .prefix_cache_total_prompt_tokens
             .saturating_add(prompt_len as u64);
 
+        let prefix_tokens = vision_salted_prefix_tokens(
+            &req.prompt_tokens,
+            &req.vision_images,
+            self.cfg.block_size,
+        );
         let (cached_tokens, parent_prefix_hash) = self.attach_admitted_prefix(
             seq_id,
-            &req.prompt_tokens,
+            &prefix_tokens,
             target_dp,
             req_slot,
             decision,
@@ -697,7 +713,13 @@ impl DpLockstepScheduler {
             self.prefix_dir.unpin_prefix(dp, ph);
         }
         if cache_prefix && seq.kv_len >= self.cfg.block_size {
-            let commit_tokens = &seq.all_tokens[..seq.kv_len.min(seq.all_tokens.len())];
+            let raw_commit = &seq.all_tokens[..seq.kv_len.min(seq.all_tokens.len())];
+            let salted_commit = vision_salted_prefix_tokens(
+                raw_commit,
+                &seq.req.vision_images,
+                self.cfg.block_size,
+            );
+            let commit_tokens = salted_commit.as_ref();
             let full_blocks = commit_tokens.len() / self.cfg.block_size;
             let key = PrefixKey::from_tokens(commit_tokens, self.cfg.block_size);
             let tip_hash = key.block_hashes.last().copied().unwrap_or(0);
