@@ -8,6 +8,9 @@
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::qsa_index::QsaIndexMode;
+use crate::short_prompt_chunking::ShortPromptChunking;
+
 /// Waiting-queue request ordering strategy (SGLang `--schedule-policy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -170,11 +173,21 @@ pub struct SchedulerPolicyConfig {
     /// Cap private lane scratch while keeping the main prefill chunk unchanged.
     #[serde(default)]
     pub compact_prefill_lane: bool,
+    /// Storage of the QSA page index across tensor-parallel ranks.
+    #[serde(default)]
+    pub qsa_index: QsaIndexMode,
     /// Auto-enable lazy-pinned L2 CPU warm prefix-state pool when `--hicache-gb` is omitted
     /// (zero startup pinning, strictly bounded by container/PLE-safe available host RAM;
     /// explicitly disabled when the user passes `--hicache-gb 0`).
     #[serde(default = "default_auto_l2_state_pool")]
     pub auto_l2_state_pool: bool,
+    /// Same-GPU Mini-PD Prefill Lane (`false` via `--no-prefill-lane` prefills every prompt on
+    /// the main stream and returns the lane's VRAM reserve to the KV pool).
+    #[serde(default = "default_prefill_lane")]
+    pub prefill_lane: bool,
+    /// Smaller prefill chunks for short prompts (`None`: every prompt uses `--prefill-chunk`).
+    #[serde(default)]
+    pub short_prompt_chunking: Option<ShortPromptChunking>,
 }
 
 fn default_schedule_conservativeness() -> f32 {
@@ -189,6 +202,10 @@ fn default_auto_l2_state_pool() -> bool {
     true
 }
 
+fn default_prefill_lane() -> bool {
+    true
+}
+
 impl Default for SchedulerPolicyConfig {
     fn default() -> Self {
         Self {
@@ -199,7 +216,10 @@ impl Default for SchedulerPolicyConfig {
             prefix_state_vram_ratio: DEFAULT_PREFIX_STATE_VRAM_RATIO,
             pd_role: PdRole::Colocated,
             compact_prefill_lane: false,
+            qsa_index: QsaIndexMode::ReplicatedFp16,
             auto_l2_state_pool: true,
+            prefill_lane: true,
+            short_prompt_chunking: None,
         }
     }
 }

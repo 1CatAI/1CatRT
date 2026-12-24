@@ -15,6 +15,7 @@ use crate::lane::PrefillLanePlan;
 use crate::lane_policy::LanePolicy;
 use crate::mistral5_config::evaluate_mistral5_single;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
+use crate::qsa_index::QsaIndexMode;
 use crate::qwen4_budget::evaluate_qwen4_single;
 
 pub const DEFAULT_AUTO_MAX_CONCURRENCY: usize = 64;
@@ -23,6 +24,9 @@ pub(crate) const GIB: u64 = 1024 * 1024 * 1024;
 pub(crate) const MIB: u64 = 1024 * 1024;
 pub(crate) const TIGHT_POST_BASE_BYTES: u64 = 6 * GIB;
 const MIN_128K_CTX: usize = 131_072;
+
+/// Prefix-state VRAM ratio and storage of the QSA index.
+pub(crate) type CachePolicy = (f32, QsaIndexMode);
 
 pub(crate) struct BudgetResolution {
     pub(crate) max_concurrency: usize,
@@ -57,7 +61,7 @@ pub(crate) fn resolve_budget_and_concurrency(
     first_gpu: &DeviceInfo,
     lane_policy: LanePolicy,
     spec_budget: (SpecAccelPolicy, usize),
-    prefix_ratio: f32,
+    cache_policy: CachePolicy,
     dcp_size: usize,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
@@ -76,7 +80,7 @@ pub(crate) fn resolve_budget_and_concurrency(
             first_gpu,
             lane_policy,
             spec_budget,
-            prefix_ratio,
+            cache_policy,
             dcp_size,
             total_vram_bytes,
             free_vram_bytes,
@@ -101,7 +105,7 @@ pub(crate) fn resolve_budget_and_concurrency(
         first_gpu,
         lane_policy,
         spec_budget,
-        prefix_ratio,
+        cache_policy,
         dcp_size,
         total_vram_bytes,
         free_vram_bytes,
@@ -138,7 +142,7 @@ pub(crate) fn resolve_budget_and_concurrency(
                 first_gpu,
                 lane_policy,
                 spec_budget,
-                prefix_ratio,
+                cache_policy,
                 dcp_size,
                 total_vram_bytes,
                 free_vram_bytes,
@@ -207,7 +211,7 @@ fn evaluate_for_concurrency(
     first_gpu: &DeviceInfo,
     lane_policy: LanePolicy,
     spec_budget: (SpecAccelPolicy, usize),
-    prefix_ratio: f32,
+    cache_policy: CachePolicy,
     dcp_size: usize,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
@@ -228,7 +232,7 @@ fn evaluate_for_concurrency(
         first_gpu,
         lane_policy,
         spec_budget,
-        prefix_ratio,
+        cache_policy,
         dcp_size,
         resolved_chunk,
         total_vram_bytes,
@@ -243,7 +247,7 @@ fn evaluate_for_concurrency(
             first_gpu,
             lane_policy,
             spec_budget,
-            prefix_ratio,
+            cache_policy,
             dcp_size,
             next_chunk,
             total_vram_bytes,
@@ -267,7 +271,7 @@ fn evaluate_single(
     first_gpu: &DeviceInfo,
     lane_policy: LanePolicy,
     spec_budget: (SpecAccelPolicy, usize),
-    prefix_ratio: f32,
+    cache_policy: CachePolicy,
     dcp_size: usize,
     prefill_chunk: usize,
     total_vram_bytes: u64,
@@ -281,7 +285,7 @@ fn evaluate_single(
             first_gpu,
             lane_policy,
             spec_budget,
-            prefix_ratio,
+            cache_policy,
             dcp_size,
             prefill_chunk,
             total_vram_bytes,
@@ -292,8 +296,9 @@ fn evaluate_single(
     if model_cfg.family == ModelFamily::Mistral5 {
         let hw = (first_gpu, lane_policy, total_vram_bytes, free_vram_bytes);
         let args = (spec_budget.0, spec_budget.1, dcp_size, prefill_chunk);
-        return evaluate_mistral5_single(config, model_cfg, hw, args, pack_probe, prefix_ratio);
+        return evaluate_mistral5_single(config, model_cfg, hw, args, pack_probe, cache_policy.0);
     }
+    let (prefix_ratio, _) = cache_policy;
     let (vram, non_gdn_prefix_slots) = compute_generic_vram_budget(
         config,
         model_cfg,
@@ -531,7 +536,7 @@ fn compute_generic_vram_budget(
             .ceil() as u64;
     let estimated_weights_bytes =
         match pack_probe.filter(|p| p.arena_bytes > 0 && config.pp_size <= 1) {
-            Some(p) => p.arena_bytes,
+            Some(p) => p.arena_bytes.saturating_add(p.vision_sidecar_bytes),
             None => formula_weights_bytes,
         };
 
@@ -557,7 +562,13 @@ fn compute_generic_vram_budget(
             .max(fp8_prepack_ws)
             .saturating_add(4 * MIB),
     );
-    let cuda_runtime_overhead: u64 = 512 * MIB;
+    let cuda_runtime_overhead: u64 =
+        if model_cfg.family == ModelFamily::MuseGlimmer && mtp_steps > 0 && config.enable_cudagraph
+        {
+            1024 * MIB
+        } else {
+            512 * MIB
+        };
     let local_q = (model_cfg.num_attention_heads / config.tp_size).max(1);
     let dcp_scratch_bytes = estimate_dcp_scratch_bytes(
         config.tp_size,
@@ -566,8 +577,20 @@ fn compute_generic_vram_budget(
         local_q,
         model_cfg.head_dim,
     );
-    let activation_workspace_bytes =
+    let native_ctx = if model_cfg.max_position_embeddings > 0 {
+        model_cfg.max_position_embeddings
+    } else {
+        32_768
+    };
+    let family_aux_bytes = |ctx_tokens: usize| -> u64 {
+        crate::glimmer_budget::family_aux_headroom_bytes(
+            model_cfg, config, pack_probe, mtp_steps, max_tokens, ctx_tokens,
+        )
+    };
+    let ctx_est0 = 4096usize;
+    let base_act_bytes =
         act_buffers + logits_bytes + dequant_workspace + cuda_runtime_overhead + dcp_scratch_bytes;
+    let activation_workspace_bytes = base_act_bytes.saturating_add(family_aux_bytes(ctx_est0));
 
     let gdn_replay = mtp_steps > 0
         && mtp_steps < 8
@@ -747,17 +770,51 @@ fn compute_generic_vram_budget(
             0usize,
         )
     };
-    let num_kv_blocks = eff_kv_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
+    // Monotonic fixed-point on context-proportional RoPE tables: compute the physically
+    // achievable ceiling `c_lo = kv_cap(c_hi)` independent of `config.max_context` (bounded by
+    // `max_rope_ctx = native_ctx.max(1_048_576)` so huge `--max-context` requests still reach
+    // `validate_requested_max_context`, and `cap` vs `cap + 1` stays strictly monotonic across
+    // `strict_plan` and `--no-strict`).
+    let kv_blocks_for_ctx = |ctx: usize| -> (usize, u64) {
+        let extra = family_aux_bytes(ctx).saturating_sub(family_aux_bytes(ctx_est0));
+        let blks = eff_kv_bytes
+            .saturating_sub(extra)
+            .checked_div(kv_block_bytes)
+            .unwrap_or(0) as usize;
+        (blks, extra)
+    };
+    let (base_blocks, _) = kv_blocks_for_ctx(ctx_est0);
+    let base_cap = base_blocks
+        .saturating_sub(1)
+        .saturating_mul(config.block_size);
+    let max_rope_ctx = native_ctx.max(1_048_576);
+    let c_hi = base_cap.min(max_rope_ctx).max(config.block_size);
+    let (lo_blocks, _) = kv_blocks_for_ctx(c_hi);
+    let c_lo = lo_blocks
+        .saturating_sub(1)
+        .saturating_mul(config.block_size);
+    let rope_ctx = if config.max_context > 0 {
+        if config.max_context <= c_lo {
+            config.max_context
+        } else {
+            c_hi
+        }
+    } else {
+        native_ctx.min(c_hi)
+    }
+    .max(config.block_size);
+    let (num_kv_blocks, extra_rope) = kv_blocks_for_ctx(rope_ctx);
     let kv_capacity_tokens = num_kv_blocks
         .saturating_sub(1)
         .saturating_mul(config.block_size);
+    let final_act_bytes = activation_workspace_bytes.saturating_add(extra_rope);
 
     (
         VramBudget {
             total_vram_bytes,
             usable_vram_bytes,
             estimated_weights_bytes,
-            activation_workspace_bytes,
+            activation_workspace_bytes: final_act_bytes,
             gdn_state_bytes,
             kv_cache_bytes: (num_kv_blocks as u64)
                 .saturating_mul(kv_block_bytes)

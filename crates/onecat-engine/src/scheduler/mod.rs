@@ -14,6 +14,7 @@ mod pd_handoff;
 mod policy;
 mod preempt;
 pub(crate) mod prefix;
+mod prefix_boundaries;
 mod spec_cost;
 mod tail_snapshot;
 mod vision_prefix;
@@ -31,6 +32,7 @@ use onecat_kv::{
 use onecat_models::{MtpRoundInput, StepInput};
 use onecat_plan::{
     HybridCheckpointLevelKind, ModelFamily, RadixEvictionPolicyKind, SchedulerPolicyConfig,
+    ShortPromptChunking,
 };
 use tracing::warn;
 
@@ -155,6 +157,8 @@ pub struct ScheduledStep {
     pub restore_gdn_copies: Vec<(i32, i32)>,
     /// `(src_active_gdn_slot, dst_prefix_gdn_slot)` async D2D copies run AFTER forward.
     pub save_gdn_copies: Vec<(i32, i32)>,
+    /// `(src_active, dst_prefix, rows)`: state to save INSIDE a prompt pass, after `rows` tokens.
+    pub split_save: Option<(i32, i32, i32)>,
     /// Logical GDN slots released by finished/cancelled/preempted sequences since the previous step.
     pub released_gdn_slots: Vec<i32>,
     /// `(src_active, dst_prefix, token_count)` window tails saved before those slots are released.
@@ -264,8 +268,13 @@ pub struct ContinuousScheduler {
     pub(super) pending_released_gdn_slots: Vec<i32>,
     /// Window snapshots at the end of answers (`tail_snapshot.rs`).
     pub(super) tail_snapshots: bool,
+    /// Tokens a prompt pass may run past a checkpoint it saves on the way (`split_save`); 0 = never.
+    pub(super) split_saves: usize,
     pub(super) pending_tail_saves: Vec<(i32, i32, i32)>,
-    pub(super) pending_tail_save_pins: Vec<(i32, u64)>,
+    pub(super) pending_tail_save_pins: Vec<(i32, u64, bool)>,
+    /// Rolled-back L1 prefix GDN slots whose previous owner still has an in-flight evict/demote
+    /// DMA op pending; recycled after the next GPU step finishes those evicts/demotes.
+    pub(super) deferred_gdn_slot_recycles: Vec<i32>,
     /// Scheduler-level L2 -> L1 HiCache DMA prefetch ops unconditionally drained into the very
     /// next dispatched GPU step so cancelling/skipping/preempting a sequence never drops DMA ops
     /// for L1 blocks already committed to `UnifiedRadixCache` / `HybridPrefixCache`.
@@ -273,6 +282,7 @@ pub struct ContinuousScheduler {
     pub(super) free_mtp_slots: VecDeque<i32>,
     pub(super) max_concurrency: usize,
     pub(super) prefill_chunk: usize,
+    short_prompt_chunking: Option<ShortPromptChunking>,
     pub(super) max_context: usize,
     pub(super) allow_prefix_reuse: bool,
     pub(super) disable_local_prefill_prefix_reuse: bool,
@@ -345,12 +355,15 @@ impl ContinuousScheduler {
             free_gdn_slots,
             pending_released_gdn_slots: Vec::new(),
             tail_snapshots: false,
+            split_saves: 0,
             pending_tail_saves: Vec::new(),
             pending_tail_save_pins: Vec::new(),
+            deferred_gdn_slot_recycles: Vec::new(),
             pending_hicache_prefetch: Vec::new(),
             free_mtp_slots,
             max_concurrency: max_conc,
             prefill_chunk: prefill_chunk.max(1),
+            short_prompt_chunking: None,
             max_context,
             allow_prefix_reuse,
             disable_local_prefill_prefix_reuse: false,
@@ -444,10 +457,19 @@ impl ContinuousScheduler {
             HybridCheckpointLevelKind::ForkEndpoint => HybridCheckpointLevel::ForkEndpoint,
             HybridCheckpointLevelKind::Chunked => HybridCheckpointLevel::Chunked,
         };
+        self.short_prompt_chunking = cfg.short_prompt_chunking;
         self = self
             .with_radix_eviction_policy(evict)
             .with_hybrid_checkpoint_level(level);
         self
+    }
+
+    /// Largest prefill chunk a prompt of `prompt_len` tokens may use in one step.
+    pub(super) fn prefill_chunk_limit(&self, prompt_len: usize) -> usize {
+        self.short_prompt_chunking
+            .map_or(self.prefill_chunk, |short| {
+                short.chunk_limit(prompt_len, self.prefill_chunk)
+            })
     }
 
     /// Enables or disables Adaptive Speculative Decoding (`plan.spec_dynamic`).
@@ -546,6 +568,22 @@ impl ContinuousScheduler {
     #[inline]
     pub fn has_active_kv_overflow(&self) -> bool {
         self.kv_pool.has_active_overflow()
+    }
+
+    /// Returns `true` when every running sequence's optional `token_mask` is guaranteed
+    /// unconstrained across the next `num_positions` generated tokens (used to guard
+    /// `OverlapScheduler v2` lookahead so step `N+1` never overshoots a thinking budget).
+    #[inline]
+    pub fn all_running_masks_unconstrained(&self, num_positions: usize) -> bool {
+        self.running.iter().all(|seq| {
+            seq.req.token_mask.as_ref().is_none_or(|mask| {
+                let prefix = self
+                    .detok_states
+                    .get(&seq.req.id)
+                    .map_or("", |d| d.decoded_text.as_str());
+                mask.is_unconstrained_for_next(prefix, num_positions)
+            })
+        })
     }
 
     /// Returns `true` when Unified Active Sparse Host KV is configured (`l1_hot < total`).
@@ -1181,6 +1219,7 @@ impl ContinuousScheduler {
 
             let req = entry.req;
             let seq_id = req.id;
+            let is_readmit = self.detok_states.contains_key(&seq_id);
             let plan = match self.register_admitted_prefix(
                 seq_id,
                 &req.prompt_tokens,
@@ -1196,6 +1235,9 @@ impl ContinuousScheduler {
                     continue;
                 }
             };
+            if is_readmit {
+                self.rollback_prefix_lookup_stats(plan.cached_tokens, req.prompt_tokens.len());
+            }
             let Some(gdn_slot) = self.free_gdn_slots.pop_front() else {
                 self.kv_pool.free_sequence(seq_id);
                 if let Some((_, pin_hash)) = plan.pending_gdn_restore {
@@ -1346,44 +1388,7 @@ impl ContinuousScheduler {
                     }
                     return None;
                 }
-                if let Some(seq) = self.running.pop() {
-                    warn!(
-                        seq_id = seq.req.id,
-                        prompt_len = seq.req.prompt_tokens.len(),
-                        free_blocks = self.kv_pool.free_blocks(),
-                        total_blocks = self.kv_pool.total_blocks(),
-                        "KV pressure: failing single prefilling sequence that exceeds free KV capacity"
-                    );
-                    if let Some((_, pin_hash)) = seq.pending_gdn_restore {
-                        self.unpin_hybrid_hash(pin_hash);
-                    }
-                    self.kv_pool.free_sequence(seq.req.id);
-                    self.fail_pending_pd_hold(
-                        seq.req.id,
-                        "KV pool capacity exceeded during prefill",
-                    );
-                    self.adaptive_spec.remove_seq(seq.req.id);
-                    let (prompt_tokens, cached_tokens, text_delta) = self
-                        .detok_states
-                        .remove(&seq.req.id)
-                        .map_or((seq.req.prompt_tokens.len(), 0, String::new()), |d| {
-                            let tail = d.decoded_text[d.emitted_len..].to_string();
-                            (d.prompt_len, d.cached_tokens, tail)
-                        });
-                    self.release_gdn_slot(seq.gdn_slot);
-                    self.release_mtp_slot(seq.mtp_slot);
-                    let _ = seq.req.tx.send(TokenOutput {
-                        token_id: -1,
-                        text_delta,
-                        finish_reason: Some(FinishReason::CapacityExceeded),
-                        prompt_tokens,
-                        cached_tokens,
-                        completion_tokens: seq.generated_tokens.len(),
-                        logprob_info: None,
-                        matched_stop: None,
-                        telemetry: None,
-                    });
-                }
+                self.fail_single_prefill_capacity_exceeded();
                 return None;
             }
         }
@@ -1405,25 +1410,18 @@ pub(super) fn pack_block_tables(rows: &[Vec<i32>], max_blocks: usize) -> Vec<i32
 }
 
 #[cfg(test)]
-#[path = "mtp_tests.rs"]
-mod mtp_tests;
-
-#[cfg(test)]
-#[path = "hardening_tests.rs"]
 mod hardening_tests;
-
 #[cfg(test)]
-#[path = "ngram_seed_tests.rs"]
-mod ngram_seed_tests;
-
-#[cfg(test)]
-#[path = "hybrid_checkpoint_tests.rs"]
 mod hybrid_checkpoint_tests;
-
 #[cfg(test)]
-#[path = "prefix_share_tests.rs"]
+mod ignore_eos_tests;
+#[cfg(test)]
+mod mtp_tests;
+#[cfg(test)]
+mod ngram_seed_tests;
+#[cfg(test)]
 mod prefix_share_tests;
-
 #[cfg(test)]
-#[path = "state_tier_tests.rs"]
+mod short_prompt_chunking_tests;
+#[cfg(test)]
 mod state_tier_tests;

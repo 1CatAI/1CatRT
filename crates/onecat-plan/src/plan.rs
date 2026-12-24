@@ -14,6 +14,7 @@ use crate::config::{EngineConfig, KvCodecKind};
 use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
+use crate::qwen4_rope::Qwen4Rope;
 use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::state_pool_budget::{
     PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
@@ -36,6 +37,8 @@ pub struct KernelSelection {
     pub sampler: String,
 }
 
+pub use crate::inkling2_layout::LoopBlendSelection;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SM70ExecutionPlan {
     pub model_family: ModelFamily,
@@ -52,6 +55,9 @@ pub struct SM70ExecutionPlan {
     pub kv_codec: KvCodecKind,
     pub block_size: usize,
     pub max_context: usize,
+    /// Static Qwen4 position policy; `None` keeps the parsed model config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen4_rope: Option<Qwen4Rope>,
     pub max_concurrency: usize,
     pub prefill_chunk: usize,
     pub enable_cudagraph: bool,
@@ -70,6 +76,8 @@ pub struct SM70ExecutionPlan {
     pub prefix_state: PrefixStateBudget,
     #[serde(default)]
     pub scheduler: SchedulerPolicyConfig,
+    #[serde(default)]
+    pub loop_blend: LoopBlendSelection,
 }
 
 impl SM70ExecutionPlan {
@@ -159,6 +167,8 @@ impl SM70ExecutionPlan {
         scheduler: SchedulerPolicyConfig,
     ) -> Result<Self> {
         scheduler.validate()?;
+        // Fixed before any capacity decision so every KV backend gets the same positions.
+        let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
         if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
             bail!("tp_size must be 1, 2, 4, or 8 (got {})", config.tp_size);
         }
@@ -230,14 +240,44 @@ impl SM70ExecutionPlan {
         let mut min_clock = i32::MAX;
         let mut min_total_vram = u64::MAX;
         let mut min_free_vram = u64::MAX;
+        let first_sm = (selected_hw[0].sm_major, selected_hw[0].sm_minor);
+        let target_arch =
+            crate::backend::ArchBackend::from_compute_capability(first_sm.0, first_sm.1);
         for info in &selected_hw {
-            if info.sm_major != 7 || info.sm_minor != 0 {
+            let gpu_arch =
+                crate::backend::ArchBackend::from_compute_capability(info.sm_major, info.sm_minor);
+            if scheduler.qsa_index.is_sharded()
+                && gpu_arch != Some(crate::backend::ArchBackend::Sm70)
+            {
+                bail!(
+                    "--qsa-index {} requires SM70 on all selected devices",
+                    scheduler.qsa_index.as_str()
+                );
+            }
+            if !matches!(
+                gpu_arch,
+                Some(crate::backend::ArchBackend::Sm70 | crate::backend::ArchBackend::Sm86)
+            ) {
                 strict_check(
                     format!(
-                        "GPU {} ({}) is SM{}{}, expected SM70 (Tesla V100)",
+                        "GPU {} ({}) is SM{}{}, expected SM70 (Volta) or SM86 (Ampere RTX 30 series)",
                         info.device_id, info.name, info.sm_major, info.sm_minor
                     ),
-                    "strict_plan=true forbids non-SM70 fallback",
+                    "strict_plan=true forbids unsupported SM fallback",
+                )?;
+            } else if (info.sm_major, info.sm_minor) != first_sm {
+                strict_check(
+                    format!(
+                        "GPU {} ({}) is SM{}{}, mismatching GPU {} SM{}{}",
+                        info.device_id,
+                        info.name,
+                        info.sm_major,
+                        info.sm_minor,
+                        selected_hw[0].device_id,
+                        first_sm.0,
+                        first_sm.1
+                    ),
+                    "strict_plan=true forbids mixed-SM device groups",
                 )?;
             }
             if info.sm_clock_mhz > 0 {
@@ -395,6 +435,17 @@ impl SM70ExecutionPlan {
                  (repack without --dflash2-dir)"
             );
         }
+        let pack_dir = if config.pack_dir.as_os_str().is_empty() {
+            &model_cfg.sources.pack_dir
+        } else {
+            &config.pack_dir
+        };
+        model_cfg.check_qsa_index(
+            crate::accel::probe_onecw_pack(pack_dir),
+            scheduler.qsa_index,
+            config.tp_size,
+            config.block_size,
+        )?;
         // A fixed-layout family reports the codec it really stores instead of echoing the flag.
         let kv_codec = model_cfg.family.resolve_kv_codec(config.kv_codec)?;
         // Rank init drops a requested L2 HiCache budget for a family without host offload, so
@@ -465,14 +516,25 @@ impl SM70ExecutionPlan {
             "pcie_ll_sm70"
         };
 
+        let arch_tag = target_arch
+            .map(crate::backend::ArchBackend::arch_name)
+            .unwrap_or("sm70");
+        let map_arch = |name: &str| -> String {
+            if arch_tag == "sm70" {
+                name.to_string()
+            } else {
+                name.replace("sm70", arch_tag)
+                    .replace("flash_v100", "flash_sm86")
+            }
+        };
         let kernels = KernelSelection {
-            gemm: gemm_kernel.to_string(),
-            attention: attn_kernel.to_string(),
-            moe: moe_kernel.to_string(),
-            ssm: ssm_kernel.to_string(),
+            gemm: map_arch(gemm_kernel),
+            attention: map_arch(attn_kernel),
+            moe: map_arch(moe_kernel),
+            ssm: map_arch(ssm_kernel),
             kv_codec: kv_codec.as_str().to_string(),
-            comm: comm_kernel.to_string(),
-            sampler: "sm70_gpu_sampler_topk_topp".to_string(),
+            comm: map_arch(comm_kernel),
+            sampler: map_arch("sm70_gpu_sampler_topk_topp"),
         };
 
         let accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
@@ -494,9 +556,7 @@ impl SM70ExecutionPlan {
             1
         };
 
-        // 5. Exact per-rank VRAM budget, Mini-PD Prefill Lane, and VRAM-aware default concurrency
-        //    (`config.max_concurrency == 0` auto-sizes down from 64 only when tight VRAM would
-        //    starve context or GDN prefix snapshots; explicit `--max-concurrency N` is honored).
+        // 5. Exact per-rank VRAM budget, Mini-PD Prefill Lane, and VRAM-aware concurrency.
         let first = selected_hw[0];
         let spec_budget = (accel.spec.policy, mtp_steps);
         let budget = resolve_budget_and_concurrency(
@@ -506,15 +566,20 @@ impl SM70ExecutionPlan {
             crate::lane_policy::LanePolicy {
                 nvlink_full_mesh,
                 compact: scheduler.compact_prefill_lane,
+                enabled: scheduler.prefill_lane,
             },
             spec_budget,
-            scheduler.prefix_state_vram_ratio,
+            (scheduler.prefix_state_vram_ratio, scheduler.qsa_index),
             dcp_size,
             min_total_vram,
             min_free_vram,
         )?;
         let resolved_max_concurrency = budget.max_concurrency;
         let resolved_prefill_chunk = budget.prefill_chunk;
+        // The planner may step the chunk down to fit VRAM; the cap is checked against that value.
+        if let Some(short) = scheduler.short_prompt_chunking {
+            short.validate(resolved_prefill_chunk)?;
+        }
         let vram = budget.vram;
         let prefill_lane = budget.prefill_lane;
         if vram.num_kv_blocks < 16 {
@@ -565,6 +630,7 @@ impl SM70ExecutionPlan {
             pack_probe,
             vram.kv_cache_bytes,
             vram.num_kv_blocks,
+            scheduler.qsa_index,
         );
         let mtp_kv_layers_est = if mtp_steps > 0 {
             pack_probe
@@ -594,7 +660,7 @@ impl SM70ExecutionPlan {
         let (l2_host_slots, l2_host_bytes_per_rank, l2_auto_enabled) = resolve_l2_state_pool_budget(
             state_kind,
             model_cfg.family.supports_l2_state_offload(),
-            model_cfg.family.supports_l2_hicache(),
+            model_cfg.family.supports_l2_hicache() && !host_kv.active_sparse_enabled(),
             config.enable_prefix_cache,
             host_slot_bytes,
             config.tp_size,
@@ -675,6 +741,7 @@ impl SM70ExecutionPlan {
             kv_codec,
             block_size: config.block_size,
             max_context: resolved_max_context,
+            qwen4_rope,
             max_concurrency: resolved_max_concurrency,
             prefill_chunk: resolved_prefill_chunk,
             enable_cudagraph: config.enable_cudagraph,
@@ -690,6 +757,7 @@ impl SM70ExecutionPlan {
             host_kv,
             prefix_state,
             scheduler,
+            loop_blend: LoopBlendSelection::Auto,
         })
     }
 }
@@ -725,3 +793,7 @@ mod tests;
 #[cfg(test)]
 #[path = "plan_flags_tests.rs"]
 mod flag_tests;
+
+#[cfg(test)]
+#[path = "plan_short_prompt_tests.rs"]
+mod short_prompt_tests;

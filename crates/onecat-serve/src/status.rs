@@ -247,6 +247,7 @@ pub(crate) fn build_scheduler_status(st: &EngineStats, cfg: &SchedulerPolicyConf
         "radix_eviction_policy": cfg.radix_eviction_policy.as_str(),
         "hybrid_checkpoints_level": cfg.hybrid_checkpoints_level.as_str(),
         "prefix_state_vram_ratio": cfg.prefix_state_vram_ratio,
+        "short_prompt_chunking": cfg.short_prompt_chunking,
         "prefill_time_share_pct": sc.prefill_time_share_pct,
         "decode_time_share_pct": sc.decode_time_share_pct,
         "prefill_yields": sc.prefill_yields,
@@ -468,6 +469,7 @@ fn acceleration_paths(state: &ServeState, steps: usize) -> (Vec<&'static str>, V
                 "enabled": true,
                 "kernel": plan.kernels.attention,
                 "kv_codec": plan.kv_codec.as_str(),
+                "qsa_index": plan.scheduler.qsa_index.as_str(),
                 "dcp_size": plan.dcp_size,
             },
             "moe": moe_path,
@@ -629,10 +631,12 @@ pub async fn anthropic_count_tokens_handler(
         .await
         .map(|p| p.prompt_tokens.len())
     } else {
-        state
-            .engine
-            .encode(&prepared.rendered.text)
-            .map(|toks| toks.len())
+        vision_input::vision_expand::encode_rendered_text_safe(
+            &state.engine,
+            &prepared.rendered.text,
+            true,
+        )
+        .map(|toks| toks.len())
     };
     match count_res {
         Ok(input_tokens) => (

@@ -17,7 +17,7 @@ use super::detokenizer::SeqDetokState;
 use super::vision_prefix::{
     commit_kv_prefix, commit_prefill_prefix_at, common_multimodal_prefix_len,
 };
-use super::{ActiveSequence, ContinuousScheduler, WaitingRequest};
+use super::{ActiveSequence, ContinuousScheduler, ScheduledWork, WaitingRequest};
 
 /// One long-prompt request admitted into `WaitingForLane` with disjoint pre-allocated KV blocks,
 /// a logical GDN slot, and an optional MTP slot until `[0 .. target_lane_tokens)` finish on lane.
@@ -71,6 +71,20 @@ fn build_penalty_counts(req: &GenerateRequest, generated: &[i32]) -> HashMap<i32
 }
 
 impl ContinuousScheduler {
+    pub(crate) fn schedule_with_lane(
+        &mut self,
+        tier: Option<PrefillLaneTier>,
+    ) -> Option<ScheduledWork> {
+        if tier != Some(PrefillLaneTier::Full) {
+            return self.schedule_next();
+        }
+        // Admit now so the next chunk yields to Main. Building a step would
+        // force the coordinator to block on every rank before dispatch.
+        self.evict_cancelled();
+        self.admit_waiting();
+        None
+    }
+
     pub fn with_prefill_lane(mut self, plan: PrefillLanePlan) -> Self {
         self.lane.plan = Some(plan);
         self
@@ -91,7 +105,9 @@ impl ContinuousScheduler {
         let cancelled = job.req.cancel.is_cancelled() || job.req.tx.is_closed();
         let req_id = job.req.id;
         self.release_lane_job_slots(&mut job);
+        // Otherwise kept, as in `preempt_running_at`: the client may have output already.
         if cancelled {
+            self.detok_states.remove(&req_id);
             self.lane.aborted_jobs = self.lane.aborted_jobs.saturating_add(1);
             self.promote_prefix_leader_followers(req_id);
             return;
@@ -106,6 +122,34 @@ impl ContinuousScheduler {
             bypassed_by_long: false,
             preempted_generated_tokens: job.preempted_generated_tokens,
         });
+    }
+
+    /// Sends the idle job that has computed least back to `waiting`, the newest of equals.
+    pub(super) fn requeue_idle_lane_job(&mut self) -> bool {
+        let jobs = self.lane.jobs.iter().enumerate().rev();
+        let Some((idx, _)) = jobs
+            .filter(|(_, j)| !j.in_flight)
+            .min_by_key(|(_, j)| j.computed_tokens)
+        else {
+            return false;
+        };
+        let job = self.remove_lane_job_at(idx);
+        self.policy.record_preemption();
+        warn!(
+            seq_id = job.req.id,
+            computed_tokens = job.computed_tokens,
+            "KV pressure: moving a Prefill Lane job back to the waiting queue"
+        );
+        self.requeue_lane_job_to_waiting(job);
+        true
+    }
+
+    /// The only running request cannot decode its next token while Lane jobs hold blocks.
+    /// `make_decode_space` takes them back as soon as no chunk is in flight.
+    pub(super) fn decode_waits_for_lane(&self) -> bool {
+        !self.lane.jobs.is_empty()
+            && matches!(self.running.as_slice(), [s] if !s.is_prefilling())
+            && !self.decoders_fit()
     }
 
     /// Disables Prefill Lane offload and requeues any unfinished lane jobs back onto Main Path.
@@ -174,7 +218,6 @@ impl ContinuousScheduler {
         {
             hc.recycle_gdn_slot(dst_prefix_slot);
         }
-        self.detok_states.remove(&job.req.id);
         self.kv_pool.free_sequence(job.req.id);
         self.release_gdn_slot(job.gdn_slot);
         self.release_mtp_slot(job.mtp_slot);
@@ -315,15 +358,23 @@ impl ContinuousScheduler {
         let mut job = self.remove_lane_job_at(pos);
         let req_id = job.req.id;
         self.release_lane_job_slots(&mut job);
+        self.detok_states.remove(&req_id);
         self.lane.aborted_jobs = self.lane.aborted_jobs.saturating_add(1);
         self.promote_prefix_leader_followers(req_id);
     }
 
-    fn rollback_lane_prefix(&mut self, seq_id: u64, restore: Option<(i32, u64)>) {
+    fn rollback_lane_prefix(
+        &mut self,
+        seq_id: u64,
+        restore: Option<(i32, u64)>,
+        cached_tokens: usize,
+        prompt_len: usize,
+    ) {
         self.kv_pool.free_sequence(seq_id);
         if let Some((_, pin_hash)) = restore {
             self.unpin_hybrid_hash(pin_hash);
         }
+        self.rollback_prefix_lookup_stats(cached_tokens, prompt_len);
     }
 
     fn lane_prefix_fits(
@@ -337,6 +388,12 @@ impl ContinuousScheduler {
             return false;
         }
         let (toks, imgs, tenant) = (&req.prompt_tokens, &req.vision_images, req.lora_hash());
+        // Prompts requiring Premix CPU L2 state promotion MUST run on Main Path where
+        // `execute_state_l2_promotes_lockstep` materializes the promoted GPU slot before
+        // `restore_gdn_copies` reads it.
+        if self.allow_prefix_reuse && self.has_l2_state_hit_beyond_l1(toks, imgs, tenant) {
+            return false;
+        }
         let (cached_blocks, newly_pinned) = if !self.allow_prefix_reuse {
             (0, 0)
         } else if self.kv_pool.has_hicache() {
@@ -400,16 +457,20 @@ impl ContinuousScheduler {
         let (bs, prefill_chunk) = (self.kv_pool.block_size().max(1), self.prefill_chunk);
         let (mut admitted, mut idx) = (0usize, 0usize);
 
+        // Skipping a candidate leaves the short queue unchanged. A successful
+        // admission can change who is waiting for a prefix, so refresh then.
+        let shortest = |s: &Self| {
+            if !s.running.is_empty() {
+                return None;
+            }
+            s.waiting
+                .iter()
+                .filter(|w| w.req.prompt_tokens.len() < plan.min_prompt_tokens)
+                .map(|w| w.req.prompt_tokens.len().min(prefill_chunk).div_ceil(bs))
+                .min()
+        };
+        let mut short_blocks = shortest(self);
         while idx < self.waiting.len() && self.lane.jobs.len() < plan.max_concurrent_jobs {
-            let short_blocks = if self.running.is_empty() {
-                self.waiting
-                    .iter()
-                    .filter(|w| w.req.prompt_tokens.len() < plan.min_prompt_tokens)
-                    .map(|w| w.req.prompt_tokens.len().min(prefill_chunk).div_ceil(bs))
-                    .min()
-            } else {
-                None
-            };
             let slot_headroom = usize::from(short_blocks.is_some());
             if self.running.len() + self.lane.jobs.len() + slot_headroom >= self.max_concurrency
                 || self.free_gdn_slots.len() <= slot_headroom
@@ -452,13 +513,23 @@ impl ContinuousScheduler {
                     .ensure_kv_slots(seq_id, pfx.cached_tokens, need_tokens)
                     .is_err()
             {
-                self.rollback_lane_prefix(seq_id, pfx.pending_gdn_restore);
+                self.rollback_lane_prefix(
+                    seq_id,
+                    pfx.pending_gdn_restore,
+                    pfx.cached_tokens,
+                    prompt_len,
+                );
                 self.waiting.insert(idx, entry);
                 idx += 1;
                 continue;
             }
             let Some(gdn_slot) = self.free_gdn_slots.pop_front() else {
-                self.rollback_lane_prefix(seq_id, pfx.pending_gdn_restore);
+                self.rollback_lane_prefix(
+                    seq_id,
+                    pfx.pending_gdn_restore,
+                    pfx.cached_tokens,
+                    prompt_len,
+                );
                 self.waiting.insert(idx, entry);
                 break;
             };
@@ -497,12 +568,16 @@ impl ContinuousScheduler {
                 in_flight: false,
             });
             admitted += 1;
+            short_blocks = shortest(self);
         }
         admitted
     }
 
     /// Picks the next idle `LaneJob` in round-robin order and slices one chunk sized for `tier`.
     pub fn next_lane_chunk(&mut self, tier: PrefillLaneTier) -> Option<LaneChunkTask> {
+        if self.decode_waits_for_lane() {
+            return None;
+        }
         let chunk_budget = self
             .lane
             .plan
@@ -603,15 +678,23 @@ impl ContinuousScheduler {
                     .jobs
                     .iter()
                     .any(|j| j.in_flight_gdn_save.is_some_and(|(_, _, h, _)| h == bh));
+                let has_l2_offload = self.l2_state_cache.is_some() || self.kv_pool.has_hicache();
                 if !already_in_flight && let Some(ref mut hc) = self.hybrid_cache {
                     if hc.contains(bh) {
                         hc.touch(bh);
-                    } else if let Some(dst_prefix_slot) = hc.alloc_checkpoint_slot_with_tier(tier) {
+                    } else if (!has_l2_offload || hc.free_gdn_slots() > 0)
+                        && let Some(dst_prefix_slot) = hc.alloc_checkpoint_slot_with_tier(tier)
+                    {
+                        // When L2 offload is active, Prefill Lane only consumes uncontested free
+                        // slots so it never triggers destructive `allow_l2_offload=false` eviction
+                        // or races with Main Path L2 demote/evict reads on an evicted slot.
                         save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
                         planned_gdn_save = Some((end, dst_prefix_slot, bh, tier));
+                        if !has_l2_offload {
+                            self.sync_state_unit_evictions(false);
+                        }
                     }
                 }
-                self.sync_state_unit_evictions(false);
             }
         }
 
@@ -1087,3 +1170,7 @@ mod tests;
 #[cfg(test)]
 #[path = "lane_demote_tests.rs"]
 mod demote_tests;
+
+#[cfg(test)]
+#[path = "lane_yield_tests.rs"]
+mod yield_tests;

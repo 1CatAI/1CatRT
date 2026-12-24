@@ -207,6 +207,30 @@ pub(super) fn resolve_mtp_graph_bucket(
     }))
 }
 
+pub(super) fn execute_state_slab_to_hicache_handoff_lockstep(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    evict_ops: &[HiCacheEvictOp],
+) -> Result<()> {
+    if !evict_ops.iter().any(|op| op.src_state_slab_slot.is_some()) {
+        return Ok(());
+    }
+    let (Some(hc), Some(slab)) = (&mut st.hicache_host, &st.state_slab) else {
+        return Ok(());
+    };
+    if hc.needs_state_slab_capture_alloc(evict_ops) {
+        run_lockstep_cuda_alloc(
+            ctx.world_size,
+            &ctx.graph_barrier,
+            &ctx.lockstep_failed_gen,
+            &mut st.lockstep_gen,
+            || hc.capture_state_slab_snapshots(slab, evict_ops),
+        )
+    } else {
+        hc.capture_state_slab_snapshots(slab, evict_ops)
+    }
+}
+
 pub(super) fn execute_state_l2_demotes_lockstep(
     ctx: &RankCtx,
     st: &mut ActiveRankState,
@@ -249,48 +273,52 @@ pub(super) fn execute_state_l2_promotes_lockstep(
     slab.execute_promotes(runner, promote_ops, stream)
 }
 
-pub(super) fn execute_hicache_lockstep(
+/// Runs L1 -> L2 HiCache D2H evictions under a TP lockstep barrier BEFORE `save_state_tails`
+/// and `release_gdn_slots` so newly saved window/GDN tails can never overwrite an evicted GPU
+/// prefix slot before its snapshot is read into host RAM.
+pub(super) fn execute_hicache_evicts_lockstep(
     ctx: &RankCtx,
     st: &mut ActiveRankState,
     evict_ops: &[HiCacheEvictOp],
-    prefetch_ops: &[HiCachePrefetchOp],
     stream: OnecatStream,
 ) -> Result<()> {
-    if evict_ops.is_empty() && prefetch_ops.is_empty() {
+    if evict_ops.is_empty() {
         return Ok(());
     }
     let Some(ref mut hc) = st.hicache_host else {
         return Ok(());
     };
-    let split_shared_replica =
-        hc.replica_group_size() > 1 && !evict_ops.is_empty() && !prefetch_ops.is_empty();
     let runner = st.runner.as_ref();
-    if split_shared_replica {
-        // When TP ranks share a deduplicated host slab, complete leader D2H evictions across
-        // a lockstep barrier BEFORE any follower rank reads prefetches from that shared slab.
-        run_lockstep_cuda_alloc(
-            ctx.world_size,
-            &ctx.graph_barrier,
-            &ctx.lockstep_failed_gen,
-            &mut st.lockstep_gen,
-            || hc.execute_ops(runner, evict_ops, &[], stream),
-        )?;
-        run_lockstep_cuda_alloc(
-            ctx.world_size,
-            &ctx.graph_barrier,
-            &ctx.lockstep_failed_gen,
-            &mut st.lockstep_gen,
-            || hc.execute_ops(runner, &[], prefetch_ops, stream),
-        )
-    } else {
-        run_lockstep_cuda_alloc(
-            ctx.world_size,
-            &ctx.graph_barrier,
-            &ctx.lockstep_failed_gen,
-            &mut st.lockstep_gen,
-            || hc.execute_ops(runner, evict_ops, prefetch_ops, stream),
-        )
+    run_lockstep_cuda_alloc(
+        ctx.world_size,
+        &ctx.graph_barrier,
+        &ctx.lockstep_failed_gen,
+        &mut st.lockstep_gen,
+        || hc.execute_ops(runner, evict_ops, &[], stream),
+    )
+}
+
+/// Runs L2 -> L1 HiCache H2D prefetches under a TP lockstep barrier AFTER evictions and tail saves.
+pub(super) fn execute_hicache_prefetches_lockstep(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    prefetch_ops: &[HiCachePrefetchOp],
+    stream: OnecatStream,
+) -> Result<()> {
+    if prefetch_ops.is_empty() {
+        return Ok(());
     }
+    let Some(ref mut hc) = st.hicache_host else {
+        return Ok(());
+    };
+    let runner = st.runner.as_ref();
+    run_lockstep_cuda_alloc(
+        ctx.world_size,
+        &ctx.graph_barrier,
+        &ctx.lockstep_failed_gen,
+        &mut st.lockstep_gen,
+        || hc.execute_ops(runner, &[], prefetch_ops, stream),
+    )
 }
 
 pub(super) fn prepare_step_lockstep(
@@ -357,8 +385,10 @@ pub(super) fn run_mtp_prefill_sync(
     if save_after_mtp {
         st.runner.save_gdn_states(&step.save_gdn_copies, stream)?;
     }
+    let mut saves = step.save_gdn_copies.clone();
+    saves.extend(step.split_save.map(|(src, dst, _)| (src, dst)));
     st.runner
-        .draft_prefix_sync(&step.input, &step.save_gdn_copies, false, stream)
+        .draft_prefix_sync(&step.input, &saves, false, stream)
 }
 
 #[cfg(test)]

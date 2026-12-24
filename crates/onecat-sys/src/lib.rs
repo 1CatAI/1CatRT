@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Safe RAII wrappers around lib1cat_sm70.so C ABI.
+// 1CatRT V2 — Safe RAII wrappers around native lib1cat_<arch>.so C ABI.
 
 pub mod ffi;
+pub(crate) mod loader;
 pub mod os;
 
 use std::ffi::{CStr, CString, c_void};
@@ -10,13 +11,14 @@ use std::ptr;
 
 pub use ffi::{
     ONECAT_ABI_VERSION, ONECAT_NCCL_ID_BYTES, OnecatAbiLayoutEntry, OnecatAttnResStackDesc,
-    OnecatBackendCaps, OnecatBackendInfo, OnecatBoundedLmHeadDesc, OnecatC2PoolNormDesc,
-    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommRmsNormDesc, OnecatCommSandwichNormDesc,
-    OnecatCommSegmentRmsDesc, OnecatCommWideResDesc, OnecatConcat5WayDesc, OnecatDcpLseCombineDesc,
-    OnecatDcpMqaKvWriteDesc, OnecatDcpPagedLseDesc, OnecatDcpSlotMapDesc,
-    OnecatDcpTokenSparseMqaDesc, OnecatDecodeRingAdvanceDesc, OnecatDenseLinearExDesc,
-    OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatDeviceInfo, OnecatDsaIndexerPrepDesc,
-    OnecatDtype, OnecatGdnSplitDesc, OnecatGdnStepDesc, OnecatGdnVerify3In1Desc, OnecatGdpStepDesc,
+    OnecatAudioConv1dDesc, OnecatAudioConvTranspose1dDesc, OnecatBackendCaps, OnecatBackendInfo,
+    OnecatBoundedLmHeadDesc, OnecatC2PoolNormDesc, OnecatCommMoeRouteSumRmsNormDesc,
+    OnecatCommRmsNormDesc, OnecatCommSandwichNormDesc, OnecatCommSegmentRmsDesc,
+    OnecatCommWideResDesc, OnecatConcat5WayDesc, OnecatDcpLseCombineDesc, OnecatDcpMqaKvWriteDesc,
+    OnecatDcpPagedLseDesc, OnecatDcpSlotMapDesc, OnecatDcpTokenSparseMqaDesc,
+    OnecatDecodeRingAdvanceDesc, OnecatDenseLinearExDesc, OnecatDequantNvfp4Desc,
+    OnecatDequantWna16Desc, OnecatDeviceInfo, OnecatDsaIndexerPrepDesc, OnecatDtype,
+    OnecatGdnSplitDesc, OnecatGdnStepDesc, OnecatGdnVerify3In1Desc, OnecatGdpStepDesc,
     OnecatGemmBf16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc,
     OnecatGemmFp16M8PackedDesc, OnecatGemmFp16MultiDesc, OnecatGemmGgufDesc,
     OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType,
@@ -37,22 +39,23 @@ pub use ffi::{
     OnecatMtpCommitSyncDesc, OnecatMtpPrepRoundDesc, OnecatNgramDilatedConvDesc,
     OnecatNgramGateDesc, OnecatNvfp4ArgmaxRemapDesc, OnecatNvfp4DirectPushDesc,
     OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc,
-    OnecatP2pArConvRmsNormDesc, OnecatPagedAttnDesc, OnecatPagedLatentInt8WriteDesc,
-    OnecatPagedLatentWriteDesc, OnecatPenaltyMaskDesc, OnecatQkNormMropeKvDesc,
-    OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc,
-    OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc,
-    OnecatQsaTopkPagesDesc, OnecatQuantLayout, OnecatQuantizeNvfp4Desc, OnecatRelPagedAttnDesc,
-    OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatSampleDesc, OnecatSconvDynamicDesc,
-    OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatSliceCopyDesc, OnecatSmPartitionInfo,
-    OnecatSpecConvPrepareDesc, OnecatSpecCtxKvWriteDesc, OnecatSpecDraftAttnDesc,
-    OnecatSpecDraftPrepDesc, OnecatSpecGateUpSiluDesc, OnecatSpecGemmWmmaDesc,
-    OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc, OnecatSpecMixRmsNormDesc,
-    OnecatSpecPagedGqaDesc, OnecatSpecRejectionTopkDesc, OnecatSpecRmsNormResDesc,
-    OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSplit4WayDesc, OnecatStatus,
-    OnecatStream, OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc,
-    OnecatTieredKvWriteDesc, OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc,
-    OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc, OnecatVisionSdpaDesc,
-    OnecatVisionSpatialMergeDesc, OnecatVramPoolStats, OnecatWideResDesc,
+    OnecatP2pArConvRmsNormDesc, OnecatPad3dIm2colDesc, OnecatPagedAttnDesc,
+    OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatPenaltyMaskDesc,
+    OnecatQkNormMropeKvDesc, OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc,
+    OnecatQsaDenseDecodeDesc, OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc,
+    OnecatQsaShardSelectDesc, OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatQuantLayout,
+    OnecatQuantizeNvfp4Desc, OnecatRelPagedAttnDesc, OnecatRmsNormDesc, OnecatRopeTailDesc,
+    OnecatSampleDesc, OnecatSconvDynamicDesc, OnecatSconvResidualDesc, OnecatSconvStepDesc,
+    OnecatSliceCopyDesc, OnecatSmPartitionInfo, OnecatSpecConvPrepareDesc,
+    OnecatSpecCtxKvWriteDesc, OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc,
+    OnecatSpecGateUpSiluDesc, OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc,
+    OnecatSpecMarkovDesc, OnecatSpecMixRmsNormDesc, OnecatSpecPagedGqaDesc,
+    OnecatSpecRejectionTopkDesc, OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc,
+    OnecatSpecSelectorDesc, OnecatSplit4WayDesc, OnecatStatus, OnecatStream,
+    OnecatTemporalGnSiluDesc, OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc,
+    OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc, OnecatTpMergeSampleDesc,
+    OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc,
+    OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc, OnecatVramPoolStats, OnecatWideResDesc,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -63,7 +66,7 @@ pub enum OnecatError {
         detail: String,
     },
     #[error(
-        "ABI version mismatch: expected {expected}, lib1cat_sm70.so reported {actual}. Install onecat and lib1cat_sm70.so from the same build"
+        "ABI version mismatch: expected {expected}, backend plugin reported {actual}. Install onecat and lib1cat_<arch>.so from the same build"
     )]
     AbiVersionMismatch { expected: u32, actual: u32 },
     #[error("invalid argument: {0}")]
@@ -73,6 +76,11 @@ pub enum OnecatError {
 pub type Result<T> = std::result::Result<T, OnecatError>;
 
 pub fn last_error_message() -> String {
+    if let Some(ptr) = loader::take_missing_error_ptr() {
+        return unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+    }
     unsafe {
         let ptr = ffi::onecat_last_error();
         if ptr.is_null() {
@@ -99,6 +107,14 @@ pub fn abi_version() -> u32 {
 
 pub fn verify_abi_version() -> Result<u32> {
     let actual = abi_version();
+    if actual == 0
+        && let Some(err) = loader::backend_load_error()
+    {
+        return Err(OnecatError::Abi {
+            status: OnecatStatus::ONECAT_ERR_UNSUPPORTED,
+            detail: err.to_string(),
+        });
+    }
     if actual != ONECAT_ABI_VERSION {
         return Err(OnecatError::AbiVersionMismatch {
             expected: ONECAT_ABI_VERSION,
@@ -255,6 +271,10 @@ impl Session {
 
     pub fn sync(&self) -> Result<()> {
         check(unsafe { ffi::onecat_session_sync(self.raw) })
+    }
+
+    pub fn set_exec_sm_cap(&self, max_sms: i32) -> Result<()> {
+        check(unsafe { ffi::onecat_session_set_exec_sm_cap(self.raw, max_sms) })
     }
 
     #[track_caller]
@@ -911,6 +931,7 @@ impl Drop for AbortCoord {
 
 pub struct Comm {
     raw: ffi::OnecatComm,
+    local_p2p: bool,
 }
 
 unsafe impl Send for Comm {}
@@ -929,7 +950,13 @@ impl Comm {
                 raw_comms.as_mut_ptr(),
             )
         })?;
-        Ok(raw_comms.into_iter().map(|raw| Self { raw }).collect())
+        Ok(raw_comms
+            .into_iter()
+            .map(|raw| Self {
+                raw,
+                local_p2p: true,
+            })
+            .collect())
     }
 
     pub fn new(
@@ -961,7 +988,10 @@ impl Comm {
                 &mut raw,
             )
         })?;
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            local_p2p: false,
+        })
     }
 
     #[inline]
@@ -982,6 +1012,20 @@ impl Comm {
     #[inline]
     pub fn has_nvlink_p2p(&self) -> bool {
         unsafe { ffi::onecat_comm_has_nvlink_p2p(self.raw) }
+    }
+
+    /// Returns `true` when this communicator was created via local P2P (NVLink, direct PCIe P2P,
+    /// or SM70 host-mapped zero-copy PCIe LL), where on-device `all_gather`/`broadcast` kernels
+    /// are CUDA-Graph capture safe without host barriers.
+    #[inline]
+    pub fn is_local_p2p(&self) -> bool {
+        self.local_p2p
+    }
+
+    /// Routes this communicator's all-reduces through the copy engines; see
+    /// `onecat_comm_set_copy_path`. Every rank of the group switches at the same point.
+    pub fn set_copy_path(&self, enabled: bool) -> Result<()> {
+        check(unsafe { ffi::onecat_comm_set_copy_path(self.raw, enabled) })
     }
 
     /// # Safety

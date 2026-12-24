@@ -12,7 +12,7 @@ use crate::hicache::{
     HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp,
     L2HostHiCache, PrefixL2Match,
 };
-use crate::radix_cache::{PrefixKey, root_prefix_seed};
+use crate::radix_cache::{PrefixKey, TextBlockHashIter, root_prefix_seed};
 
 impl PagedKvPool {
     /// Enables the bounded L2 CPU host HiCache backing evicted L1 KV blocks & GDN snapshots.
@@ -22,6 +22,14 @@ impl PagedKvPool {
                 Some(L2HostHiCache::new(max_bytes, bytes_per_block).with_dcp_size(self.dcp_size));
         } else {
             self.hicache = None;
+        }
+    }
+
+    /// Caps concurrent host GDN/SWA snapshots tracked in L2 to match `RankHiCacheHost`.
+    #[inline]
+    pub fn set_hicache_max_gdn_snapshots(&mut self, max_gdn_snapshots: usize) {
+        if let Some(ref mut l2) = self.hicache {
+            l2.set_max_gdn_snapshots(max_gdn_snapshots);
         }
     }
 
@@ -54,9 +62,37 @@ impl PagedKvPool {
             .map_or_else(HiCacheMetrics::default, L2HostHiCache::metrics)
     }
 
-    /// Drains all queued L1 -> L2 DMA eviction ops accumulated since the previous drain.
+    /// Pins `block_hash` (and its ancestor KV blocks) in [`UnifiedRadixCache`] against eviction
+    /// until [`Self::unpin_prefix_hash`] is called (guards unmaterialized `pending_tail_saves`).
+    #[inline]
+    pub fn pin_prefix_hash(&mut self, block_hash: u64) -> bool {
+        self.radix.pin_hash(block_hash)
+    }
+
+    /// Releases a KV eviction pin acquired via [`Self::pin_prefix_hash`].
+    #[inline]
+    pub fn unpin_prefix_hash(&mut self, block_hash: u64) {
+        self.radix.unpin_hash(block_hash);
+    }
+
+    /// Returns `true` if any pending L1 -> L2 HiCache evict op still references GPU `gdn_slot`.
+    #[inline]
+    pub fn has_pending_evict_for_gdn_slot(&self, gdn_slot: usize) -> bool {
+        self.pending_evict_ops
+            .iter()
+            .any(|op| op.gdn_snapshot_slot == Some(gdn_slot))
+    }
+
+    /// Drains all queued L1 -> L2 DMA eviction ops accumulated since the previous drain,
+    /// prepending any scheduler-driven host GDN snapshot drop directives so workers stay in lockstep.
     pub fn take_evict_ops(&mut self) -> Vec<HiCacheEvictOp> {
-        std::mem::take(&mut self.pending_evict_ops)
+        let mut ops = self
+            .hicache
+            .as_mut()
+            .map(L2HostHiCache::take_pending_gdn_drops)
+            .unwrap_or_default();
+        ops.append(&mut self.pending_evict_ops);
+        ops
     }
 
     /// Drains all queued L2 -> L1 DMA prefetch ops accumulated since the previous drain.
@@ -118,6 +154,46 @@ impl PagedKvPool {
                 l1_block_id: HICACHE_SKIP_KV_EVICT_L1_BLOCK,
                 l2_slot_id,
                 gdn_snapshot_slot: Some(gdn_snapshot_slot),
+                src_state_slab_slot: None,
+            });
+        }
+        true
+    }
+
+    /// Attaches an already-host-resident `HostStateSlab` slot to a block hash in L2 HiCache,
+    /// updating any matching pending evict op (or emitting a state-only host-to-host copy op when
+    /// the KV block itself was already resident in L2).
+    pub fn attach_evicted_state_slab_snapshot(
+        &mut self,
+        block_hash: u64,
+        state_slab_slot: usize,
+    ) -> bool {
+        let Some(ref mut l2) = self.hicache else {
+            return false;
+        };
+        let had_gdn = l2.has_gdn_snapshot(block_hash);
+        if !l2.attach_gdn_snapshot(block_hash, usize::MAX, None) {
+            return false;
+        }
+        let mut updated_existing = false;
+        for op in self.pending_evict_ops.iter_mut().rev() {
+            if op.block_hash == block_hash {
+                op.gdn_snapshot_slot = None;
+                op.src_state_slab_slot = Some(state_slab_slot);
+                updated_existing = true;
+                break;
+            }
+        }
+        if !updated_existing
+            && !had_gdn
+            && let Some(l2_slot_id) = l2.slot_of(block_hash)
+        {
+            self.pending_evict_ops.push(HiCacheEvictOp {
+                block_hash,
+                l1_block_id: HICACHE_SKIP_KV_EVICT_L1_BLOCK,
+                l2_slot_id,
+                gdn_snapshot_slot: None,
+                src_state_slab_slot: Some(state_slab_slot),
             });
         }
         true
@@ -168,16 +244,43 @@ impl PagedKvPool {
         prompt_tokens: &[i32],
         lora_adapter_hash: u64,
     ) -> PrefixL2Match {
-        if !self.enable_prefix_cache || prompt_tokens.len() <= self.block_size {
+        self.peek_text_prefix_with_l2(prompt_tokens, lora_adapter_hash, false)
+    }
+
+    /// Follow the contiguous L1 and L2 prefix without hashing the rest of the prompt.
+    pub fn peek_text_prefix_with_l2(
+        &self,
+        tokens: &[i32],
+        adapter: u64,
+        with_next: bool,
+    ) -> PrefixL2Match {
+        if !self.enable_prefix_cache {
             return PrefixL2Match::default();
         }
-        let max_match = (prompt_tokens.len() - 1) / self.block_size;
-        let key = PrefixKey::from_tokens_for_lora(
-            &prompt_tokens[..max_match * self.block_size],
-            self.block_size,
-            lora_adapter_hash,
-        );
-        self.peek_prefix_keys_with_l2(key.as_slice())
+        let keys = TextBlockHashIter::for_prompt(tokens, self.block_size, adapter);
+        if with_next {
+            self.peek_iter_with_l2(keys.shifted())
+        } else {
+            self.peek_iter_with_l2(keys)
+        }
+    }
+
+    fn peek_iter_with_l2(&self, mut keys: impl Iterator<Item = u64>) -> PrefixL2Match {
+        let mut hashes = Vec::new();
+        let first_missing = self.radix.walk_iter(&mut keys, |k| hashes.push(k));
+        let l1_blocks = hashes.len();
+        if let (Some(first), Some(l2)) = (first_missing, &self.hicache) {
+            hashes.extend(
+                std::iter::once(first)
+                    .chain(keys)
+                    .take_while(|&k| l2.contains(k)),
+            );
+        }
+        PrefixL2Match {
+            l1_blocks,
+            l2_blocks: hashes.len() - l1_blocks,
+            hashes,
+        }
     }
 
     /// Registers a text sequence reusing BOTH L1 resident blocks and L2 warm blocks, allocating
@@ -258,6 +361,35 @@ impl PagedKvPool {
         total_tokens: usize,
         max_prefix_blocks: usize,
         lora_adapter_hash: u64,
+        gdn_dst_slot_for_hash: F,
+    ) -> Result<(PrefixMatch, Vec<HiCachePrefetchOp>)>
+    where
+        F: FnMut(u64) -> Option<usize>,
+    {
+        self.register_sequence_with_l2_key_atomic_for_lora(
+            seq_id,
+            key,
+            total_tokens,
+            max_prefix_blocks,
+            lora_adapter_hash,
+            false,
+            gdn_dst_slot_for_hash,
+        )
+    }
+
+    /// Atomic LoRA-isolated L2 prefix restore: when `require_all_l2` is `true`, if the full
+    /// `max_prefix_blocks` target cannot be restored from L1+L2, every newly-allocated L1 block
+    /// and L2 prefetch pin is rolled back **before** inserting into `UnifiedRadixCache` (zero
+    /// orphan blocks and zero dangling `HiCachePrefetchOp`s).
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_sequence_with_l2_key_atomic_for_lora<F>(
+        &mut self,
+        seq_id: u64,
+        key: &PrefixKey,
+        total_tokens: usize,
+        max_prefix_blocks: usize,
+        lora_adapter_hash: u64,
+        require_all_l2: bool,
         mut gdn_dst_slot_for_hash: F,
     ) -> Result<(PrefixMatch, Vec<HiCachePrefetchOp>)>
     where
@@ -311,41 +443,67 @@ impl PagedKvPool {
                 };
 
                 if !l2_candidates.is_empty() {
-                    for h in l2_candidates {
-                        // Leave at least 1 free L1 block for the uncached prompt tail token.
-                        if self.free_blocks() <= 1 {
-                            break;
+                    // Pin all candidate L2 entries across the allocation loop so L1 evictions
+                    // triggered by earlier blocks cannot LRU-evict later candidates in the chain.
+                    if let Some(ref mut l2) = self.hicache {
+                        l2.pin_hashes(&l2_candidates);
+                    }
+                    let want_full_target =
+                        require_all_l2 && l1_matched + l2_candidates.len() == max_match;
+                    if !require_all_l2 || want_full_target {
+                        for &h in &l2_candidates {
+                            // Leave at least 1 free L1 block for the uncached prompt tail token.
+                            if self.free_blocks() <= 1 {
+                                break;
+                            }
+                            let Some(req_shard) =
+                                self.hicache.as_ref().and_then(|l2| l2.dcp_shard_of(h))
+                            else {
+                                break;
+                            };
+                            let dst_l1 = if self.dcp_size > 1 {
+                                let shard = usize::from(req_shard);
+                                let Some(id) = self.alloc_block_for_dcp_shard(shard) else {
+                                    break;
+                                };
+                                id as i32
+                            } else {
+                                let Ok(id) = self.alloc_block_for_logical(block_table.len()) else {
+                                    break;
+                                };
+                                id
+                            };
+                            let dst_gdn = gdn_dst_slot_for_hash(h);
+                            let op_opt = self
+                                .hicache
+                                .as_mut()
+                                .and_then(|l2| l2.plan_prefetch(h, dst_l1 as usize, dst_gdn));
+                            if let Some(op) = op_opt {
+                                restored_keys.push(h);
+                                restored_blocks.push(dst_l1);
+                                block_table.push(dst_l1);
+                                prefetch_ops.push(op);
+                            } else {
+                                self.release_block(dst_l1);
+                                break;
+                            }
                         }
-                        let Some(req_shard) =
-                            self.hicache.as_ref().and_then(|l2| l2.dcp_shard_of(h))
-                        else {
-                            break;
-                        };
-                        let dst_l1 = if self.dcp_size > 1 {
-                            let shard = usize::from(req_shard);
-                            let Some(id) = self.alloc_block_for_dcp_shard(shard) else {
-                                break;
-                            };
-                            id as i32
-                        } else {
-                            let Ok(id) = self.alloc_block_for_logical(block_table.len()) else {
-                                break;
-                            };
-                            id
-                        };
-                        let dst_gdn = gdn_dst_slot_for_hash(h);
-                        let op_opt = self
-                            .hicache
-                            .as_mut()
-                            .and_then(|l2| l2.plan_prefetch(h, dst_l1 as usize, dst_gdn));
-                        if let Some(op) = op_opt {
-                            restored_keys.push(h);
-                            restored_blocks.push(dst_l1);
-                            block_table.push(dst_l1);
-                            prefetch_ops.push(op);
-                        } else {
-                            self.release_block(dst_l1);
-                            break;
+                    }
+                    if let Some(ref mut l2) = self.hicache {
+                        l2.unpin_hashes(&l2_candidates);
+                    }
+
+                    if require_all_l2 && l1_matched + restored_keys.len() < max_match {
+                        // Roll back partial L2 restore BEFORE touching UnifiedRadixCache so zero
+                        // unpopulated Rank-0 orphan blocks or dead prefetch DMA ops leak.
+                        if let Some(ref mut l2) = self.hicache {
+                            l2.unpin_prefetch_ops(&prefetch_ops);
+                        }
+                        prefetch_ops.clear();
+                        restored_keys.clear();
+                        block_table.truncate(l1_matched);
+                        for phys_id in restored_blocks.drain(..) {
+                            self.release_block(phys_id);
                         }
                     }
 

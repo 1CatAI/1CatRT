@@ -454,7 +454,13 @@ impl ModelRunner for Qwen35DenseRank {
         self.spec_timer.take_last()
     }
 
-    crate::delegate_kv_arena_hicache!(shared.kv_arena);
+    crate::delegate_kv_arena_hicache!(
+        shared.kv_arena;
+        draft_bytes = |this| this.paged_draft_kv_bytes(),
+        draft_evict = |this, bid, dst, st| this.evict_paged_draft_kv_async(bid, dst, st),
+        draft_prefetch = |this, src, bid, st| this.prefetch_paged_draft_kv_async(src, bid, st),
+        extra_init = |_this, _sess, _stream| Ok(())
+    );
 
     #[inline]
     fn gdn_host_bytes_per_slot(&self) -> usize {
@@ -521,6 +527,8 @@ impl ModelRunner for Qwen35DenseRank {
         comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.lm_head
+            .reconcile_optional_packs_lockstep(sess, comm, stream)?;
         if self.lm_head.is_sharded() || self.dflash2.is_some() {
             let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
         }
@@ -531,8 +539,26 @@ impl ModelRunner for Qwen35DenseRank {
                 &self.scratch.d_workspace,
                 stream,
             )?;
+            crate::blocks::init_qpn8_qpn4_lockstep_if_headroom(
+                sess,
+                comm,
+                &mut self.lm_head,
+                1024 * 1024 * 1024,
+                false,
+                stream,
+            )?;
         }
         Ok(())
+    }
+
+    fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
+        if let Some(ref mut df) = self.dflash2 {
+            df.take_last_draft_dist()
+        } else if let Some(ref mut mtp) = self.mtp {
+            mtp.last_draft_dist.take()
+        } else {
+            None
+        }
     }
 
     fn create_prefill_lane_runner(
@@ -708,9 +734,27 @@ impl Qwen35DenseRank {
             use_graph,
             has_rope_delta,
         };
+        let use_stochastic = crate::blocks::should_run_stochastic_draft(
+            round.materialize_logits,
+            &round.draft_sampling,
+            &self.lm_head,
+        );
+        df.last_draft_dist = None;
         df.ver_meta_safe_ev.record(stream)?;
         df.spec_timer.mark_start(sess, stream)?;
-        if use_graph {
+        if use_stochastic {
+            df.forward_draft_stochastic(
+                sess,
+                comm,
+                self.shared.embed_tokens,
+                &self.lm_head,
+                &self.step_io.d_block_table,
+                &self.scratch.d_workspace,
+                round,
+                layout,
+                stream,
+            )?;
+        } else if use_graph {
             let dk = spec_graph_key(MTP_DRAFT_GRAPH_BASE, eff_b, active_k, df.shared.steps);
             graph_cache.launch(dk, stream)?;
         } else {
@@ -729,11 +773,11 @@ impl Qwen35DenseRank {
             )?;
         }
         df.spec_timer.mark_after_draft(stream)?;
-        if need_draft_d2h {
+        if need_draft_d2h && !use_stochastic {
             df.draft_ids_ready_ev.record(stream)?;
         }
 
-        df.fill_verify_meta_slab(Some(&self.shared.gdn_pool), round, layout, false);
+        df.fill_verify_meta_slab(Some(&self.shared.gdn_pool), round, layout, use_stochastic);
         ops_mem::stream_wait_event(copy_stream, &df.ver_meta_safe_ev)?;
         df.upload_verify_meta_slab(has_rope_delta, copy_stream)?;
         df.ver_meta_h2d_done_ev.record(copy_stream)?;
@@ -742,7 +786,7 @@ impl Qwen35DenseRank {
         if !use_graph {
             df.scatter_draft_tokens_to_verify(eff_b, active_k, stream)?;
         }
-        if need_draft_d2h {
+        if need_draft_d2h && !use_stochastic {
             ops_mem::stream_wait_event(copy_stream, &df.draft_ids_ready_ev)?;
             df.d_draft_out_ids
                 .copy_to_host_slice(&mut df.h_draft_ids[..actual_b * active_k], copy_stream)?;

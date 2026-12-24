@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Speculative drafter presence detection and Axis-5 routing consistency.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -11,6 +12,7 @@ use serde_json::Value;
 
 use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily};
+use crate::qsa_index::QsaIndexer;
 
 use super::{AccelDecision, SpecAccelPolicy};
 
@@ -23,6 +25,8 @@ const MAX_ONECW_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 struct MinimalOnecwManifest {
     #[serde(default)]
     arena_bytes: u64,
+    #[serde(default)]
+    tp_size: usize,
     #[serde(default)]
     tensors: Vec<MinimalTensorMeta>,
 }
@@ -38,6 +42,8 @@ struct MinimalTensorMeta {
     dtype: String,
     #[serde(default)]
     layout: String,
+    #[serde(default)]
+    shape: Vec<i64>,
 }
 
 /// Resolved speculative drafter availability from `.1cw` manifests, pack metadata, model config,
@@ -57,7 +63,7 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) drafters: DrafterPresence,
     pub(crate) arena_bytes: u64,
     pub(crate) use_hc: bool,
-    pub(crate) has_qsa_indexer: bool,
+    pub(crate) qsa_indexer: QsaIndexer,
     pub(crate) mtp_kv_layers: usize,
     pub(crate) has_raw_nvfp4_moe: bool,
     pub(crate) has_fp8_block_moe: bool,
@@ -65,6 +71,10 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
     /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
     pub(crate) df_sliding_window: Option<i32>,
+    /// Optional vision sidecar (`vision_tp{N}/rank0.1cw`) GPU arena bytes when vision is enabled.
+    pub(crate) vision_sidecar_bytes: u64,
+    /// True when the main `rank0.1cw` pack contains active vision weights (vision enabled).
+    pub(crate) has_vision_weights: bool,
 }
 
 /// Inspects `rank0.1cw`'s 80-byte fixed header + JSON manifest when present to detect actual
@@ -111,7 +121,9 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     let mut has_mtp_fc = false;
     let mut has_dspark_meta = false;
     let mut use_hc = false;
-    let mut has_qsa_indexer = false;
+    // QSA projection rows and norm width by main layer.
+    let mut qsa_rows = BTreeMap::<usize, usize>::new();
+    let mut qsa_dims = BTreeMap::<usize, usize>::new();
     let mut mtp_layer_mask: u16 = 0;
     let mut has_raw_nvfp4_moe = false;
     let mut has_fp8_block_moe = false;
@@ -148,11 +160,17 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             "hyper_connection_mixer.hc_norm.weight" => use_hc = true,
             _ => {}
         }
-        if name.contains(".indexer.index_qk_proj.")
-            || name.contains(".indexer.k_proj.")
-            || name.contains(".indexer.wk.")
+        if let Some((layer, part)) = name
+            .strip_prefix("layers.")
+            .and_then(|rest| rest.split_once(".self_attn.indexer."))
+            && let Ok(layer) = layer.parse::<usize>()
         {
-            has_qsa_indexer = true;
+            let outer = t.shape.first().map_or(0, |&d| d.max(0) as usize);
+            if part.starts_with("index_qk_proj.") {
+                qsa_rows.insert(layer, outer);
+            } else if part == "q_layernorm.weight" {
+                qsa_dims.insert(layer, outer);
+            }
         }
         if let Some(rest) = name.strip_prefix("mtp.layers.")
             && let Some((idx_str, suffix)) = rest.split_once('.')
@@ -206,6 +224,20 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         (None, None)
     };
     let mtp_kv_layers = mtp_layer_mask.trailing_ones() as usize;
+    let vision_left_out = crate::vision_switch::vision_bytes_left_out(
+        manifest.tensors.iter().map(|t| (t.name.as_str(), t.nbytes)),
+    );
+    let has_vision_in_manifest = manifest
+        .tensors
+        .iter()
+        .any(|t| crate::vision_switch::is_vision_tensor(&t.name));
+    let vision_sidecar_bytes = if crate::vision_switch::vision_switched_on() && manifest.tp_size > 0
+    {
+        probe_onecw_arena_bytes(&pack_dir.join(format!("vision_tp{}/rank0.1cw", manifest.tp_size)))
+            .unwrap_or(0)
+    } else {
+        0
+    };
     Some(OnecwPackProbe {
         drafters: DrafterPresence {
             has_dflash2,
@@ -214,19 +246,45 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             has_dspark: has_dspark_meta,
         },
         // With `ONECAT_VISION` off the loader leaves the vision tensors out of the arena.
-        arena_bytes: manifest.arena_bytes.saturating_sub(
-            crate::vision_switch::vision_bytes_left_out(
-                manifest.tensors.iter().map(|t| (t.name.as_str(), t.nbytes)),
-            ),
-        ),
+        arena_bytes: manifest.arena_bytes.saturating_sub(vision_left_out),
         use_hc,
-        has_qsa_indexer,
+        qsa_indexer: QsaIndexer::from_last_layer(
+            qsa_rows
+                .last_key_value()
+                .map(|(layer, &rows)| (rows, qsa_dims.get(layer).copied().unwrap_or(0))),
+        ),
         mtp_kv_layers,
         has_raw_nvfp4_moe,
         has_fp8_block_moe,
         df_kv_geom,
         df_sliding_window,
+        vision_sidecar_bytes,
+        has_vision_weights: (has_vision_in_manifest && vision_left_out == 0)
+            || vision_sidecar_bytes > 0,
     })
+}
+
+fn probe_onecw_arena_bytes(path: &Path) -> Option<u64> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 80];
+    file.read_exact(&mut hdr).ok()?;
+    if &hdr[0..8] != ONECW_MAGIC {
+        return None;
+    }
+    let manifest_offset = u64::from_le_bytes([
+        hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+    ]);
+    let manifest_bytes = u64::from_le_bytes([
+        hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
+    ]);
+    if manifest_bytes == 0 || manifest_bytes > MAX_ONECW_MANIFEST_BYTES {
+        return None;
+    }
+    file.seek(SeekFrom::Start(manifest_offset)).ok()?;
+    let mut buf = vec![0u8; manifest_bytes as usize];
+    file.read_exact(&mut buf).ok()?;
+    let manifest: MinimalOnecwManifest = serde_json::from_slice(&buf).ok()?;
+    Some(manifest.arena_bytes)
 }
 
 pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {
@@ -287,7 +345,7 @@ pub(crate) fn resolve_drafter_presence(
     let has_dspark = match model_cfg.family {
         ModelFamily::DeepseekV41 => {
             if let Some(v) = meta_has_dspark {
-                v
+                v || has_dspark_sidecar(pack_dir)
             } else if onecw.is_some()
                 || (!pack_dir.as_os_str().is_empty()
                     && (pack_dir.join("rank0.1cw").is_file()
@@ -338,6 +396,12 @@ fn config_has_num_mtp_layers(config: &EngineConfig, model_cfg: &ModelConfig) -> 
         .is_some_and(|n| n > 0)
 }
 
+fn dspark_candidate_has_rank0(dir: &Path) -> bool {
+    dir.join("rank0.1cw").is_file()
+        || dir.join("stage0").join("rank0.1cw").is_file()
+        || dir.join("dsv41_dspark").join("rank0.1cw").is_file()
+}
+
 fn has_dspark_sidecar(pack_dir: &Path) -> bool {
     let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
         .filter(|v| !v.is_empty())
@@ -352,7 +416,7 @@ fn has_dspark_sidecar(pack_dir: &Path) -> bool {
     candidates
         .into_iter()
         .flatten()
-        .any(|d| d.join("rank0.1cw").is_file())
+        .any(|d| dspark_candidate_has_rank0(&d))
 }
 
 /// Returns true iff adaptive dynamic-K speculative scheduling is active for width `k`.
@@ -582,5 +646,22 @@ pub(crate) fn resolve_spec(
                 k,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dspark_candidate_has_rank0;
+
+    #[test]
+    fn dspark_candidate_detects_flat_stage0_and_sidecar_layouts() {
+        let base = std::env::temp_dir().join(format!("onecat_plan_dspark_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let stage0 = base.join("nested").join("stage0");
+        std::fs::create_dir_all(&stage0).expect("mkdir stage0");
+        std::fs::write(stage0.join("rank0.1cw"), b"ok").expect("write rank0");
+        assert!(dspark_candidate_has_rank0(&base.join("nested")));
+        assert!(!dspark_candidate_has_rank0(&base.join("missing")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

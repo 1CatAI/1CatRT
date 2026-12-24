@@ -403,3 +403,129 @@ fn muse_glimmer_plan_resolves_nvfp4_and_bf16_defaults() {
     assert_eq!(plan_bf16.accel.spec.policy, SpecAccelPolicy::None);
     assert_eq!(plan_bf16.dcp_size, 1);
 }
+#[test]
+fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
+    use crate::{CommAccelPolicy, GemmAccelPolicy, QuantScheme};
+
+    let hw2: Vec<DeviceInfo> = (0..2)
+        .map(|id| DeviceInfo {
+            device_id: id,
+            sm_major: 8,
+            sm_minor: 6,
+            sm_count: 82,
+            sm_clock_mhz: 1695,
+            mem_clock_mhz: 9751,
+            total_vram_bytes: 48 * GIB,
+            free_vram_bytes: 47 * GIB,
+            nvlink_peers_mask: 0b11 & !(1u32 << id),
+            ecc_uncorrected: 0,
+            name: "NVIDIA GeForce RTX 3090".to_string(),
+        })
+        .collect();
+
+    let model = ModelConfig::from_json_value(&json!({
+        "architectures": ["Qwen3_5ForCausalLM"],
+        "model_type": "qwen3_5_text",
+        "vocab_size": 248320,
+        "hidden_size": 5120,
+        "intermediate_size": 17408,
+        "num_hidden_layers": 64,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    }))
+    .unwrap();
+    assert_eq!(model.quant_scheme, QuantScheme::Fp8Block);
+
+    let cfg = EngineConfig {
+        tp_size: 2,
+        strict_plan: true,
+        ..EngineConfig::default()
+    };
+    let plan = SM70ExecutionPlan::resolve(&cfg, &hw2, &model).unwrap();
+    assert_eq!(plan.sm_version, "SM86");
+    assert!(plan.kernels.gemm.contains("sm86"));
+    assert_eq!(plan.accel.gemm.policy, GemmAccelPolicy::Fp8Qpn8);
+    assert_eq!(plan.accel.comm.policy, CommAccelPolicy::P2pLl1Rtt);
+
+    // Mixed SM70 + SM86 device group must fail strictly.
+    let mut mixed = hw2;
+    mixed[1].sm_major = 7;
+    mixed[1].sm_minor = 0;
+    assert!(SM70ExecutionPlan::resolve(&cfg, &mixed, &model).is_err());
+}
+
+#[test]
+fn sharded_qsa_needs_the_sm70_scorer_on_every_rank() {
+    let mut hw = full_mesh_v100s(2);
+    let mut model = qwen4_moe_cfg();
+    model.qsa_indexer = crate::QsaIndexer::Present {
+        rows: 640,
+        dim: 128,
+    };
+    let cfg = EngineConfig {
+        tp_size: 2,
+        strict_plan: false,
+        max_context: 4096,
+        ..EngineConfig::default()
+    };
+    let plan = |devices: &[DeviceInfo], qsa_index| {
+        let policy = crate::SchedulerPolicyConfig {
+            qsa_index,
+            ..Default::default()
+        };
+        SM70ExecutionPlan::resolve_with_scheduler_config(&cfg, devices, &model, true, policy)
+    };
+    use crate::QsaIndexMode::{ReplicatedFp16, ShardedFp16, ShardedInt8};
+    plan(&hw, ShardedFp16).unwrap();
+    for i in [1, 0] {
+        (hw[i].sm_major, hw[i].sm_minor) = (8, 6);
+        for mode in [ShardedFp16, ShardedInt8] {
+            let err = plan(&hw, mode).unwrap_err();
+            assert!(err.to_string().contains("requires SM70"), "{err}");
+        }
+    }
+    plan(&hw, ReplicatedFp16).unwrap();
+}
+
+/// With the KV pool itself backed by host RAM, cached text stays in that pool, and what runs out
+/// first is the recurrent states that make it usable. The prefix share of the budget is theirs.
+#[test]
+fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
+    let q4 = |hicache_cpu_gb: f32| {
+        SM70ExecutionPlan::resolve(
+            &EngineConfig {
+                tp_size: 4,
+                hicache_cpu_gb,
+                ..EngineConfig::default()
+            },
+            &full_mesh_v100s(4),
+            &qwen4_moe_cfg(),
+        )
+        .unwrap()
+    };
+    let plan = q4(120.0);
+    assert!(plan.host_kv.active_sparse_enabled());
+    let share = plan.host_kv.prefix_hicache_bytes_per_rank;
+    assert_eq!(share * 4, 30 * GIB, "a quarter of the budget");
+    assert_eq!(plan.host_kv.prefix_kv_bytes_per_rank(true), 0);
+    // The runner measures again and may keep the pool on the GPU: evicted text then needs its
+    // copies, and has the share the pool would have taken.
+    assert_eq!(plan.host_kv.prefix_kv_bytes_per_rank(false) * 4, 90 * GIB);
+    let state = &plan.prefix_state;
+    assert!(state.l2_host_bytes_per_rank <= share);
+    assert!(state.l2_host_bytes_per_rank + state.host_bytes_per_slot > share);
+
+    // A budget too small to back the pool keeps both kinds of entries in the prefix share.
+    let small = q4(2.0);
+    assert!(!small.host_kv.active_sparse_enabled());
+    assert_eq!(
+        small.host_kv.prefix_kv_bytes_per_rank(false),
+        small.host_kv.prefix_hicache_bytes_per_rank
+    );
+    assert!(
+        small.prefix_state.l2_host_bytes_per_rank * 2
+            <= small.host_kv.prefix_hicache_bytes_per_rank
+    );
+}

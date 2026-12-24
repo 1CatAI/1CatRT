@@ -15,6 +15,8 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::mem::{MmapReadOnly, decode_fp8_row_lut, prefetch_t0};
 use tracing::info;
 
+use super::ple_lock::lock_table_early;
+
 const PLE_WARM_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 const PLE_WARM_READ_SLICE: usize = 1024 * 1024;
 const PLE_YIELD_POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -211,18 +213,19 @@ pub(super) fn decode_ple_rows_serial(
     }
 }
 
-/// Decodes only the current request's needed PLE rows in parallel across up to `min(8, num_tokens / 16)`
-/// threads so cold page faults exploit concurrent NVMe queue depth without waiting for the full 20 GB table.
+/// Decodes only the current request's needed PLE rows in parallel across up to 8 threads
+/// (`min(8, total_rows / 64)`) so cold page faults exploit concurrent NVMe/NAS queue depth even
+/// on short multi-turn incremental prefills (`8..255` tokens).
 pub(super) fn decode_ple_rows_parallel(
     table: &[u8],
     row_offs: &[usize],
     row_dim: usize,
     fp8_lut: &[u16; 256],
     h_buf: &mut [u16],
-    num_tokens: usize,
+    _num_tokens: usize,
 ) {
     let total_rows = row_offs.len();
-    let workers = (num_tokens / 16).min(8);
+    let workers = (total_rows / 64).min(8);
     if total_rows == 0 || row_dim == 0 || workers <= 1 {
         decode_ple_rows_serial(table, row_offs, row_dim, fp8_lut, h_buf);
         return;
@@ -667,13 +670,15 @@ pub(crate) fn start_ple_prefetch_if_cold(path: &Path, mmap: &MmapReadOnly) {
 }
 
 /// Starts asynchronous multi-threaded PLE page-cache warm-up before `WeightArena` loading
-/// so 20 GB `ple_ngram_fp8.bin` warm-up overlaps 100% with 4-rank `.1cw` H2D loading.
-pub fn start_ple_prefetch_for_pack_dir(pack_dir: &Path) {
+/// so 20 GB `ple_ngram_fp8.bin` warm-up overlaps 100% with 4-rank `.1cw` H2D loading, and locks
+/// what is read, so that the `pinned_later` bytes of a KV pool in host RAM cannot push it out again.
+pub fn start_ple_prefetch_for_pack_dir(pack_dir: &Path, pinned_later: u64) {
     let Some(bin_path) = resolve_ple_bin_path(pack_dir) else {
         return;
     };
     if let Ok(mmap) = MmapReadOnly::open_random(&bin_path) {
         start_ple_prefetch_if_cold(&bin_path, &mmap);
+        lock_table_early(&bin_path, pinned_later);
     }
 }
 
@@ -702,6 +707,10 @@ pub fn join_ple_prefetch() {
         let _ = h.join();
     }
 }
+
+/// Held by every test that starts a warm-up: the warm-up state above is one per process.
+#[cfg(test)]
+pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 #[path = "ple_prefetch_tests.rs"]

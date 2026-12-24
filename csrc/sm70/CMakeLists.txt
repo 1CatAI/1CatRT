@@ -34,34 +34,41 @@ endif()
 
 find_package(CUDAToolkit 12.0 REQUIRED)
 
-# L0 Runtime sources
+set(ONECAT_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../core")
+
+# L0 Shared Runtime + Volta SM70 Backend Identity
 set(ONECAT_RUNTIME_SRCS
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/error.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi_layout.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/device_session.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sm_partition.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vram_pool.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/pinned_ring.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/graph_cache.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abort_coordinator.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/cuda_trace.cpp"
+  "${ONECAT_CORE_DIR}/runtime/error.cpp"
+  "${ONECAT_CORE_DIR}/runtime/abi_layout.cpp"
+  "${ONECAT_CORE_DIR}/runtime/device_session.cpp"
+  "${ONECAT_CORE_DIR}/runtime/sm_partition.cpp"
+  "${ONECAT_CORE_DIR}/runtime/vram_pool.cpp"
+  "${ONECAT_CORE_DIR}/runtime/pinned_ring.cpp"
+  "${ONECAT_CORE_DIR}/runtime/graph_cache.cpp"
+  "${ONECAT_CORE_DIR}/runtime/abort_coordinator.cpp"
+  "${ONECAT_CORE_DIR}/runtime/cuda_trace.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/backend_info.cpp"
 )
 
-# L1 Communicator sources
+# L1 Shared Communicator sources
 file(GLOB ONECAT_COMM_SRCS CONFIGURE_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/comm/*.cu"
-  "${CMAKE_CURRENT_SOURCE_DIR}/comm/*.cpp"
+  "${ONECAT_CORE_DIR}/comm/*.cu"
+  "${ONECAT_CORE_DIR}/comm/*.cpp"
 )
 
-# L2 Capability-family AOT SM70 kernel sources
-file(GLOB_RECURSE ONECAT_KERNEL_SRCS CONFIGURE_DEPENDS
+# L2 Portable Core + Volta SM70 AOT kernel sources
+file(GLOB_RECURSE ONECAT_CORE_KERNEL_SRCS CONFIGURE_DEPENDS
+  "${ONECAT_CORE_DIR}/kernels/*.cu"
+)
+file(GLOB_RECURSE ONECAT_SM70_KERNEL_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.cu"
 )
 
 add_library(1cat_sm70 SHARED
   ${ONECAT_RUNTIME_SRCS}
   ${ONECAT_COMM_SRCS}
-  ${ONECAT_KERNEL_SRCS}
+  ${ONECAT_CORE_KERNEL_SRCS}
+  ${ONECAT_SM70_KERNEL_SRCS}
 )
 
 set_target_properties(1cat_sm70 PROPERTIES
@@ -75,9 +82,10 @@ set_target_properties(1cat_sm70 PROPERTIES
 
 target_include_directories(1cat_sm70
   PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${ONECAT_CORE_DIR}/include"
   PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${ONECAT_CORE_DIR}"
 )
 
 # Strict numerical accuracy: NEVER enable --use_fast_math globally.
@@ -106,12 +114,17 @@ function(onecat_add_test_if_exists target_name base_relpath)
     set(_src "${CMAKE_CURRENT_SOURCE_DIR}/${base_relpath}.cpp")
   elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${base_relpath}.cu")
     set(_src "${CMAKE_CURRENT_SOURCE_DIR}/${base_relpath}.cu")
+  elseif(EXISTS "${ONECAT_CORE_DIR}/${base_relpath}.cpp")
+    set(_src "${ONECAT_CORE_DIR}/${base_relpath}.cpp")
+  elseif(EXISTS "${ONECAT_CORE_DIR}/${base_relpath}.cu")
+    set(_src "${ONECAT_CORE_DIR}/${base_relpath}.cu")
   endif()
   if(_src)
     add_executable(${target_name} "${_src}")
     target_include_directories(${target_name} PRIVATE
-      "${CMAKE_CURRENT_SOURCE_DIR}/include"
+      "${ONECAT_CORE_DIR}/include"
       "${CMAKE_CURRENT_SOURCE_DIR}"
+      "${ONECAT_CORE_DIR}"
     )
     target_compile_options(${target_name} PRIVATE
       $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -Wno-unused-parameter>
@@ -134,9 +147,12 @@ endfunction()
 onecat_add_test_if_exists(test_abi_layout "tests/test_abi_layout")
 onecat_add_test_if_exists(test_runtime_comm "tests/test_runtime_comm")
 onecat_add_test_if_exists(test_launch_validation "tests/test_launch_validation")
+onecat_add_test_if_exists(test_pinned_prefault "tests/test_pinned_prefault")
 onecat_add_test_if_exists(test_gemm_moe_norm "tests/test_gemm_moe_norm")
+onecat_add_test_if_exists(test_fp8_dense_decode "tests/test_fp8_dense_decode")
 onecat_add_test_if_exists(test_skinny_moe_plan "tests/test_skinny_moe_plan")
 onecat_add_test_if_exists(test_attn_ssm_spec "tests/test_attn_ssm_spec")
+onecat_add_test_if_exists(test_prefill_d128 "tests/test_prefill_d128")
 onecat_add_test_if_exists(test_tiered_kv "tests/test_tiered_kv")
 onecat_add_test_if_exists(test_local_topk_ties "tests/test_local_topk_ties")
 onecat_add_test_if_exists(test_qwen4_v41_inkling "tests/test_qwen4_v41_inkling")
@@ -151,26 +167,58 @@ onecat_add_test_if_exists(test_gguf "tests/test_gguf")
 onecat_add_test_if_exists(test_prefix_numerics "tests/test_prefix_numerics")
 onecat_add_test_if_exists(test_gdp_kernel "tests/test_gdp_kernel")
 onecat_add_test_if_exists(test_wide_res_router "tests/test_wide_res_router")
+onecat_add_test_if_exists(test_mhc_mixes_collapse "tests/test_mhc_mixes_collapse")
+onecat_add_test_if_exists(test_mla_topk_local "tests/test_mla_topk_local")
 onecat_add_test_if_exists(test_dsa_indexer_prep "tests/test_dsa_indexer_prep")
 onecat_add_test_if_exists(test_wave10_megafused "tests/test_wave10_megafused")
 onecat_add_test_if_exists(test_wave10c_tp8_sharded "tests/test_wave10c_tp8_sharded")
 onecat_add_test_if_exists(test_tp8_bridge8_pruned "tests/test_tp8_bridge8_pruned")
+onecat_add_test_if_exists(test_qsa_fused_prep_index "tests/test_qsa_fused_prep_index")
+onecat_add_test_if_exists(test_qsa_index_shard "tests/test_qsa_index_shard")
+# Host-mapped group on any machine with two GPUs: the copy path only exists there.
+onecat_add_test_if_exists(test_copy_allreduce "tests/test_copy_allreduce")
+if(TEST test_copy_allreduce)
+  set_tests_properties(test_copy_allreduce PROPERTIES
+    ENVIRONMENT "ONECAT_DISABLE_NVLINK=1" SKIP_RETURN_CODE 77)
+endif()
 onecat_add_test_if_exists(test_comm_allgather_stress "tests/test_comm_allgather_stress")
 if(TEST test_comm_allgather_stress)
   set_tests_properties(test_comm_allgather_stress PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 onecat_add_test_if_exists(test_fp16_gemm_accuracy "tests/test_fp16_gemm_accuracy")
+onecat_add_test_if_exists(test_fp8_block_prefill_accuracy "tests/test_fp8_block_prefill_accuracy")
+onecat_add_test_if_exists(test_moe_nvfp4_group_split "tests/test_moe_nvfp4_group_split")
 
-# Benchmark (not a CTest): local Top-K of FP16 logit rows, time per launch and exactness.
+# Benchmark (not a CTest): all-reduce of a host-mapped pair on the kernels and on the copy path.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_copy_allreduce.cpp")
+  add_executable(bench_copy_allreduce tests/bench_copy_allreduce.cpp)
+  target_include_directories(bench_copy_allreduce PRIVATE "${ONECAT_CORE_DIR}/include")
+  target_compile_options(bench_copy_allreduce PRIVATE -O3)
+  set_target_properties(bench_copy_allreduce PROPERTIES BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_copy_allreduce PRIVATE 1cat_sm70 pthread)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")
   add_executable(bench_local_topk tests/bench_local_topk.cu)
   target_include_directories(bench_local_topk PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+    "${ONECAT_CORE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}" "${ONECAT_CORE_DIR}")
   target_compile_options(bench_local_topk PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
   set_target_properties(bench_local_topk PROPERTIES
     CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
   target_link_libraries(bench_local_topk PRIVATE 1cat_sm70 CUDA::cudart pthread)
+endif()
+
+# Benchmark (not a CTest): skinny NVFP4 MoE decode (1 .. 512 rows) per call with distinct experts and DRAM-roof bytes.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_skinny_decode.cu")
+  add_executable(bench_moe_skinny_decode tests/bench_moe_skinny_decode.cu)
+  target_include_directories(bench_moe_skinny_decode PRIVATE
+    "${ONECAT_CORE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}" "${ONECAT_CORE_DIR}")
+  target_compile_options(bench_moe_skinny_decode PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_moe_skinny_decode PROPERTIES
+    CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_moe_skinny_decode PRIVATE 1cat_sm70 CUDA::cudart pthread)
 endif()
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
@@ -192,7 +240,7 @@ add_custom_target(v2_audit
           --all "${ONECAT_REPO_ROOT}" "${CMAKE_BINARY_DIR}"
   COMMAND "${CMAKE_COMMAND}" -E env
           "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:1cat_sm70>:$ENV{LD_LIBRARY_PATH}"
-          "${ONECAT_BIN}" audit-ptx "$<TARGET_FILE:1cat_sm70>" --strict
+          "${ONECAT_BIN}" audit-ptx "$<TARGET_FILE:1cat_sm70>" --arch sm70 --strict
   DEPENDS 1cat_sm70
   WORKING_DIRECTORY "${ONECAT_REPO_ROOT}"
   COMMENT "Running 1Cat v2 source/ELF hygiene gate & SM70 PTX/SASS zero-spill audit"

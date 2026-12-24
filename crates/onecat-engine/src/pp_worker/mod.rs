@@ -45,6 +45,8 @@ pub use self::pd_ctrl::{PdClusterTransferReport, PdClusterTransport};
 #[allow(unused_imports)]
 pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta, widest_draft_count};
 
+use crate::engine::teardown_watchdog::TeardownWatchdog;
+
 use self::block_table_sync::SlotBlockTableSync;
 use self::stage_worker::LocalPpStagePool;
 use self::wire::{
@@ -168,7 +170,7 @@ pub fn run_pp_worker_with_scheduler_config(
     // Split TCP reading from step reply collection so incoming `TAG_STEP` frames immediately feed
     // the non-blocking `PpIbRecvWorker` (`ncclRecv` for micro-batch `m+1` overlaps 100% with GPU
     // compute of `m` and `ncclSend` of `m-1`) while the reply thread streams `TAG_TOKENS` full-duplex.
-    let collector = pool.take_reply_collector()?;
+    let mut collector = pool.take_reply_collector()?;
     let reply_shared = pool.ib_recv_shared();
     let mut master_tx = if is_last_stage {
         Some(
@@ -296,18 +298,7 @@ pub fn run_pp_worker_with_scheduler_config(
         reader_aborted || loop_err.is_some() || worker_failed.load(Ordering::Acquire);
     // Bound teardown on BOTH abnormal exit (5s) and TAG_SHUTDOWN (10s) so an in-flight
     // peer IB send (`ncclSend` -> dead downstream stage) can never hang `pool.shutdown()`.
-    let exit_code = i32::from(abnormal_exit);
-    let timeout_secs = if abnormal_exit { 5 } else { 10 };
-    let _ = std::thread::Builder::new()
-        .name(format!("onecat-pp{pp_stage}-exit-wd"))
-        .spawn(move || {
-            std::thread::sleep(Duration::from_secs(timeout_secs));
-            error!(
-                pp_stage,
-                timeout_secs, "PP stage teardown timed out; forcing process exit to release VRAM"
-            );
-            std::process::exit(exit_code);
-        });
+    let _stays_armed = TeardownWatchdog::for_exit(pp_stage, abnormal_exit);
     if reader_aborted {
         pool.abort_ib_recv("PP worker reader stopped");
     }

@@ -65,7 +65,7 @@ fn is_proper_prefix(s: &str, tag: &str) -> bool {
 }
 
 /// Appends RFC 8259 JSON-escaped string contents (without outer quotes) into `out`.
-fn json_escape_contents(s: &str) -> String {
+pub(super) fn json_escape_contents(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -96,8 +96,26 @@ fn definitely_plain_string(s: &str) -> bool {
     match first {
         b'{' | b'[' | b'"' => false,
         b't' => !("true".starts_with(trimmed) || is_keyword_followed_by_ws(trimmed, "true")),
+        b'T' => {
+            !("True".starts_with(trimmed)
+                || "TRUE".starts_with(trimmed)
+                || is_keyword_followed_by_ws(trimmed, "True")
+                || is_keyword_followed_by_ws(trimmed, "TRUE"))
+        }
         b'f' => !("false".starts_with(trimmed) || is_keyword_followed_by_ws(trimmed, "false")),
+        b'F' => {
+            !("False".starts_with(trimmed)
+                || "FALSE".starts_with(trimmed)
+                || is_keyword_followed_by_ws(trimmed, "False")
+                || is_keyword_followed_by_ws(trimmed, "FALSE"))
+        }
         b'n' => !("null".starts_with(trimmed) || is_keyword_followed_by_ws(trimmed, "null")),
+        b'N' => {
+            !("None".starts_with(trimmed)
+                || "NULL".starts_with(trimmed)
+                || is_keyword_followed_by_ws(trimmed, "None")
+                || is_keyword_followed_by_ws(trimmed, "NULL"))
+        }
         b'-' | b'0'..=b'9' => !trimmed.bytes().all(|b| {
             b.is_ascii_digit()
                 || matches!(
@@ -114,7 +132,7 @@ fn is_keyword_followed_by_ws(s: &str, kw: &str) -> bool {
         .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_whitespace()))
 }
 
-fn emit_param_key_prefix(
+pub(super) fn emit_param_key_prefix(
     index: usize,
     param_count: &mut usize,
     param_name: &str,
@@ -248,6 +266,50 @@ pub(super) fn find_xml_close_tag_with_schema(
     None
 }
 
+/// Closes a call whose arguments were streamed: the closing brace and `Complete`.
+pub(super) fn emit_streamed_call_close(index: usize, out: &mut Vec<ToolDelta>) {
+    out.push(ToolDelta::ArgsDelta {
+        index,
+        delta: "}".to_string(),
+    });
+    out.push(ToolDelta::Complete { index });
+}
+
+/// Emits a call that was collected whole: formats `raw_params` against the tool's schema
+/// (union and strict schemas included) and emits Start, arguments and Complete when the result
+/// is valid JSON. Returns whether a call was emitted.
+pub(super) fn emit_assembled_xml_call(
+    name: String,
+    raw_params: &[(String, String)],
+    tool_schemas: Option<&ToolParamSchemaIndex>,
+    next_index: &mut usize,
+    out: &mut Vec<ToolDelta>,
+) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let args = match tool_schemas {
+        Some(idx) => match idx.format_xml_call_args(&name, raw_params) {
+            Ok(a) => a,
+            Err(_) => return false,
+        },
+        None => format_flat_xml_params(raw_params, |_| ParamTypeHint::Any),
+    };
+    if serde_json::from_str::<Value>(&args).is_err() {
+        return false;
+    }
+    let index = *next_index;
+    *next_index += 1;
+    out.push(ToolDelta::Start {
+        index,
+        id: make_tool_call_id(),
+        name,
+    });
+    out.push(ToolDelta::ArgsDelta { index, delta: args });
+    out.push(ToolDelta::Complete { index });
+    true
+}
+
 pub(super) fn emit_completed_xml_call(
     xml: &mut XmlCallState,
     next_index: &mut usize,
@@ -261,34 +323,11 @@ pub(super) fn emit_completed_xml_call(
     xml.active_param = None;
     xml.started = false;
     if let Some(index) = streamed_idx {
-        out.push(ToolDelta::ArgsDelta {
-            index,
-            delta: "}".to_string(),
-        });
-        out.push(ToolDelta::Complete { index });
+        emit_streamed_call_close(index, out);
         xml.completed_any = true;
         return;
     }
-    if name.is_empty() {
-        return;
-    }
-    let args = match tool_schemas {
-        Some(idx) => match idx.format_xml_call_args(&name, &raw_params) {
-            Ok(a) => a,
-            Err(_) => return,
-        },
-        None => format_flat_xml_params(&raw_params, |_| ParamTypeHint::Any),
-    };
-    if serde_json::from_str::<Value>(&args).is_ok() {
-        let index = *next_index;
-        *next_index += 1;
-        out.push(ToolDelta::Start {
-            index,
-            id: make_tool_call_id(),
-            name,
-        });
-        out.push(ToolDelta::ArgsDelta { index, delta: args });
-        out.push(ToolDelta::Complete { index });
+    if emit_assembled_xml_call(name, &raw_params, tool_schemas, next_index, out) {
         xml.completed_any = true;
     }
 }
@@ -637,4 +676,100 @@ fn consume_xml_param(
         .push((param_name.to_string(), raw_val.to_string()));
     xml.consumed_pos += val_start + close_rel + XML_PARAM_END.len();
     true
+}
+
+/// Incrementally unescapes complete JSON string body bytes (after opening `"`) until an
+/// unescaped closing `"` or an incomplete escape sequence at the tail.
+/// Always advances strictly on UTF-8 char boundaries and handles unpaired surrogates cleanly.
+pub(super) fn decode_partial_json_string_body(src: &str) -> (String, usize, bool) {
+    let bytes = src.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                out.push_str(&src[plain_start..i]);
+                return (out, i + 1, true);
+            }
+            b'\\' => {
+                out.push_str(&src[plain_start..i]);
+                if i + 1 >= bytes.len() {
+                    return (out, i, false);
+                }
+                let Some(esc_ch) = src[i + 1..].chars().next() else {
+                    return (out, i, false);
+                };
+                if esc_ch != 'u' {
+                    match esc_ch {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000C}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        other => out.push(other),
+                    }
+                    i += 1 + esc_ch.len_utf8();
+                    plain_start = i;
+                    continue;
+                }
+                let hex_tail = &src[i + 2..];
+                if hex_tail.len() < 4 {
+                    if hex_tail.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return (out, i, false);
+                    }
+                    out.push('u');
+                    i += 2;
+                    plain_start = i;
+                    continue;
+                }
+                if !hex_tail.as_bytes()[..4].iter().all(u8::is_ascii_hexdigit) {
+                    out.push('u');
+                    i += 2;
+                    plain_start = i;
+                    continue;
+                }
+                let code = u16::from_str_radix(&hex_tail[..4], 16).unwrap_or(0xFFFD);
+                if (0xD800..=0xDBFF).contains(&code) {
+                    let after_hi = &src[i + 6..];
+                    let maybe_low = after_hi.is_empty()
+                        || after_hi == "\\"
+                        || (after_hi.starts_with("\\u")
+                            && after_hi.len() < 6
+                            && after_hi[2..].bytes().all(|b| b.is_ascii_hexdigit()));
+                    if maybe_low {
+                        return (out, i, false);
+                    }
+                    if after_hi.len() >= 6
+                        && after_hi.starts_with("\\u")
+                        && after_hi.as_bytes()[2..6].iter().all(u8::is_ascii_hexdigit)
+                        && let Ok(lo) = u16::from_str_radix(&after_hi[2..6], 16)
+                        && (0xDC00..=0xDFFF).contains(&lo)
+                    {
+                        let decoded = char::decode_utf16([code, lo])
+                            .next()
+                            .and_then(Result::ok)
+                            .unwrap_or('\u{FFFD}');
+                        out.push(decoded);
+                        i += 12;
+                        plain_start = i;
+                        continue;
+                    }
+                    out.push('\u{FFFD}');
+                    i += 6;
+                    plain_start = i;
+                    continue;
+                }
+                out.push(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
+                i += 6;
+                plain_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&src[plain_start..i]);
+    (out, i, false)
 }

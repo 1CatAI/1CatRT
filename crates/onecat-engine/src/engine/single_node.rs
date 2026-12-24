@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Single-Node TP1/TP2/TP4 CPU-GPU Async Overlap Coordinator Loop & Sleep/Wake.
-//
-// Overlaps Step N-1 CPU detokenization, SSE emission, non-zero TP rank ack draining,
-// MtpSync ack draining, throttled stats publishing, and lock-free incoming request intake
-// concurrently with GPU execution of Step N, while coordinating lockstep Sleep/Wake VRAM release
-// and isolated GPU hidden-state embedding extraction.
+//! Single-node coordinator. Overlap CPU work with the next step and drain all ranks for sleep.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
@@ -14,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use onecat_models::MtpSyncInput;
+use onecat_plan::PrefillLaneTier;
 use parking_lot::Mutex;
 #[cfg(test)]
 use tokenizers::Tokenizer;
@@ -121,7 +117,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 let opts = LanePumpOpts {
                     allow_admit,
                     allow_demote,
-                    main_in_flight_on_primary: $on_prim,
+                    primary_reserved: $on_prim,
                     main_has_in_flight: $has_inf,
                     can_drain_primary: $can_drain,
                 };
@@ -183,7 +179,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     &shared,
                     needs_excl,
                 );
-                let ctrl = pending_controls.sleep.is_some() || !pending_controls.embeds.is_empty();
+                let ctrl = pending_controls.has_pending();
                 let la_ctx = LookaheadCtx {
                     sched_cfg: &sched_cfg,
                     scheduler: &scheduler,
@@ -269,7 +265,11 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             }
 
             let awake = pending_controls.sleep.is_none();
-            if !pump_lane!(awake, awake, false, false, true) {
+            // Give admitted Main work first dispatch after Full, across both Lane polls.
+            let handoff = scheduler.running_count() != 0
+                && lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier)
+                    == Some(PrefillLaneTier::Full);
+            if !pump_lane!(awake, awake && !handoff, handoff, false, true) {
                 fatal_exit = true;
                 break;
             }
@@ -289,6 +289,8 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             }
 
             if !scheduler.has_work() {
+                seq_generated.clear();
+                shared.update_busy_state(scheduler.has_active_lane_jobs());
                 if metrics.dirty {
                     metrics.publish(&shared, &scheduler, mtp_steps);
                 }
@@ -300,6 +302,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         break;
                     }
                     if shared.has_control.load(Ordering::Acquire)
+                        || !pending_controls.adapters.is_empty()
                         || (!pending_controls.embeds.is_empty()
                             && !scheduler.has_active_lane_jobs())
                         || lane_pool
@@ -337,11 +340,11 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 break;
             }
             let awake = pending_controls.sleep.is_none();
-            if !pump_lane!(awake, awake, false, false, true) {
+            if !pump_lane!(awake, awake && !handoff, handoff, false, true) {
                 fatal_exit = true;
                 break;
             }
-            if (shared.has_control.load(Ordering::Acquire) || !pending_controls.embeds.is_empty())
+            if (shared.has_control.load(Ordering::Acquire) || pending_controls.has_pending())
                 && !scheduler.has_work()
             {
                 continue;
@@ -350,7 +353,9 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             if let Some(buf) = bt_recycle.lock().pop() {
                 scheduler.recycle_mtp_block_table(buf);
             }
-            let Some(work) = scheduler.schedule_next() else {
+            let tier = lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier);
+            let Some(work) = scheduler.schedule_with_lane(tier) else {
+                let deadline = pending_controls.sleep.as_ref().map(|(d, _)| *d);
                 if scheduler.running_count() == 0
                     && scheduler.waiting_count() > 0
                     && !scheduler.has_active_lane_jobs()
@@ -363,6 +368,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 if metrics.dirty {
                     metrics.publish(&shared, &scheduler, mtp_steps);
                 }
+                LaneWorkerPool::wait_chunk(&lane_pool, &shared, deadline);
                 continue;
             };
             if !dispatch_next!(work) {
@@ -408,7 +414,6 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             break;
         }
 
-        // Phase A (Fast Commit & Zero-Bubble OverlapScheduler v2 Continuation / Next-Step Dispatch)
         match cur.work {
             ScheduledWork::Standard(scheduled) => {
                 mtp_pacer.reset();
@@ -444,13 +449,13 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         (&mut pending_emissions, &mut seq_generated, &mut metrics),
                         cur.started_at.elapsed().as_secs_f64(),
                     );
+                    shared.record_progress(true);
                     if lookahead_launched {
                         let prev_b = scheduled.input.num_seqs;
                         let can_cont = !shared.shutdown.load(Ordering::Acquire)
                             && !shared.has_incoming.load(Ordering::Acquire)
                             && !shared.has_control.load(Ordering::Acquire)
-                            && pending_controls.sleep.is_none()
-                            && pending_controls.embeds.is_empty();
+                            && !pending_controls.has_pending();
                         match scheduler.schedule_next() {
                             Some(ScheduledWork::Standard(mut sched_n1))
                                 if can_cont
@@ -631,11 +636,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         || commit_stats.rolled_back_kv_blocks
                         || commit_stats.freed_gdn_slots)
                 {
-                    // If a sequence finished, rolled back KV blocks, or recycled physical GDN/GDP
-                    // slots on `main_restricted` while an overlapped `MTP_SYNC_GRAPH` (or
-                    // stochastic `MtpSync`) may still be reading/writing them on GPU, force a
-                    // main-stream drain before the Prefill Lane can allocate those freshly-freed
-                    // resources onto `part_restricted`.
+                    // Drain main stream before Prefill Lane reuses freshly-freed KV/GDN slots.
                     main_dirty.mark(true);
                 }
                 if let Some(sync_input) = maybe_sync {
@@ -697,6 +698,10 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 if round_s > 0.0 && commit_stats.decode_tokens > 0 {
                     metrics.last_decode_tps = commit_stats.decode_tokens as f64 / round_s;
                 }
+                if seq_generated.len() > scheduler.running_count() {
+                    seq_generated.retain(|&id, _| scheduler.active_generated_len(id).is_some());
+                }
+                shared.record_progress(true);
                 metrics.dirty = true;
             }
         }
@@ -718,6 +723,9 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             fatal_exit = true;
             break;
         }
+        if !pending_controls.adapters.is_empty() {
+            continue;
+        }
         if !pending_controls.embeds.is_empty() {
             let max_len = pending_controls
                 .embeds
@@ -731,7 +739,8 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         if let Some(buf) = bt_recycle.lock().pop() {
             scheduler.recycle_mtp_block_table(buf);
         }
-        if let Some(next_work) = scheduler.schedule_next()
+        let tier = lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier);
+        if let Some(next_work) = scheduler.schedule_with_lane(tier)
             && !dispatch_next!(next_work)
         {
             fatal_exit = true;
@@ -739,9 +748,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         }
     }
 
-    // Immediately flip `is_alive() == false`, reject new submissions, fail pending control
-    // commands, terminate all active/waiting/lane requests without fabricating FinishReason::Stop,
-    // and publish clean zeroed queue/running stats BEFORE potentially slow lane/worker teardown.
+    // Drain/terminate active & queued requests before worker teardown.
     exit_guard.mark_exited_and_drain();
     drop(pending_controls);
     if !pending_emissions.is_empty() {
@@ -782,3 +789,7 @@ mod lane_stats_tests;
 #[cfg(test)]
 #[path = "single_node_lane_wake_tests.rs"]
 mod lane_wake_tests;
+
+#[cfg(test)]
+#[path = "single_node_lane_pool_tests.rs"]
+mod lane_pool_tests;

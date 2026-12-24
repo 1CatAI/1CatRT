@@ -34,6 +34,40 @@ pub struct VramBudget {
     pub kv_capacity_tokens: usize,
 }
 
+/// Conservative post-KV physical VRAM reserve for lazy `VisionWorkspace` scratch (`384 MiB`)
+/// when a checkpoint packs multimodal `VisionTower` weights. Text-only packs reserve `0 B`.
+pub const VISION_WORKSPACE_HEADROOM_BYTES: usize = 384 * 1024 * 1024;
+
+/// Physical VRAM bytes required for a DFlash2 FP32 RoPE cos/sin table allocated after KV arena
+/// sizing (`(max_context.max(4096) + 16) * df_head_dim * 4`, e.g. `512 MiB` at 1M context).
+#[inline]
+pub fn dflash2_rope_table_bytes(max_context: usize, df_head_dim: Option<usize>) -> usize {
+    df_head_dim.map_or(0, |d| {
+        (max_context.max(4096) + 16)
+            .saturating_mul(d)
+            .saturating_mul(std::mem::size_of::<f32>())
+    })
+}
+
+/// Shared post-KV physical VRAM headroom for auxiliary runtime buffers allocated after KV sizing:
+/// - DFlash2 RoPE cos/sin table (when DFlash2 metadata is present)
+/// - Lazy `VisionWorkspace` scratch (`VISION_WORKSPACE_HEADROOM_BYTES` when vision weights exist)
+///
+/// Text-only models without DFlash2 reserve `0 B`.
+#[inline]
+pub fn post_kv_aux_headroom_bytes(
+    max_context: usize,
+    df_head_dim: Option<usize>,
+    has_vision_weights: bool,
+) -> usize {
+    let vision_ws = if has_vision_weights {
+        VISION_WORKSPACE_HEADROOM_BYTES
+    } else {
+        0
+    };
+    dflash2_rope_table_bytes(max_context, df_head_dim).saturating_add(vision_ws)
+}
+
 /// Additional target-equivalent KV layers reserved for speculative drafter KV caches.
 pub(crate) fn extra_mtp_kv_layers(
     model_cfg: &ModelConfig,
@@ -282,6 +316,15 @@ impl SM70ExecutionPlan {
         } else {
             "off".to_string()
         };
+        let short_prompt_str = self.scheduler.short_prompt_chunking.map_or_else(
+            || "off".to_string(),
+            |short| {
+                format!(
+                    "{} (prompts <= {} tokens)",
+                    short.chunk_tokens, short.threshold_tokens
+                )
+            },
+        );
         let dcp_str = if self.dcp_size > 1 {
             format!(" DCP={}", self.dcp_size)
         } else {
@@ -296,6 +339,15 @@ impl SM70ExecutionPlan {
             v.activation_workspace_bytes as f64 / gib,
             v.gdn_state_bytes as f64 / gib,
         );
+        let rope_str = self.qwen4_rope.map_or_else(String::new, |r| {
+            format!(
+                " | RoPE: factor={} original={} coverage={} source={}",
+                r.yarn_factor,
+                r.original_max_position_embeddings,
+                r.max_position_embeddings,
+                r.source.as_str()
+            )
+        });
         let ver = env!("CARGO_PKG_VERSION");
         format!(
             "=== 1Cat-vLLM {ver} SM70 Execution Plan ===\n\
@@ -307,7 +359,7 @@ impl SM70ExecutionPlan {
              [6] MoE        : {} | Comm: {}\n\
              [7] KV Codec   : {} (block={}, pre-load est {} blocks = {} tokens, {kv_gib:.2} GiB)\n\
              [8] VRAM/Rank  : total={tot_gib:.2} GiB usable={use_gib:.2} GiB weights~={w_gib:.2} GiB scratch={sc_gib:.2} GiB gdn={gdn_gib:.2} GiB\n\
-             [9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} prefix_cache={}\n\
+             [9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} short_prompt_chunk={short_prompt_str} prefix_cache={}{rope_str}\n\
              [10] Graphs    : buckets=[{buckets_str}] | Spec: {spec_str} | Sampler: {}\n\
              [11] Mini-PD   : {}\n\
              {}",
@@ -406,12 +458,14 @@ mod tests {
         .unwrap()
     }
 
+    // Same family, shape and budget as Qwen4-35B. The Qwen3.5 name keeps the Qwen4 position
+    // limit out of tests that request lengths near the physical KV ceiling.
     fn qwen4_moe_cfg() -> ModelConfig {
         ModelConfig::from_json_value(&json!({
-            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "architectures": ["Qwen3_5MoeForConditionalGeneration"],
             "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]},
             "text_config": {
-                "model_type": "qwen4_moe_text",
+                "model_type": "qwen3_5_moe_text",
                 "vocab_size": 248320,
                 "hidden_size": 2048,
                 "intermediate_size": 4096,
@@ -580,5 +634,19 @@ mod tests {
             ..cfg_1m
         };
         assert!(SM70ExecutionPlan::resolve(&cfg_impossible, &hw4, &model).is_err());
+    }
+
+    #[test]
+    fn post_kv_aux_headroom_accounts_for_dflash2_rope_and_lazy_vision_workspace() {
+        let mib = 1024 * 1024;
+        assert_eq!(super::post_kv_aux_headroom_bytes(1_048_576, None, false), 0);
+        assert_eq!(
+            super::post_kv_aux_headroom_bytes(1_048_576, None, true),
+            super::VISION_WORKSPACE_HEADROOM_BYTES
+        );
+        let h_1m = super::post_kv_aux_headroom_bytes(1_048_576, Some(128), true);
+        let h_256k = super::post_kv_aux_headroom_bytes(262_144, Some(128), true);
+        assert_eq!(h_1m, (1_048_576 + 16) * 128 * 4 + 384 * mib);
+        assert!(h_1m > h_256k + 380 * mib);
     }
 }

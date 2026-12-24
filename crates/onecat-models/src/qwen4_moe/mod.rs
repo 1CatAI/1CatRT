@@ -16,6 +16,7 @@ mod dflash2_forward;
 mod dflash2_ring;
 mod dflash2_round;
 mod dflash2_weights;
+mod embed;
 mod gdn;
 mod hc;
 mod hicache;
@@ -29,10 +30,13 @@ mod mtp_sync;
 mod mtp_weights;
 mod pack;
 mod ple;
+mod ple_conv;
+mod ple_lock;
 mod ple_prefetch;
 mod prefill_lane;
 mod qsa;
 mod qsa_prefill;
+mod qsa_select;
 mod runner;
 mod shared;
 mod tiered_kv;
@@ -46,7 +50,8 @@ use onecat_ops::attention as ops_attn;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, Session};
 use onecat_plan::{
-    AccelDecision, AccelerationProfile, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy,
+    AccelDecision, AccelerationProfile, ModelConfig, QsaIndexLayout, SM70ExecutionPlan,
+    SpecAccelPolicy,
 };
 use onecat_vision::resolve_mrope_config;
 use onecat_weights::WeightArena;
@@ -60,6 +65,7 @@ pub use self::ple_prefetch::{
     PleWarmupSnapshot, join_ple_prefetch, ple_warmup_status, start_ple_prefetch_for_pack_dir,
 };
 
+use crate::blocks::SplitSavePlan;
 use crate::blocks::{
     DcpAttentionState, LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig,
     TieredKvLaneScratch, UnifiedLmHead, VisionBridge, resolve_max_batch,
@@ -110,6 +116,7 @@ pub struct Qwen4MoeRank {
     pub(super) h_seq_lens_cblocks: Vec<i32>,
     pub(super) h_pad_seq_lens_cb: Vec<i32>,
     pub(super) h_pad_gdn_state_slots: Vec<i32>,
+    pub(super) split: SplitSavePlan,
 }
 
 impl Qwen4MoeRank {
@@ -132,6 +139,7 @@ impl Qwen4MoeRank {
             df_aux_taps: self.dflash2.as_ref().map(|d| d.d_aux_taps.as_slice()),
             allow_verify_gdn_3in1: true,
             sp_hc_graph_safe,
+            split: None,
         }
     }
 
@@ -220,6 +228,14 @@ impl Qwen4MoeRank {
         let has_qsa_indexer = resolved_layers.has_qsa_indexer;
 
         let stream = sess.compute_stream();
+        // Main, Mini-PD lane and native MTP all read this table.
+        let (yarn_factor, yarn_original) = plan.qwen4_rope.map_or(
+            (
+                model_cfg.yarn_factor,
+                model_cfg.yarn_original_max_position_embeddings,
+            ),
+            |r| (r.yarn_factor, r.original_max_position_embeddings),
+        );
         let max_pos = plan.max_context.max(1024);
         let cos_sin_cache = sess.alloc_buffer(max_pos * (rotary_dim as usize) * 4)?;
         ops_attn::rope_init_fp64_cache_ex(
@@ -227,8 +243,8 @@ impl Qwen4MoeRank {
             max_pos as i32,
             rotary_dim,
             model_cfg.rope_theta,
-            model_cfg.yarn_factor,
-            model_cfg.yarn_original_max_position_embeddings as i32,
+            yarn_factor,
+            yarn_original as i32,
             stream,
         )?;
 
@@ -237,6 +253,20 @@ impl Qwen4MoeRank {
         let qsa_indexer_budget = 2048i32;
         let qsa_page_size_idx = (block_size / 4).max(1);
         let qsa_topk_num_pages = (qsa_indexer_budget + block_size - 1) / block_size + 1;
+        let qsa_index = QsaIndexLayout::new(
+            plan.scheduler.qsa_index,
+            tp_size,
+            rank,
+            block_size as usize,
+            qsa_indexer_dim.max(0) as usize,
+        )?;
+        if qsa_index.mode().is_sharded() {
+            anyhow::ensure!(
+                has_qsa_indexer && qsa_indexer_heads == 4,
+                "--qsa-index {} needs a 4-head QSA indexer in the checkpoint",
+                qsa_index.mode().as_str()
+            );
+        }
 
         let max_batch = resolve_max_batch(plan);
         let has_dflash2_weights = crate::blocks::dflash2::has_dflash2_weights(&arena);
@@ -342,7 +372,7 @@ impl Qwen4MoeRank {
             num_kv_layers,
             num_gdn_layers,
             has_qsa_indexer,
-            qsa_page_size_idx,
+            &qsa_index,
             qsa_indexer_dim,
             gdn_k_heads_local,
             gdn_v_heads_local,
@@ -408,6 +438,11 @@ impl Qwen4MoeRank {
         };
 
         let dflash2 = if let Some(ref meta) = df_meta_early {
+            let df_kv_codec = onecat_plan::resolve_dflash2_draft_kv_codec(
+                plan.kv_codec,
+                caches.df_ring.is_some(),
+                tiered_kv.is_some(),
+            );
             Some(init_dflash2_state(
                 sess,
                 &arena,
@@ -416,7 +451,7 @@ impl Qwen4MoeRank {
                 rank,
                 tp_size,
                 block_size,
-                plan.kv_codec,
+                df_kv_codec,
                 max_pos,
                 total_virtual_blocks + 1,
                 caches.df_ring,
@@ -447,10 +482,9 @@ impl Qwen4MoeRank {
                 local_kv_heads,
                 head_dim,
                 block_size,
-                plan.kv_codec,
+                tiered_kv::mtp_kv_codec(plan.kv_codec, plan.dcp_size, tiered_kv.is_some()),
                 total_virtual_blocks + 1,
-                qsa_page_size_idx,
-                qsa_indexer_dim,
+                &qsa_index,
                 caches.qsa_ring_slot_bytes,
                 gdn_pool.total_slots,
                 max_step_tokens,
@@ -493,7 +527,7 @@ impl Qwen4MoeRank {
                 max_logit_rows,
                 max_full_logit_rows: max_batch.max(1),
                 max_last_hidden_rows: max_logit_rows,
-                alloc_packed_argmax: tp_size == 2 || tp_size == 4,
+                alloc_packed_argmax: matches!(tp_size, 1 | 2 | 4),
                 alloc_verify_tokens: 0,
                 lm_head_policy: plan.accel.lm_head.policy,
                 top1_policy: plan.accel.lm_head_top1.policy,
@@ -507,6 +541,7 @@ impl Qwen4MoeRank {
 
         let d_seq_lens_cblocks = sess.alloc_zeroed(max_batch * 4, stream)?;
         let d_gdn_state_slots = sess.alloc_zeroed(max_batch * 4, stream)?;
+        let split = SplitSavePlan::alloc(sess, stream)?;
         let d_rope_positions = sess.alloc_zeroed(max_step_tokens * 4, stream)?;
 
         let gdn_sigmoid_output_gate = use_hc;
@@ -696,6 +731,7 @@ impl Qwen4MoeRank {
             qsa_indexer_budget,
             qsa_page_size_idx,
             qsa_topk_num_pages,
+            qsa_index,
             has_qsa_indexer,
             gdn_sigmoid_output_gate,
             qsa_ring_slot_bytes: caches.qsa_ring_slot_bytes,
@@ -739,6 +775,7 @@ impl Qwen4MoeRank {
             h_seq_lens_cblocks: vec![0; max_batch],
             h_pad_seq_lens_cb: vec![0; max_batch],
             h_pad_gdn_state_slots: vec![phys_dummy_gdn_slot; max_batch],
+            split,
         })
     }
 }

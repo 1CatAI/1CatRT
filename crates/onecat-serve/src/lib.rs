@@ -29,14 +29,17 @@ pub mod parsers;
 pub mod pd_api;
 pub mod pd_client;
 mod pd_wire_bin;
+mod progress_timeout;
 pub mod responses;
 mod responses_stream;
 pub mod router;
 mod router_hash;
 pub mod router_pd;
+mod router_prompt;
 mod router_proxy;
 pub mod sampling_defaults;
 pub mod status;
+pub mod thinking_budget;
 pub mod vision_input;
 
 use std::sync::{Arc, OnceLock};
@@ -99,6 +102,7 @@ pub struct ServeState {
     pub metrics: Arc<ServeMetrics>,
     pub ops: Arc<OpsState>,
     pub vision_meta: VisionModelMetadata,
+    pictures: Arc<vision_input::PictureCache>,
     pub http_client: reqwest::Client,
     pub created_unix: u64,
     pub default_sampling: DefaultSamplingConfig,
@@ -185,6 +189,7 @@ impl ServeState {
             metrics,
             ops,
             vision_meta,
+            pictures: Arc::default(),
             http_client,
             created_unix: unix_now(),
             default_sampling,
@@ -409,7 +414,15 @@ async fn health_handler(State(state): State<ServeState>) -> Response {
     if !state.engine.is_alive() {
         state.ops.set_engine_unavailable(true);
     }
-    let (code, status) = health_status(&state.ops);
+    let stall_limit = Duration::from_secs(
+        progress_timeout::ENGINE_STALL_THRESHOLD_SECS.min(state.ops.config.request_timeout_secs),
+    );
+    let stalled = state.engine.is_stalled(stall_limit);
+    let (code, status) = if stalled {
+        (StatusCode::SERVICE_UNAVAILABLE, "stalled")
+    } else {
+        health_status(&state.ops)
+    };
     let st = state.engine.stats();
     let plan = state.engine.plan();
     let plan_summary = format!(
@@ -439,8 +452,49 @@ async fn ready_handler(State(state): State<ServeState>) -> Response {
         state.ops.set_engine_unavailable(true);
     } else {
         state.ops.set_sleeping(state.engine.is_sleeping());
+        let stall_limit = Duration::from_secs(
+            progress_timeout::ENGINE_STALL_THRESHOLD_SECS
+                .min(state.ops.config.request_timeout_secs),
+        );
+        if state.engine.is_stalled(stall_limit) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "status": "stalled",
+                    "ready": false,
+                    "sleeping": false,
+                    "model": state.served_name,
+                    "inflight": state.ops.inflight(),
+                })),
+            )
+                .into_response();
+        }
     }
     ready_response(&state.ops, &state.served_name)
+}
+
+struct SleepTransitionGuard(Arc<OpsState>);
+
+impl Drop for SleepTransitionGuard {
+    fn drop(&mut self) {
+        self.0.set_sleep_in_progress(false);
+    }
+}
+
+fn map_lifecycle_error(err: &str, default_type: &'static str, action: &str) -> Response {
+    if err.contains("lora_in_use:") {
+        openai_error(StatusCode::CONFLICT, "lora_in_use", err)
+    } else if err.contains("pp_size == 1") || err.contains("only supported") {
+        openai_error(StatusCode::NOT_IMPLEMENTED, "not_implemented", err)
+    } else if err.contains("unavailable") {
+        openai_error(StatusCode::SERVICE_UNAVAILABLE, "engine_unavailable", err)
+    } else {
+        openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            default_type,
+            format!("failed to {action}: {err}"),
+        )
+    }
 }
 
 async fn sleep_handler(State(state): State<ServeState>) -> Response {
@@ -451,9 +505,10 @@ async fn sleep_handler(State(state): State<ServeState>) -> Response {
             "Inference engine is unavailable",
         );
     }
-    // Immediately mark sleeping so /ready and inference endpoints return 503 while in-flight
-    // requests drain cleanly inside `OnecatEngine::sleep()`.
-    state.ops.set_sleeping(true);
+    // Hold `sleep_in_progress` across the entire blocking drain so concurrent `/ready` polls
+    // cannot reset `ops.is_sleeping()` back to `false` before `OnecatEngine::sleep()` flips it.
+    state.ops.set_sleep_in_progress(true);
+    let _transition = SleepTransitionGuard(Arc::clone(&state.ops));
     let engine = Arc::clone(&state.engine);
     match tokio::task::spawn_blocking(move || engine.sleep()).await {
         Ok(Ok(report)) => {
@@ -462,11 +517,7 @@ async fn sleep_handler(State(state): State<ServeState>) -> Response {
         }
         Ok(Err(e)) => {
             state.ops.set_sleeping(state.engine.is_sleeping());
-            openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "sleep_error",
-                format!("failed to enter sleep mode: {e}"),
-            )
+            map_lifecycle_error(&e.to_string(), "sleep_error", "enter sleep mode")
         }
         Err(e) => {
             state.ops.set_sleeping(state.engine.is_sleeping());
@@ -495,11 +546,7 @@ async fn wake_handler(State(state): State<ServeState>) -> Response {
         }
         Ok(Err(e)) => {
             state.ops.set_sleeping(state.engine.is_sleeping());
-            openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "wake_error",
-                format!("failed to wake from sleep mode: {e}"),
-            )
+            map_lifecycle_error(&e.to_string(), "wake_error", "wake from sleep mode")
         }
         Err(e) => {
             state.ops.set_sleeping(state.engine.is_sleeping());

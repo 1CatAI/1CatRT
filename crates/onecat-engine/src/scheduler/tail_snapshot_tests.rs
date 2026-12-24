@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 use super::super::prefix::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 use super::super::{ContinuousScheduler, ScheduledWork};
-use crate::request::{CancellationToken, GenerateRequest, SamplingParams};
+use crate::request::{CancellationToken, GenerateRequest, SamplingParams, TokenOutput};
 
 const ACTIVE: usize = 16;
 const PREFIX_START: i32 = 16;
@@ -49,9 +49,13 @@ struct Run {
     tail_saves: Vec<(i32, i32, i32)>,
 }
 
-fn run(s: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>, max_tokens: usize) -> Run {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    s.enqueue(GenerateRequest {
+fn request(
+    id: u64,
+    prompt: Vec<i32>,
+    max_tokens: usize,
+    tx: mpsc::UnboundedSender<TokenOutput>,
+) -> GenerateRequest {
+    GenerateRequest {
         lora_adapter: None,
         id,
         prompt_tokens: prompt,
@@ -67,7 +71,19 @@ fn run(s: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>, max_tokens: usize
         prefix_leader_id: None,
         cancel: CancellationToken::new(),
         tx,
-    });
+    }
+}
+
+fn run(s: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>, max_tokens: usize) -> Run {
+    let mut r = steps(s, id, prompt, max_tokens);
+    r.tail_saves.extend(s.take_tail_saves());
+    r
+}
+
+/// [`run`] that leaves the answer's copy to the next request's first step, as the engine does.
+fn steps(s: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>, max_tokens: usize) -> Run {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    s.enqueue(request(id, prompt, max_tokens, tx));
     let tok = tokenizer();
     let mut r = Run::default();
     while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
@@ -77,7 +93,6 @@ fn run(s: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>, max_tokens: usize
         let sampled = vec![7i32; step.seqs.len()];
         s.commit_step(&step, &sampled, &tok);
     }
-    r.tail_saves.extend(s.take_tail_saves());
     while let Ok(out) = rx.try_recv() {
         r.cached = out.cached_tokens;
     }
@@ -163,4 +178,309 @@ fn prompt_checkpoints_do_not_cut_the_prefill_chunk() {
         assert_eq!(first_chunk, if tail { 100 } else { 96 });
         s.commit_step(&step, &[7], &tok);
     }
+}
+
+#[test]
+fn a_split_save_keeps_the_prompt_in_one_pass_and_the_next_turn_starts_from_it() {
+    // Four tokens follow the checkpoint: 3 allowed cut the pass, 4 do not.
+    for (rows, split) in [(0, false), (3, false), (4, true), (usize::MAX, true)] {
+        let mut s = sched(false).with_split_saves(rows);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        s.enqueue(request(1, prompt(100, 9), 1, tx));
+        let mut passes = Vec::new();
+        while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+            passes.push((step.input.num_tokens, step.split_save.map(|c| c.2)));
+            s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
+        }
+        let want = if split {
+            vec![(100, Some(96))]
+        } else {
+            vec![(96, None), (4, None)]
+        };
+        assert_eq!(passes, want);
+        let mut next = prompt(100, 9);
+        next.extend(prompt(50, 21));
+        assert_eq!(run(&mut s, 2, next, 1).cached, 96);
+    }
+}
+
+#[test]
+fn two_prompts_in_one_step_are_cut_at_their_checkpoints() {
+    let mut s = sched(false).with_split_saves(64);
+    let mut keep = Vec::new();
+    for id in 1..=2 {
+        let (tx, rx) = mpsc::unbounded_channel();
+        s.enqueue(request(id, prompt(100, id as i32 * 7), 1, tx));
+        keep.push(rx);
+    }
+    while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+        assert!(step.split_save.is_none() || step.input.num_seqs == 1);
+        s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
+    }
+}
+
+/// The first turn's prompt is cached whole; the next one leaves it 48 tokens before its own last
+/// whole block.
+#[test]
+fn a_pass_runs_no_further_past_a_saved_state_than_qwen4_can_go_back() {
+    let rows = onecat_plan::ModelFamily::Qwen4Moe.max_rows_after_saved_state();
+    let mut s = sched(false).with_split_saves(rows);
+    let first = prompt(1000, 9);
+    run(&mut s, 1, first.clone(), 1);
+    let mut next = first[..950].to_vec();
+    next.extend(prompt(50, 21));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    s.enqueue(request(2, next, 1, tx));
+    let mut passes = Vec::new();
+    while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+        let past = step.split_save.map(|c| step.input.num_tokens - c.2);
+        assert!(
+            past.is_none_or(|n| n <= 16),
+            "{past:?} tokens past the save"
+        );
+        passes.push(step.input.num_tokens);
+        s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
+    }
+    assert!(!passes.is_empty());
+}
+
+#[test]
+fn a_checkpoint_evicted_after_the_cut_was_chosen_is_not_saved_in_that_pass() {
+    let mut s = sched(false).with_split_saves(16);
+    run(&mut s, 1, prompt(100, 9), 1);
+    let mut next = prompt(100, 9);
+    next.extend(prompt(50, 21));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    s.enqueue(request(2, next, 1, tx));
+    let Some(ScheduledWork::Standard(_)) = s.schedule_next() else {
+        panic!("no step");
+    };
+    // Back to the start of a prompt whose first checkpoint, 96, is still cached.
+    s.running[0].prompt_processed = 0;
+    s.running[0].checkpoint_targets = vec![96, 144];
+    let (chunk, passed) = s.choose_prefill_chunk(0, 150, 4096);
+    assert_eq!((chunk, passed), (150, Some(144)));
+    let hash = s.checkpoint_hash(&s.running[0].req, 96).unwrap();
+    s.hybrid_cache.as_mut().unwrap().invalidate_hash(hash);
+    let saved = s.plan_split_save(0, 0, passed.unwrap(), &mut Vec::new());
+    assert_eq!(saved.map(|c| c.2), Some(144));
+}
+
+/// Four turns of one conversation; `keep_answers` false is a chat template that drops each answer's
+/// reasoning, so the next turn starts from the prompt's state and not from the answer's.
+fn talk(keep_answers: bool) -> onecat_kv::HybridCacheTierMetrics {
+    let mut s = sched(true);
+    let mut p = prompt(100, 3);
+    for turn in 0..4 {
+        let r = steps(&mut s, turn, p.clone(), 60);
+        assert!(
+            turn == 0 || r.cached > 0,
+            "turn {turn} read everything again"
+        );
+        if keep_answers {
+            p.extend(std::iter::repeat_n(7, 60));
+        }
+        p.extend(prompt(40, 11 + turn as i32));
+    }
+    s.hybrid_cache
+        .as_ref()
+        .expect("prefix cache")
+        .tier_metrics()
+}
+
+#[test]
+fn a_turn_leaves_two_states_and_neither_makes_its_start_a_fork() {
+    for keep_answers in [true, false] {
+        let m = talk(keep_answers);
+        // Only the last turn's two states are worth protecting, one of them will be continued.
+        assert_eq!(
+            (m.fork_count, m.endpoint_count),
+            (0, 2),
+            "{keep_answers} {m:?}"
+        );
+    }
+}
+
+#[test]
+fn gdn_l2_state_eviction_spills_unit_into_l2_hicache_and_restores_on_reprobe() {
+    // Reproduces #2086: tight L1 GDN slots (2) + tight L2 HostStateSlab (2) + L2 HostHiCache.
+    // Pushing 6 unique prompts overflows L1 -> L2 HostStateSlab -> L2HostHiCache without dropping KV.
+    let kv = PagedKvPool::new(256, 16, true);
+    let mut s = ContinuousScheduler::new(kv, ACTIVE, 4, 4096, 4096, true, 0, 1, vec![])
+        .with_hybrid_prefix_cache(PREFIX_START, 2)
+        .with_l2_state_cache(2)
+        .with_hicache(512 * 1024, 1024);
+    s.set_hicache_max_gdn_snapshots(32);
+
+    let mut prompts = Vec::new();
+    let mut saw_state_slab_spill = false;
+    for i in 0..6u64 {
+        let p = prompt(80, 100 + (i as i32) * 37);
+        prompts.push(p.clone());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        s.enqueue(request(i + 1, p, 1, tx));
+        while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+            if step
+                .hicache_evict_ops
+                .iter()
+                .any(|op| op.src_state_slab_slot.is_some())
+            {
+                saw_state_slab_spill = true;
+            }
+            s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
+        }
+    }
+    assert!(
+        saw_state_slab_spill,
+        "overflowing L2 HostStateSlab must emit host-to-host HiCacheEvictOp spillover (#2086)"
+    );
+    assert!(
+        s.kv_pool.l2_cached_blocks() > 0,
+        "GDN L2 HiCache KV blocks must be > 0 after HostStateSlab overflow"
+    );
+
+    // Re-probe the oldest spilled prompt (prompts[0]) -> must restore BOTH KV blocks and GDN snapshot from L2!
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    s.enqueue(request(99, prompts[0].clone(), 1, tx));
+    let mut restored_from_l2 = false;
+    while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+        if step
+            .hicache_prefetch_ops
+            .iter()
+            .any(|op| op.dst_gdn_snapshot_slot.is_some())
+        {
+            restored_from_l2 = true;
+        }
+        s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
+    }
+    let mut cached_on_reprobe = 0usize;
+    while let Ok(out) = rx.try_recv() {
+        cached_on_reprobe = cached_on_reprobe.max(out.cached_tokens);
+    }
+    assert!(
+        restored_from_l2,
+        "re-probing spilled GDN prompt must prefetch KV + state snapshot from L2 HiCache"
+    );
+    assert_eq!(cached_on_reprobe, 64);
+    assert!(s.kv_pool.hicache_metrics().l2_prefetch_hits > 0);
+}
+
+#[test]
+fn pending_tail_save_pins_kv_radix_leaf_until_gpu_copy_completes() {
+    // Tiny KV pool (12 blocks * 16 = 192 tokens) with tail snapshots enabled.
+    let kv = PagedKvPool::new(12, 16, true);
+    let mut s = ContinuousScheduler::new(kv, ACTIVE, 4, 4096, 4096, true, 0, 0, vec![63])
+        .with_hybrid_prefix_cache(PREFIX_START, 16)
+        .with_tail_snapshots(true);
+
+    // Run request 1 (80 prompt + 20 generated -> tail checkpoint at 96 tokens = 6 blocks).
+    // Leave pending tail save queued (not yet executed by GPU worker).
+    let p1 = prompt(80, 17);
+    let _ = steps(&mut s, 1, p1, 20);
+    assert!(
+        !s.pending_tail_saves.is_empty(),
+        "answer tail save must be queued until next GPU step executes it"
+    );
+    let (_, pending_dst, _) = s.pending_tail_saves[0];
+    let pending_hash = s
+        .pending_tail_save_pins
+        .iter()
+        .find(|&&(slot, _, _)| slot == pending_dst)
+        .map(|&(_, h, pinned_kv)| {
+            assert!(pinned_kv, "pending tail save must pin KV radix leaf");
+            h
+        })
+        .expect("pending tail save pin must exist");
+
+    // Enqueue a second unrelated prompt (80 tokens = 5 blocks) forcing KV pressure; because
+    // the pending tail-save leaf is pinned in UnifiedRadixCache, its KV block + GDN slot cannot
+    // be evicted before the next step drains `pending_tail_saves`!
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    s.enqueue(request(2, prompt(80, 91), 1, tx2));
+    let Some(ScheduledWork::Standard(step2)) = s.schedule_next() else {
+        panic!("expected step for req 2");
+    };
+    assert!(
+        step2
+            .tail_saves
+            .iter()
+            .any(|&(_, dst, _)| dst == pending_dst),
+        "pending tail save must still be intact and dispatched on next step"
+    );
+    assert!(
+        s.hybrid_cache
+            .as_ref()
+            .is_some_and(|hc| hc.contains(pending_hash)),
+        "pending tail-save checkpoint must not be invalidated before GPU execution"
+    );
+    s.commit_step(&step2, &vec![7i32; step2.seqs.len()], &tokenizer());
+    assert!(
+        !s.pending_tail_save_pins
+            .iter()
+            .any(|&(slot, _, _)| slot == pending_dst),
+        "req 1 tail save pin must be released after step commit"
+    );
+}
+
+#[test]
+fn pure_sliding_window_cache_skips_state_unit_eviction_of_global_kv() {
+    let kv = PagedKvPool::new(64, 16, true);
+    let mut s = ContinuousScheduler::new(kv, ACTIVE, 4, 4096, 4096, true, 0, 0, vec![63])
+        .with_hybrid_prefix_cache_kind(PREFIX_START, 2, true)
+        .with_tail_snapshots(true);
+    let p1 = prompt(80, 1);
+    let p2 = prompt(80, 100);
+    let p3 = prompt(80, 200);
+    let _ = run(&mut s, 1, p1.clone(), 1);
+    let _ = run(&mut s, 2, p2, 1);
+    let _ = run(&mut s, 3, p3, 1);
+    // Even though SWA snapshot slots (cap=2) evicted p1's state, Global KV blocks MUST remain
+    // resident in L1 RadixCache (not destroyed by state-unit eviction).
+    assert!(
+        s.kv_pool.match_prompt_prefix_blocks(&p1) >= 4,
+        "pure SWA models must not unit-evict Global KV when SWA snapshot slots roll over"
+    );
+}
+
+#[test]
+fn prefill_lane_defers_prompts_with_premix_l2_state_hit_to_main_path() {
+    let kv = PagedKvPool::new(256, 16, true);
+    let mut s = ContinuousScheduler::new(kv, ACTIVE, 4, 4096, 4096, true, 0, 1, vec![])
+        .with_hybrid_prefix_cache(PREFIX_START, 1)
+        .with_l2_state_cache(4)
+        .with_prefill_lane(onecat_plan::PrefillLanePlan {
+            enabled: true,
+            restricted_sms: 16,
+            full_sms: 64,
+            min_prompt_tokens: 64,
+            chunk_restricted: 64,
+            chunk_full: 64,
+            max_concurrent_jobs: 2,
+            prefer_main_when_idle: false,
+            estimated_vram_reserve_bytes: 0,
+            disabled_reason: None,
+        });
+
+    // Seed p1 (128 tokens) into L1 GDN slot 0, then push p2 (128 tokens) to demote p1's state
+    // into Premix CPU L2 state cache while keeping p1's KV blocks warm in GPU L1.
+    let p1 = prompt(128, 7);
+    let p2 = prompt(128, 55);
+    let _ = run(&mut s, 1, p1.clone(), 1);
+    let _ = run(&mut s, 2, p2, 1);
+    assert!(
+        s.l2_state_metrics().used >= 1,
+        "p1 state must be demoted to Premix L2 state cache"
+    );
+
+    // Enqueue p1_ext (p1 + 128 new tokens = 256 tokens >= min_prompt_tokens).
+    // `try_admit_to_lane` MUST reject it so Main Path runs `StateL2PromoteOp` first!
+    let mut p1_ext = p1;
+    p1_ext.extend(prompt(128, 88));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    s.enqueue(request(3, p1_ext, 1, tx));
+    assert_eq!(
+        s.try_admit_to_lane(),
+        0,
+        "Prefill Lane must not admit a prompt requiring Premix L2 state promotion"
+    );
 }

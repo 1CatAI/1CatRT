@@ -8,11 +8,11 @@ use std::sync::atomic::AtomicI64;
 use anyhow::{Context, Result};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::mem::{MmapReadOnly, decode_fp8_row_lut};
+use onecat_ops::mem::decode_fp8_row_lut;
 use onecat_ops::norm_hc as ops_hc;
 use onecat_ops::{
     DeviceMutPtr, DevicePtr, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc, OnecatHcNormDesc,
-    OnecatNgramDilatedConvDesc, OnecatNgramGateDesc, OnecatStream, Session,
+    OnecatNgramGateDesc, OnecatStream, Session,
 };
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -20,6 +20,7 @@ use tracing::info;
 use crate::LinearWeight;
 
 use super::linear::{linear_forward_fast, pack_m8_concat};
+use super::ple_lock::{lock_table_when_warm, open_shared_table};
 use super::shared::Qwen4ExecView;
 use super::types::{PleScratch, PleShared, PleTable};
 use super::{
@@ -109,7 +110,7 @@ pub(super) fn init_ple_state(
         .checked_mul(ple_row_dim)
         .filter(|&n| n > 0)
         .ok_or_else(|| anyhow::anyhow!("invalid PLE table shape {ple_num_rows}x{ple_row_dim}"))?;
-    let mmap = MmapReadOnly::open_random(&table_path).with_context(|| {
+    let mmap = open_shared_table(&table_path).with_context(|| {
         format!(
             "failed to mmap local PLE sidecar '{}'",
             table_path.display()
@@ -126,6 +127,7 @@ pub(super) fn init_ple_state(
     );
     if rank == 0 {
         start_ple_prefetch_if_cold(&table_path, &mmap);
+        lock_table_when_warm(&table_path, &mmap);
     }
 
     let mut multipliers = [0i64; 3];
@@ -300,7 +302,13 @@ impl PleShared {
         let emb_dim = 16 * self.table.row_dim;
         let slot_idx = {
             let ple_yield = PlePrefetchYieldGuard::enter();
-            let use_parallel = (ple_yield.is_active() && num_tokens > 16) || num_tokens >= 256;
+            let table_unlocked = self.table.mmap.locked_bytes() < self.table.mmap.len();
+            // When the 20 GB PLE n-gram table is NOT locked in RAM (e.g. Docker default memlock),
+            // even short multi-turn incremental prefills (8..255 tokens = 128..4080 random 4KB
+            // lookups) benefit dramatically from parallel fanout across NVMe/NAS queue depth.
+            let use_parallel = (table_unlocked && num_tokens >= 8)
+                || (ple_yield.is_active() && num_tokens > 16)
+                || num_tokens >= 256;
             let (slot_idx, h_buf) = ops_mem::pinned_ring_acquire_slice::<u16>(
                 &mut scratch.pinned_ring,
                 num_tokens * emb_dim,
@@ -727,24 +735,14 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         }
-        // Dilated causal Conv1D (d=3, k=4, state=9) + SiLU + hyper += gated_val + conv_out
-        ops_hc::ngram_embed_dilated_conv_add_fp16(
-            &OnecatNgramDilatedConvDesc {
-                conv_in: self.scratch.d_hc_normed.as_ptr(),
-                gated_value: ple_scratch.d_gated_val.as_ptr(),
-                conv_weight: ple.conv_weight.as_ptr(),
-                conv_state: ple.conv_state.as_mut_ptr(),
-                state_slots: state_slots_ptr.as_typed_ptr::<i32>(),
-                out_state_slots: out_state_slots.as_typed_ptr::<i32>(),
-                query_start_loc: query_start_loc_ptr.as_typed_ptr::<i32>(),
-                hyper_inout: self.scratch.d_hyper.as_mut_ptr(),
-                num_seqs,
-                num_tokens,
-                channels: self.shared.hyper_dim,
-            },
+        self.ple_dilated_conv(
+            ple,
+            &ple_scratch.d_gated_val,
+            num_seqs,
+            num_tokens,
+            [state_slots_ptr, out_state_slots, query_start_loc_ptr],
             stream,
-        )?;
-        Ok(())
+        )
     }
 }
 
@@ -759,7 +757,7 @@ mod tests {
         let name = format!("onecat_ple_par_{}.bin", std::process::id());
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, &bytes).unwrap();
-        let mmap = MmapReadOnly::open_random(&path).unwrap();
+        let mmap = Arc::new(ops_mem::MmapReadOnly::open_random(&path).unwrap());
         let _ = std::fs::remove_file(&path);
         let table = PleTable {
             mmap,

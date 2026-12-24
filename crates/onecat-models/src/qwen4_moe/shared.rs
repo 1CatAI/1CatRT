@@ -8,9 +8,10 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatStream, Session};
-use onecat_plan::{AccelDecision, LmHeadAccelPolicy};
+use onecat_plan::{AccelDecision, LmHeadAccelPolicy, QsaIndexLayout};
 use onecat_weights::WeightArena;
 
+use crate::blocks::SplitSave;
 use crate::blocks::{
     DcpAttentionState, HybridGdnPool, PagedKvArena, TieredKvLaneScratch, TieredKvShared,
     UnifiedLmHead, VisionBridge, VocabParallelEmbed,
@@ -60,6 +61,7 @@ pub(super) struct Qwen4Shared {
     pub(super) qsa_indexer_budget: i32,
     pub(super) qsa_page_size_idx: i32,
     pub(super) qsa_topk_num_pages: i32,
+    pub(super) qsa_index: QsaIndexLayout,
     pub(super) has_qsa_indexer: bool,
     pub(super) gdn_sigmoid_output_gate: bool,
     pub(super) qsa_ring_slot_bytes: usize,
@@ -252,6 +254,7 @@ pub(super) struct Qwen4ExecView<'a> {
     pub(super) df_aux_taps: Option<&'a [DeviceBuffer]>,
     pub(super) allow_verify_gdn_3in1: bool,
     pub(super) sp_hc_graph_safe: bool,
+    pub(super) split: Option<SplitSave>,
 }
 
 /// Returns `true` when `run_skinny_*_single_pass` is eligible: strictly on Main Path decode /

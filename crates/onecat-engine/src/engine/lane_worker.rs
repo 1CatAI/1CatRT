@@ -182,6 +182,26 @@ impl LaneWorkerPool {
         self.in_flight.is_some() && self.pending_ranks.load(Ordering::Acquire) == 0
     }
 
+    /// For a coordinator without Main work. Sleeps until the chunk in flight is back or a client
+    /// or control message arrives. Cancellation wakes nobody, so 2 ms at most.
+    pub(super) fn wait_chunk(pool: &Option<Self>, shared: &SharedState, deadline: Option<Instant>) {
+        let Some(pool) = pool.as_ref().filter(|p| p.is_busy()) else {
+            return;
+        };
+        let mut incoming = shared.incoming.lock();
+        if !pool.has_ready_chunk()
+            && incoming.is_empty()
+            && !shared.has_control.load(Ordering::Acquire)
+            && !shared.shutdown.load(Ordering::Acquire)
+        {
+            let limit = std::time::Duration::from_millis(2);
+            let timeout = deadline.map_or(limit, |d| {
+                d.saturating_duration_since(Instant::now()).min(limit)
+            });
+            shared.wake.wait_for(&mut incoming, timeout);
+        }
+    }
+
     #[inline]
     pub(super) fn plan(&self) -> &PrefillLanePlan {
         &self.plan
@@ -228,15 +248,14 @@ impl LaneWorkerPool {
             bail!("Prefill Lane pool cannot dispatch while suspended or busy");
         }
         let shared = Arc::new(chunk);
+        // Add: a rank that answered the last chunk may still be about to count itself off.
         self.pending_ranks
-            .store(self.rank_txs.len(), Ordering::Release);
-        if let Err(e) = self.send_all("dispatch", || LaneCmd::ExecuteChunk {
+            .fetch_add(self.rank_txs.len(), Ordering::AcqRel);
+        // A pool that fails to send is never used for another chunk.
+        self.send_all("dispatch", || LaneCmd::ExecuteChunk {
             chunk: Arc::clone(&shared),
             tier,
-        }) {
-            self.pending_ranks.store(0, Ordering::Release);
-            return Err(e);
-        }
+        })?;
         self.in_flight = Some(InFlightLaneChunk {
             req_id,
             next_computed_tokens,
@@ -421,14 +440,39 @@ impl LaneWorkerPool {
         if self.handles.is_empty() {
             return;
         }
-        if self.in_flight.is_some() {
-            let _ = self.wait_in_flight();
+        let mut timed_out = false;
+        if let Some(in_flight) = self.in_flight.take() {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            for (rank, rx) in self.rank_rxs.iter().enumerate() {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rx.recv_timeout(rem).is_err() {
+                    tracing::error!(
+                        rank,
+                        req_id = in_flight.req_id,
+                        "Prefill Lane rank hung during shutdown wait; detaching worker thread"
+                    );
+                    timed_out = true;
+                    break;
+                }
+            }
         }
         for tx in &self.rank_txs {
             let _ = tx.send(LaneCmd::Shutdown);
         }
-        for h in self.handles.drain(..) {
-            let _ = h.join();
+        if timed_out {
+            self.handles.clear();
+        } else {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            for h in self.handles.drain(..) {
+                while !h.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if h.is_finished() {
+                    let _ = h.join();
+                } else {
+                    tracing::error!("Prefill Lane worker thread timed out during shutdown join");
+                }
+            }
         }
         self.rank_txs.clear();
         self.rank_rxs.clear();
@@ -513,6 +557,9 @@ fn lane_worker_main(
             return;
         }
         Err(e) => {
+            if let Some(ref c) = lane_comm {
+                let _ = onecat_ops::comm::abort(c);
+            }
             let _ = init_tx.send(Err(e));
             drop((runner, part_restricted, lane_comm, lane_sess));
             return;
@@ -529,9 +576,15 @@ fn lane_worker_main(
                         PrefillLaneTier::Full => part_full.stream(),
                         PrefillLaneTier::Restricted => part_restricted.stream(),
                     };
-                    r.execute_lane_chunk(sess, lane_comm.as_ref(), &chunk, stream)
-                        .and_then(|()| stream_sync(stream).map_err(anyhow::Error::from))
-                        .map_or_else(LaneAck::Err, |()| LaneAck::Ok)
+                    let res = r
+                        .execute_lane_chunk(sess, lane_comm.as_ref(), &chunk, stream)
+                        .and_then(|()| stream_sync(stream).map_err(anyhow::Error::from));
+                    if res.is_err()
+                        && let Some(ref c) = lane_comm
+                    {
+                        let _ = onecat_ops::comm::abort(c);
+                    }
+                    res.map_or_else(LaneAck::Err, |()| LaneAck::Ok)
                 }
                 _ => LaneAck::Err(anyhow::anyhow!("Prefill Lane rank {rank} is suspended")),
             },
@@ -558,6 +611,11 @@ fn lane_worker_main(
                     stream_sync(lane_init_stream)?;
                     Ok(())
                 })();
+                if res.is_err()
+                    && let Some(ref c) = lane_comm
+                {
+                    let _ = onecat_ops::comm::abort(c);
+                }
                 lane_sess = Some(s);
                 runner = Some(r);
                 res.map_or_else(LaneAck::Err, |()| LaneAck::Ok)

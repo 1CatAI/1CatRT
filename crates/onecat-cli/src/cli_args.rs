@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use onecat_plan::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
-    PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
+    PdRole, QsaIndexMode, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
+    ShortPromptChunking,
 };
 
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
@@ -36,6 +37,23 @@ pub(crate) struct SchedulerCliArgs {
     /// Keeps the existing hardware requirements and restricted chunk size.
     #[arg(long)]
     pub(crate) compact_prefill_lane: bool,
+    /// QSA page index storage: `replicated-fp16` (default), `sharded-fp16`, or `sharded-int8`.
+    /// Shards need TP2 or TP4 and free index VRAM for KV. INT8 also rounds the index.
+    #[arg(long, default_value = "replicated-fp16")]
+    pub(crate) qsa_index: String,
+    /// Disable the Same-GPU Mini-PD Prefill Lane and prefill every prompt on the main stream.
+    #[arg(long)]
+    pub(crate) no_prefill_lane: bool,
+    /// Prefill chunk (tokens) for short prompts; needs --short-prompt-threshold and must not
+    /// exceed the prefill chunk the plan resolves. Aimed at pipeline parallelism (--pp > 1), where
+    /// short prompts can finish sooner in small chunks; long prompts keep the full
+    /// --prefill-chunk. Omitted: every prompt uses --prefill-chunk.
+    #[arg(long)]
+    pub(crate) short_prompt_chunk: Option<usize>,
+    /// Longest prompt (tokens, all prompt tokens count) that is prefilled in --short-prompt-chunk
+    /// pieces; needs --short-prompt-chunk.
+    #[arg(long)]
+    pub(crate) short_prompt_threshold: Option<usize>,
 }
 
 impl SchedulerCliArgs {
@@ -66,7 +84,13 @@ impl SchedulerCliArgs {
             prefix_state_vram_ratio: self.prefix_state_vram_ratio,
             pd_role: PdRole::parse_str(&self.pd_role)?,
             compact_prefill_lane: self.compact_prefill_lane,
+            qsa_index: QsaIndexMode::parse_str(&self.qsa_index)?,
             auto_l2_state_pool,
+            prefill_lane: !self.no_prefill_lane,
+            short_prompt_chunking: ShortPromptChunking::from_flags(
+                self.short_prompt_chunk,
+                self.short_prompt_threshold,
+            )?,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -120,6 +144,8 @@ impl BenchPrefixMode {
 pub(crate) enum Commands {
     /// Render MiniMax-H3-Image INT8 or NVFP4 prompts as PNG files on V100 GPUs.
     Image(crate::image::ImageArgs),
+    /// Render MiniMax-H3 Ref2VA 8-step Turbo videos + native 32 kHz stereo audio on V100 GPUs.
+    Video(crate::video::VideoArgs),
     /// Probe all V100 GPUs, verify C ABI, SM clocks, ECC, and NVLink full-mesh topology.
     Doctor {
         #[arg(long, default_value_t = 1200)]
@@ -143,6 +169,9 @@ pub(crate) enum Commands {
         dspark_dir: Option<PathBuf>,
         #[arg(long)]
         embed_from: Option<PathBuf>,
+        /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF `--model` (image input).
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
         /// Tensor parallel size (default: auto-detected from .1cw pack, --devices, or visible SM70 GPUs).
         #[arg(long)]
         tp: Option<usize>,
@@ -218,6 +247,9 @@ pub(crate) enum Commands {
         dspark_dir: Option<PathBuf>,
         #[arg(long)]
         embed_from: Option<PathBuf>,
+        /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF `--model` (image input).
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
         #[arg(long)]
         qpn2: bool,
         #[arg(long)]
@@ -251,6 +283,8 @@ pub(crate) enum Commands {
         artifact: PathBuf,
         #[arg(long)]
         strict: bool,
+        #[arg(long, default_value = "auto")]
+        arch: String,
         #[arg(long, default_value_t = 128)]
         max_regs: u64,
         #[arg(long, default_value_t = 0)]
@@ -319,6 +353,9 @@ pub(crate) enum Commands {
         dspark_dir: Option<PathBuf>,
         #[arg(long)]
         embed_from: Option<PathBuf>,
+        /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF `--model` (image input).
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
         #[arg(long)]
         model: PathBuf,
         #[arg(long)]
@@ -403,6 +440,9 @@ pub(crate) enum Commands {
         dspark_dir: Option<PathBuf>,
         #[arg(long)]
         embed_from: Option<PathBuf>,
+        /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF `--model` (image input).
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
         #[arg(long)]
         model: PathBuf,
         #[arg(long, alias = "served-model-name")]

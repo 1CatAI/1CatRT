@@ -8,12 +8,13 @@ use onecat_ops::DeviceInfo;
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
 use crate::compute_dynamic_prefix_gdn_slots_plan;
-use crate::config::{EngineConfig, KvCodecKind};
+use crate::config::EngineConfig;
 use crate::lane_policy::LanePolicy;
 use crate::model_config::{ModelConfig, QuantScheme};
+use crate::qsa_index::{QSA_INDEX_DIM, QsaIndexMode};
 
 use super::vram_budget::{
-    CandidateEval, GIB, MIB, TIGHT_POST_BASE_BYTES, bytes_per_linear_param,
+    CachePolicy, CandidateEval, GIB, MIB, TIGHT_POST_BASE_BYTES, bytes_per_linear_param,
     estimate_dcp_scratch_bytes, gdn_slot_bytes_per_rank, target_min_kv_bytes,
 };
 
@@ -26,7 +27,7 @@ pub(crate) fn evaluate_qwen4_single(
     first_gpu: &DeviceInfo,
     lane_policy: LanePolicy,
     spec_budget: (SpecAccelPolicy, usize),
-    prefix_ratio: f32,
+    (prefix_ratio, qsa_index): CachePolicy,
     dcp_size: usize,
     prefill_chunk: usize,
     total_vram_bytes: u64,
@@ -38,12 +39,26 @@ pub(crate) fn evaluate_qwen4_single(
     let tp = config.tp_size.max(1);
     let num_gdn_layers = model_cfg.num_gdn_layers();
     let num_kv_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size.max(1));
-    let has_qsa_indexer = pack_probe.map_or(model_cfg.has_qsa_layers(), |p| p.has_qsa_indexer);
-    // On tight <24 GiB GPUs (#1930, #1951), reserve physical VRAM for post-query CUDA/cuBLAS/Comm
-    // init + post-KV unbudgeted decode packs (m8 attn/GDN, sw_packed, SamplerBuffers) + 768 MiB
-    // runtime churn headroom so `plan` stays aligned with post-load `buffers.rs` and never pushes
-    // 16 GiB cards to 98% physical occupancy at `--gpu-memory-util 0.90`.
-    let tight_vram_cap = if total_vram_bytes > 0 && total_vram_bytes < 24 * GIB {
+    let has_qsa_indexer = model_cfg.has_qsa_indexer(pack_probe);
+    let has_dflash2 = spec_policy == SpecAccelPolicy::DFlash2Parallel && mtp_steps > 0;
+    let has_vision = pack_probe.map_or(
+        model_cfg.architecture.contains("ConditionalGeneration")
+            && crate::vision_switch::vision_switched_on(),
+        |p| p.has_vision_weights,
+    );
+    let df_head_dim = if has_dflash2 {
+        Some(pack_probe.and_then(|p| p.df_kv_geom).map_or(128, |g| g.2))
+    } else {
+        None
+    };
+    let native_ctx = if model_cfg.max_position_embeddings > 0 {
+        model_cfg.max_position_embeddings
+    } else {
+        32_768
+    };
+    // Mirror `qwen4_moe::buffers::post_kv_physical_headroom_bytes` + CUDA init on ALL GPUs
+    // (removing the <24 GiB cliff so 32 GiB V100 TP1 INT8 never over-commits KV to 0 blocks).
+    let base_post_kv_reserve = {
         let gdn_qkv = model_cfg.gdn_qkv_dim() / tp;
         let gdn_v = model_cfg.gdn_v_dim() / tp;
         let h = model_cfg.hidden_size;
@@ -55,19 +70,101 @@ pub(crate) fn evaluate_qwen4_single(
                 * (((3 * q_dim + 2 * kv_dim + idx_dim) * h + 128 * 1024) as u64);
         let sw_pack =
             ((num_kv_layers + num_gdn_layers) as u64) * ((4 / tp).clamp(1, 4) as u64) * MIB;
-        // Post-query CUDA/cuBLAS/Comm init (~350 MiB) + SamplerBuffers/Comm warmup (280 MiB) + 768 MiB margin.
-        let fixed_reserve = (350 + 280 + 768) * MIB;
-        free_vram_bytes.saturating_sub(
-            attn_m8
-                .saturating_add(sw_pack)
-                .saturating_add(fixed_reserve),
-        )
-    } else {
-        free_vram_bytes
+        let safety = if total_vram_bytes > 0 && total_vram_bytes < 24 * GIB {
+            768 * MIB
+        } else {
+            384 * MIB
+        };
+        // Post-query CUDA/cuBLAS/Comm init (~350 MiB) + SamplerBuffers/Comm warmup (280 MiB) + safety.
+        attn_m8
+            .saturating_add(sw_pack)
+            .saturating_add((350 + 280) * MIB + safety)
     };
-    let usable_vram_bytes = requested_bytes.min(tight_vram_cap);
+    let ctx_aux_reserve = |ctx_tokens: usize| -> u64 {
+        let extra_aux =
+            crate::post_kv_aux_headroom_bytes(ctx_tokens, df_head_dim, has_vision) as u64;
+        // Target 1D RoPE table (`[ctx, rotary_dim]` FP32, rotary_dim = head_dim / 4 = 64).
+        let rotary_dim = (model_cfg.head_dim / 4).max(64) as u64;
+        let target_rope = (ctx_tokens.max(4096) as u64)
+            .saturating_mul(rotary_dim)
+            .saturating_mul(4);
+        extra_aux.saturating_add(target_rope)
+    };
+    let eval_with_ctx = |ctx_for_aux: usize| -> CandidateEval {
+        let physical_cap = free_vram_bytes
+            .saturating_sub(base_post_kv_reserve.saturating_add(ctx_aux_reserve(ctx_for_aux)));
+        let usable_vram_bytes = requested_bytes.min(physical_cap);
+        evaluate_qwen4_single_with_usable(
+            config,
+            model_cfg,
+            first_gpu,
+            lane_policy,
+            spec_budget,
+            (prefix_ratio, qsa_index),
+            dcp_size,
+            prefill_chunk,
+            total_vram_bytes,
+            usable_vram_bytes,
+            has_dflash2,
+            has_qsa_indexer,
+            num_kv_layers,
+            num_gdn_layers,
+            pack_probe,
+        )
+    };
+    let max_rope_ctx = native_ctx.max(1_048_576);
+    let pass1 = eval_with_ctx(4096);
+    let c_hi = pass1
+        .vram
+        .kv_capacity_tokens
+        .min(max_rope_ctx)
+        .max(config.block_size);
+    if c_hi <= 4096 {
+        return pass1;
+    }
+    // Monotonic fixed-point pass: charge exact RoPE + DFlash2 RoPE headroom for `c_hi` so
+    // INT8/TQ4 auto-context converges to a physically feasible KV budget without 0-block OOM
+    // while keeping `cap` vs `cap + 1` strictly monotonic.
+    let pass_hi = eval_with_ctx(c_hi);
+    let c_lo = pass_hi.vram.kv_capacity_tokens;
+    let rope_ctx = if config.max_context > 0 {
+        if config.max_context <= c_lo {
+            config.max_context
+        } else {
+            return pass_hi;
+        }
+    } else if native_ctx >= c_hi {
+        return pass_hi;
+    } else {
+        native_ctx
+    }
+    .max(config.block_size);
+    if rope_ctx <= 4096 {
+        return pass1;
+    }
+    eval_with_ctx(rope_ctx)
+}
 
-    let has_dflash2 = spec_policy == SpecAccelPolicy::DFlash2Parallel && mtp_steps > 0;
+#[allow(clippy::too_many_arguments)]
+fn evaluate_qwen4_single_with_usable(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    first_gpu: &DeviceInfo,
+    lane_policy: LanePolicy,
+    spec_budget: (SpecAccelPolicy, usize),
+    (prefix_ratio, qsa_index): CachePolicy,
+    dcp_size: usize,
+    prefill_chunk: usize,
+    total_vram_bytes: u64,
+    usable_vram_bytes: u64,
+    has_dflash2: bool,
+    has_qsa_indexer: bool,
+    num_kv_layers: usize,
+    num_gdn_layers: usize,
+    pack_probe: Option<OnecwPackProbe>,
+) -> CandidateEval {
+    let (_spec_policy, mtp_steps) = spec_budget;
+    let tp = config.tp_size.max(1);
     let use_hc = pack_probe.map_or(
         model_cfg.num_experts >= 512 || model_cfg.has_qsa_layers(),
         |p| p.use_hc,
@@ -176,7 +273,7 @@ pub(crate) fn evaluate_qwen4_single(
         model_cfg,
         dcp_size,
         num_kv_layers,
-        has_qsa_indexer,
+        has_qsa_indexer.then_some(qsa_index),
         has_dflash2,
         pack_probe.and_then(|p| p.df_kv_geom),
         mtp_kv_layers,
@@ -289,7 +386,7 @@ fn compute_qwen4_kv_block_bytes(
     model_cfg: &ModelConfig,
     dcp_size: usize,
     local_full_layers: usize,
-    has_qsa_indexer: bool,
+    qsa_index: Option<QsaIndexMode>,
     has_dflash2: bool,
     df_kv_geom: Option<(usize, usize, usize)>,
     mtp_kv_layers: usize,
@@ -307,18 +404,14 @@ fn compute_qwen4_kv_block_bytes(
     };
     let dcp_div = dcp_size.max(1) as u64;
     let main_bytes = (qsa_layers * 2 * (data_per_kv + scale_per_kv)) / dcp_div;
-    let qsa_idx_bytes = if has_qsa_indexer {
-        (qsa_layers + mtp_kv_layers as u64) * (block_size / 4).max(1) * 256
-    } else {
-        0
-    };
+    let qsa_idx_bytes = qsa_index.map_or(0, |mode| {
+        let block = mode.block_bytes(config.tp_size, config.block_size, QSA_INDEX_DIM);
+        (qsa_layers + mtp_kv_layers as u64) * block as u64
+    });
     let (spec_kv_bytes, df_kv_bytes) = if has_dflash2 {
-        // Mirror `qwen4_moe::buffers::effective_df_kv_codec`: DFlash2 retains INT8 under TQ4-NC.
-        let df_codec = if config.kv_codec == KvCodecKind::Tq4Nc {
-            KvCodecKind::Int8PerTokenHead
-        } else {
-            config.kv_codec
-        };
+        // Use the canonical architecture-level draft KV codec policy (`Tq4Nc -> Int8PerTokenHead`).
+        let df_codec =
+            crate::host_kv_budget::resolve_dflash2_draft_kv_codec(config.kv_codec, true, false);
         let (df_layers, df_kv_total, df_hd) =
             df_kv_geom.unwrap_or((5, model_cfg.num_key_value_heads, 128));
         let df_local_kv = (df_kv_total / config.tp_size.max(1)).max(1) as u64;
@@ -561,4 +654,96 @@ fn estimate_moe_prepack_ws(
         need = need.max(w13.max(w2));
     }
     need
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use onecat_ops::DeviceInfo;
+    use serde_json::json;
+
+    use crate::{EngineConfig, KvCodecKind, ModelConfig, SM70ExecutionPlan};
+
+    use super::{GIB, MIB};
+
+    #[test]
+    fn qwen4_35b_tp1_int8_on_32gb_reserves_post_kv_headroom_and_rope_fixed_point() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "onecat_q4_tp1_int8_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let manifest = serde_json::to_vec(&json!({
+            "format": "1cw_v1", "model_arch": "qwen4_moe", "rank": 0,
+            "world_size": 1, "tp_size": 1, "pp_size": 1,
+            "arena_bytes": 21 * GIB + 512 * MIB, "data_bytes": 0,
+            "tensors": [
+                {"name": "dflash2.meta", "offset": 0, "nbytes": 256, "dtype": "int32", "layout": "row_major", "shape": [1]},
+                {"name": "dflash2.fc.weight", "offset": 0, "nbytes": 256, "dtype": "fp16", "layout": "row_major", "shape": [1]},
+                {"name": "visual.patch_embed.weight", "offset": 0, "nbytes": 256, "dtype": "fp16", "layout": "row_major", "shape": [1]}
+            ]
+        }))
+        .unwrap();
+        let mut hdr = [0u8; 80];
+        hdr[0..8].copy_from_slice(b"1CW00001");
+        hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&80u32.to_le_bytes());
+        hdr[16..24].copy_from_slice(&80u64.to_le_bytes());
+        hdr[24..32].copy_from_slice(&(manifest.len() as u64).to_le_bytes());
+        let data_off = (80u64 + manifest.len() as u64).next_multiple_of(4096);
+        hdr[32..40].copy_from_slice(&data_off.to_le_bytes());
+        let mut buf = Vec::with_capacity(data_off as usize);
+        buf.extend_from_slice(&hdr);
+        buf.extend_from_slice(&manifest);
+        buf.resize(data_off as usize, 0);
+        fs::write(tmp.join("rank0.1cw"), buf).unwrap();
+
+        let hw = vec![DeviceInfo {
+            device_id: 0,
+            sm_major: 7,
+            sm_minor: 0,
+            sm_count: 80,
+            sm_clock_mhz: 1530,
+            mem_clock_mhz: 877,
+            total_vram_bytes: 34_069_626_880,
+            free_vram_bytes: 33_600_000_000,
+            nvlink_peers_mask: 0,
+            ecc_uncorrected: 0,
+            name: "Tesla V100-SXM2-32GB".to_string(),
+        }];
+        let model = ModelConfig::from_json_value(&json!({
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "quantization_config": {"quant_method": "compressed-tensors", "format": "nvfp4-pack-quantized"},
+            "text_config": {
+                "model_type": "qwen4_moe_text", "vocab_size": 248320, "hidden_size": 2048,
+                "intermediate_size": 4096, "num_hidden_layers": 40, "num_attention_heads": 16,
+                "num_key_value_heads": 2, "head_dim": 256, "max_position_embeddings": 1_048_576,
+                "full_attention_interval": 4, "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32, "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128, "num_experts": 256, "num_experts_per_tok": 8,
+                "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+                "mtp_num_hidden_layers": 1
+            }
+        }))
+        .unwrap();
+        let cfg = EngineConfig {
+            tp_size: 1,
+            pack_dir: tmp.clone(),
+            kv_codec: KvCodecKind::Int8PerTokenHead,
+            max_concurrency: 0,
+            mtp_steps: 4,
+            ..EngineConfig::default()
+        };
+        let plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+        let raw_requested =
+            ((hw[0].total_vram_bytes as f64) * f64::from(cfg.gpu_memory_util)) as u64;
+        assert!(plan.vram.usable_vram_bytes < raw_requested);
+        assert!(plan.vram.num_kv_blocks >= 16);
+    }
 }

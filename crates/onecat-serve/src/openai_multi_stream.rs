@@ -80,13 +80,24 @@ impl CompletionOffsetTracker {
 pub(crate) fn format_completion_token_logprob_tracked_with(
     tok: &TokenOutput,
     tracker: &mut CompletionOffsetTracker,
+    return_tokens_as_token_ids: bool,
     mut decode_raw: impl FnMut(i32) -> String,
     decode_slice: impl FnMut(&[i32]) -> String,
 ) -> Option<Value> {
     let lp = tok.logprob_info.as_ref()?;
-    let (token_str, text_offset) =
+    let (decoded_str, text_offset) =
         tracker.next_token_label_and_offset(tok, &mut decode_raw, decode_slice);
-    let top_map = format_completion_top_logprobs_with(lp, decode_raw);
+    let use_token_ids = return_tokens_as_token_ids && tok.token_id >= 0;
+    let token_str = if use_token_ids {
+        format!("token_id:{}", tok.token_id)
+    } else {
+        decoded_str
+    };
+    let top_map = if use_token_ids {
+        format_completion_top_logprobs_with(lp, |tid| format!("token_id:{tid}"))
+    } else {
+        format_completion_top_logprobs_with(lp, decode_raw)
+    };
     Some(json!({
         "text_offset": [text_offset],
         "tokens": [token_str],
@@ -99,10 +110,12 @@ pub(crate) fn format_completion_token_logprob_tracked(
     engine: &OnecatEngine,
     tok: &TokenOutput,
     tracker: &mut CompletionOffsetTracker,
+    return_tokens_as_token_ids: bool,
 ) -> Option<Value> {
     format_completion_token_logprob_tracked_with(
         tok,
         tracker,
+        return_tokens_as_token_ids,
         |tid| engine.decode_raw(&[tid]).unwrap_or_default(),
         |ids| engine.decode(ids).unwrap_or_default(),
     )
@@ -204,6 +217,7 @@ pub(crate) fn unfold_multi_sse(
         prompt_len: usize,
         cached_by_prompt: Vec<Option<usize>>,
         t_submit: Instant,
+        first_payload_t: Option<Instant>,
         last_payload_t: Option<Instant>,
         span: ActiveRequestSpan,
         usage_meta: Option<MultiUsageMeta>,
@@ -219,6 +233,7 @@ pub(crate) fn unfold_multi_sse(
         prompt_len,
         cached_by_prompt: vec![None; prompt_count.max(1)],
         t_submit,
+        first_payload_t: None,
         last_payload_t: None,
         span,
         usage_meta,
@@ -239,7 +254,10 @@ pub(crate) fn unfold_multi_sse(
                 Some(MultiSseMsg::Payload(p)) => {
                     let now = Instant::now();
                     match st.last_payload_t {
-                        None => st.span.record_prefill(now.duration_since(st.t_submit)),
+                        None => {
+                            st.first_payload_t = Some(now);
+                            st.span.record_prefill(now.duration_since(st.t_submit));
+                        }
                         Some(prev) => st.span.record_decode(now.duration_since(prev)),
                     }
                     st.last_payload_t = Some(now);
@@ -281,8 +299,21 @@ pub(crate) fn unfold_multi_sse(
                             .flatten()
                             .sum::<usize>()
                             .min(st.prompt_len);
-                        let usage =
+                        let mut usage =
                             Usage::with_cache(st.prompt_len, total_cached, st.total_completion);
+                        if let Some(ft) = st.first_payload_t {
+                            let ttft_s = ft.duration_since(st.t_submit).as_secs_f64();
+                            let decode_s = st
+                                .last_payload_t
+                                .map_or(0.0, |lt| lt.saturating_duration_since(ft).as_secs_f64());
+                            usage.timings = Some(crate::openai::openai_prompt::UsageTimings {
+                                queue_s: 0.0,
+                                prefill_s: ttft_s,
+                                decode_s,
+                                inference_s: ttft_s + decode_s,
+                                ttft_s,
+                            });
+                        }
                         let serialized = if u.is_completion {
                             serde_json::to_string(&CompletionResponse {
                                 id: u.req_id.clone(),
@@ -317,9 +348,11 @@ pub(crate) fn unfold_multi_sse(
             }
         }
     });
-    Sse::new(sse)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
+    crate::progress_timeout::with_sse_headers(
+        Sse::new(sse)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response(),
+    )
 }
 
 pub(crate) struct MultiChatMeta {
@@ -327,6 +360,7 @@ pub(crate) struct MultiChatMeta {
     pub(crate) model: String,
     pub(crate) created: u64,
     pub(crate) include_usage: bool,
+    pub(crate) continuous_usage_stats: bool,
     pub(crate) prompt_len: usize,
     pub(crate) parser_family: ParserFamily,
     pub(crate) implicit_thinking: bool,
@@ -368,7 +402,7 @@ pub(crate) fn stream_multi_chat_sse(
 ) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<MultiSseMsg>();
     let (cancel_tx, cancel_rx_root) = watch::channel(false);
-    let deadline = tokio::time::Instant::now() + meta.request_timeout;
+    let request_timeout = meta.request_timeout;
     for (choice_idx, mut handle) in handles.into_iter().enumerate() {
         let tx_c = tx.clone();
         let mut cancel_rx = cancel_rx_root.clone();
@@ -390,15 +424,14 @@ pub(crate) fn stream_multi_chat_sse(
                 meta.tool_schemas.clone(),
             ),
         )
-        .with_return_token_ids(meta.return_token_ids);
+        .with_return_token_ids(meta.return_token_ids)
+        .with_continuous_usage_stats(meta.continuous_usage_stats);
         driver.defer_tool_error = true;
         tokio::spawn(async move {
             let mut last_tok_t: Option<Instant> = None;
             let mut completion_tokens = 0usize;
             let mut cached_tokens = 0usize;
             let mut error: Option<MultiChoiceError> = None;
-            let sleep = tokio::time::sleep_until(deadline);
-            tokio::pin!(sleep);
             loop {
                 let step = tokio::select! {
                     biased;
@@ -406,8 +439,11 @@ pub(crate) fn stream_multi_chat_sse(
                         handle.cancel();
                         return;
                     }
-                    _ = &mut sleep => Err(()),
-                    res = handle.next_token() => Ok(res),
+                    res = crate::progress_timeout::next_token_with_progress(
+                        &mut handle,
+                        request_timeout,
+                        || engine_c.step_progress_counter(),
+                    ) => res,
                 };
                 match step {
                     Ok(Some(tok)) => {
@@ -524,11 +560,13 @@ pub(crate) struct MultiCompletionMeta {
     pub(crate) model: String,
     pub(crate) created: u64,
     pub(crate) include_usage: bool,
+    pub(crate) continuous_usage_stats: bool,
     pub(crate) prompt_len: usize,
     pub(crate) prompt_count: usize,
     pub(crate) n_per_prompt: usize,
     pub(crate) want_logprobs: bool,
     pub(crate) return_token_ids: bool,
+    pub(crate) return_tokens_as_token_ids: bool,
     pub(crate) echo_prefixes: Vec<String>,
     pub(crate) t_submit: Instant,
     pub(crate) request_timeout: Duration,
@@ -543,7 +581,7 @@ pub(crate) fn stream_multi_completion_sse(
 ) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<MultiSseMsg>();
     let (cancel_tx, cancel_rx_root) = watch::channel(false);
-    let deadline = tokio::time::Instant::now() + meta.request_timeout;
+    let request_timeout = meta.request_timeout;
     let n_per = meta.n_per_prompt.max(1);
     for (choice_idx, mut handle) in handles.into_iter().enumerate() {
         let prompt_idx = choice_idx / n_per;
@@ -556,6 +594,9 @@ pub(crate) fn stream_multi_completion_sse(
         let created = meta.created;
         let want_logprobs = meta.want_logprobs;
         let return_token_ids = meta.return_token_ids;
+        let return_tokens_as_token_ids = meta.return_tokens_as_token_ids;
+        let continuous_usage_stats = meta.continuous_usage_stats;
+        let prompt_len_total = meta.prompt_len;
         let echo_prefix = meta
             .echo_prefixes
             .get(prompt_idx)
@@ -570,8 +611,6 @@ pub(crate) fn stream_multi_completion_sse(
             let mut completion_tokens = 0usize;
             let mut cached_tokens = 0usize;
             let mut error: Option<MultiChoiceError> = None;
-            let sleep = tokio::time::sleep_until(deadline);
-            tokio::pin!(sleep);
             loop {
                 let step = tokio::select! {
                     biased;
@@ -579,8 +618,11 @@ pub(crate) fn stream_multi_completion_sse(
                         handle.cancel();
                         return;
                     }
-                    _ = &mut sleep => Err(()),
-                    res = handle.next_token() => Ok(res),
+                    res = crate::progress_timeout::next_token_with_progress(
+                        &mut handle,
+                        request_timeout,
+                        || engine_c.step_progress_counter(),
+                    ) => res,
                 };
                 match step {
                     Ok(Some(tok)) => {
@@ -628,6 +670,7 @@ pub(crate) fn stream_multi_completion_sse(
                                     &engine_c,
                                     &tok,
                                     &mut offset_tracker,
+                                    return_tokens_as_token_ids,
                                 )
                             })
                             .flatten();
@@ -645,7 +688,13 @@ pub(crate) fn stream_multi_completion_sse(
                                 token_ids,
                                 finish_reason: finish_str,
                             }],
-                            usage: None,
+                            usage: continuous_usage_stats.then(|| {
+                                Usage::with_cache(
+                                    prompt_len_total,
+                                    cached_tokens,
+                                    completion_tokens,
+                                )
+                            }),
                         };
                         if let Ok(p) = serde_json::to_string(&chunk)
                             && tx_c.send(MultiSseMsg::Payload(p)).is_err()

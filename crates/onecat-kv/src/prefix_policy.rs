@@ -99,6 +99,9 @@ pub struct HybridCacheTierMetrics {
 pub enum HybridStateKind {
     /// Dedicated checkpoint snapshot slot in the GPU GDN state pool (disjoint from active slots).
     GdnSlot(i32),
+    /// State snapshot already resident in CPU `HostStateSlab` slot `s`, ready for zero-PCIe
+    /// host-to-host spillover into `L2HostHiCache` when evicted from `L2StateCache`.
+    HostStateSlot(usize),
     /// Compact serialized CPU boundary state (DeepSeek-V4.1 `<= 128`-token C2 + Engram history).
     CompactBoundary(Vec<u8>),
 }
@@ -126,6 +129,8 @@ pub struct HybridPrefixEntry {
     pub token_count: usize,
     pub lru_tick: u64,
     pub ref_count: u32,
+    /// Those of `ref_count` that wait for this checkpoint's own copy to run. They are no readers.
+    pub save_pins: u32,
     pub tier: CheckpointTier,
     /// True when this checkpoint is a shared-prefix fork/split boundary (never demoted to `Superseded`).
     pub is_fork: bool,
@@ -137,8 +142,18 @@ pub struct HybridPrefixEntry {
     pub cost_priority: f64,
     /// First child hash observed extending this checkpoint; a second distinct child proves a true fork.
     pub last_child_hash: Option<u64>,
+    /// The other checkpoint of the same turn (end of its prompt, end of its answer). The next turn
+    /// continues one of the two; the other is then obsolete as well.
+    pub twin: Option<u64>,
     /// Optional logical session identifier for session-aware soft retention (`--enable-session-radix-cache`).
     pub session_id: Option<u64>,
+}
+
+impl HybridPrefixEntry {
+    /// Requests that are restoring this checkpoint now.
+    pub fn readers(&self) -> u32 {
+        self.ref_count.saturating_sub(self.save_pins)
+    }
 }
 
 /// Telemetry snapshot for [`crate::HybridPrefixCache`].
@@ -250,17 +265,13 @@ impl SparseCheckpointPolicy {
 /// Prompts under 1024 tokens quantize to 0 so tiny synthetic entries break ties strictly by LRU.
 #[inline]
 pub(crate) fn prefill_cost_units(rebuild_tokens: usize, is_fork: bool, hit_count: u32) -> f64 {
-    let k = (rebuild_tokens / 1024) as f64;
-    if k == 0.0 {
-        return if is_fork {
-            (hit_count.clamp(1, 32) as f64) * 0.5
-        } else {
-            0.0
-        };
+    let k = (rebuild_tokens as f64) / 1024.0;
+    if rebuild_tokens < 1024 && !is_fork {
+        return 0.0;
     }
-    let base = k + 0.004 * k * k;
+    let base = k.max(0.5) + 0.004 * k * k;
     if is_fork {
-        base * (1.0 + (hit_count.clamp(1, 16) as f64).ln())
+        base * (1.0 + (hit_count.clamp(1, 32) as f64).ln()) + (hit_count.clamp(1, 32) as f64) * 0.5
     } else {
         base
     }
@@ -269,7 +280,7 @@ pub(crate) fn prefill_cost_units(rebuild_tokens: usize, is_fork: bool, hit_count
 #[inline]
 pub(crate) fn boundary_len(state: &HybridStateKind) -> usize {
     match state {
-        HybridStateKind::GdnSlot(_) => 0,
+        HybridStateKind::GdnSlot(_) | HybridStateKind::HostStateSlot(_) => 0,
         HybridStateKind::CompactBoundary(b) => b.len(),
     }
 }
