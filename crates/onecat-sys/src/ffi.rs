@@ -6392,6 +6392,8 @@ crate::onecat_ffi_dispatch! {
         out_ptr: *mut *mut c_void,
         bytes: usize,
     ) -> OnecatStatus;
+    pub fn onecat_host_pages_alloc(out_ptr: *mut *mut c_void, bytes: usize) -> OnecatStatus;
+    pub fn onecat_host_pages_pin(device_id: i32, ptr: *mut c_void) -> OnecatStatus;
     pub fn onecat_graph_cache_create(
         sess: OnecatSession,
         out_cache: *mut OnecatGraphCache,

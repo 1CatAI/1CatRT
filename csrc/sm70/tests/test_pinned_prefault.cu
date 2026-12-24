@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Pinned host memory that is touched before the driver sees it (onecat_pinned_alloc_prefault): zeroed,
 // good for async copies on every GPU, freed by onecat_pinned_free, and short for a GPU that is at work.
+// Its two halves on their own: onecat_host_pages_alloc asks nothing of the driver, onecat_host_pages_pin does.
 
 #include "onecat/runtime.h"
 
@@ -77,6 +78,75 @@ void round_trip(int device, size_t bytes) {
   OK(onecat_pinned_free(h));
   CHECK(cudaHostGetFlags(&flags, h) != cudaSuccess, "the driver still holds the freed memory");
   (void)cudaGetLastError();
+}
+
+// Pages made on a thread that never had a GPU are unknown to the driver until they are pinned, keep what
+// was written to them, serve every GPU afterwards, and are freed alike in both states.
+void pages_then_pin(int gpus) {
+  constexpr size_t kBytes = (size_t{3} << 20) + 77;
+  void* h = nullptr;
+  std::thread([&] { OK(onecat_host_pages_alloc(&h, kBytes)); }).join();
+  CHECK(h != nullptr, "no pages");
+  if (h == nullptr) return;
+  unsigned flags = 0;
+  CHECK(cudaHostGetFlags(&flags, h) != cudaSuccess, "the driver was asked before the pin");
+  (void)cudaGetLastError();
+  auto* b = static_cast<uint8_t*>(h);
+  size_t bad = 0;
+  for (size_t i = 0; i < kBytes; ++i) bad += b[i] != 0;
+  CHECK(bad == 0, "%zu bytes are not zero", bad);
+  for (size_t i = 0; i < kBytes; ++i) b[i] = static_cast<uint8_t>(i * 131);
+  for (int again = 0; again < 2; ++again) OK(onecat_host_pages_pin(gpus - 1, h));
+  CHECK(cudaHostGetFlags(&flags, h) == cudaSuccess, "not pinned");
+  (void)cudaGetLastError();
+  for (int d = 0; d < gpus; ++d) {
+    std::vector<uint8_t> back(kBytes);
+    cudaSetDevice(d);
+    void* dev = nullptr;
+    CHECK(cudaMalloc(&dev, kBytes) == cudaSuccess, "device %d: cudaMalloc", d);
+    CHECK(cudaMemcpyAsync(dev, h, kBytes, cudaMemcpyHostToDevice, nullptr) == cudaSuccess, "h2d");
+    CHECK(cudaMemcpy(back.data(), dev, kBytes, cudaMemcpyDeviceToHost) == cudaSuccess, "d2h");
+    CHECK(cudaDeviceSynchronize() == cudaSuccess, "sync");
+    CHECK(std::memcmp(back.data(), h, kBytes) == 0, "device %d reads other bytes", d);
+    cudaFree(dev);
+  }
+  cudaSetDevice(0);
+  OK(onecat_pinned_free(h));
+  CHECK(cudaHostGetFlags(&flags, h) != cudaSuccess, "the driver still holds the freed memory");
+  (void)cudaGetLastError();
+  OK(onecat_host_pages_alloc(&h, kBytes));
+  OK(onecat_pinned_free(h));  // Never pinned.
+  h = reinterpret_cast<void*>(1);
+  OK(onecat_host_pages_alloc(&h, 0));
+  CHECK(h == nullptr, "zero bytes must give no memory");
+  OK(onecat_host_pages_pin(0, nullptr));
+  CHECK(onecat_host_pages_alloc(nullptr, 4096) == ONECAT_ERR_INVALID_ARG, "null out_ptr");
+  CHECK(onecat_host_pages_pin(0, &flags) == ONECAT_ERR_INVALID_ARG, "foreign memory must be refused");
+}
+
+// What a chunk costs the ranks when all of them pin one at the same moment.
+void pin_together(int gpus) {
+  std::vector<void*> h(gpus, nullptr);
+  std::vector<double> took(gpus, 0);
+  for (void*& p : h) OK(onecat_host_pages_alloc(&p, kChunk));
+  std::atomic<int> waiting{gpus};
+  std::vector<std::thread> ranks;
+  for (int d = 0; d < gpus; ++d) {
+    ranks.emplace_back([&, d] {
+      cudaSetDevice(d);
+      waiting.fetch_sub(1);
+      while (waiting.load() > 0) {
+      }
+      const auto t = Clock::now();
+      OK(onecat_host_pages_pin(d, h[d]));
+      took[d] = ms_since(t);
+    });
+  }
+  for (auto& r : ranks) r.join();
+  double longest = 0;
+  for (double t : took) longest = std::max(longest, t);
+  std::printf("172 MiB of touched pages pinned by %d ranks at once: %.1f ms\n", gpus, longest);
+  for (void* p : h) OK(onecat_pinned_free(p));
 }
 
 __global__ void count_kernel(uint32_t* p, size_t n, size_t stride) {
@@ -165,6 +235,8 @@ int main() {
   CHECK(none == nullptr, "zero bytes must give no memory");
   CHECK(onecat_pinned_alloc_prefault(0, nullptr, 4096) == ONECAT_ERR_INVALID_ARG, "null out_ptr");
   for (size_t bytes : {size_t{1}, size_t{4097}, (size_t{2} << 20) + 5, size_t{43} << 20}) round_trip(n - 1, bytes);
+  pages_then_pin(n);
+  pin_together(n);
   big_block();
   double plain_took = 0, took = 0;
   const double plain = stall_ms(false, &plain_took), touched = stall_ms(true, &took);

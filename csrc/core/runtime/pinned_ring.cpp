@@ -184,9 +184,13 @@ OnecatStatus onecat_pinned_ring_sync_all(OnecatPinnedRing ring) {
 // Pages that are touched first only have to be registered: about 6 ms.
 
 namespace {
+struct Prefaulted {
+  size_t mapped = 0;
+  bool pinned = false;
+};
 std::mutex g_prefaulted_mu;
-std::unordered_map<void*, size_t>& prefaulted_blocks() {
-  static auto* blocks = new std::unordered_map<void*, size_t>();
+std::unordered_map<void*, Prefaulted>& prefaulted_blocks() {
+  static auto* blocks = new std::unordered_map<void*, Prefaulted>();
   return *blocks;
 }
 
@@ -223,7 +227,7 @@ void touch_pages(char* base, size_t bytes, size_t page) {
 
 namespace onecat::detail {
 cudaError_t release_prefaulted(void* ptr, bool* ours) {
-  size_t mapped = 0;
+  Prefaulted block;
   {
     std::lock_guard<std::mutex> lock(g_prefaulted_mu);
     auto it = prefaulted_blocks().find(ptr);
@@ -231,20 +235,18 @@ cudaError_t release_prefaulted(void* ptr, bool* ours) {
     if (!*ours) {
       return cudaSuccess;
     }
-    mapped = it->second;
+    block = it->second;
     prefaulted_blocks().erase(it);
   }
-  const cudaError_t err = cudaHostUnregister(ptr);
-  (void)munmap(ptr, mapped);
+  const cudaError_t err = block.pinned ? cudaHostUnregister(ptr) : cudaSuccess;
+  (void)munmap(ptr, block.mapped);
   return err;
 }
 }  // namespace onecat::detail
 
-extern "C" OnecatStatus onecat_pinned_alloc_prefault(int32_t device_id,
-                                                     void** out_ptr,
-                                                     size_t bytes) {
+extern "C" OnecatStatus onecat_host_pages_alloc(void** out_ptr, size_t bytes) {
   if (out_ptr == nullptr) {
-    onecat::detail::set_last_error("onecat_pinned_alloc_prefault: null out_ptr");
+    onecat::detail::set_last_error("onecat_host_pages_alloc: null out_ptr");
     return ONECAT_ERR_INVALID_ARG;
   }
   *out_ptr = nullptr;
@@ -253,38 +255,76 @@ extern "C" OnecatStatus onecat_pinned_alloc_prefault(int32_t device_id,
   }
   const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
   if (bytes > SIZE_MAX - page) {
-    onecat::detail::set_last_error("onecat_pinned_alloc_prefault: size overflow");
+    onecat::detail::set_last_error("onecat_host_pages_alloc: size overflow");
     return ONECAT_ERR_INVALID_ARG;
   }
   const size_t mapped = (bytes + page - 1) / page * page;
   void* p = mmap(nullptr, mapped, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED) {
-    onecat::detail::set_last_error("onecat_pinned_alloc_prefault: mmap failed");
+    onecat::detail::set_last_error("onecat_host_pages_alloc: mmap failed");
     return ONECAT_ERR_OOM;
   }
   touch_pages(static_cast<char*>(p), mapped, page);
+  std::lock_guard<std::mutex> lock(g_prefaulted_mu);
+  prefaulted_blocks()[p] = {mapped, false};
+  *out_ptr = p;
+  return ONECAT_OK;
+}
+
+extern "C" OnecatStatus onecat_host_pages_pin(int32_t device_id, void* ptr) {
+  if (ptr == nullptr) {
+    return ONECAT_OK;  // Zero bytes.
+  }
+  Prefaulted block;
+  {
+    std::lock_guard<std::mutex> lock(g_prefaulted_mu);
+    const auto it = prefaulted_blocks().find(ptr);
+    if (it == prefaulted_blocks().end()) {
+      onecat::detail::set_last_error(
+          "onecat_host_pages_pin: not memory of onecat_host_pages_alloc");
+      return ONECAT_ERR_INVALID_ARG;
+    }
+    block = it->second;
+  }
+  if (block.pinned) {
+    return ONECAT_OK;
+  }
   cudaError_t err;
   {
     onecat::detail::ScopedDevice sd(device_id);
     err = sd.err != cudaSuccess
               ? sd.err
-              : cudaHostRegister(p, mapped,
+              : cudaHostRegister(ptr, block.mapped,
                                  cudaHostRegisterPortable | cudaHostRegisterMapped);
     void* on_gpu = nullptr;
     if (err == cudaSuccess &&
-        (cudaHostGetDevicePointer(&on_gpu, p, 0) != cudaSuccess || on_gpu != p)) {
+        (cudaHostGetDevicePointer(&on_gpu, ptr, 0) != cudaSuccess || on_gpu != ptr)) {
       // Kernels are given the host pointer, so it has to be the GPUs' pointer too.
-      (void)cudaHostUnregister(p);
+      (void)cudaHostUnregister(ptr);
       err = cudaErrorNotSupported;
     }
   }
   if (err != cudaSuccess) {
-    (void)munmap(p, mapped);
-    return onecat::detail::check_cuda(err, "onecat_pinned_alloc_prefault");
+    return onecat::detail::check_cuda(err, "onecat_host_pages_pin");
   }
   std::lock_guard<std::mutex> lock(g_prefaulted_mu);
-  prefaulted_blocks()[p] = mapped;
-  *out_ptr = p;
+  prefaulted_blocks()[ptr].pinned = true;
   return ONECAT_OK;
+}
+
+extern "C" OnecatStatus onecat_pinned_alloc_prefault(int32_t device_id,
+                                                     void** out_ptr,
+                                                     size_t bytes) {
+  OnecatStatus status = onecat_host_pages_alloc(out_ptr, bytes);
+  if (status != ONECAT_OK) {
+    return status;
+  }
+  status = onecat_host_pages_pin(device_id, *out_ptr);
+  if (status != ONECAT_OK) {
+    bool ours = false;
+    (void)onecat::detail::release_prefaulted(*out_ptr, &ours);
+    *out_ptr = nullptr;
+  }
+  return status;
 }

@@ -25,7 +25,7 @@ pub mod vision;
 
 pub use comm::{DirectPushMailbox, P2pLlHandle};
 pub use host::{HostMutPtr, HostPtr, MmapReadOnly};
-pub use mem::{DeviceMutPtr, DevicePtr, PinnedBuf};
+pub use mem::{DeviceMutPtr, DevicePtr, HostPages, PinnedBuf};
 pub use norm_hc::HcPeerPool;
 
 pub use runtime::{

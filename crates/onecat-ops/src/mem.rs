@@ -426,6 +426,55 @@ impl<T: Copy + Send> Drop for PinnedBuf<T> {
     }
 }
 
+/// Zeroed host memory whose pages are there, but not page-locked before [`HostPages::pin`]. Making it asks
+/// nothing of the driver, so a thread of its own may do it while the GPUs wait for each other.
+pub struct HostPages {
+    /// Freed alike, page-locked or not.
+    mem: PinnedBuf<u8>,
+    pinned: bool,
+}
+
+impl HostPages {
+    pub fn touched(bytes: usize) -> Result<Self> {
+        let mut raw: *mut c_void = ptr::null_mut();
+        check(unsafe { ffi::onecat_host_pages_alloc(&mut raw, bytes) })?;
+        let mem = PinnedBuf {
+            ptr: raw as *mut u8,
+            len: bytes,
+            _marker: PhantomData,
+        };
+        Ok(Self { mem, pinned: false })
+    }
+
+    /// Page-locks the memory for every GPU: a driver call. After an error it stays pageable memory.
+    pub fn pin(&mut self, device_id: i32) -> Result<()> {
+        check(unsafe { ffi::onecat_host_pages_pin(device_id, self.mem.ptr as *mut c_void) })?;
+        self.pinned = true;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+}
+
+impl Deref for HostPages {
+    type Target = PinnedBuf<u8>;
+
+    #[inline]
+    fn deref(&self) -> &PinnedBuf<u8> {
+        &self.mem
+    }
+}
+
+impl DerefMut for HostPages {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut PinnedBuf<u8> {
+        &mut self.mem
+    }
+}
+
 // ============================================================================
 // Safe CUDA Memory, Stream, Event, and PinnedRing Operations
 // ============================================================================

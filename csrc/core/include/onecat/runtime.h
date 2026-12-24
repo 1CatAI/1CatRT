@@ -97,6 +97,11 @@ OnecatStatus onecat_pinned_free(void* ptr);
 // takes seconds instead of most of a minute. Kernels may use the pointer. Freed by onecat_pinned_free.
 OnecatStatus onecat_pinned_alloc_prefault(int32_t device_id, void** out_ptr,
                                           size_t bytes);
+// Its two halves. The first makes ordinary zeroed memory and asks nothing of the driver, so any thread
+// may call it while GPUs wait for each other. The second page-locks that memory, all of it, for every
+// GPU; where it fails the memory stays as it was. onecat_pinned_free frees it, pinned or not.
+OnecatStatus onecat_host_pages_alloc(void** out_ptr, size_t bytes);
+OnecatStatus onecat_host_pages_pin(int32_t device_id, void* ptr);
 
 // ---- Fixed-Bucket CUDA Graph Cache (<2s capture, zero TorchDynamo) ----
 OnecatStatus onecat_graph_cache_create(OnecatSession sess,

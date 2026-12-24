@@ -6,10 +6,12 @@
 //   1. Unbounded per-slot hot-path `cudaHostAlloc` stalls (`RankHiCacheHost::gdn_bufs`), and
 //   2. Startup pinning latency & host RAM lockup when L1 GPU prefix slots never overflow.
 //
-// Chunks are taken on first L1 -> L2 state demotion from a `ChunkFeeder`, a thread that keeps the next
-// one pinned ahead inside a Linux NUMA interleave guard, strictly bounded by
-// `plan.prefix_state.l2_host_bytes_per_rank`. Pinned on the rank threads instead, a chunk of 172 MiB
+// Chunks are taken on first L1 -> L2 state demotion from a `ChunkFeeder`, a thread that keeps the pages of
+// the next one ready inside a Linux NUMA interleave guard, strictly bounded by
+// `plan.prefix_state.l2_host_bytes_per_rank`. Made on the rank threads instead, a chunk of 172 MiB
 // stopped generation on all four GPUs for about half a second (Muse-Glimmer TP4, 4 slots a chunk).
+// The rank threads page-lock it, in lockstep: some drivers take a process-wide lock for that, and a thread
+// that waits for it while one rank's GPU waits for another rank's launch stops them all (#2181).
 
 use anyhow::{Result, bail};
 use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
@@ -17,7 +19,7 @@ use onecat_models::ModelRunner;
 use onecat_models::blocks::PagedKvArena;
 use onecat_ops::host::{reset_thread_numa_policy, set_thread_numa_interleave};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{Event, HostMutPtr, HostPtr, OnecatStream, PinnedBuf, Session, Stream};
+use onecat_ops::{Event, HostMutPtr, HostPages, HostPtr, OnecatStream, Session, Stream};
 use onecat_plan::{ModelConfig, SM70ExecutionPlan};
 use std::sync::mpsc::{Receiver, sync_channel};
 use tracing::{info, warn};
@@ -106,38 +108,10 @@ impl<T: Send + 'static> ChunkFeeder<T> {
     }
 }
 
-/// Host memory chunk for `HostStateSlab`: prefers prefaulted pinned RAM, and degrades
-/// cleanly to pageable heap RAM when `RLIMIT_MEMLOCK` or host pin quota is exhausted mid-run
-/// (`[V-P0-2]`), so L2 caching never kills an active serving engine.
-enum HostChunkBuf {
-    Pinned(PinnedBuf<u8>),
-    Pageable(Vec<u8>),
-}
-
-impl HostChunkBuf {
-    #[inline]
-    fn as_host_mut_ptr(&mut self) -> HostMutPtr {
-        match self {
-            Self::Pinned(b) => b.as_host_mut_ptr(),
-            Self::Pageable(v) => HostMutPtr::from_mut_slice(v),
-        }
-    }
-
-    #[inline]
-    fn as_host_ptr(&self) -> HostPtr {
-        match self {
-            Self::Pinned(b) => b.as_host_ptr(),
-            Self::Pageable(v) => HostPtr::from_slice(v),
-        }
-    }
-
-    #[inline]
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Pinned(b) => b,
-            Self::Pageable(v) => v,
-        }
-    }
+/// The pages of one chunk, for the feeder's thread: no call into the driver.
+fn touched_chunk(bytes: usize) -> Result<HostPages> {
+    let _numa = NumaInterleaveGuard::enter();
+    HostPages::touched(bytes)
 }
 
 /// Per-rank bounded, chunked, lazy-pinned L2 CPU host slab for Premix decoupled prefix states.
@@ -145,8 +119,9 @@ pub(super) struct HostStateSlab {
     slot_bytes: usize,
     max_slots: usize,
     slots_per_chunk: usize,
-    chunks: Vec<Option<HostChunkBuf>>,
-    feeder: ChunkFeeder<HostChunkBuf>,
+    chunks: Vec<Option<HostPages>>,
+    feeder: ChunkFeeder<HostPages>,
+    device_id: i32,
     dma_stream: Stream,
     compute_ready_ev: Event,
     dma_done_ev: Event,
@@ -189,7 +164,7 @@ impl HostStateSlab {
             ceiling_mb = format_args!("{:.1}", (max_slots * slot_bytes) as f64 / (1024.0 * 1024.0)),
             slots_per_chunk,
             auto_enabled = plan.prefix_state.l2_auto_enabled,
-            "initialized lazy-pinned Premix L2 HostStateSlab (one chunk pinned ahead)"
+            "initialized lazy-pinned Premix L2 HostStateSlab (one chunk ready ahead)"
         );
 
         let mut chunks = Vec::with_capacity(num_chunks);
@@ -197,21 +172,8 @@ impl HostStateSlab {
         let chunk_bytes = slots_per_chunk
             .checked_mul(slot_bytes)
             .ok_or_else(|| anyhow::anyhow!("HostStateSlab chunk byte size overflow"))?;
-        let device_id = sess.device_id();
-        let feeder = ChunkFeeder::start(format!("state-pin-{rank}"), num_chunks, move || {
-            let _numa = NumaInterleaveGuard::enter();
-            match PinnedBuf::prefaulted(device_id, chunk_bytes) {
-                Ok(buf) => Ok(HostChunkBuf::Pinned(buf)),
-                Err(e) => {
-                    warn!(
-                        rank,
-                        chunk_mb = chunk_bytes / (1024 * 1024),
-                        error = %e,
-                        "HostStateSlab pinned alloc failed (check ulimit -l); degrading chunk to pageable host RAM"
-                    );
-                    Ok(HostChunkBuf::Pageable(vec![0u8; chunk_bytes]))
-                }
-            }
+        let feeder = ChunkFeeder::start(format!("state-pages-{rank}"), num_chunks, move || {
+            touched_chunk(chunk_bytes)
         })?;
         Ok(Some(Self {
             slot_bytes,
@@ -219,6 +181,7 @@ impl HostStateSlab {
             slots_per_chunk,
             chunks,
             feeder,
+            device_id: sess.device_id(),
             dma_stream,
             compute_ready_ev,
             dma_done_ev,
@@ -230,7 +193,8 @@ impl HostStateSlab {
         self.max_slots
     }
 
-    /// True iff any target L2 slot in `ops` belongs to a chunk not yet pinned via `cudaHostAlloc`.
+    /// True iff any target L2 slot in `ops` belongs to a chunk not yet taken and page-locked: such demotes
+    /// run in lockstep.
     #[inline]
     pub(super) fn needs_materialization(&self, ops: &[StateL2DemoteOp]) -> bool {
         ops.iter().any(|op| {
@@ -249,7 +213,17 @@ impl HostStateSlab {
         let chunk_idx = l2_state_slot / self.slots_per_chunk;
         let in_chunk = l2_state_slot % self.slots_per_chunk;
         if self.chunks[chunk_idx].is_none() {
-            self.chunks[chunk_idx] = Some(self.feeder.take()?);
+            let mut chunk = self.feeder.take()?;
+            // Pageable RAM serves too, only slower: a full `RLIMIT_MEMLOCK` must not end a serving engine.
+            if let Err(e) = chunk.pin(self.device_id) {
+                warn!(
+                    device_id = self.device_id,
+                    chunk_mb = chunk.len() / (1024 * 1024),
+                    error = %e,
+                    "HostStateSlab chunk not page-locked (check ulimit -l); it stays pageable host RAM"
+                );
+            }
+            self.chunks[chunk_idx] = Some(chunk);
         }
         let chunk = self.chunks[chunk_idx]
             .as_mut()
@@ -394,6 +368,20 @@ mod tests {
         assert_eq!(f.take().expect("third"), 2);
         assert!(f.take().is_err());
         assert_eq!(made.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_chunk_leaves_its_thread_unpinned_and_keeps_its_bytes() {
+        let f = ChunkFeeder::start("t".into(), 1, || touched_chunk(3 * 4096 + 5)).expect("thread");
+        let mut chunk = f.take().expect("chunk");
+        assert!(!chunk.is_pinned(), "page-locking is a driver call");
+        assert_eq!(chunk.len(), 3 * 4096 + 5);
+        assert!(chunk.iter().all(|&b| b == 0));
+        chunk[4096] = 7;
+        // Without a GPU this fails and the chunk stays what it is.
+        let pinned = chunk.pin(0).is_ok();
+        assert_eq!(chunk.is_pinned(), pinned);
+        assert_eq!(chunk[4096], 7);
     }
 
     #[test]
