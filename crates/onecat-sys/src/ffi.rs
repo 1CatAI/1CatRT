@@ -6562,6 +6562,11 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatCommSandwichNormDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_prefill_sandwich_norm_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommSandwichNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
         comm: OnecatComm,
         desc: *const OnecatCommWideResDesc,
