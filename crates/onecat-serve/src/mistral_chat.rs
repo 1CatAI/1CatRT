@@ -210,19 +210,27 @@ fn serialize_tool_arguments(val: &Value) -> String {
 pub(crate) fn render_mistral5_chat(
     messages: &[TemplateMessage],
     opts: &RenderOptions<'_>,
-) -> String {
+) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(256);
     out.push_str("<s>");
 
+    // Hoisted system/developer messages appear first in the prompt, so return
+    // their input indices first; media extraction uses this order to match
+    // placeholders in the rendered text.
     let mut system_messages = Vec::new();
     let mut turns = Vec::with_capacity(messages.len());
-    for msg in messages {
+    let mut message_order = Vec::with_capacity(messages.len());
+    let mut turn_indices = Vec::with_capacity(messages.len());
+    for (idx, msg) in messages.iter().enumerate() {
         if matches!(msg.role.as_str(), "system" | "developer") {
             system_messages.push(msg);
+            message_order.push(idx);
         } else {
             turns.push(msg);
+            turn_indices.push(idx);
         }
     }
+    message_order.extend(turn_indices);
     for msg in system_messages {
         out.push_str("[SYSTEM_PROMPT]");
         out.push_str(&msg.content);
@@ -296,19 +304,20 @@ pub(crate) fn render_mistral5_chat(
         pos += 1;
     }
 
-    out
+    (out, message_order)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chat_template::{
-        ChatTemplateRenderer, TemplateFamily, TemplateFunctionCall, TemplateToolCall,
-        detect_implicit_thinking,
+        ChatTemplateRenderer, MediaPart, TemplateFamily, TemplateFunctionCall, TemplateToolCall,
+        VISION_PLACEHOLDER, VisionPixelBounds, detect_implicit_thinking, parse_image_url,
     };
     use crate::sampling_defaults::{
         ThinkingBudgetMask, find_close_think_token_for_family, find_open_think_token_for_family,
     };
+    use crate::vision_input::collect_message_media_ordered;
     use onecat_engine::request::TokenMaskProvider;
 
     #[test]
@@ -578,6 +587,51 @@ mod tests {
             "<s>[SYSTEM_PROMPT]trailing reminder[/SYSTEM_PROMPT][INST]Solve[/INST][THINK]Step 1"
         );
         assert!(prefill.implicit_thinking);
+    }
+
+    #[test]
+    fn mistral5_hoisted_system_media_follows_rendered_order() {
+        let renderer =
+            ChatTemplateRenderer::from_template_str(None, "<s>", "</s>", TemplateFamily::Mistral5);
+        let mut user = TemplateMessage::simple("user", format!("A:{VISION_PLACEHOLDER}"));
+        user.media.push(MediaPart::Image {
+            part: parse_image_url("https://example.com/a.png"),
+            bounds: VisionPixelBounds::default(),
+        });
+        let mut system = TemplateMessage::simple("system", format!("S:{VISION_PLACEHOLDER}"));
+        system.media.push(MediaPart::Image {
+            part: parse_image_url("https://example.com/b.png"),
+            bounds: VisionPixelBounds::default(),
+        });
+
+        let msgs = vec![user, system];
+        let rendered = renderer.render(
+            &msgs,
+            &RenderOptions {
+                enable_thinking: Some(false),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            rendered.text,
+            format!(
+                "<s>[SYSTEM_PROMPT]S:{VISION_PLACEHOLDER}[/SYSTEM_PROMPT][INST]A:{VISION_PLACEHOLDER}[/INST]"
+            )
+        );
+        assert_eq!(
+            rendered.message_order.as_deref(),
+            Some(&[1usize, 0usize][..])
+        );
+
+        let media = collect_message_media_ordered(&msgs, rendered.message_order.as_deref());
+        assert_eq!(media.len(), 2);
+        match (&media[0], &media[1]) {
+            (MediaPart::Image { part: p0, .. }, MediaPart::Image { part: p1, .. }) => {
+                assert_eq!(p0.url.as_deref(), Some("https://example.com/b.png"));
+                assert_eq!(p1.url.as_deref(), Some("https://example.com/a.png"));
+            }
+            other => panic!("expected two ordered images, got {other:?}"),
+        }
     }
 
     #[test]
