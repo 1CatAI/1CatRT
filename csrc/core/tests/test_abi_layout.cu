@@ -7,6 +7,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
 
 #include "onecat/comm.h"
+#include "onecat/compiled_runner.h"
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
@@ -225,6 +226,14 @@ int main() {
   static_assert(sizeof(OnecatPad3dIm2colDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatAudioConv1dDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatAudioConvTranspose1dDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatCompiledCreateDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatCompiledInfo) > 0, "empty desc");
+  static_assert(sizeof(OnecatDpSeqDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatDpBatchDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatCompiledStepDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatDpSeqOutput) > 0, "empty desc");
+  static_assert(sizeof(OnecatCompiledStepResult) > 0, "empty desc");
+  static_assert(sizeof(OnecatKvTransferOp) > 0, "empty desc");
 
   std::printf(
       "[PASS] test_abi_layout: verified %zu ABI structs "
