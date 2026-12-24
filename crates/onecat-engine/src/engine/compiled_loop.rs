@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use onecat_models::ModelRecipe;
 use onecat_ops::{BackendInfo, CompiledCreateParams, CompiledRunner, DeviceInfo};
 use onecat_plan::{EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::pd_disagg::PdOrchestrator;
 use crate::prompt_token_cache::PromptTokenCache;
@@ -82,6 +82,9 @@ pub(super) fn start_compiled_engine(
 
     let dp_size = topo.dp_size.max(1) as u32;
     let max_conc_per_dp = (plan.max_concurrency.div_ceil(dp_size as usize)).max(1) as u32;
+    let l2_host_kv_gib = config.hicache_cpu_gb.max(plan.hicache_cpu_gb).max(0.0) as u32;
+    let l3_nvme_kv_gib = topo.l3_nvme_gb.max(0.0) as u32;
+    let l3_nvme_dir = (l3_nvme_kv_gib > 0).then(|| "/tmp/onecat_l3_nvme".to_owned());
     let create_params = CompiledCreateParams {
         dp_size,
         tp_size: plan.tp_size.max(1) as u32,
@@ -90,11 +93,11 @@ pub(super) fn start_compiled_engine(
         max_concurrency_per_dp: max_conc_per_dp,
         max_context: plan.max_context as u32,
         spec_max_k: plan.mtp_steps as u32,
-        l2_host_kv_gib: config.hicache_cpu_gb.max(plan.hicache_cpu_gb).max(0.0) as u32,
-        l3_nvme_kv_gib: topo.l3_nvme_gb.max(0.0) as u32,
+        l2_host_kv_gib,
+        l3_nvme_kv_gib,
         model_dir,
         pack_dir,
-        l3_nvme_dir: None,
+        l3_nvme_dir,
         recipe_json,
         flags: if plan.mtp_steps > 0 || model_cfg.mtp_num_hidden_layers > 0 {
             1 << 1
@@ -166,7 +169,11 @@ pub(super) fn start_compiled_engine(
         plan.prefill_chunk.max(eff_block_size)
     };
     plan.prefill_chunk = eff_prefill_chunk;
-    let mut sota = DpSotaPolicyConfig::default();
+    let mut sota = DpSotaPolicyConfig {
+        l2_host_kv_gib: l2_host_kv_gib as usize,
+        max_prefix_anchors_per_dp: (info.l1_prefix_slots_per_dp as usize).max(1024),
+        ..DpSotaPolicyConfig::default()
+    };
     if !info.decode_buckets.is_empty() {
         sota.decode_buckets = info
             .decode_buckets
@@ -264,9 +271,14 @@ fn compiled_coordinator_loop(
         drain_incoming_dp(&shared, &mut scheduler);
 
         let Some(planned) = scheduler.build_next_step() else {
+            if scheduler.has_work() {
+                continue;
+            }
             let idle_ops = scheduler.plan_idle_offload();
-            if !idle_ops.is_empty() {
-                let _ = runner.kv_transfer(&idle_ops);
+            if !idle_ops.is_empty()
+                && let Err(e) = runner.kv_transfer(&idle_ops)
+            {
+                warn!(error = %e, "compiled backend idle offload kv_transfer failed (non-fatal)");
             }
             if last_running != 0 {
                 publish_dp_stats(&shared, &scheduler, 0.0, 0.0);
@@ -332,9 +344,7 @@ fn compiled_coordinator_loop(
         if !post_kv.is_empty()
             && let Err(e) = runner.kv_transfer(&post_kv)
         {
-            error!(error = %e, "compiled backend post-step kv_transfer failed");
-            scheduler.abort_all();
-            break;
+            warn!(error = %e, "compiled backend post-step kv_transfer failed (cache write skipped)");
         }
         shared.record_progress(scheduler.has_work());
 
@@ -379,6 +389,11 @@ fn publish_dp_stats(
     st.prefix_cache_total_prompt_tokens = snap.prefix_cache_total_prompt_tokens;
     st.prefix_cache_hits = snap.prefix_cache_hits;
     st.prefix_cache_lookups = snap.prefix_cache_lookups;
+    st.hicache_l2_blocks = snap.l2_blocks_stored;
+    st.hicache_l2_bytes = snap.l2_bytes_used;
+    st.hicache_hits = snap.l2_hits.saturating_add(snap.l3_hits);
+    st.hicache_evictions = snap.l2_offloads;
+    st.hicache_prefetches = snap.l2_hits.saturating_add(snap.l3_hits);
     st.mtp_rounds = snap.spec_rounds;
     st.mtp_accepted_tokens = snap.spec_accepted_tokens;
     if snap.spec_rounds > 0 {
@@ -397,6 +412,7 @@ fn publish_dp_stats(
     st.avg_queue_wait_ms = snap.avg_queue_wait_ms;
     let total_us = snap.prefill_time_us.saturating_add(snap.decode_time_us);
     st.scheduler.phase = snap.phase.as_str();
+    st.scheduler.preemptions_total = snap.preemptions_total;
     st.scheduler.prefill_time_us = snap.prefill_time_us;
     st.scheduler.decode_time_us = snap.decode_time_us;
     if total_us > 0 {

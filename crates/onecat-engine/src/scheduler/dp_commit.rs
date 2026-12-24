@@ -53,6 +53,7 @@ impl DpLockstepScheduler {
         }
 
         let mut finished: Vec<(u64, bool)> = Vec::new();
+        let mut prefill_completed: Vec<u64> = Vec::new();
 
         for out in &outcome.outputs {
             let n_acc = (out.num_accepted as usize).min(out.tokens.len());
@@ -89,7 +90,13 @@ impl DpLockstepScheduler {
             );
             if done || seq.req.tx.is_closed() {
                 finished.push((out.seq_id, done));
+            } else if is_prefill && !seq.is_prefilling() {
+                prefill_completed.push(out.seq_id);
             }
+        }
+
+        for seq_id in prefill_completed {
+            self.anchor_completed_prompt_prefix(seq_id);
         }
 
         for (seq_id, cache_prefix) in finished {

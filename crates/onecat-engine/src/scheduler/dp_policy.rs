@@ -47,6 +47,12 @@ pub struct DpSotaPolicyConfig {
     pub decode_buckets: Vec<usize>,
     /// Maximum unmirrored L1 prefix tips to enqueue for L2/L3 offload per idle cycle.
     pub idle_offload_batch: usize,
+    /// Per-active-decoder KV block safety reserve during new request admission (watermark).
+    pub decode_reserve_blocks_per_seq: usize,
+    /// Maximum resident state-anchored prefix tips mirrored per DP group (prevents unanchored misses).
+    pub max_prefix_anchors_per_dp: usize,
+    /// Bounded Host RAM L2 KV cache capacity in GiB (`0` disables proactive L2 pressure offload).
+    pub l2_host_kv_gib: usize,
 }
 
 impl Default for DpSotaPolicyConfig {
@@ -57,6 +63,9 @@ impl Default for DpSotaPolicyConfig {
             rebalance_min_skew: 2,
             decode_buckets: vec![1, 2, 3, 4, 8, 16, 32, 64, 128],
             idle_offload_batch: 4,
+            decode_reserve_blocks_per_seq: 2,
+            max_prefix_anchors_per_dp: 4096,
+            l2_host_kv_gib: 0,
         }
     }
 }
@@ -275,6 +284,13 @@ pub struct DpSchedulerSnapshot {
     pub tiny_lfu_rejects: u64,
     pub linear_compactions: u64,
     pub idle_offloads_planned: u64,
+    pub preemptions_total: u64,
+    pub l2_hits: u64,
+    pub l3_hits: u64,
+    pub l2_offloads: u64,
+    pub l3_spills: u64,
+    pub l2_blocks_stored: usize,
+    pub l2_bytes_used: usize,
     pub prefill_time_us: u64,
     pub decode_time_us: u64,
     pub last_device_step_ms: f64,

@@ -12,6 +12,7 @@ mod dp_commit;
 pub mod dp_coordinator;
 pub mod dp_policy;
 mod dp_step_builder;
+mod dp_tiering;
 mod lane;
 mod loop_guard;
 mod pd_handoff;
