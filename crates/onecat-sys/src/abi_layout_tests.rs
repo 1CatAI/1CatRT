@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Automated C<->Rust ABI Layout Verification.
-// Queries `onecat_abi_layout_table` from `lib1cat_sm70.so` and asserts exact
+// Queries `onecat_abi_layout_table` from the backend library and asserts exact
 // equality against Rust's `size_of::<T>()` and `offset_of!(T, field)`
 // for every `Onecat*Desc` struct and every field.
 
@@ -12681,6 +12681,96 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatKvTransferOp",
         Some("reserved"),
         offset_of!(ffi::OnecatKvTransferOp, reserved),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        None,
+        size_of::<ffi::OnecatKdaRecurrentDesc>(),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("qkv"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, qkv),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("g_raw"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, g_raw),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("beta_raw"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, beta_raw),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("a_log"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, a_log),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("dt_bias"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, dt_bias),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("ssm_state"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, ssm_state),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("state_slots"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, state_slots),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("query_start_loc"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, query_start_loc),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("output"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, output),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, num_seqs),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, num_tokens),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("num_heads"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, num_heads),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("head_dim"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, head_dim),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("qkv_row_stride"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, qkv_row_stride),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("beta_row_stride"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, beta_row_stride),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("lower_bound"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, lower_bound),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("scale"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, scale),
     ),
 ];
 
