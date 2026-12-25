@@ -264,6 +264,29 @@ struct CopyPath {
   }
 };
 
+// Rows on their way between the ranks by the copy engines (nvlink_row_copies.cu).
+struct RowCopies {
+  static constexpr int32_t kSlots = 4;  // exchanges in flight
+  struct Piece {
+    const void* src;
+    void* dst;
+    size_t bytes;
+  };
+  struct Rank {
+    cudaStream_t to[kMaxP2PRanks] = {};  // the copies to each peer
+    cudaStream_t release = nullptr;      // nothing but the words of an abort
+    cudaEvent_t ready = nullptr;         // the rows of the last call are written
+    cudaEvent_t sent[kSlots][kMaxP2PRanks] = {};
+    uint32_t* flags = nullptr;  // [kSlots][kMaxP2PRanks], written by the peers
+    uint32_t gen[kSlots] = {};  // exchanges begun in the slot
+  };
+  Rank rank[kMaxP2PRanks];
+
+  // Frees what rank `r` created; the caller has made its device current.
+  void release_rank(int32_t r);
+  void abort(const int32_t* device_ids, int32_t world_size);
+};
+
 struct P2PGroup {
   int32_t world_size = 0;
   bool all_p2p = false;
@@ -317,6 +340,9 @@ struct P2PGroup {
 
   // Copy-engine all-reduce of a host-mapped group; empty until a rank switches it on.
   CopyPath copy_path;
+
+  // Rows of long prompts; empty until onecat_comm_rows_prepare.
+  RowCopies row_copies;
 
   // AllGather & Direct-P2P pointer exchange coordination + graph-safe cache.
   struct P2pPtrPairCache {
@@ -387,6 +413,7 @@ struct P2PGroup {
       if (dev_tables[r]) (void)cudaFree(dev_tables[r]);
       if (fallback_stage[r]) (void)cudaFree(fallback_stage[r]);
       copy_path.release_rank(r);
+      row_copies.release_rank(r);
       for (int32_t p = 0; p < world_size; ++p) {
         if (mailboxes[r][p].ready_ev) {
           (void)cudaEventDestroy(mailboxes[r][p].ready_ev);

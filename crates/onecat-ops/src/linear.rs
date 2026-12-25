@@ -61,6 +61,18 @@ pub fn gemm_nvfp4(sess: &Session, desc: &OnecatGemmNvfp4Desc, stream: OnecatStre
     Ok(())
 }
 
+/// `gemm_nvfp4` whose FP16 weights stay in the workspace: with `unpacked` they are there already.
+#[inline]
+pub fn gemm_nvfp4_keep(
+    sess: &Session,
+    desc: &OnecatGemmNvfp4Desc,
+    unpacked: bool,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_nvfp4_keep(sess.raw(), desc, unpacked, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn gemm_fp8(sess: &Session, desc: &OnecatGemmFp8Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp8(sess.raw(), desc, stream) })?;

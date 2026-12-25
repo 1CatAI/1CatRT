@@ -849,6 +849,7 @@ OnecatStatus p2p_abort(OnecatComm comm) {
     std::fprintf(stderr, "[1cat-comm] TP group aborted by rank %d\n", static_cast<int>(comm->rank));
   }
   g.copy_path.barrier.abort(comm->rank);
+  g.row_copies.abort(g.device_ids, g.world_size);
   g.fallback_barrier.abort();
   g.bcast_barrier.abort();
   g.gather_barrier.abort();

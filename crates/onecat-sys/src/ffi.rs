@@ -6571,6 +6571,38 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatCommSandwichNormDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_rows_prepare(comm: OnecatComm) -> OnecatStatus;
+    pub fn onecat_comm_rows_to_owners(
+        comm: OnecatComm,
+        slot: i32,
+        src: *const c_void,
+        src_offset: usize,
+        stage: *mut c_void,
+        stage_offset: usize,
+        num_rows: i32,
+        row_bytes: usize,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_rows_to_all(
+        comm: OnecatComm,
+        slot: i32,
+        buf: *mut c_void,
+        offset: usize,
+        num_rows: i32,
+        row_bytes: usize,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_rows_wait(
+        comm: OnecatComm,
+        slot: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_sandwich_norm_own_rows_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommSandwichNormDesc,
+        stage: *const c_void,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
         comm: OnecatComm,
         desc: *const OnecatCommWideResDesc,
@@ -6618,6 +6650,12 @@ crate::onecat_ffi_dispatch! {
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_gemm_fp16_load_code(sess: OnecatSession, stream: OnecatStream) -> OnecatStatus;
+    pub fn onecat_gemm_nvfp4_keep(
+        sess: OnecatSession,
+        desc: *const OnecatGemmNvfp4Desc,
+        unpacked: bool,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_gemm_nvfp4(
         sess: OnecatSession,
         desc: *const OnecatGemmNvfp4Desc,
