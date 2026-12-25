@@ -3,13 +3,16 @@
 // 1Cat-vLLM 2.0.0 — Pure deterministic SM70ExecutionPlan resolver.
 
 use anyhow::{Result, bail};
-use onecat_ops::DeviceInfo;
+use onecat_ops::{BackendInfo, DeviceInfo};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
+#[cfg(test)]
+use crate::backend::ArchBackend;
+use crate::backend::backend_mismatch;
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
@@ -20,6 +23,7 @@ use crate::state_pool_budget::{
     PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
     resolve_l2_state_pool_budget,
 };
+use crate::topology::usable_nvlink_mesh;
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
@@ -51,6 +55,7 @@ pub struct SM70ExecutionPlan {
     pub gpu_name: String,
     pub sm_version: String,
     pub min_observed_sm_clock_mhz: i32,
+    /// NVLink is linked across the group and the library claims it (TP 1: `true`).
     pub nvlink_full_mesh: bool,
     pub kv_codec: KvCodecKind,
     pub block_size: usize,
@@ -166,6 +171,21 @@ impl SM70ExecutionPlan {
         enable_dcp: bool,
         scheduler: SchedulerPolicyConfig,
     ) -> Result<Self> {
+        let backend = onecat_ops::query_backend_info()?;
+        Self::resolve_for_backend(config, hw_infos, model_cfg, enable_dcp, scheduler, &backend)
+    }
+
+    /// Like `resolve_with_scheduler_config`, for the native backend library described by `backend`
+    /// (the loaded library's `onecat_query_backend_info`). Every selected GPU must belong to the
+    /// architecture of that library.
+    pub fn resolve_for_backend(
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+        enable_dcp: bool,
+        scheduler: SchedulerPolicyConfig,
+        backend: &BackendInfo,
+    ) -> Result<Self> {
         scheduler.validate()?;
         // Fixed before any capacity decision so every KV backend gets the same positions.
         let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
@@ -229,7 +249,7 @@ impl SM70ExecutionPlan {
             selected_hw.push(info);
         }
 
-        // 1. Validate SM70 hardware & clocks & ECC
+        // 1. Validate that each GPU belongs to the loaded backend library, clocks & ECC
         let strict_check = |msg: String, tag: &str| -> Result<()> {
             if config.strict_plan {
                 bail!("{msg} [{tag}]");
@@ -255,32 +275,10 @@ impl SM70ExecutionPlan {
                     scheduler.qsa_index.as_str()
                 );
             }
-            let supported_arch = (is_non_sm && info.sm_major == 0 && info.sm_minor == 0)
-                || matches!(
-                    gpu_arch,
-                    Some(crate::backend::ArchBackend::Sm70 | crate::backend::ArchBackend::Sm86)
-                );
-            if !supported_arch {
+            if let Some(reason) = backend_mismatch(backend, info) {
                 strict_check(
-                    format!(
-                        "GPU {} ({}) is SM{}{}, expected SM70 (Volta) or SM86 (Ampere RTX 30 series)",
-                        info.device_id, info.name, info.sm_major, info.sm_minor
-                    ),
-                    "strict_plan=true forbids unsupported SM fallback",
-                )?;
-            } else if (info.sm_major, info.sm_minor) != first_sm {
-                strict_check(
-                    format!(
-                        "GPU {} ({}) is SM{}{}, mismatching GPU {} SM{}{}",
-                        info.device_id,
-                        info.name,
-                        info.sm_major,
-                        info.sm_minor,
-                        selected_hw[0].device_id,
-                        first_sm.0,
-                        first_sm.1
-                    ),
-                    "strict_plan=true forbids mixed-SM device groups",
+                    reason,
+                    "strict_plan=true forbids a GPU the loaded backend library does not serve",
                 )?;
             }
             if info.sm_clock_mhz > 0 {
@@ -312,18 +310,8 @@ impl SM70ExecutionPlan {
         }
 
         // 2. Validate NVLink topology for TP > 1 (full-mesh, or 8-GPU 2x4 dual-island bridge)
-        let nvlink_full_mesh = if config.tp_size > 1 {
-            let ok = has_nvlink_p2p_topology(&selected_hw, &selected_ids);
-            if !ok {
-                warn!(
-                    "NVLink full-mesh or 2x4 dual-island bridge not detected across TP{} devices {:?}; probing direct PCIe P2P at communicator initialization with host-mapped fallback",
-                    config.tp_size, selected_ids
-                );
-            }
-            ok
-        } else {
-            true
-        };
+        let nvlink_full_mesh = config.tp_size <= 1
+            || usable_nvlink_mesh(&selected_hw, &selected_ids, config.tp_size, backend);
 
         // 3. Validate model head & FFN sharding divisibility
         if !model_cfg.num_attention_heads.is_multiple_of(config.tp_size) {
@@ -519,7 +507,10 @@ impl SM70ExecutionPlan {
             "pcie_ll_sm70"
         };
 
+        // The SM70 family (Volta and Turing) shares the sm70 kernel names; only another native
+        // kernel set (SM86) renames them.
         let arch_tag = target_arch
+            .filter(|arch| !arch.is_sm70_family())
             .map(crate::backend::ArchBackend::arch_name)
             .unwrap_or("sm70");
         let map_arch = |name: &str| -> String {
@@ -769,7 +760,11 @@ impl SM70ExecutionPlan {
     }
 }
 
-pub(crate) use crate::topology::has_nvlink_p2p_topology;
+#[cfg(test)]
+#[path = "plan_backend_tests.rs"]
+mod backend_tests;
+#[cfg(test)]
+pub(crate) use backend_tests::{resolve_on_volta, resolve_on_volta_with};
 
 #[cfg(test)]
 #[path = "plan_tests.rs"]
