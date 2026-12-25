@@ -30,6 +30,7 @@ mod mla_proj;
 mod moe;
 mod pd_kv;
 mod pp_io;
+mod stage_impl;
 mod types;
 mod verify;
 mod weights;
@@ -44,13 +45,11 @@ use onecat_ops::{Comm, DeviceBuffer, DevicePtr, Event, PinnedBuf, Stream};
 use onecat_plan::AccelerationProfile;
 use onecat_weights::WeightArena;
 
+use crate::SpecProfile;
 use crate::blocks::{StepDeviceStaging, UnifiedLmHead};
 
 pub use pd_kv::{PdCompCacheView, PdStageKvView};
-pub use types::{
-    DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DsparkDraftTicket, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS,
-    PipelineStageConfig,
-};
+pub use stage_impl::dspark_spec_profile;
 
 use engram_host::{EngramDmaRing, EngramTicket, SharedEngramHost};
 use types::{DeepseekV41Layer, DsparkDrafter};
@@ -75,12 +74,7 @@ pub struct DeepseekV41Rank {
     pp_size: usize,
     start_layer: usize,
     end_layer: usize,
-    pp_recv_comm: Option<Comm>,
-    pp_send_comm: Option<Comm>,
     dcp_comm: Option<Comm>,
-    pp_recv_peer: i32,
-    pp_send_peer: i32,
-    pp_external_io: bool,
     accel: AccelerationProfile,
 
     // Cross-stage KV mirror, topk, & Layer-20 candidate-block handoff descriptors
@@ -149,6 +143,7 @@ pub struct DeepseekV41Rank {
     d_kv_copy_dst: DeviceBuffer,      // [max_batch * 2] i32
     h_kv_copy_src: PinnedBuf<i32>,    // [max_batch * 2] pinned i32
     h_kv_copy_dst: PinnedBuf<i32>,    // [max_batch * 2] pinned i32
+    spec_profile: SpecProfile,
     verify_save_c2: bool,
     dspark: Option<DsparkDrafter>,
 
@@ -201,11 +196,9 @@ pub struct DeepseekV41Rank {
     d_engram_local: DeviceBuffer,    // [max_tokens, 6400] FP16
     d_engram_gathered: DeviceBuffer, // [tp_size, engram_gather_chunk_rows, 6400] FP16
 
-    // PP4 contiguous send/recv, double-buffered [2] async IB ring, & export staging buffers
+    // PP4 fixed graph ingress/egress buffers (the engine owns the transfer rings) & export staging buffers
     d_pp_recv: DeviceBuffer,
     d_pp_send: DeviceBuffer,
-    d_pp_recv_ring: [DeviceBuffer; PP_RING_SLOTS],
-    d_pp_send_ring: [DeviceBuffer; PP_RING_SLOTS],
     d_export_kv: DeviceBuffer,    // [max_tokens, 512] FP16
     d_export_idx_k: DeviceBuffer, // [max_tokens, 128] FP16
 
