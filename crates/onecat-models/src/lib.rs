@@ -6,6 +6,7 @@ pub mod blocks;
 pub mod deepseek_v41;
 pub mod gemma4;
 pub mod glm_loop;
+pub mod hy_v4_flash;
 pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
@@ -41,6 +42,7 @@ pub use blocks::{
 pub use deepseek_v41::{DeepseekV41Rank, DraftTicket};
 pub use gemma4::Gemma4Rank;
 pub use glm_loop::GlmLoopRank;
+pub use hy_v4_flash::HyV4FlashRank;
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
@@ -766,6 +768,10 @@ pub fn build_model_runner(
         }
         ModelFamily::MuseGlimmer => {
             let runner = MuseGlimmerRank::new(sess, arena, model_cfg, plan, rank)?;
+            Ok(Box::new(runner))
+        }
+        ModelFamily::HyV4Flash => {
+            let runner = HyV4FlashRank::new(sess, arena, model_cfg, plan, rank)?;
             Ok(Box::new(runner))
         }
     }

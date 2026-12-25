@@ -644,11 +644,7 @@ fn resolve_lm_head(
                 )
             }
         }
-        ModelFamily::Inkling2
-        | ModelFamily::Qwen35Dense
-        | ModelFamily::Gemma4
-        | ModelFamily::Mistral5
-        | ModelFamily::MuseGlimmer => {
+        _ => {
             if model_cfg.quant_scheme == QuantScheme::Fp8Block && !model_cfg.tie_word_embeddings {
                 AccelDecision::active(
                     LmHeadAccelPolicy::Fp8LmHead,
@@ -759,6 +755,7 @@ fn resolve_comm(
                 | ModelFamily::GlmLoop
                 | ModelFamily::Mistral5
                 | ModelFamily::MuseGlimmer
+                | ModelFamily::HyV4Flash
         )
     {
         let pp_note = if config.pp_size > 1 {

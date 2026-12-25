@@ -16,6 +16,7 @@ use crate::pack_dsv41::{
 };
 use crate::pack_gemma4::{Gemma4PackOptions, pack_gemma4_to_onecw};
 use crate::pack_glm_loop::{GlmLoopPackOptions, pack_glm_loop_stage};
+use crate::pack_hy4::pack_hy4_to_onecw;
 use crate::pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 use crate::pack_mistral5::{Mistral5PackOptions, is_mistral5_params_json, pack_mistral5_to_onecw};
 use crate::pack_muse_glimmer::{MuseGlimmerPackOptions, pack_muse_glimmer_to_onecw};
@@ -379,6 +380,9 @@ pub(super) fn dispatch_specialized_family(
     let root: Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)?;
     let text = root.get("text_config").unwrap_or(&root);
     let (arch, mt, num_experts) = read_arch_mt_experts(&root);
+    if arch.contains("hyv4flash") || arch.contains("hy_v4_flash") || mt.contains("hy_v4_flash") {
+        return Ok(Some(pack_hy4_to_onecw(cfg_dir, cfg_dir, out_dir, opts)?));
+    }
     if is_mistral5_cfg(&arch, &mt) {
         return Ok(Some(dispatch_mistral5(cfg_dir, out_dir, opts)?));
     }

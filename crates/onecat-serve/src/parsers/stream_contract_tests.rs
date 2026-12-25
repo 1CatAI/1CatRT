@@ -215,7 +215,7 @@ fn fixtures_for_kind(kind: ToolParserKind) -> Vec<StreamingContractFixture> {
             expected_args,
             strict_bad_payload: "<atem:function_calls><atem:invoke name=\"write_file\"><atem:parameter name=\"path\">a</atem:parameter></atem:invoke></atem:function_calls>",
         }],
-        ToolParserKind::Glm => vec![StreamingContractFixture {
+        ToolParserKind::Glm | ToolParserKind::HyV4 => vec![StreamingContractFixture {
             label: "glm-xml",
             kind,
             family: ParserFamily::Glm,

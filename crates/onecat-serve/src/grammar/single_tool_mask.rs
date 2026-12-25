@@ -11,7 +11,7 @@ use crate::grammar_tok::{active_structured_prefix, unpack_bitmask_u32};
 use crate::parsers::{
     DSML_V32_IMPLICIT_TOOL_OPENS, DSML_V41_IMPLICIT_TOOL_OPENS, ParserFamily,
     find_gemma4_close_tag, find_hermes_close_tag, find_json_close_tag, has_glm_closed_call,
-    has_mistral_closed_call, has_muse_glimmer_closed_call,
+    has_hy4_closed_call, has_mistral_closed_call, has_muse_glimmer_closed_call,
 };
 
 /// Lightweight, lock-free `TokenMaskProvider` enforcing `parallel_tool_calls: false` under
@@ -220,6 +220,7 @@ fn family_has_closed_tool_call(family: ParserFamily, active: &str) -> bool {
         ParserFamily::Mistral5 => has_mistral_closed_call(active),
         ParserFamily::MuseGlimmer => has_muse_glimmer_closed_call(active),
         ParserFamily::Glm => has_glm_closed_call(active),
+        ParserFamily::HyV4 => has_hy4_closed_call(active),
     }
 }
 

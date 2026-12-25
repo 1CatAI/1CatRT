@@ -82,3 +82,82 @@ pub(super) fn build_glm_xml_lark(
     }
     Ok(g)
 }
+
+pub(super) fn build_hy4_xml_lark(
+    tools: &[ToolDefinition],
+    require_call: bool,
+    opts: ToolGrammarOptions,
+) -> Result<String, String> {
+    if !require_call {
+        return Err("the Hy4 tool grammar only supports mandatory tool calls".to_string());
+    }
+    let mut g = String::new();
+    let start_rhs = if opts.allow_optional_think {
+        "think_block? body"
+    } else {
+        "body"
+    };
+    let _ = writeln!(g, "start: {start_rhs}");
+    let calls = if opts.parallel_tool_calls {
+        "fn_call+"
+    } else {
+        "fn_call"
+    };
+    let _ = writeln!(
+        g,
+        "body: {} {calls} {}",
+        lark_literal("<tool_calls:opensource>"),
+        lark_literal("</tool_calls:opensource>")
+    );
+    let alts: Vec<String> = (0..tools.len()).map(|i| format!("call_{i}")).collect();
+    let _ = writeln!(g, "fn_call: {}", alts.join(" | "));
+    let val_close = "</arg_value:opensource>";
+    let style = XmlCallStyle {
+        call_open: &|name| format!("<tool_call:opensource>{name}"),
+        call_close: "</tool_call:opensource>",
+        param_open: &|key, _| {
+            format!("<arg_key:opensource>{key}</arg_key:opensource><arg_value:opensource>")
+        },
+        param_close: val_close,
+        forbidden_close: val_close,
+        forbid_frame_tags: false,
+        str_close_rule: "hy4_str_close",
+        any_param_rule: "hy4_any_param",
+    };
+    let XmlCallNeeds {
+        str_close: mut needs_str_close,
+        any_param: needs_any_param,
+    } = emit_tool_call_rules(&mut g, tools, &style)?;
+    if needs_any_param {
+        needs_str_close = true;
+        let _ = writeln!(
+            g,
+            "hy4_any_param: {} HY4_IDENT {} hy4_str_close",
+            lark_literal("<arg_key:opensource>"),
+            lark_literal("</arg_key:opensource><arg_value:opensource>")
+        );
+        g.push_str("HY4_IDENT: /[A-Za-z0-9_.\\-]+/\n");
+    }
+    if needs_str_close {
+        let _ = writeln!(
+            g,
+            "hy4_str_close[lazy]: /(.|\\n)*{}/",
+            escape_lark_regex_literal(val_close)
+        );
+    }
+    if opts.allow_optional_think {
+        let close_esc = escape_lark_regex_literal("</think:opensource>");
+        let _ = writeln!(g, "think_block: \"<think:opensource>\" hy4_think_close");
+        let _ = writeln!(g, "hy4_think_close[lazy]: /(.|\\n)*{close_esc}/");
+    }
+    Ok(g)
+}
+
+pub(super) fn append_hy4_json_rules(g: &mut String, schema_str: &str) {
+    let close_esc = escape_lark_regex_literal("</think:opensource>");
+    let _ = writeln!(g, "start: think_block? WS? body");
+    let _ = writeln!(g, "body: %json {schema_str}");
+    g.push_str("think_block: \"<think:opensource>\" hy4_think_close WS?\n");
+    let _ = writeln!(g, "hy4_think_close[lazy]: /(.|\\n)*{close_esc}/");
+    g.push_str("WS: /[ \\t\\r\\n]+/\n");
+}

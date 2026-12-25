@@ -1,0 +1,617 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+// 1CatRT — Hy4 / Hy4.1-Flash DFly2.1 Parallel-Block Speculative Drafter + Verify + Sync.
+// Zero unsafe. Zero production `.unwrap()/.expect()`.
+
+use std::ptr;
+
+use anyhow::{Result, bail};
+use onecat_ops::comm as ops_comm;
+use onecat_ops::linear as ops_linear;
+use onecat_ops::lm_head as ops_lm_head;
+use onecat_ops::mem as ops_mem;
+use onecat_ops::norm_hc as ops_norm;
+use onecat_ops::tensor as ops_tensor;
+use onecat_ops::{
+    Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatChannelGateAddDesc, OnecatDtype,
+    OnecatGemmFp16Desc, OnecatRmsNormDesc, OnecatStream, Session,
+};
+
+use crate::blocks::{SpecRoundHelpers, finish_ngram_verify_lm_head, require_comm};
+use crate::{MtpRoundInput, MtpSyncInput, StepInput};
+
+use super::HyV4FlashRank;
+use super::mlp_moe::gemm_fp16_simple;
+
+impl HyV4FlashRank {
+    /// Saves post-`model.norm` backbone hidden state into `dfly.d_seq_hidden[slot]`.
+    pub(super) fn dfly_prefill_sync_impl(
+        &mut self,
+        input: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let Some(ref dfly) = self.dfly else {
+            return Ok(());
+        };
+        let num_seqs = input.num_seqs.max(0) as usize;
+        let row_bytes = (self.hidden_size as usize) * 2;
+        for s in 0..num_seqs {
+            if !input.mtp_produces_output.get(s).copied().unwrap_or(false) {
+                continue;
+            }
+            let slot = input.mtp_seq_slots.get(s).copied().unwrap_or(-1);
+            if slot < 0 || (slot as usize) >= dfly.max_batch {
+                continue;
+            }
+            let Some(&src_tok) = input.logit_token_indices.get(s) else {
+                continue;
+            };
+            if src_tok < 0 || src_tok >= input.num_tokens {
+                continue;
+            }
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_buf_offset(&dfly.d_seq_hidden, (slot as usize) * row_bytes),
+                DevicePtr::from_buf_offset(
+                    &self.scratch.d_block_in,
+                    (src_tok as usize) * row_bytes,
+                ),
+                row_bytes,
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Executes DFly2.1 parallel-block draft (`K <= 7` with low-rank logit correction)
+    /// followed by backbone Target Verify (`B * (K + 1)` tokens with exact Engram lookback).
+    pub(super) fn execute_dfly_round_impl(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        _graph_cache: &GraphCache,
+        round: &MtpRoundInput,
+        _bucket_size: Option<usize>,
+        stream: OnecatStream,
+    ) -> Result<(Vec<i32>, Vec<i32>)> {
+        let (max_k, max_b) = match self.dfly.as_ref() {
+            Some(d) => (d.steps, d.max_batch),
+            None => bail!("Hy4 DFly2.1 drafter not active"),
+        };
+        let actual_b = round.num_seqs as usize;
+        let k = round.mtp_steps as usize;
+        let k1 = k + 1;
+        if actual_b == 0 || actual_b > max_b || k == 0 || k > max_k {
+            bail!(
+                "invalid Hy4 DFly round: num_seqs={actual_b}, k={k} (max_b={max_b}, max_k={max_k})"
+            );
+        }
+
+        // 1. Upload shared block_table for DFly attention reading backbone KV caches.
+        let bt_stride = round.max_blocks_per_seq as usize;
+        self.step_io
+            .d_block_table
+            .copy_from_host_slice(&round.block_table[..actual_b * bt_stride], stream)?;
+
+        // 2. Run DFly2.1 parallel-block proposal (`B * k` tokens -> `drafts [B * k]`).
+        let drafts = self.run_dfly_proposal(sess, comm, round, actual_b, k, stream)?;
+
+        // 3. Snapshot Engram lookback tails before Target Verify, then stage Verify N-grams.
+        let verify_total = actual_b * k1;
+        let mut verify_seq_toks = Vec::with_capacity(actual_b);
+        let mut verify_slots = Vec::with_capacity(actual_b);
+        for b in 0..actual_b {
+            let mut seq_v = Vec::with_capacity(k1);
+            seq_v.push(round.last_accepted_tokens[b]);
+            seq_v.extend_from_slice(&drafts[b * k..(b + 1) * k]);
+            verify_seq_toks.push(seq_v);
+            let slot = round
+                .state_slots
+                .get(b)
+                .copied()
+                .filter(|&s| s >= 0)
+                .or_else(|| round.mtp_seq_slots.get(b).copied().filter(|&s| s >= 0))
+                .unwrap_or(b as i32) as usize;
+            verify_slots.push(slot);
+        }
+        let mut engram_snap = Vec::with_capacity(self.engram_channels.len());
+        for (c_idx, ch) in self.engram_channels.iter_mut().enumerate() {
+            let snap = ch.snapshot_slots(&verify_slots);
+            engram_snap.push(snap);
+            ch.prepare_verify_and_upload(
+                &verify_slots,
+                &verify_seq_toks,
+                DeviceMutPtr::from_buf(&self.engram_d_raw[c_idx]),
+                DeviceMutPtr::from_buf(&self.engram_d_scales[c_idx]),
+                DeviceMutPtr::from_buf(&self.engram_d_owned[c_idx]),
+                DeviceMutPtr::from_buf(&self.engram_d_valid[c_idx]),
+                stream,
+            )?;
+        }
+        if let Some(ref mut dfly) = self.dfly {
+            dfly.engram_snap = engram_snap;
+            dfly.verify_tokens_snap = verify_seq_toks;
+        }
+
+        // 4. Backbone Target Verify over `[last_accepted, draft_0..draft_{k-1}]` (`actual_b * (k+1)`).
+        let (dst_stride, eff_max_kv_len) = self.step_io.upload_mtp_verify_round(
+            round,
+            &drafts,
+            actual_b,
+            false,
+            self.dummy_kv_block,
+            self.block_size,
+            self.dummy_state_slot,
+            self.graph_max_kv_len,
+            stream,
+        )?;
+        self.forward_backbone_to_hidden(
+            sess,
+            comm,
+            actual_b as i32,
+            verify_total as i32,
+            eff_max_kv_len,
+            dst_stride as i32,
+            false,
+            stream,
+        )?;
+
+        // 5. Target Verify LM Head (greedy argmax or full materialized logits for stochastic).
+        finish_ngram_verify_lm_head(
+            sess,
+            comm,
+            &self.lm_head,
+            &self.scratch.d_block_in,
+            &self.scratch.d_workspace,
+            verify_total as i32,
+            round.materialize_logits,
+            drafts,
+            stream,
+        )
+    }
+
+    /// Commits accepted backbone hidden state into `dfly.d_seq_hidden` and rolls back
+    /// Engram lookback tails to include ONLY the accepted verify tokens.
+    pub(super) fn execute_dfly_sync_impl(
+        &mut self,
+        sync: &MtpSyncInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let Some(ref mut dfly) = self.dfly else {
+            return Ok(());
+        };
+        let num_seqs = sync.num_seqs.max(0) as usize;
+        let k = sync.mtp_steps.max(0) as usize;
+        let k1 = k + 1;
+        let row_bytes = (self.hidden_size as usize) * 2;
+        for s in 0..num_seqs {
+            let slot = sync.mtp_seq_slots.get(s).copied().unwrap_or(-1);
+            let acc_idx = SpecRoundHelpers::clamped_accept_index(&sync.accept_indices, s, k);
+            if slot >= 0 && (slot as usize) < dfly.max_batch {
+                let src_row = s * k1 + acc_idx;
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf_offset(&dfly.d_seq_hidden, (slot as usize) * row_bytes),
+                    DevicePtr::from_buf_offset(&self.scratch.d_block_in, src_row * row_bytes),
+                    row_bytes,
+                    stream,
+                )?;
+            }
+            // Restore pre-verify Engram tail and advance strictly by accepted tokens `[0..=acc_idx]`.
+            if let Some(v_toks) = dfly.verify_tokens_snap.get(s) {
+                let keep = (acc_idx + 1).min(v_toks.len());
+                for (c_idx, ch) in self.engram_channels.iter_mut().enumerate() {
+                    if let Some(&(eng_slot, old_hist)) =
+                        dfly.engram_snap.get(c_idx).and_then(|v| v.get(s))
+                    {
+                        ch.restore_and_advance_slot(eng_slot, old_hist, &v_toks[..keep]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run_dfly_proposal(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        round: &MtpRoundInput,
+        b: usize,
+        w: usize,
+        stream: OnecatStream,
+    ) -> Result<Vec<i32>> {
+        let dfly = self
+            .dfly
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Hy4 DFly2.1 drafter missing"))?;
+        let h = self.hidden_size;
+        let h_u = h as usize;
+        let bw = b * w;
+        let row_bytes = h_u * 2;
+
+        // Build query block `[B, W]`: `[anchor, mask_id, ..., mask_id]` at `base_kv_len + 0..W`
+        let mut h_tokens = vec![dfly.mask_token_id; bw];
+        let mut h_pos = vec![0i32; bw];
+        let mut h_hist_pos = vec![-1i32; bw];
+        let mut h_slots = vec![0i32; bw];
+        let mut h_t2s = vec![0i32; bw];
+        let mut h_perm = vec![0i32; bw];
+        for seq in 0..b {
+            let delta = round.rope_pos_deltas.get(seq).copied().unwrap_or(0);
+            let base_p = round.base_kv_lens[seq] + delta;
+            let hist_last = round.base_kv_lens[seq] - 1;
+            h_tokens[seq * w] = round.last_accepted_tokens[seq];
+            for j in 0..w {
+                let idx = seq * w + j;
+                h_pos[idx] = base_p + (j as i32);
+                h_hist_pos[idx] = hist_last;
+                h_slots[idx] = idx as i32;
+                h_t2s[idx] = seq as i32;
+                h_perm[j * b + seq] = idx as i32;
+            }
+        }
+        dfly.d_tokens.copy_from_host_slice(&h_tokens, stream)?;
+        dfly.d_positions.copy_from_host_slice(&h_pos, stream)?;
+        dfly.d_slot_map.copy_from_host_slice(&h_slots, stream)?;
+        dfly.d_t2s.copy_from_host_slice(&h_t2s, stream)?;
+        dfly.d_kv_lens.copy_from_host_slice(&h_hist_pos, stream)?;
+        dfly.d_perm_idx.copy_from_host_slice(&h_perm, stream)?;
+
+        // Gather committed target hidden `[B, H]` into `d_target_h`.
+        for (seq, &slot) in round.mtp_seq_slots.iter().enumerate().take(b) {
+            if slot < 0 || (slot as usize) >= dfly.max_batch {
+                bail!("Hy4 DFly mtp_seq_slot {slot} out of bounds");
+            }
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_buf_offset(&dfly.d_target_h, seq * row_bytes),
+                DevicePtr::from_buf_offset(&dfly.d_seq_hidden, (slot as usize) * row_bytes),
+                row_bytes,
+                stream,
+            )?;
+        }
+
+        // Embed `[B * W]` tokens -> `d_blocks [B * W, H]`.
+        ops_tensor::embedding_lookup_fp16(
+            DevicePtr::from_buf(&dfly.d_tokens),
+            self.embed_tokens,
+            DeviceMutPtr::from_buf(&dfly.d_blocks),
+            bw as i32,
+            h,
+            self.vocab_size,
+            stream,
+        )?;
+
+        // Extract anchor embeddings `blocks[:, 0]` -> `d_anchor_h [B, H]`.
+        for seq in 0..b {
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_buf_offset(&dfly.d_anchor_h, seq * row_bytes),
+                DevicePtr::from_buf_offset(&dfly.d_blocks, (seq * w) * row_bytes),
+                row_bytes,
+                stream,
+            )?;
+        }
+
+        // DFlyFusion (`fuse012`): `fused = eh_proj(cat(enorm(anchor), hnorm(target_hidden)))`
+        ops_norm::rms_norm_fp16(
+            &OnecatRmsNormDesc {
+                input: dfly.d_anchor_h.as_ptr(),
+                weight: dfly.fusion.enorm.as_ptr(),
+                output: dfly.d_norm_a.as_mut_ptr(),
+                num_tokens: b as i32,
+                hidden_size: h,
+                eps: self.rms_eps,
+                gemma_style: false,
+                ..Default::default()
+            },
+            stream,
+        )?;
+        ops_norm::rms_norm_fp16(
+            &OnecatRmsNormDesc {
+                input: dfly.d_target_h.as_ptr(),
+                weight: dfly.fusion.hnorm.as_ptr(),
+                output: dfly.d_norm_b.as_mut_ptr(),
+                num_tokens: b as i32,
+                hidden_size: h,
+                eps: self.rms_eps,
+                gemma_style: false,
+                ..Default::default()
+            },
+            stream,
+        )?;
+        ops_tensor::concat_2way_fp16(
+            DevicePtr::from_buf(&dfly.d_norm_a),
+            DevicePtr::from_buf(&dfly.d_norm_b),
+            DeviceMutPtr::from_buf(&dfly.d_concat),
+            b as i32,
+            h,
+            h,
+            stream,
+        )?;
+        gemm_fp16_simple(
+            sess,
+            dfly.d_concat.as_ptr(),
+            dfly.fusion.eh_proj.as_ptr(),
+            dfly.d_fused.as_mut_ptr(),
+            b as i32,
+            h,
+            2 * h,
+            0.0,
+            stream,
+        )?;
+        ops_norm::channel_gate_add_fp16(
+            &OnecatChannelGateAddDesc {
+                dst_inout_fp16: dfly.d_blocks.as_mut_ptr(),
+                src_fp16: dfly.d_fused.as_ptr(),
+                gate0_fp32: dfly.fusion.gate.as_typed_ptr::<f32>(),
+                gate1_fp32: dfly
+                    .fusion
+                    .gate1
+                    .map_or(ptr::null(), |p| p.as_typed_ptr::<f32>()),
+                gate2_fp32: dfly
+                    .fusion
+                    .gate2
+                    .map_or(ptr::null(), |p| p.as_typed_ptr::<f32>()),
+                batch_size: b as i32,
+                block_width: w as i32,
+                hidden_size: h,
+            },
+            stream,
+        )?;
+
+        // 5 DFly Transformer Layers (each reads backbone KV of `target_kv_layers[d]` + own `d_extra_kv`)
+        let bw_i = bw as i32;
+        for d in 0..dfly.layers.len() {
+            self.run_dfly_layer(
+                sess,
+                comm,
+                d,
+                bw_i,
+                w as i32,
+                round.max_blocks_per_seq,
+                round.max_kv_len,
+                stream,
+            )?;
+        }
+
+        // Final norm -> `d_norm [B * W, H]`
+        ops_norm::rms_norm_fp16(
+            &OnecatRmsNormDesc {
+                input: dfly.d_blocks.as_ptr(),
+                weight: dfly.final_norm.as_ptr(),
+                output: dfly.d_norm.as_mut_ptr(),
+                num_tokens: bw_i,
+                hidden_size: h,
+                eps: self.rms_eps,
+                gemma_style: false,
+                ..Default::default()
+            },
+            stream,
+        )?;
+
+        // Gather slot-major `[W, B, H]` -> `d_slot_h` (`dst[i] = d_norm[d_perm_idx[i]]`)
+        ops_tensor::embedding_lookup_fp16(
+            DevicePtr::from_buf(&dfly.d_perm_idx),
+            DevicePtr::from_buf(&dfly.d_norm),
+            DeviceMutPtr::from_buf(&dfly.d_slot_h),
+            bw_i,
+            h,
+            bw_i,
+            stream,
+        )?;
+
+        // Compute base local logits `[W * B, V_loc]` in ONE GEMM using target FP16 LM head
+        let lm_w = self
+            .lm_head
+            .weight
+            .as_fp16_ptr()
+            .ok_or_else(|| anyhow::anyhow!("Hy4 DFly requires FP16 target LM head weight"))?;
+        let v_loc = self.lm_head.vocab_local;
+        gemm_fp16_simple(
+            sess,
+            dfly.d_slot_h.as_ptr(),
+            lm_w.as_ptr(),
+            dfly.d_base_logits.as_mut_ptr(),
+            bw_i,
+            v_loc,
+            h,
+            0.0,
+            stream,
+        )?;
+
+        // Autoregressive low-rank logit correction loop (`step = 0..w`)
+        dfly.d_prev_toks
+            .copy_from_host_slice(&round.last_accepted_tokens[..b], stream)?;
+        let lc = &dfly.logit_correction;
+        let b_i = b as i32;
+        let lc_inter = lc.inter_size;
+        let lc_rank = lc.rank;
+        let step_h_bytes = b * h_u * 2;
+        let step_logits_bytes = b * (v_loc as usize) * 2;
+
+        for step in 0..w {
+            let slot_h_ptr = DevicePtr::from_buf_offset(&dfly.d_slot_h, step * step_h_bytes);
+            ops_tensor::embedding_lookup_fp16(
+                DevicePtr::from_buf(&dfly.d_prev_toks),
+                self.embed_tokens,
+                DeviceMutPtr::from_buf(&dfly.d_prev_emb),
+                b_i,
+                h,
+                self.vocab_size,
+                stream,
+            )?;
+            ops_norm::rms_norm_fp16(
+                &OnecatRmsNormDesc {
+                    input: slot_h_ptr.as_ptr(),
+                    weight: lc.hidden_norm.as_ptr(),
+                    output: dfly.d_norm_a.as_mut_ptr(),
+                    num_tokens: b_i,
+                    hidden_size: h,
+                    eps: self.rms_eps,
+                    gemma_style: false,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            ops_norm::rms_norm_fp16(
+                &OnecatRmsNormDesc {
+                    input: dfly.d_prev_emb.as_ptr(),
+                    weight: lc.embed_norm.as_ptr(),
+                    output: dfly.d_norm_b.as_mut_ptr(),
+                    num_tokens: b_i,
+                    hidden_size: h,
+                    eps: self.rms_eps,
+                    gemma_style: false,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            ops_tensor::concat_2way_fp16(
+                DevicePtr::from_buf(&dfly.d_norm_a),
+                DevicePtr::from_buf(&dfly.d_norm_b),
+                DeviceMutPtr::from_buf(&dfly.d_concat),
+                b_i,
+                h,
+                h,
+                stream,
+            )?;
+            gemm_fp16_simple(
+                sess,
+                dfly.d_concat.as_ptr(),
+                lc.gate_proj.as_ptr(),
+                dfly.d_lc_gate.as_mut_ptr(),
+                b_i,
+                lc_inter,
+                2 * h,
+                0.0,
+                stream,
+            )?;
+            gemm_fp16_simple(
+                sess,
+                dfly.d_concat.as_ptr(),
+                lc.up_proj.as_ptr(),
+                dfly.d_lc_up.as_mut_ptr(),
+                b_i,
+                lc_inter,
+                2 * h,
+                0.0,
+                stream,
+            )?;
+            ops_tensor::concat_2way_fp16(
+                DevicePtr::from_buf(&dfly.d_lc_gate),
+                DevicePtr::from_buf(&dfly.d_lc_up),
+                DeviceMutPtr::from_buf(&dfly.d_lc_gu),
+                b_i,
+                lc_inter,
+                lc_inter,
+                stream,
+            )?;
+            ops_norm::silu_and_mul_fp16(
+                DevicePtr::from_buf(&dfly.d_lc_gu),
+                DeviceMutPtr::from_buf(&dfly.d_lc_act),
+                b_i,
+                lc_inter,
+                0.0,
+                stream,
+            )?;
+            gemm_fp16_simple(
+                sess,
+                dfly.d_lc_act.as_ptr(),
+                lc.down_proj.as_ptr(),
+                dfly.d_lc_low.as_mut_ptr(),
+                b_i,
+                lc_rank,
+                lc_inter,
+                0.0,
+                stream,
+            )?;
+
+            // Accumulate `slot_scale[step] * (low @ out_proj_local^T)` directly into `base_logits[step]`
+            let scale = lc.slot_scales.get(step).copied().unwrap_or(1.0);
+            let step_logits_mut =
+                DeviceMutPtr::from_buf_offset(&dfly.d_base_logits, step * step_logits_bytes);
+            ops_linear::gemm_fp16(
+                sess,
+                &OnecatGemmFp16Desc {
+                    a: dfly.d_lc_low.as_ptr(),
+                    b: lc.out_proj_local.as_ptr(),
+                    bias: ptr::null(),
+                    c: step_logits_mut.as_mut_ptr(),
+                    m: b_i,
+                    n: v_loc,
+                    k: lc_rank,
+                    alpha: scale,
+                    beta: 1.0,
+                    out_fp32: false,
+                    accumulate_fp32: true,
+                },
+                stream,
+            )?;
+
+            // Vocab-parallel greedy argmax over corrected local logits
+            let step_logits_ro =
+                DevicePtr::from_buf_offset(&dfly.d_base_logits, step * step_logits_bytes);
+            if self.tp_size == 1 {
+                ops_lm_head::argmax_fp16(
+                    step_logits_ro,
+                    DeviceMutPtr::from_buf(&dfly.d_prev_toks),
+                    b_i,
+                    v_loc,
+                    false,
+                    stream,
+                )?;
+            } else {
+                ops_lm_head::local_argmax_fp16(
+                    step_logits_ro,
+                    DeviceMutPtr::from_buf(&dfly.d_local_v),
+                    DeviceMutPtr::from_buf(&dfly.d_local_id),
+                    b_i,
+                    v_loc,
+                    self.lm_head.vocab_offset,
+                    stream,
+                )?;
+                let c = require_comm(comm, "Hy4 DFly logit-correction argmax AllGather")?;
+                ops_comm::all_gather(
+                    c,
+                    DevicePtr::from_buf(&dfly.d_local_v),
+                    DeviceMutPtr::from_buf(&dfly.d_gath_v),
+                    b_i as usize,
+                    OnecatDtype::ONECAT_DTYPE_FP32,
+                    stream,
+                )?;
+                ops_comm::all_gather(
+                    c,
+                    DevicePtr::from_buf(&dfly.d_local_id),
+                    DeviceMutPtr::from_buf(&dfly.d_gath_id),
+                    b_i as usize,
+                    OnecatDtype::ONECAT_DTYPE_INT32,
+                    stream,
+                )?;
+                ops_lm_head::reduce_local_argmax(
+                    DevicePtr::from_buf(&dfly.d_gath_v),
+                    DevicePtr::from_buf(&dfly.d_gath_id),
+                    DeviceMutPtr::from_buf(&dfly.d_prev_toks),
+                    self.tp_size as i32,
+                    b_i,
+                    stream,
+                )?;
+            }
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_buf_offset(&dfly.d_drafts_sm, step * b * 4),
+                DevicePtr::from_buf(&dfly.d_prev_toks),
+                b * 4,
+                stream,
+            )?;
+        }
+
+        // Single D2H readback of all `W * B` draft tokens, transposed to `[B, W]`
+        let mut sm = vec![0i32; bw];
+        dfly.d_drafts_sm.copy_to_host_slice(&mut sm, stream)?;
+        ops_mem::stream_sync(stream)?;
+        let mut drafts = vec![0i32; bw];
+        for seq in 0..b {
+            for step in 0..w {
+                drafts[seq * w + step] = sm[step * b + seq];
+            }
+        }
+        Ok(drafts)
+    }
+}
