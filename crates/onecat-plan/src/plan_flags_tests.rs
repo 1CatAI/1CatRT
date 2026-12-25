@@ -6,7 +6,7 @@ use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use super::SM70ExecutionPlan;
-use crate::{EngineConfig, KvCodecKind, ModelConfig};
+use crate::{EngineConfig, HostMemory, KvCodecKind, ModelConfig};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -30,23 +30,7 @@ fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
 }
 
 fn deepseek_v41_cfg() -> ModelConfig {
-    ModelConfig::from_json_value(&json!({
-        "architectures": ["DeepseekV41ForCausalLM"],
-        "model_type": "deepseek_v41",
-        "quantization_config": {"quant_method": "mxfp4", "scale_fmt": "ue8m0"},
-        "vocab_size": 129280,
-        "hidden_size": 5120,
-        "intermediate_size": 12288,
-        "num_hidden_layers": 40,
-        "num_attention_heads": 64,
-        "num_key_value_heads": 64,
-        "head_dim": 192,
-        "n_routed_experts": 384,
-        "num_experts_per_tok": 8,
-        "moe_intermediate_size": 1536,
-        "shared_expert_intermediate_size": 1536
-    }))
-    .unwrap()
+    crate::fixtures::deepseek_config().unwrap()
 }
 
 fn qwen4_moe_cfg() -> ModelConfig {
@@ -174,7 +158,10 @@ fn dsv41_reports_the_fixed_int8_kv_codec_and_rejects_other_codecs() {
 fn dsv41_drops_the_hicache_budget_and_reports_zero() {
     let plain = dsv41_plan(&dsv41_pp4_tp4_cfg()).unwrap();
     let with_hicache = dsv41_plan(&EngineConfig {
-        hicache_cpu_gb: 64.0,
+        host_memory: HostMemory {
+            hicache_cpu_gb: 64.0,
+            ..HostMemory::default()
+        },
         ..dsv41_pp4_tp4_cfg()
     })
     .unwrap();
@@ -200,7 +187,10 @@ fn dsv41_drops_the_hicache_budget_and_reports_zero() {
     let q4_hicache = SM70ExecutionPlan::resolve(
         &EngineConfig {
             tp_size: 4,
-            hicache_cpu_gb: 64.0,
+            host_memory: HostMemory {
+                hicache_cpu_gb: 64.0,
+                ..HostMemory::default()
+            },
             ..EngineConfig::default()
         },
         &full_mesh_v100s(4),
@@ -497,7 +487,10 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
         SM70ExecutionPlan::resolve(
             &EngineConfig {
                 tp_size: 4,
-                hicache_cpu_gb,
+                host_memory: crate::HostMemory {
+                    hicache_cpu_gb,
+                    ..Default::default()
+                },
                 ..EngineConfig::default()
             },
             &full_mesh_v100s(4),

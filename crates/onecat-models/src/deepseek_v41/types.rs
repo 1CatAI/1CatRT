@@ -8,13 +8,13 @@ use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatQuantLayout, OnecatStream, PinnedBuf,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatQuantLayout, OnecatStream, PinnedBuf,
     Session,
 };
 use onecat_weights::WeightArena;
 
-use crate::LinearWeight;
 use crate::blocks::BucketedGraphRunner;
+use crate::{LinearWeight, PP_RING_SLOTS};
 
 use super::engram::EngramGpuWeights;
 
@@ -107,10 +107,14 @@ pub(super) fn compute_dsv41_prefix_snapshot_slots_with_ratio(
 
 /// Resolves prefix snapshot slot count from post-load `free_vram_bytes`, active slot reserve,
 /// configured `--prefix-state-vram-ratio`, and optional `ONECAT_PREFIX_SNAPSHOT_SLOTS` override.
+/// `ring_reserve_bytes` are the rank-0 handover rings the engine allocates after the constructor:
+/// they are not in `free_vram_bytes` yet but belong to the headroom, as when the model owned them.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_dsv41_prefix_snapshot_slots(
     enable_prefix_cache: bool,
     free_vram_bytes: u64,
     headroom_bytes: u64,
+    ring_reserve_bytes: usize,
     active_state_slots: usize,
     num_layers: usize,
     num_c2_states: usize,
@@ -119,8 +123,9 @@ pub(super) fn resolve_dsv41_prefix_snapshot_slots(
     let active_bytes = active_state_slots
         .saturating_mul(num_layers * (DSV41_WIN_RING_LEN as usize) * 512 * 2)
         .saturating_add(active_state_slots.saturating_mul(num_c2_states * 2 * 512 * 4));
-    let avail =
-        (free_vram_bytes.saturating_sub(headroom_bytes) as usize).saturating_sub(active_bytes);
+    let avail = (free_vram_bytes.saturating_sub(headroom_bytes) as usize)
+        .saturating_sub(ring_reserve_bytes)
+        .saturating_sub(active_bytes);
     let env_override = std::env::var("ONECAT_PREFIX_SNAPSHOT_SLOTS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok());
@@ -145,8 +150,6 @@ pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
 
 pub const DSPARK_BLOCK_SIZE: usize = 5;
 pub const DSPARK_VERIFY_K: usize = 6;
-pub const PP_RING_SLOTS: usize = 2;
-pub const PP_ASYNC_MAX_TOKENS: usize = 4096;
 pub(super) const DSPARK_NOISE_TOKEN_ID: i32 = 128799;
 pub(super) const DSPARK_RING_LEN: i32 = 256;
 pub(super) const DSPARK_NUM_LAYERS: usize = 3;
@@ -173,40 +176,7 @@ pub(super) const DSPARK_META_I32_LEN: usize = 2 * DSPARK_META_MAX_DT + 3 * DSPAR
 // DeepSeek-V4.1 Layer Schedule Constants (40-layer checkpoint contract)
 // ============================================================================
 
-#[inline]
-pub(super) fn dsv41_compress_ratio(layer: usize) -> i32 {
-    if layer < 2 {
-        0
-    } else if layer < 20 {
-        2
-    } else if layer < 40 {
-        1
-    } else {
-        0
-    }
-}
-
-#[inline]
-pub(super) fn dsv41_is_kv_source(layer: usize) -> bool {
-    matches!(layer, 2 | 8 | 14 | 20)
-}
-
-#[inline]
-pub(super) fn dsv41_kv_source_of(layer: usize) -> Option<usize> {
-    if layer < 2 {
-        None
-    } else if layer < 8 {
-        Some(2)
-    } else if layer < 14 {
-        Some(8)
-    } else if layer < 20 {
-        Some(14)
-    } else if layer < 40 {
-        Some(20)
-    } else {
-        None
-    }
-}
+pub(super) use onecat_plan::{dsv41_compress_ratio, dsv41_is_kv_source, dsv41_kv_source_of};
 
 #[inline]
 pub(super) fn dsv41_is_index_source(layer: usize) -> bool {
@@ -347,20 +317,6 @@ pub(super) fn linear_forward_fast(
 // Layer, MoE, DSpark5, and Pipeline Topology Structs (Automatically Send!)
 // ============================================================================
 
-/// Optional pipeline-parallel communicators and stage topology for multi-node PP x TP.
-/// Separate `pp_recv_comm` and `pp_send_comm` allow full-duplex overlap on dedicated
-/// `pp_recv_stream` and `pp_send_stream`; optional `dcp_comm` holds the 4-GPU intra-island
-/// full-mesh communicator for TP8 (`DCP=4`) MLA attention & indexer collectives.
-pub struct PipelineStageConfig {
-    pub pp_recv_comm: Option<Comm>,
-    pub pp_send_comm: Option<Comm>,
-    pub dcp_comm: Option<Comm>,
-    pub pp_recv_peer: i32,
-    pub pp_send_peer: i32,
-    pub pp_stage: usize,
-    pub pp_size: usize,
-}
-
 pub(super) struct MhcWeights {
     pub(super) fn_weight: DevicePtr, // [24, 4*H] FP16
     pub(super) base: DevicePtr,      // [24] FP32
@@ -455,7 +411,7 @@ pub(super) struct DraftD2hRing {
 /// Async rank-0 handle returned by `dspark_enqueue_draft_5` / `dspark_enqueue_draft_5_gpu_greedy`
 /// so Stage 3's reply thread waits for `copy_stream` D2H while Rank 0 immediately submits the
 /// next micro-batch onto `compute_stream`.
-pub struct DsparkDraftTicket {
+pub struct DraftTicket {
     pub(super) slot: usize,
     pub(super) actual_b: usize,
     pub(super) eff_steps: usize,
@@ -463,7 +419,7 @@ pub struct DsparkDraftTicket {
     pub(super) ring: Arc<DraftD2hRing>,
 }
 
-impl DsparkDraftTicket {
+impl DraftTicket {
     /// Blocks until the queued `copy_stream` D2H completes and returns `(vtoks, [actual_b * 5] drafts)`.
     pub fn finish_with_vtoks(self) -> Result<(Vec<i32>, Vec<i32>)> {
         if self.actual_b == 0 || self.eff_steps == 0 {
@@ -471,7 +427,7 @@ impl DsparkDraftTicket {
         }
         let guard = self.ring.slots[self.slot & 1]
             .lock()
-            .map_err(|_| anyhow::anyhow!("DsparkDraftTicket slot mutex poisoned"))?;
+            .map_err(|_| anyhow::anyhow!("DraftTicket slot mutex poisoned"))?;
         guard.ev_d2h_done.sync()?;
         let vtoks = if self.vtoks_len > 0 {
             guard.h_vtoks[..self.vtoks_len].to_vec()
@@ -630,6 +586,22 @@ mod snapshot_slot_tests {
         assert!(
             low_ratio < mid && mid < high_ratio,
             "vram_ratio must scale snapshot slots monotonically (low={low_ratio}, mid={mid}, high={high_ratio})"
+        );
+    }
+
+    /// The handover rings a rank-0 stage allocates after the constructor are free VRAM when the
+    /// slots are sized, but not when the KV pool is: the slot count must account for them.
+    #[test]
+    fn prefix_snapshot_slots_leave_the_handover_ring_reserve_alone() {
+        let (free, headroom) = (4 * GIB as u64, 2 * GIB as u64);
+        let slots = |ring_reserve: usize| {
+            resolve_dsv41_prefix_snapshot_slots(true, free, headroom, ring_reserve, 4, 10, 3, 0.25)
+        };
+        let without_rings = slots(0);
+        let with_rings = slots(GIB);
+        assert!(
+            0 < with_rings && with_rings < without_rings,
+            "a 1 GiB ring reserve must shrink the slots (without={without_rings}, with={with_rings})"
         );
     }
 }

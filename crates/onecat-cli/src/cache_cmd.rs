@@ -23,6 +23,20 @@ pub(crate) struct PackOverlayArgs {
     pub(crate) embed_from: Option<PathBuf>,
     pub(crate) mmproj: Option<PathBuf>,
     pub(crate) prepack_qpn2: bool,
+    /// `--embed-on-host`: the auto-pack writes an embedding its packs share as one host file.
+    pub(crate) embed_on_host: bool,
+}
+
+impl PackOverlayArgs {
+    /// The overlays for the auto-pack: `embed_on_host` resolved for the model as the plan resolves
+    /// it, so a pack shares its embedding exactly when the load reads it from the host.
+    pub(crate) fn for_pack(self, model_cfg: &onecat_plan::ModelConfig, pp: usize) -> Result<Self> {
+        let (embed_on_host, _note) = model_cfg.resolve_embed_on_host(self.embed_on_host, pp)?;
+        Ok(Self {
+            embed_on_host,
+            ..self
+        })
+    }
 }
 
 /// Auto-detects tensor-parallel size when `--tp` is omitted:
@@ -136,6 +150,7 @@ pub(crate) fn resolve_model_and_pack(
         mmproj: overlays.mmproj,
         prepack_qpn2: overlays.prepack_qpn2,
         dedup_replicated: true,
+        embed_on_host: overlays.embed_on_host,
     };
     let resolved_pack =
         resolve_or_prepare_pack_dir_with_options(model, explicit_pack_dir, cache_dir, &opts)?;
@@ -225,6 +240,9 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
                 mmproj: args.mmproj,
                 prepack_qpn2: args.qpn2,
                 dedup_replicated: args.dedup_replicated,
+                // An explicit pack keeps the embedding in its rank files: it loads with and
+                // without `--embed-on-host`.
+                ..HfPackOptions::default()
             },
         )?,
         SourceFormat::Gguf => pack_gguf_to_onecw_with_sidecars(
@@ -674,5 +692,56 @@ mod tests {
         assert!(format_pack_done_line(&make(false, true)).contains("| mtp=false dflash2=true |"));
         assert!(format_pack_done_line(&make(false, false)).contains("| mtp=false dflash2=false |"));
         assert!(format_pack_done_line(&make(true, true)).contains("| mtp=true dflash2=true |"));
+    }
+
+    /// The auto-pack shares the embedding exactly when the plan reads it from the host: not when
+    /// a tied LM head keeps it in VRAM.
+    #[test]
+    fn the_auto_pack_gets_embed_on_host_as_the_plan_resolves_it() {
+        let deepseek = onecat_plan::fixtures::deepseek_config().unwrap();
+        let requested = PackOverlayArgs {
+            embed_on_host: true,
+            ..PackOverlayArgs::default()
+        };
+        let for_pack = |model: &onecat_plan::ModelConfig, pp: usize| {
+            requested.clone().for_pack(model, pp).unwrap().embed_on_host
+        };
+        assert!(for_pack(&deepseek, 4));
+        let tied = onecat_plan::ModelConfig {
+            tie_word_embeddings: true,
+            ..deepseek.clone()
+        };
+        assert!(!for_pack(&tied, 1));
+        assert!(for_pack(&tied, 4));
+        assert!(
+            !PackOverlayArgs::default()
+                .for_pack(&deepseek, 4)
+                .unwrap()
+                .embed_on_host
+        );
+    }
+
+    /// A pack made without `--layer-split` (and the auto-pack cache entry, whose name only ignores
+    /// the split while none is given) must be the plan's split for every stage count and layer
+    /// count, not only those with a default of their own. The packer refuses the stage counts of the
+    /// 40-layer checkpoint that have no legal default.
+    #[test]
+    fn the_packer_default_split_is_the_one_the_plan_prescribes() {
+        let deepseek = onecat_plan::fixtures::deepseek_config().unwrap();
+        for num_layers in [40, 43, 61] {
+            let model = onecat_plan::ModelConfig {
+                num_hidden_layers: num_layers,
+                ..deepseek.clone()
+            };
+            for pp_size in 1..=8 {
+                let plan = onecat_plan::pipeline_layer_split(&model, pp_size).unwrap();
+                match onecat_weights::resolve_pp_partition(num_layers, pp_size, None) {
+                    Ok(packer) => {
+                        assert_eq!(plan, packer, "{num_layers} layers over {pp_size} stages");
+                    }
+                    Err(err) => assert!(num_layers == 40 && pp_size > 4, "{err}"),
+                }
+            }
+        }
     }
 }

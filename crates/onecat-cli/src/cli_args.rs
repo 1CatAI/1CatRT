@@ -229,6 +229,9 @@ pub(crate) enum Commands {
         /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
         #[arg(long)]
         hicache_gb: Option<f32>,
+        /// Keep the token embedding in host RAM (read over UVA) instead of VRAM: the first pipeline stage's and, with a DSpark sidecar, the last stage's draft model's, both from one shared host file. Applies to the stage process it is given to; the auto-pack keeps the first and last stage packs it changes under their own cache identity.
+        #[arg(long)]
+        embed_on_host: bool,
         /// Disable adaptive dynamic speculative width (force fixed-K draft steps).
         #[arg(long)]
         no_spec_dynamic: bool,
@@ -423,6 +426,9 @@ pub(crate) enum Commands {
         /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
         #[arg(long)]
         hicache_gb: Option<f32>,
+        /// Keep the token embedding in host RAM (read over UVA) instead of VRAM: the first pipeline stage's and, with a DSpark sidecar, the last stage's draft model's, both from one shared host file. Applies to the stage process it is given to; the auto-pack keeps the first and last stage packs it changes under their own cache identity.
+        #[arg(long)]
+        embed_on_host: bool,
         /// Disable adaptive dynamic speculative width (force fixed-K for regression benchmarks).
         #[arg(long)]
         no_spec_dynamic: bool,
@@ -518,6 +524,9 @@ pub(crate) enum Commands {
         /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
         #[arg(long)]
         hicache_gb: Option<f32>,
+        /// Keep the token embedding in host RAM (read over UVA) instead of VRAM: the first pipeline stage's and, with a DSpark sidecar, the last stage's draft model's, both from one shared host file. Applies to the stage process it is given to; the auto-pack keeps the first and last stage packs it changes under their own cache identity.
+        #[arg(long)]
+        embed_on_host: bool,
         /// Disable adaptive dynamic speculative width (default: enabled for serve).
         #[arg(long)]
         no_spec_dynamic: bool,

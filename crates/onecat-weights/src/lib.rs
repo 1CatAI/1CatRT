@@ -16,8 +16,13 @@ pub mod gguf_pack;
 mod hf_attn;
 mod hf_fp8;
 mod hf_linear;
+mod host_resident;
+mod host_shared;
+mod layer_range;
 pub mod loader;
 mod loader_io;
+mod loader_shared;
+mod loader_stream;
 pub mod loader_vision;
 pub mod lora;
 pub mod onecw_writer;
@@ -46,6 +51,7 @@ pub mod preflight;
 mod qsa_probe;
 pub mod rebalance_pp;
 pub mod safetensors;
+mod shared_tensor;
 mod slice_io;
 pub mod source;
 mod st_reader;
@@ -75,6 +81,7 @@ pub use gguf_pack::{
     pack_gguf_to_onecw_with_sidecars, refresh_gguf_tokenizer_in_pack, synthesize_gguf_config_json,
     synthesize_gguf_tokenizer_json,
 };
+pub use host_shared::SharedHostTensors;
 pub use loader::{
     LoadOptions, LoadTimings, LoadedTensor, WeightArena, resolve_local_ple_sidecar_path,
     validate_local_ple_sidecar,

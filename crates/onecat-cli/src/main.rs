@@ -22,7 +22,7 @@ use anyhow::Result;
 use clap::Parser;
 use onecat_engine::OnecatEngine;
 use onecat_ops::probe_all_devices;
-use onecat_plan::{EngineConfig, KvCodecKind};
+use onecat_plan::{EngineConfig, HostMemory, KvCodecKind};
 use onecat_weights::RebalanceStageRequest;
 use tracing_subscriber::EnvFilter;
 
@@ -192,6 +192,7 @@ async fn main() -> Result<()> {
             min_sm_clock,
             mtp_steps,
             hicache_gb,
+            embed_on_host,
             no_spec_dynamic,
             no_strict,
             json,
@@ -206,6 +207,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: true,
+                embed_on_host,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -228,7 +230,10 @@ async fn main() -> Result<()> {
                 gpu_memory_util,
                 strict_plan: !no_strict,
                 min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
-                hicache_cpu_gb: hicache_gb,
+                host_memory: HostMemory {
+                    hicache_cpu_gb: hicache_gb,
+                    embed_on_host,
+                },
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
@@ -266,6 +271,7 @@ async fn main() -> Result<()> {
             prompt,
             mtp_steps,
             hicache_gb,
+            embed_on_host,
             no_spec_dynamic,
             no_cudagraph,
             no_repack_qpn2,
@@ -294,6 +300,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: !no_repack_qpn2,
+                embed_on_host,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -319,7 +326,10 @@ async fn main() -> Result<()> {
                     strict_plan: !no_strict,
                     enable_cudagraph: !no_cudagraph,
                     repack_qpn2_on_load: !no_repack_qpn2,
-                    hicache_cpu_gb: hicache_gb,
+                    host_memory: HostMemory {
+                        hicache_cpu_gb: hicache_gb,
+                        embed_on_host,
+                    },
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
@@ -335,7 +345,7 @@ async fn main() -> Result<()> {
                     tp,
                     pp,
                     pp_stage,
-                    overlays,
+                    overlays.for_pack(&pre.model_cfg, pp)?,
                 )?;
             let cfg = EngineConfig {
                 mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
@@ -355,7 +365,10 @@ async fn main() -> Result<()> {
                 strict_plan: !no_strict,
                 enable_cudagraph: !no_cudagraph,
                 repack_qpn2_on_load: !no_repack_qpn2,
-                hicache_cpu_gb: hicache_gb,
+                host_memory: HostMemory {
+                    hicache_cpu_gb: hicache_gb,
+                    embed_on_host,
+                },
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
@@ -418,6 +431,7 @@ async fn main() -> Result<()> {
             default_chat_template_kwargs,
             mtp_steps,
             hicache_gb,
+            embed_on_host,
             no_spec_dynamic,
             no_cudagraph,
             no_repack_qpn2,
@@ -454,6 +468,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: !no_repack_qpn2,
+                embed_on_host,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -481,7 +496,10 @@ async fn main() -> Result<()> {
                     enable_cudagraph: !no_cudagraph,
                     min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
                     repack_qpn2_on_load: !no_repack_qpn2,
-                    hicache_cpu_gb: hicache_gb,
+                    host_memory: HostMemory {
+                        hicache_cpu_gb: hicache_gb,
+                        embed_on_host,
+                    },
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
@@ -497,7 +515,7 @@ async fn main() -> Result<()> {
                     resolved_tp,
                     pp,
                     pp_stage,
-                    overlays,
+                    overlays.for_pack(&pre.model_cfg, pp)?,
                 )?;
             let cfg = EngineConfig {
                 mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
@@ -521,7 +539,10 @@ async fn main() -> Result<()> {
                 host: host.clone(),
                 port,
                 repack_qpn2_on_load: !no_repack_qpn2,
-                hicache_cpu_gb: hicache_gb,
+                host_memory: HostMemory {
+                    hicache_cpu_gb: hicache_gb,
+                    embed_on_host,
+                },
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
