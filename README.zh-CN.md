@@ -161,6 +161,8 @@ export PATH="$PWD/crates/target/release:$PATH"
 onecat doctor
 ```
 
+Turing（sm_75，例如 Quadro RTX 8000）需要 `main` 分支（克隆时去掉 `--branch v2.0.0`，该标签没有 `ONECAT_SM_ARCH`）：用 `cmake -S csrc/sm70 -B build/sm75 -G Ninja -DCMAKE_BUILD_TYPE=Release -DONECAT_SM_ARCH=75` 构建 `lib1cat_sm75.so`，再用 `ONECAT_SM75_LIB_DIR="$PWD/build/sm75"` 让加载器找到它（同一个 `onecat` 二进制同时支持两种架构，库由第一块可见 GPU 选定）。
+
 </details>
 
 网关支持 OpenAI Chat Completions、Responses 和 Anthropic Messages。三种协议均可增量流式返回工具参数。Claude Code、Cursor 和 Open WebUI 可通过网关接入。OpenAI 兼容地址为 `http://127.0.0.1:18000/v1`，监控端点为 `/metrics`。另支持 MCP 和动态 LoRA。

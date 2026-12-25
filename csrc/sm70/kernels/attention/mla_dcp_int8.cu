@@ -996,7 +996,8 @@ OnecatStatus onecat_attn_paged_latent_write_int8(const OnecatPagedLatentInt8Writ
   const int32_t dcp_size = (desc->dcp_size > 0) ? desc->dcp_size : 1;
   if (!desc->src_fp16 || !desc->kv_cache_i8 || !desc->kv_scales_fp32 || !desc->block_table ||
       !desc->token_to_seq || !desc->positions || desc->max_blocks_per_seq <= 0 ||
-      desc->block_size <= 0 || (desc->ratio != 1 && desc->ratio != 2) ||
+      desc->block_size <= 0 ||
+      (desc->ratio != 1 && desc->ratio != 2 && desc->ratio != 4) ||
       (desc->block_size % desc->ratio) != 0 || desc->dim <= 0 || (desc->dim % 64) != 0 ||
       desc->dim > 512 || (dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
       desc->dcp_rank >= dcp_size) {
@@ -1100,7 +1101,10 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
       num_splits = desired;
   }
   const uint32_t dev_bit = (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
-  if (num_splits == 1 && desc->local_q_heads == 16 && dcp_size == 4 && desc->num_tokens >= 16) {
+  // The 64-head kernel needs more dynamic shared memory than Turing offers; there
+  // the 16-head kernel below (also used for fewer than 16 tokens) takes over.
+  if (num_splits == 1 && desc->local_q_heads == 16 && dcp_size == 4 && desc->num_tokens >= 16 &&
+      kFused64Fits) {
     return launch_mla_dcp_fused64_local(desc, target_dev, dcp_size, dcp_mask,
                                         dcp_shift, cu_stream);
   }
