@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Automated C<->Rust ABI Layout Verification.
-// Queries `onecat_abi_layout_table` from `lib1cat_sm70.so` and asserts exact
+// Queries `onecat_abi_layout_table` from the backend library and asserts exact
 // equality against Rust's `size_of::<T>()` and `offset_of!(T, field)`
 // for every `Onecat*Desc` struct and every field.
 
@@ -12681,6 +12681,96 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatKvTransferOp",
         Some("reserved"),
         offset_of!(ffi::OnecatKvTransferOp, reserved),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        None,
+        size_of::<ffi::OnecatMlaLatentInt8Desc>(),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("q_fp16"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, q_fp16),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("comp_cache_i8"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, comp_cache_i8),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("comp_scales_fp32"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, comp_scales_fp32),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("block_table"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, block_table),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, token_to_seq),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("positions"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, positions),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("topk_indices"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, topk_indices),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, out_fp16),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, workspace),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, workspace_bytes),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, num_tokens),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("num_q_heads"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, num_q_heads),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("head_dim"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, head_dim),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("max_blocks_per_seq"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, max_blocks_per_seq),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("block_size"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, block_size),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("topk"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, topk),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("softmax_scale"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, softmax_scale),
     ),
 ];
 
