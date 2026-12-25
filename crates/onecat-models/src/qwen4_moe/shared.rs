@@ -281,18 +281,30 @@ pub(super) struct Qwen4ExecView<'a> {
     pub(super) split: Option<SplitSave>,
 }
 
-/// Returns `true` when `run_skinny_*_single_pass` is eligible: strictly on Main Path decode /
-/// speculative-verify steps (`allow_global_bss && max_q_len <= 8 && 1 <= num_tokens <= 512`),
-/// never on multi-token prefill chunks (`max_q_len > 8`) or concurrent `PrefillLane` chunks,
-/// so all prefill chunk sizes (`16, 112, 512, 1024, 2032, 4096`) share the exact same
-/// zero-BSS prefill MoE path (FP16 router + FP16 shared expert + FP32 SwiGLU).
+/// Most tokens of a prompt pass that takes the kernels of the rounds, all its sequences together. The
+/// kernels for prompts need a launch or more for each small matrix, and few rows do not pay for them.
+pub(super) const SHORT_PROMPT_TOKENS: i32 = 256;
+
+/// Whether a pass takes the kernels made for few rows. Every round does (`max_q_len <= 8`), and so does
+/// a short prompt pass on the Main Path, but none on the concurrent `PrefillLane`.
+#[inline]
+pub(super) fn qwen4_takes_round_kernels(main_path: bool, max_q_len: i32, num_tokens: i32) -> bool {
+    max_q_len <= 8 || (main_path && num_tokens <= SHORT_PROMPT_TOKENS)
+}
+
+/// Returns `true` when `run_skinny_*_single_pass` is eligible: on the Main Path (it uses global
+/// scratch, which the concurrent `PrefillLane` must not touch) for up to 512 rows of the passes that
+/// take the kernels of the rounds. Longer prompt passes take the zero-BSS prefill MoE path (FP16
+/// router + FP16 shared expert + FP32 SwiGLU).
 #[inline]
 pub(super) fn qwen4_allow_skinny_single_pass_moe(
     allow_global_bss: bool,
     num_tokens: i32,
     max_q_len: i32,
 ) -> bool {
-    allow_global_bss && max_q_len <= 8 && num_tokens > 0 && num_tokens <= 512
+    allow_global_bss
+        && (1..=512).contains(&num_tokens)
+        && qwen4_takes_round_kernels(allow_global_bss, max_q_len, num_tokens)
 }
 
 /// Returns `true` when QPN8 INT8-quantized DFlash2 context KV projections (`m8_fc`,
@@ -307,14 +319,6 @@ pub(super) fn qwen4_allow_qpn8_ctx_gemm(
     max_q_len: i32,
 ) -> bool {
     allow_global_bss && max_q_len <= 8 && num_tokens > 0 && num_tokens <= 512
-}
-
-/// Returns `true` when 1-hop TP4 HCX (`p2p_ll`) is eligible on Main Path: strictly on decode /
-/// speculative-verify steps (`max_q_len <= 8`), never on multi-token prefill chunks (`max_q_len > 8`),
-/// so pre-SP layers (`Layer 0`) at `M <= 512` match both `M > 512` and `PrefillLane` bit-for-bit.
-#[inline]
-pub(super) fn qwen4_allow_hc_1hop_tp4(max_q_len: i32) -> bool {
-    max_q_len <= 8
 }
 
 /// Returns `true` when QPN8 INT8-quantized decode projection shortcuts (`m8_in_proj`,
@@ -334,6 +338,15 @@ impl Qwen4ExecView<'_> {
     #[inline]
     pub(super) fn allow_global_bss_decode_kernels(&self) -> bool {
         self.allow_verify_gdn_3in1
+    }
+
+    #[inline]
+    pub(super) fn takes_round_kernels(&self, max_q_len: i32, num_tokens: i32) -> bool {
+        qwen4_takes_round_kernels(
+            self.allow_global_bss_decode_kernels(),
+            max_q_len,
+            num_tokens,
+        )
     }
 
     #[inline]
@@ -706,7 +719,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qwen4_skinny_single_pass_moe_blocks_prefill_and_prefill_lane() {
+    fn rounds_and_short_prompt_passes_take_the_single_pass_moe() {
         // Main Path decode/verify (`allow_global_bss == true`, `max_q_len <= 8`) keeps full 1..=512.
         assert!(!qwen4_allow_skinny_single_pass_moe(true, 0, 1));
         for q in [1, 4, 8] {
@@ -719,13 +732,13 @@ mod tests {
             assert!(!qwen4_allow_skinny_single_pass_moe(true, 513, q));
         }
 
-        // Prefill chunks (`max_q_len > 8`) on Main Path MUST use prefill MoE so 16/112/512
-        // match 1024/2032/4096 bit-identically (RSI-0092).
-        for q in [9, 16, 112, 512] {
-            for m in [16, 64, 112, 256, 512] {
-                assert!(
-                    !qwen4_allow_skinny_single_pass_moe(true, m, q),
-                    "Prefill must skip skinny single-pass MoE at m={m}, q={q}"
+        // Prompt passes do where they take the other kernels of the rounds.
+        for q in [9, 16, 112, 256, 512] {
+            for m in [16, 64, 112, 256, 257, 512] {
+                assert_eq!(
+                    qwen4_allow_skinny_single_pass_moe(true, m, q),
+                    m <= 256,
+                    "prompt pass at m={m}, q={q}"
                 );
             }
         }
@@ -766,12 +779,19 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_hc_1hop_tp4_blocks_multi_token_prefill() {
-        for q in [1, 2, 4, 6, 8] {
-            assert!(qwen4_allow_hc_1hop_tp4(q));
+    fn rounds_and_short_prompt_passes_take_the_round_kernels() {
+        for (q, rows) in [(1, 1), (4, 64), (8, 256), (5, 320)] {
+            assert!(qwen4_takes_round_kernels(true, q, rows));
+            assert!(qwen4_takes_round_kernels(false, q, rows));
         }
-        for q in [9, 16, 112, 512, 1024, 4096] {
-            assert!(!qwen4_allow_hc_1hop_tp4(q));
+        // Prompts: up to 256 tokens of all sequences together, and never on the prefill lane, which
+        // runs beside the rounds.
+        for (q, rows) in [(9, 9), (16, 64), (58, 58), (100, 256), (256, 256)] {
+            assert!(qwen4_takes_round_kernels(true, q, rows), "{rows} tokens");
+            assert!(!qwen4_takes_round_kernels(false, q, rows), "{rows} tokens");
+        }
+        for (q, rows) in [(9, 257), (257, 257), (512, 512), (4096, 4096)] {
+            assert!(!qwen4_takes_round_kernels(true, q, rows), "{rows} tokens");
         }
     }
 }
