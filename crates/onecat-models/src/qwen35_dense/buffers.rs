@@ -23,6 +23,8 @@ use crate::{
 };
 
 use super::Qwen35DenseRank;
+use super::live_blocks::live_kv_blocks;
+use super::ops_helpers::{PrefillNorm, fused_push_serves};
 use super::types::{MtpRunnerState, MtpShared, MtpWeights, Qwen35ExecView, TargetForwardPtrs};
 use super::weights::quantize_mtp_layer_weights;
 
@@ -309,9 +311,11 @@ pub(super) fn budget_kv_blocks_for_dflash2(
     extra_gdn_vram_bytes: usize,
     multitier_graph_headroom: usize,
     prefill_lane_reserve_bytes: usize,
+    split_reserve_bytes: usize,
     prefix_gdn_slots: usize,
     log_budget: bool,
 ) -> usize {
+    let reserved_bytes = prefill_lane_reserve_bytes.saturating_add(split_reserve_bytes);
     let main_data =
         (block_size * local_kv_heads * head_dim * plan.kv_codec.bytes_per_elem_x2()) / 2;
     let main_scale = if plan.kv_codec.has_scales() {
@@ -354,25 +358,23 @@ pub(super) fn budget_kv_blocks_for_dflash2(
         graph_and_vision,
         weight_delta,
         df_scratch,
-        prefill_lane_reserve_bytes,
+        reserved_bytes,
     );
     let live_per_block = if has_df {
         (main_kv_per_block + df_kv_per_block).max(1)
     } else {
         mtp_or_main_per_block
     };
-    let live_reserve = extra_gdn_vram_bytes
-        .saturating_add(graph_and_vision)
-        .saturating_add(df_scratch)
-        .saturating_add(prefill_lane_reserve_bytes)
-        .saturating_add(512 * 1024 * 1024);
     let live_blocks = onecat_ops::runtime::device_query(sess.device_id())
         .ok()
         .map_or(usize::MAX, |q| {
-            (q.free_vram_bytes as usize)
-                .saturating_sub(live_reserve)
-                .checked_div(live_per_block)
-                .unwrap_or(0)
+            live_kv_blocks(
+                q.free_vram_bytes as usize,
+                extra_gdn_vram_bytes + graph_and_vision + df_scratch,
+                prefill_lane_reserve_bytes,
+                split_reserve_bytes,
+                live_per_block,
+            )
         });
     let budgeted = plan_budgeted.min(live_blocks);
     if log_budget && rank == 0 {
@@ -386,6 +388,7 @@ pub(super) fn budget_kv_blocks_for_dflash2(
             df_scratch_mb = df_scratch / (1024 * 1024),
             gdn_extra_mb = extra_gdn_vram_bytes / (1024 * 1024),
             prefill_lane_reserve_mb = prefill_lane_reserve_bytes / (1024 * 1024),
+            prefill_overlap_reserve_mb = split_reserve_bytes / (1024 * 1024),
             "budgeted Qwen35Dense KV cache blocks + dynamic GDN prefix pool"
         );
     }
@@ -405,13 +408,21 @@ impl Qwen35ExecView<'_> {
         num_tokens: i32,
         did_direct_push: bool,
         want_k16: bool,
-        allow_prefill_sp: bool,
+        prefill_norm: PrefillNorm,
         stream: OnecatStream,
     ) -> Result<(bool, bool)> {
         let sh = self.shared;
         let sc = self.scratch;
         if sh.tp_size > 1 {
             let comm_ref = require_comm(comm, "Qwen35 ar_norm_target_with_sp_flag")?;
+            if prefill_norm == PrefillNorm::CopyPathRows {
+                ops_comm::copy_path_rms_norm_fp16(
+                    comm_ref,
+                    &self.residual_norm_desc(norm_weight, num_tokens),
+                    stream,
+                )?;
+                return Ok((false, false));
+            }
             if did_direct_push || (want_k16 && num_tokens <= 64) {
                 // Only request K16 twin write alongside DirectPush (`recv_only=true`) for
                 // M=9..40 (M<=8 is faster reading contiguous row-major `a_fp16` in L1; M>40
@@ -441,22 +452,11 @@ impl Qwen35ExecView<'_> {
                     Err(_) => {}
                 }
             }
-            if allow_prefill_sp
-                && num_tokens > 64
-                && (sh.tp_size == 2 || sh.tp_size == 4)
-                && (num_tokens as usize).is_multiple_of(sh.tp_size)
+            if prefill_norm == PrefillNorm::FusedPush
+                && fused_push_serves(sh.tp_size, num_tokens, sh.hidden_size)
                 && ops_comm::prefill_push_rs_rms_norm_ag_fp16(
                     comm_ref,
-                    &OnecatCommRmsNormDesc {
-                        hidden_inout: sc.d_hidden.as_mut_ptr(),
-                        residual_inout: sc.d_residual.as_mut_ptr(),
-                        norm_weight: norm_weight.as_ptr(),
-                        num_tokens,
-                        hidden_size: sh.hidden_size,
-                        eps: sh.rms_eps,
-                        gemma_style: sh.gemma_rms_norm,
-                        ..Default::default()
-                    },
+                    &self.residual_norm_desc(norm_weight, num_tokens),
                     stream,
                 )
                 .is_ok()

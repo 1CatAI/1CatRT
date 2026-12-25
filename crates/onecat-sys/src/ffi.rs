@@ -6551,6 +6551,11 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatCommRmsNormDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_copy_path_rms_norm_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommRmsNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_all_reduce_segment_rms_fp16(
         comm: OnecatComm,
         desc: *const OnecatCommSegmentRmsDesc,
