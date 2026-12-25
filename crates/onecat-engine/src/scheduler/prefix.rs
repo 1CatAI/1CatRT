@@ -1125,6 +1125,7 @@ impl ContinuousScheduler {
             hc.policy(),
             cap,
             effective_conc,
+            self.prefill_chunk,
         )
     }
 
