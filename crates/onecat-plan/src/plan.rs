@@ -486,6 +486,7 @@ impl SM70ExecutionPlan {
                 }
             },
             ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
+            ModelFamily::HyV4Flash => "flash_v100_mla_latent576_sm70",
             _ => "flash_v100_paged_sm70",
         };
         let moe_kernel = if model_cfg.num_experts > 0 {

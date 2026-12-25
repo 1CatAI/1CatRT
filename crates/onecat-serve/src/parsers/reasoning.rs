@@ -5,6 +5,10 @@
 const THINK_START: &str = "<think>";
 const THINK_END: &str = "</think>";
 const TOOL_CALL_START: &str = "<tool_call>";
+const HY4_THINK_START: &str = "<think:opensource>";
+const HY4_THINK_END: &str = "</think:opensource>";
+const HY4_TOOLS_START: &str = "<tool_calls:opensource>";
+const HY4_TOOL_START: &str = "<tool_call:opensource>";
 
 const INKLING_MODEL_THINK_START: &str = "<|message_model|><|content_thinking|>";
 const INKLING_THINK_START: &str = "<|content_thinking|>";
@@ -46,6 +50,8 @@ pub enum ReasoningStyle {
     MistralThink,
     /// Muse-Glimmer 1.5 Harmony `to=self<|message|>...<|eom|>`.
     MuseGlimmer,
+    /// Hy4 / Hy4.1-Flash `<think:opensource>...</think:opensource>` (also accepts `<think>`).
+    HyV4Think,
     /// Pass-through (all output emitted directly as `Content`).
     Disabled,
 }
@@ -251,6 +257,7 @@ impl ReasoningStreamParser {
                 &[MUSE_SELF_START_FULL, MUSE_SELF_START_SP, MUSE_SELF_START]
             }
             ReasoningStyle::ThinkTag { .. } => &[THINK_START],
+            ReasoningStyle::HyV4Think => &[HY4_THINK_START, THINK_START],
             ReasoningStyle::Disabled => &[],
         }
     }
@@ -266,6 +273,10 @@ impl ReasoningStreamParser {
             ReasoningStyle::Inkling => &[INKLING_TEXT_START, INKLING_END_MSG, INKLING_TOOL_START],
             ReasoningStyle::Gemma4 => &[GEMMA4_THINK_END, GEMMA4_TOOL_START],
             ReasoningStyle::MuseGlimmer => &[MUSE_END_EOM, MUSE_END_EOT],
+            ReasoningStyle::HyV4Think if implicit => {
+                &[HY4_THINK_END, THINK_END, HY4_TOOLS_START, HY4_TOOL_START]
+            }
+            ReasoningStyle::HyV4Think => &[HY4_THINK_END, THINK_END],
             ReasoningStyle::Disabled => &[],
         }
     }

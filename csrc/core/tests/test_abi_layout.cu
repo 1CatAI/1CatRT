@@ -116,8 +116,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 159u) {
-    std::fprintf(stderr, "[FAIL] expected 159 guarded ABI structs, got %zu\n",
+  if (num_structs != 169u) {
+    std::fprintf(stderr, "[FAIL] expected 169 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -234,6 +234,16 @@ int main() {
   static_assert(sizeof(OnecatDpSeqOutput) > 0, "empty desc");
   static_assert(sizeof(OnecatCompiledStepResult) > 0, "empty desc");
   static_assert(sizeof(OnecatKvTransferOp) > 0, "empty desc");
+
+  static_assert(sizeof(OnecatGemmFp16StridedBatchedDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatIhcPreDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatIhcPostDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatNgramFp8DequantNormDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatNgramMultiheadGateAddDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatInterleavedRopeJoinDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMlaLatentAttnDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatCompressedIndexPoolDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatCompressedIndexTopkDesc) > 0, "empty desc");
 
   std::printf(
       "[PASS] test_abi_layout: verified %zu ABI structs "

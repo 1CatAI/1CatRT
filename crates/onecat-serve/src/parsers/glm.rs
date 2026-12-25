@@ -18,17 +18,53 @@ use super::stream_kv::StreamingKvCallEmitter;
 use super::tool_schema::ToolParamSchemaIndex;
 use super::tools::ToolDelta;
 
-const TC_START: &str = "<tool_call>";
-const TC_END: &str = "</tool_call>";
-const KEY_START: &str = "<arg_key>";
-const KEY_END: &str = "</arg_key>";
-const VAL_START: &str = "<arg_value>";
-const VAL_END: &str = "</arg_value>";
+#[derive(Clone, Copy)]
+struct GlmTags {
+    tc_start: &'static str,
+    tc_end: &'static str,
+    key_start: &'static str,
+    key_end: &'static str,
+    val_start: &'static str,
+    val_end: &'static str,
+    wrap_start: Option<&'static str>,
+    wrap_end: Option<&'static str>,
+}
+
+const GLM_TAGS: GlmTags = GlmTags {
+    tc_start: "<tool_call>",
+    tc_end: "</tool_call>",
+    key_start: "<arg_key>",
+    key_end: "</arg_key>",
+    val_start: "<arg_value>",
+    val_end: "</arg_value>",
+    wrap_start: None,
+    wrap_end: None,
+};
+
+const HY4_TAGS: GlmTags = GlmTags {
+    tc_start: "<tool_call:opensource>",
+    tc_end: "</tool_call:opensource>",
+    key_start: "<arg_key:opensource>",
+    key_end: "</arg_key:opensource>",
+    val_start: "<arg_value:opensource>",
+    val_end: "</arg_value:opensource>",
+    wrap_start: Some("<tool_calls:opensource>"),
+    wrap_end: Some("</tool_calls:opensource>"),
+};
+
 const MAX_NAME_BYTES: usize = 128;
 
 /// Returns `true` when `text` contains a complete `<tool_call>...</tool_call>` frame.
 pub(crate) fn has_glm_closed_call(text: &str) -> bool {
     let mut parser = GlmToolStreamParser::new(None);
+    parser
+        .push(text)
+        .iter()
+        .any(|ev| matches!(ev, ToolDelta::Complete { .. }))
+}
+
+pub(crate) fn has_hy4_closed_call(text: &str) -> bool {
+    let mut parser = GlmToolStreamParser::new_hy4(None);
     parser
         .push(text)
         .iter()
@@ -69,6 +105,7 @@ enum ValueEnd {
 
 /// Streaming parser for GLM XML tool calls.
 pub(crate) struct GlmToolStreamParser {
+    tags: GlmTags,
     schemas: Option<Arc<ToolParamSchemaIndex>>,
     phase: Phase,
     buf: String,
@@ -78,7 +115,16 @@ pub(crate) struct GlmToolStreamParser {
 
 impl GlmToolStreamParser {
     pub(crate) fn new(schemas: Option<Arc<ToolParamSchemaIndex>>) -> Self {
+        Self::with_tags(GLM_TAGS, schemas)
+    }
+
+    pub(crate) fn new_hy4(schemas: Option<Arc<ToolParamSchemaIndex>>) -> Self {
+        Self::with_tags(HY4_TAGS, schemas)
+    }
+
+    fn with_tags(tags: GlmTags, schemas: Option<Arc<ToolParamSchemaIndex>>) -> Self {
         Self {
+            tags,
             schemas,
             phase: Phase::Text,
             buf: String::new(),
@@ -137,15 +183,39 @@ impl GlmToolStreamParser {
     }
 
     fn step_text(&mut self, out: &mut Vec<ToolDelta>) -> bool {
-        if let Some(pos) = self.buf.find(TC_START) {
+        let mut first: Option<(usize, usize, bool)> = self
+            .buf
+            .find(self.tags.tc_start)
+            .map(|p| (p, self.tags.tc_start.len(), true));
+        for wrap in [self.tags.wrap_start, self.tags.wrap_end]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(p) = self.buf.find(wrap)
+                && first.is_none_or(|(fp, _, _)| p < fp)
+            {
+                first = Some((p, wrap.len(), false));
+            }
+        }
+        if let Some((pos, len, is_call)) = first {
             if pos > 0 {
                 out.push(ToolDelta::Text(self.buf[..pos].to_string()));
                 self.buf.drain(..pos);
             }
-            self.phase = Phase::Header;
+            if is_call {
+                self.phase = Phase::Header;
+            } else {
+                self.buf.drain(..len);
+            }
             return true;
         }
-        let keep = partial_tag_overlap(&self.buf, TC_START);
+        let mut keep = partial_tag_overlap(&self.buf, self.tags.tc_start);
+        for wrap in [self.tags.wrap_start, self.tags.wrap_end]
+            .into_iter()
+            .flatten()
+        {
+            keep = keep.max(partial_tag_overlap(&self.buf, wrap));
+        }
         let emit = self.buf.len() - keep;
         if emit > 0 {
             out.push(ToolDelta::Text(self.buf[..emit].to_string()));
@@ -159,16 +229,16 @@ impl GlmToolStreamParser {
             HeaderDecision::Wait => false,
             HeaderDecision::Prose => {
                 // A marker mentioned in prose is ordinary content, not a call.
-                out.push(ToolDelta::Text(TC_START.to_string()));
-                self.buf.drain(..TC_START.len());
+                out.push(ToolDelta::Text(self.tags.tc_start.to_string()));
+                self.buf.drain(..self.tags.tc_start.len());
                 self.phase = Phase::Text;
                 true
             }
             HeaderDecision::Frame(name_end) => {
-                let name = self.buf[TC_START.len()..TC_START.len() + name_end]
+                let name = self.buf[self.tags.tc_start.len()..self.tags.tc_start.len() + name_end]
                     .trim()
                     .to_string();
-                self.buf.drain(..TC_START.len() + name_end);
+                self.buf.drain(..self.tags.tc_start.len() + name_end);
                 self.begin_call(name, out);
                 self.phase = Phase::Between;
                 true
@@ -180,11 +250,11 @@ impl GlmToolStreamParser {
     /// first `<arg_key>` or `</tool_call>` must be a single plausible name, declared in the
     /// request's tools when there are any.
     fn decide_header(&self) -> HeaderDecision {
-        let rest = &self.buf[TC_START.len()..];
+        let rest = &self.buf[self.tags.tc_start.len()..];
         if rest.trim_start().is_empty() {
             return HeaderDecision::Wait;
         }
-        let terminator = [KEY_START, TC_END]
+        let terminator = [self.tags.key_start, self.tags.tc_end]
             .into_iter()
             .filter_map(|tag| rest.find(tag))
             .min();
@@ -201,8 +271,8 @@ impl GlmToolStreamParser {
             };
         }
         let candidate = rest.trim();
-        let held_back =
-            partial_tag_overlap(candidate, KEY_START).max(partial_tag_overlap(candidate, TC_END));
+        let held_back = partial_tag_overlap(candidate, self.tags.key_start)
+            .max(partial_tag_overlap(candidate, self.tags.tc_end));
         let name_part = candidate[..candidate.len() - held_back].trim_end();
         let may_still_be_name = name_part.len() <= MAX_NAME_BYTES
             && !name_part.contains(|c: char| c.is_whitespace() || c == '<');
@@ -228,18 +298,20 @@ impl GlmToolStreamParser {
         if self.buf.is_empty() {
             return false;
         }
-        if self.buf.starts_with(TC_END) {
-            self.buf.drain(..TC_END.len());
+        if self.buf.starts_with(self.tags.tc_end) {
+            self.buf.drain(..self.tags.tc_end.len());
             self.complete_call(out);
             self.phase = Phase::Text;
             return true;
         }
-        if self.buf.starts_with(KEY_START) {
-            self.buf.drain(..KEY_START.len());
+        if self.buf.starts_with(self.tags.key_start) {
+            self.buf.drain(..self.tags.key_start.len());
             self.phase = Phase::Key;
             return true;
         }
-        if KEY_START.starts_with(self.buf.as_str()) || TC_END.starts_with(self.buf.as_str()) {
+        if self.tags.key_start.starts_with(self.buf.as_str())
+            || self.tags.tc_end.starts_with(self.buf.as_str())
+        {
             return false;
         }
         // Stray text between arguments carries no argument; drop it.
@@ -252,11 +324,11 @@ impl GlmToolStreamParser {
     fn step_key(&mut self) -> bool {
         // A key that is followed by another tag before its `</arg_key>` is unusable: drop it
         // and let the tag be read as what it is.
-        let broken_at = [VAL_START, KEY_START, TC_END]
+        let broken_at = [self.tags.val_start, self.tags.key_start, self.tags.tc_end]
             .into_iter()
             .filter_map(|tag| self.buf.find(tag))
             .min();
-        let key_end = self.buf.find(KEY_END);
+        let key_end = self.buf.find(self.tags.key_end);
         if let Some(pos) = broken_at
             && key_end.is_none_or(|key_pos| pos < key_pos)
         {
@@ -268,7 +340,7 @@ impl GlmToolStreamParser {
             return false;
         };
         let key = self.buf[..key_pos].trim().to_string();
-        self.buf.drain(..key_pos + KEY_END.len());
+        self.buf.drain(..key_pos + self.tags.key_end.len());
         self.phase = Phase::AwaitValue(key);
         true
     }
@@ -277,18 +349,19 @@ impl GlmToolStreamParser {
         let skipped = self.buf.len() - self.buf.trim_start().len();
         self.buf.drain(..skipped);
         if self.buf.is_empty()
-            || (VAL_START.starts_with(self.buf.as_str()) && self.buf != VAL_START)
+            || (self.tags.val_start.starts_with(self.buf.as_str())
+                && self.buf != self.tags.val_start)
         {
             return false;
         }
         let Phase::AwaitValue(key) = std::mem::replace(&mut self.phase, Phase::Between) else {
             return false;
         };
-        if !self.buf.starts_with(VAL_START) {
+        if !self.buf.starts_with(self.tags.val_start) {
             // A key without `<arg_value>` carries no value.
             return true;
         }
-        self.buf.drain(..VAL_START.len());
+        self.buf.drain(..self.tags.val_start.len());
         if let Some(call) = self.call.as_mut() {
             call.begin_param(key, None, self.schemas.as_deref(), out);
         }
@@ -300,11 +373,11 @@ impl GlmToolStreamParser {
         let Some(call) = self.call.as_mut() else {
             return false;
         };
-        match find_value_end(&self.buf) {
+        match find_value_end(&self.buf, self.tags) {
             ValueEnd::Found(pos) => {
                 call.push_param_chunk(&self.buf[..pos], out);
                 call.end_param(out);
-                self.buf.drain(..pos + VAL_END.len());
+                self.buf.drain(..pos + self.tags.val_end.len());
                 self.phase = Phase::Between;
                 true
             }
@@ -314,12 +387,12 @@ impl GlmToolStreamParser {
                 let held = match end {
                     ValueEnd::NeedMore(pos) => pos,
                     _ => {
-                        let overlap = partial_tag_overlap(&self.buf, VAL_END)
-                            .max(partial_tag_overlap(&self.buf, TC_END));
+                        let overlap = partial_tag_overlap(&self.buf, self.tags.val_end)
+                            .max(partial_tag_overlap(&self.buf, self.tags.tc_end));
                         self.buf.len() - overlap
                     }
                 };
-                let emit = held.min(self.buf.find(TC_END).unwrap_or(self.buf.len()));
+                let emit = held.min(self.buf.find(self.tags.tc_end).unwrap_or(self.buf.len()));
                 if emit > 0 {
                     call.push_param_chunk(&self.buf[..emit], out);
                     self.buf.drain(..emit);
@@ -332,7 +405,7 @@ impl GlmToolStreamParser {
     /// `</arg_value>` missing right before the final `</tool_call>`: the value ends there.
     fn salvage_missing_value_close(&mut self, out: &mut Vec<ToolDelta>) {
         let body = self.buf.trim_end();
-        let Some(raw_len) = body.strip_suffix(TC_END).map(str::len) else {
+        let Some(raw_len) = body.strip_suffix(self.tags.tc_end).map(str::len) else {
             return;
         };
         let raw = self.buf[..raw_len].to_string();
@@ -361,18 +434,18 @@ fn is_plausible_name(name: &str) -> bool {
 /// Finds the structural `</arg_value>` in `value`. A literal `</arg_value>` inside the value
 /// (for example code that documents this very format) is skipped unless what follows is
 /// `<arg_key>` or `</tool_call>`, the only things the model writes after a closed value.
-fn find_value_end(value: &str) -> ValueEnd {
+fn find_value_end(value: &str, tags: GlmTags) -> ValueEnd {
     let mut scan = 0;
-    while let Some(rel) = value[scan..].find(VAL_END) {
+    while let Some(rel) = value[scan..].find(tags.val_end) {
         let close = scan + rel;
-        let after = value[close + VAL_END.len()..].trim_start();
-        if after.starts_with(KEY_START) || after.starts_with(TC_END) {
+        let after = value[close + tags.val_end.len()..].trim_start();
+        if after.starts_with(tags.key_start) || after.starts_with(tags.tc_end) {
             return ValueEnd::Found(close);
         }
-        if after.is_empty() || KEY_START.starts_with(after) || TC_END.starts_with(after) {
+        if after.is_empty() || tags.key_start.starts_with(after) || tags.tc_end.starts_with(after) {
             return ValueEnd::NeedMore(close);
         }
-        scan = close + VAL_END.len();
+        scan = close + tags.val_end.len();
     }
     ValueEnd::NotFound
 }

@@ -8874,3 +8874,256 @@ crate::onecat_ffi_dispatch! {
         out_result: *mut OnecatCompiledStepResult,
     ) -> OnecatStatus;
 }
+
+// ---- Strided-Batched FP16 GEMM, iHC, Multi-Head N-Gram, Absorbed Latent MLA & Compressed Indexer ----
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatGemmFp16StridedBatchedDesc {
+    pub a: *const c_void,
+    pub b: *const c_void,
+    pub c: *mut c_void,
+    pub stride_a: i64,
+    pub stride_b: i64,
+    pub stride_c: i64,
+    pub batch_count: i32,
+    pub m: i32,
+    pub n: i32,
+    pub k: i32,
+    pub lda: i32,
+    pub ldb: i32,
+    pub ldc: i32,
+    pub alpha: f32,
+    pub beta: f32,
+    pub trans_a: bool,
+    pub trans_b: bool,
+    pub out_fp32: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatIhcPreDesc {
+    pub streams_fp16: *const c_void,
+    pub fn_weight_fp32: *const f32,
+    pub scale_fp32: *const f32,
+    pub base_fp32: *const f32,
+    pub norm_w_fp16: *const c_void,
+    pub out_fp16: *mut c_void,
+    pub out_post_fp32: *mut f32,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub hc_mult: i32,
+    pub magnitude: f32,
+    pub hc_eps: f32,
+    pub norm_eps: f32,
+    pub block_norm_eps: f32,
+    pub has_post: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatIhcPostDesc {
+    pub block_out_fp16: *const c_void,
+    pub post_fp32: *const f32,
+    pub streams_inout_fp16: *mut c_void,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub hc_mult: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatNgramFp8DequantNormDesc {
+    pub raw_fp8: *const u8,
+    pub scales_bf16: *const c_void,
+    pub owned_mask: *const u8,
+    pub head_norm_w_fp16: *const c_void,
+    pub out_fp16: *mut c_void,
+    pub num_tokens: i32,
+    pub local_heads: i32,
+    pub head_dim: i32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatNgramMultiheadGateAddDesc {
+    pub streams_inout_fp16: *mut c_void,
+    pub valid_mask: *const u8,
+    pub keys_fp16: *const c_void,
+    pub value_fp16: *const c_void,
+    pub norm_key_w_fp16: *const c_void,
+    pub norm_query_w_fp16: *const c_void,
+    pub pre_gamma_fp16: *const c_void,
+    pub per_hc_scales_fp16: *const c_void,
+    pub num_tokens: i32,
+    pub hc_mult: i32,
+    pub hidden_size: i32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OnecatChannelGateAddDesc {
+    pub dst_inout_fp16: *mut c_void,
+    pub src_fp16: *const c_void,
+    pub gate0_fp32: *const f32,
+    pub gate1_fp32: *const f32,
+    pub gate2_fp32: *const f32,
+    pub batch_size: i32,
+    pub block_width: i32,
+    pub hidden_size: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatInterleavedRopeJoinDesc {
+    pub q_latent_fp16: *const c_void,
+    pub q_pe_fp16: *const c_void,
+    pub kv_c_fp16: *const c_void,
+    pub k_pe_fp16: *const c_void,
+    pub inv_freq_fp32: *const f32,
+    pub positions: *const i32,
+    pub mrope_pos3: *const i32,
+    pub slot_mapping: *const i32,
+    pub q_out_fp16: *mut c_void,
+    pub kv_cache_fp16: *mut c_void,
+    pub num_tokens: i32,
+    pub num_heads: i32,
+    pub kv_lora_rank: i32,
+    pub rope_dim: i32,
+    pub mrope_s0: i32,
+    pub mrope_s1: i32,
+    pub mrope_s2: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaLatentAttnDesc {
+    pub q_fp16: *const c_void,
+    pub kv_cache_fp16: *const c_void,
+    pub extra_kv_fp16: *const c_void,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub topk_indices: *const i32,
+    pub attn_sink_fp32: *const f32,
+    pub out_fp16: *mut c_void,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub num_tokens: i32,
+    pub num_q_heads: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub window_size: i32,
+    pub topk: i32,
+    pub extra_kv_width: i32,
+    pub softmax_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatCompressedIndexPoolDesc {
+    pub k_tok_fp16: *const c_void,
+    pub key_val_w_fp32: *const f32,
+    pub key_gate_w_fp32: *const f32,
+    pub intra_group_ape_fp32: *const f32,
+    pub key_norm_w_fp32: *const f32,
+    pub inv_freq_fp32: *const f32,
+    pub query_start_loc: *const i32,
+    pub state_slots: *const i32,
+    pub positions: *const i32,
+    pub mrope_pos3: *const i32,
+    pub block_table: *const i32,
+    pub tail_ring_fp32: *mut f32,
+    pub tail_pos_ring_i32: *mut i32,
+    pub index_cache_fp16: *mut c_void,
+    pub num_seqs: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub ratio: i32,
+    pub dim: i32,
+    pub rope_dim: i32,
+    pub eps: f32,
+    pub mrope_s1: i32,
+    pub mrope_s2: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatCompressedIndexTopkDesc {
+    pub q_raw_fp16: *const c_void,
+    pub head_w_fp16: *const c_void,
+    pub index_cache_fp16: *const c_void,
+    pub inv_freq_fp32: *const f32,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub mrope_pos3: *const i32,
+    pub scores_scratch_fp32: *mut f32,
+    pub out_topk_indices: *mut i32,
+    pub num_tokens: i32,
+    pub num_heads: i32,
+    pub dim: i32,
+    pub rope_dim: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub ratio: i32,
+    pub group_topk: i32,
+    pub max_groups: i32,
+    pub weight_scale: f32,
+    pub mrope_s1: i32,
+    pub mrope_s2: i32,
+}
+
+crate::onecat_ffi_dispatch! {
+    pub fn onecat_gemm_fp16_strided_batched(
+        sess: OnecatSession,
+        desc: *const OnecatGemmFp16StridedBatchedDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_ihc_init_fp16(
+        embed_fp16: *const c_void,
+        streams_fp16: *mut c_void,
+        num_tokens: i32,
+        hidden_size: i32,
+        hc_mult: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_ihc_pre_fp16(
+        desc: *const OnecatIhcPreDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_ihc_post_fp16(
+        desc: *const OnecatIhcPostDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_ngram_fp8_dequant_norm_fp16(
+        desc: *const OnecatNgramFp8DequantNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_ngram_multihead_gate_add_fp16(
+        desc: *const OnecatNgramMultiheadGateAddDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_channel_gate_add_fp16(
+        desc: *const OnecatChannelGateAddDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_mla_interleaved_rope_join_fp16(
+        desc: *const OnecatInterleavedRopeJoinDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_latent_fp16(
+        desc: *const OnecatMlaLatentAttnDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_compressed_indexer_pool_fp16(
+        desc: *const OnecatCompressedIndexPoolDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_compressed_indexer_topk_fp16(
+        desc: *const OnecatCompressedIndexTopkDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+}

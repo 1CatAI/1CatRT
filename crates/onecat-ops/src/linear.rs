@@ -621,3 +621,14 @@ pub fn lora_bgmv_add_fp16(desc: &OnecatLoraBgmvDesc, stream: OnecatStream) -> Re
     check(unsafe { ffi::onecat_lora_bgmv_add_fp16(desc, stream) })?;
     Ok(())
 }
+
+/// Strided-batched FP16 GEMM with FP32 accumulation (cuBLAS TensorCore).
+#[inline]
+pub fn gemm_fp16_strided_batched(
+    sess: &Session,
+    desc: &ffi::OnecatGemmFp16StridedBatchedDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_strided_batched(sess.raw(), desc, stream) })?;
+    Ok(())
+}
