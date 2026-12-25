@@ -7,6 +7,7 @@
 #include "fp16_dense_tc.h"
 #endif
 #include "fp16_gemm_common.cuh"
+#include "fp16_tiles.h"
 
 namespace {
 
@@ -1207,6 +1208,32 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
     *handled = true;
     return check_kernel_launch("fp16_gemv_skinny_sm70_kernel");
   }
+
+#if !defined(ONECAT_TARGET_SM75)
+  // Up to 1,024 rows by tiles that follow the product, unless cuBLASLt's are
+  // expected to be faster (fp16_tiles.h). Its partial sums share the workspace of
+  // cuBLASLt's, so another stream than the session's own gets none.
+  if (desc->m > 16 && desc->n >= 128 && desc->bias == nullptr &&
+      desc->beta == 0.0f) {
+    fp16_tiles::Product p{};
+    p.a = static_cast<const half*>(desc->a);
+    p.w = static_cast<const half*>(desc->b);
+    p.c = desc->c;
+    p.m = desc->m;
+    p.n = desc->n;
+    p.k = desc->k;
+    p.fp32 = desc->out_fp32;
+    p.alpha = desc->alpha;
+    if (sess != nullptr && cu_stream == onecat::detail::unwrap_stream(
+                                            onecat_session_compute_stream(sess))) {
+      p.sums = onecat::detail::unwrap_cublas_ws(sess, &p.sums_bytes);
+    }
+    if (fp16_tiles::faster_than_library(p)) {
+      *handled = true;
+      return fp16_tiles::launch(p, cu_stream, "onecat_gemm_fp16");
+    }
+  }
+#endif
 
   // Batched tiny-N decode & prefill (e.g. GDN in_proj_ba N=16/24 K=2048/5120,
   // HC inject N=4 K=8192, shared gate N=1 K=2048): Volta HMMA884 when
