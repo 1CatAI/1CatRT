@@ -16,6 +16,7 @@
 #pragma once
 
 #include "../common/sm70_weight_loaders.cuh"
+#include "fp8_gemm_common.cuh"
 #include "kernels/gemm/nvfp4_common.cuh"
 
 namespace onecat::sm70::dense_detail {
@@ -283,7 +284,8 @@ struct TileBLoader<wload::Fp8Qpn8Tag> {
       const int32_t row = wt_info.local_row0 + col;
       const int32_t bn = (block_n > 0) ? block_n : 128;
       const int32_t bk = (block_k_arg > 0) ? block_k_arg : 128;
-      const int32_t nb = (bn == 128) ? (row >> 7) : (row / bn);
+      const int32_t nb =
+          (bn == 1) ? row : ((bn == 128) ? (row >> 7) : (row / bn));
       const int32_t num_kb = ceil_div(k, bk);
       c_base = reinterpret_cast<const uint4*>(wt_info.codes) +
                (static_cast<size_t>(tile) * groups_k16 + k64_begin * 4 +
@@ -334,40 +336,26 @@ struct TileBLoader<wload::Fp8Qpn8Tag> {
     half* dst = &sB[kh][row_smem][0];
     if (c_base != nullptr) {
       const int32_t bk = (block_k_arg > 0) ? block_k_arg : 128;
-      const int32_t bk_sh = 31 - __clz(bk);
-      const float sc_f =
-          __ldg(s_row + ((k64_abs * 64 + kh * 32) >> bk_sh)) * 256.0f;
+      const int32_t k_pos = k64_abs * 64 + kh * 32;
+      const int32_t kb = (k_pos < bk) ? 0 : (k_pos >> (31 - __clz(bk)));
+      const float sc_f = __ldg(s_row + kb) * 256.0f;
       half2 h0, h1, h2, h3, h4, h5, h6, h7;
-      const half2 sc0 = __float2half2_rn(sc_f);
       wload::dequant_fp8_qpn8_x8(make_uint2(pf_q0.x, pf_q0.y), h0, h1, h2, h3);
       wload::dequant_fp8_qpn8_x8(make_uint2(pf_q0.z, pf_q0.w), h4, h5, h6, h7);
-      h0 = __hmul2(h0, sc0);
-      h1 = __hmul2(h1, sc0);
-      h2 = __hmul2(h2, sc0);
-      h3 = __hmul2(h3, sc0);
-      h4 = __hmul2(h4, sc0);
-      h5 = __hmul2(h5, sc0);
-      h6 = __hmul2(h6, sc0);
-      h7 = __hmul2(h7, sc0);
+      fp8_detail::fp8_scale_h2x4_safe(h0, h1, h2, h3, sc_f);
+      fp8_detail::fp8_scale_h2x4_safe(h4, h5, h6, h7, sc_f);
       *reinterpret_cast<uint4*>(dst + (0 ^ sw) * 8) = make_uint4(
           pack_h2_u32(h0), pack_h2_u32(h1), pack_h2_u32(h2), pack_h2_u32(h3));
       *reinterpret_cast<uint4*>(dst + (1 ^ sw) * 8) = make_uint4(
           pack_h2_u32(h4), pack_h2_u32(h5), pack_h2_u32(h6), pack_h2_u32(h7));
-      half2 sc1 = sc0;
-      if (bk < 32) {
-        sc1 = __float2half2_rn(
-            __ldg(s_row + ((k64_abs * 64 + kh * 32 + 16) >> bk_sh)) * 256.0f);
-      }
+      const float sc1_f =
+          (bk < 32)
+              ? (__ldg(s_row + ((k_pos + 16) >> (31 - __clz(bk)))) * 256.0f)
+              : sc_f;
       wload::dequant_fp8_qpn8_x8(make_uint2(pf_q1.x, pf_q1.y), h0, h1, h2, h3);
       wload::dequant_fp8_qpn8_x8(make_uint2(pf_q1.z, pf_q1.w), h4, h5, h6, h7);
-      h0 = __hmul2(h0, sc1);
-      h1 = __hmul2(h1, sc1);
-      h2 = __hmul2(h2, sc1);
-      h3 = __hmul2(h3, sc1);
-      h4 = __hmul2(h4, sc1);
-      h5 = __hmul2(h5, sc1);
-      h6 = __hmul2(h6, sc1);
-      h7 = __hmul2(h7, sc1);
+      fp8_detail::fp8_scale_h2x4_safe(h0, h1, h2, h3, sc1_f);
+      fp8_detail::fp8_scale_h2x4_safe(h4, h5, h6, h7, sc1_f);
       *reinterpret_cast<uint4*>(dst + (2 ^ sw) * 8) = make_uint4(
           pack_h2_u32(h0), pack_h2_u32(h1), pack_h2_u32(h2), pack_h2_u32(h3));
       *reinterpret_cast<uint4*>(dst + (3 ^ sw) * 8) = make_uint4(

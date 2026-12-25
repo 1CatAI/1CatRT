@@ -363,9 +363,10 @@ OnecatStatus launch_fp8_qpn8_dense(
     *ba_handled = false;
   }
   const int32_t bk = (mw.block_k > 0) ? mw.block_k : 128;
+  const bool is_per_channel = (mw.block_n == 1 && bk >= k);
   const bool bk_pow2 = ((bk & (bk - 1)) == 0);
   const bool tiled_eligible =
-      (m >= 17 && m <= 512 && a_fp16 != nullptr && bk_pow2 &&
+      (m >= 17 && m <= 512 && a_fp16 != nullptr && (bk_pow2 || is_per_channel) &&
        ((reinterpret_cast<uintptr_t>(a_fp16) & 15u) == 0u) && (k % 64) == 0);
   // Route small/medium weights (N < 8192, where dense_tiled_hmma's N/128 grid
   // would under-saturate V100's 80 SMs at M <= 48) to small-M direct coop_batch;
@@ -621,9 +622,11 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
   if (desc->weight_dtype == ONECAT_DTYPE_FP8_E4M3) {
     const int32_t bn = (desc->block_n > 0) ? desc->block_n : 128;
     const int32_t bk = (desc->block_k > 0) ? desc->block_k : 128;
+    const bool is_per_channel = (bn == 1 && bk >= k);
     if (desc->layout == ONECAT_LAYOUT_FP8_QPN8 && m <= 512 &&
         ((k % 128) == 0 || ((k % 32) == 0 && m <= 48)) && all_w_mod32 &&
-        all_o_mod32 && (bn % 32) == 0 && (bk % 16) == 0) {
+        all_o_mod32 &&
+        (is_per_channel || ((bn % 32) == 0 && (bk % 16) == 0))) {
       bool ba_handled = false;
       OnecatStatus st = launch_fp8_qpn8_dense(
           a_fp16, a_k16, mw, mo, out_k16,
