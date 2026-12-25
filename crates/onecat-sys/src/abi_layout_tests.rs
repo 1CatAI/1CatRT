@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Automated C<->Rust ABI Layout Verification.
-// Queries `onecat_abi_layout_table` from `lib1cat_sm70.so` and asserts exact
+// Queries `onecat_abi_layout_table` from the backend library and asserts exact
 // equality against Rust's `size_of::<T>()` and `offset_of!(T, field)`
 // for every `Onecat*Desc` struct and every field.
 
@@ -4888,6 +4888,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, vec4_interleaved),
     ),
     (
+        "OnecatMoeSkinnyNvfp4W13Desc",
+        Some("scale_format"),
+        offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, scale_format),
+    ),
+    (
         "OnecatMoeSkinnyNvfp4W2Desc",
         None,
         size_of::<ffi::OnecatMoeSkinnyNvfp4W2Desc>(),
@@ -5016,6 +5021,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeSkinnyNvfp4W2Desc",
         Some("tile_counter_bytes"),
         offset_of!(ffi::OnecatMoeSkinnyNvfp4W2Desc, tile_counter_bytes),
+    ),
+    (
+        "OnecatMoeSkinnyNvfp4W2Desc",
+        Some("scale_format"),
+        offset_of!(ffi::OnecatMoeSkinnyNvfp4W2Desc, scale_format),
     ),
     (
         "OnecatMoeNvfp4GroupedDesc",
@@ -5151,6 +5161,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeNvfp4GroupedDesc",
         Some("activation"),
         offset_of!(ffi::OnecatMoeNvfp4GroupedDesc, activation),
+    ),
+    (
+        "OnecatMoeNvfp4GroupedDesc",
+        Some("scale_format"),
+        offset_of!(ffi::OnecatMoeNvfp4GroupedDesc, scale_format),
     ),
     (
         "OnecatMoeDenseDesc",
@@ -12683,6 +12698,9 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatKvTransferOp, reserved),
     ),
 ];
+
+/// The `scale_format` values are ABI: the C header pins the same numbers in `test_abi_layout.cu`.
+const _: () = assert!(ffi::ONECAT_NVFP4_SCALES_FP8 == 0 && ffi::ONECAT_NVFP4_SCALES_S6_PLANES == 1);
 
 #[test]
 fn test_abi_layout() {
