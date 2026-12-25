@@ -8,9 +8,9 @@ use std::ptr;
 use anyhow::{Result, bail};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::{
-    DevicePtr, OnecatDtype, OnecatGemmBf16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
-    OnecatGemmGgufDesc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType,
-    OnecatQuantLayout, OnecatStream, Session,
+    DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmBf16Desc, OnecatGemmFp8Desc,
+    OnecatGemmFp16Desc, OnecatGemmGgufDesc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
+    OnecatGgmlType, OnecatQuantLayout, OnecatStream, Session,
 };
 use onecat_weights::WeightArena;
 
@@ -247,6 +247,71 @@ impl LinearWeight {
             | Self::Wna16 { k, .. }
             | Self::GgufNative { k, .. } => k,
         }
+    }
+
+    /// The bytes that `forward_keep` needs for the unpacked weights; `None`: it does not take them.
+    pub(crate) fn unpacked_bytes(&self) -> Option<usize> {
+        match *self {
+            Self::Nvfp4 {
+                layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2,
+                n,
+                k,
+                ..
+            } if n > 0 && k > 0 && n % 32 == 0 && k % 16 == 0 => {
+                Some((n as usize) * (k as usize) * 2)
+            }
+            _ => None,
+        }
+    }
+
+    /// `forward` for many rows with the unpacked weights at `kept`, where they stay: with `unpacked`
+    /// they are there already.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_keep(
+        &self,
+        sess: &Session,
+        input: DevicePtr,
+        output: DeviceMutPtr,
+        m: i32,
+        kept: DeviceMutPtr,
+        unpacked: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (
+            &Self::Nvfp4 {
+                codes,
+                scales,
+                global_scale,
+                layout,
+                n,
+                k,
+            },
+            Some(bytes),
+        ) = (self, self.unpacked_bytes())
+        else {
+            bail!("no weights to keep unpacked: {self:?}");
+        };
+        ops_linear::gemm_nvfp4_keep(
+            sess,
+            &OnecatGemmNvfp4Desc {
+                input: input.as_ptr(),
+                weight_codes: codes.as_ptr(),
+                weight_scales: scales.as_ptr(),
+                global_scale: ptr::null(),
+                global_scale_host: global_scale,
+                bias: ptr::null(),
+                output: output.as_mut_ptr(),
+                workspace: kept.as_mut_ptr(),
+                workspace_bytes: bytes,
+                m,
+                n,
+                k,
+                layout,
+                fuse_silu_mul: false,
+            },
+            unpacked,
+            stream,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

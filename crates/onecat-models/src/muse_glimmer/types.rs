@@ -10,6 +10,9 @@ use onecat_weights::{MuseGlimmerPackMeta, WeightArena};
 
 use crate::LinearWeight;
 use crate::blocks::PagedKvArena;
+use crate::blocks::parts::DenseCost;
+
+use super::parts::PassParts;
 
 /// Returns concurrency-aware Track B (`--spec-dynamic`) speculative draft widths (sorted
 /// descending) for a given decode batch bucket:
@@ -114,6 +117,8 @@ pub(super) struct MuseGlimmerScratch {
     pub(super) d_ones_f32: DeviceBuffer,
     pub(super) d_lm_scaled: DeviceBuffer,
     pub(super) d_workspace: DeviceBuffer,
+    /// What a prompt pass in two parts needs; `None` where no pass is long enough for it.
+    pub(super) parts: Option<PassParts>,
 }
 
 impl MuseGlimmerScratch {
@@ -128,6 +133,8 @@ impl MuseGlimmerScratch {
         local_kv_heads: i32,
         head_dim: i32,
         workspace_bytes: usize,
+        tp_size: usize,
+        max_batch: usize,
         stream: OnecatStream,
     ) -> Result<Self> {
         let t = max_step_tokens.max(1);
@@ -153,6 +160,14 @@ impl MuseGlimmerScratch {
             d_ones_f32,
             d_lm_scaled: sess.alloc_buffer(max_logit_rows.max(1) * h * 2)?,
             d_workspace: sess.alloc_buffer(workspace_bytes.max(64 * 1024 * 1024))?,
+            parts: PassParts::alloc(
+                sess,
+                tp_size,
+                t,
+                h,
+                max_batch,
+                DenseCost::of(&[(2 * il, h), (h, il), (2 * (qd + kvd), h), (h, qd)]),
+            )?,
         })
     }
 }
