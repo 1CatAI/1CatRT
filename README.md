@@ -141,7 +141,7 @@ For a user install, replace `sudo bash -s -- --version 2.1.0` with `bash -s -- -
 ```bash
 docker pull ghcr.io/1catai/1catrt:latest
 docker run --gpus all --ipc=host -p 127.0.0.1:18000:18000 \
-  -v /models:/models:ro -v ~/.cache/1cat:/var/cache/onecat \
+  -v /models:/models:ro -v onecat-packs:/var/cache/onecat \
   ghcr.io/1catai/1catrt:latest serve --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
 ```
 

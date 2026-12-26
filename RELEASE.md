@@ -96,6 +96,18 @@ Over half of the commits in **1CatRT 2.1.0** came directly from community pull r
 
 > **Always upgrade `onecat` and `lib1cat_sm70.so` together.** Mismatched pairs fail fast at startup when `onecat_abi_version()` does not match `20400`.
 
+### First GHCR publication
+
+After the first successful push to `main`, open the **1catrt** package under the organization's **Packages**.
+In **Package settings**, check **Change visibility** and select **Public** if the package is private.
+Verify that a user without GitHub credentials can pull the image before announcing it:
+
+```bash
+config=$(mktemp -d)
+docker --config "$config" pull ghcr.io/1catai/1catrt:latest
+rmdir "$config"
+```
+
 ### 1. Install Prebuilt Release (Linux x86_64 + V100)
 
 ```bash

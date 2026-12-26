@@ -194,7 +194,7 @@ docker compose logs -f onecat
 默认镜像 `ghcr.io/1catai/1catrt:latest` 跟随 `main` 更新。重新执行前两条命令即可更新。
 如需固定版本，在 `.env` 中将 `ONECAT_IMAGE` 设为 GHCR 已发布的完整镜像名，版本号去掉开头的 `v`。
 
-也可以在仓库根目录自行构建。将 `ONECAT_IMAGE=1catrt:local` 写入 `.env`，然后执行：
+如果镜像尚未公开或拉取失败，可以在仓库根目录自行构建。将 `ONECAT_IMAGE=1catrt:local` 写入 `.env`，然后执行：
 
 ```bash
 docker build -f docker/Dockerfile.v2 -t 1catrt:local .
