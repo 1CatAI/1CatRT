@@ -1125,6 +1125,9 @@ extern "C" OnecatStatus onecat_wide_res_init_fp16(
 }
 
 namespace {
+// Block-wide sum reduction over exactly 256 threads (8 warps).
+// Returns the reduced scalar by value and synchronizes before returning so
+// callers may safely reuse `s_red` on the next statement.
 __device__ __forceinline__ float glp_block_reduce_sum(float v, float* s_red) {
   for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
   const int lane = threadIdx.x & 31;
@@ -1137,7 +1140,9 @@ __device__ __forceinline__ float glp_block_reduce_sum(float v, float* s_red) {
     if (lane == 0) s_red[0] = sum;
   }
   __syncthreads();
-  return s_red[0];
+  const float result = s_red[0];
+  __syncthreads();
+  return result;
 }
 
 __global__ __launch_bounds__(256, 4) void wide_res_glp_read_rmsnorm_fp16_kernel(

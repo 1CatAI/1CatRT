@@ -337,6 +337,7 @@ impl Mistral5ExecView<'_> {
         // behind the last token go with them, and nothing reads those.
         let ar_tokens = even_rows(num_tokens, sh.ctx.tp_size);
         let fuse_ar_prefill = wide_res_comm_ok
+            && sh.glp.is_none()
             && num_tokens > 64
             && ar_tokens as usize * h as usize * 2 <= sc.d_hidden.len();
         let fuse_ar = fuse_ar_decode || fuse_ar_prefill;
