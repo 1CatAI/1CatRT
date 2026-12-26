@@ -187,6 +187,7 @@ void test_gemm_fp8_cases(OnecatSession sess, OnecatStream stream, void* d_ws,
       CHECK_CUDA(cudaMemcpy(d_a, h_a.data(), h_a.size() * sizeof(__half),
                             cudaMemcpyHostToDevice));
       CHECK_CUDA(cudaDeviceSynchronize());
+      CHECK_CUDA(cudaDeviceSynchronize());
       OnecatGemmFp8Desc d{};
       d.input = d_a;
       d.weight_codes = w.d_qpn8;
@@ -237,7 +238,7 @@ void test_dense_ex_fused_cases(OnecatSession sess, OnecatStream stream,
     CHECK_CUDA(cudaMalloc(&d_ba_w, h_ba_w.size() * sizeof(__half)));
     CHECK_CUDA(cudaMemcpy(d_ba_w, h_ba_w.data(), h_ba_w.size() * sizeof(__half),
                           cudaMemcpyHostToDevice));
-    for (int m : {1, 5, 8, 16, 64}) {
+    for (int m : {1, 5, 8, 16, 20, 32, 64, 80, 128}) {
       auto h_a = make_input(m, 5120, rng);
       void *d_a = nullptr, *d_out = nullptr, *d_ba = nullptr;
       CHECK_CUDA(cudaMalloc(&d_a, h_a.size() * sizeof(__half)));
@@ -245,6 +246,7 @@ void test_dense_ex_fused_cases(OnecatSession sess, OnecatStream stream,
       CHECK_CUDA(cudaMalloc(&d_ba, static_cast<size_t>(m) * n_ba * sizeof(__half)));
       CHECK_CUDA(cudaMemcpy(d_a, h_a.data(), h_a.size() * sizeof(__half),
                             cudaMemcpyHostToDevice));
+      CHECK_CUDA(cudaDeviceSynchronize());
       CHECK_CUDA(cudaDeviceSynchronize());
       const void* wc[1] = {w.d_qpn8};
       const void* ws_p[1] = {w.d_scales};
@@ -294,7 +296,7 @@ void test_dense_ex_fused_cases(OnecatSession sess, OnecatStream stream,
   {
     PerChannelWeights w;
     w.init(3584, 5120, false, rng, stream);
-    for (int m : {1, 5, 8, 16, 32, 80}) {
+    for (int m : {1, 5, 8, 16, 20, 32, 64, 80, 128}) {
       auto h_a = make_input(m, 5120, rng);
       void *d_a = nullptr, *d_q = nullptr, *d_g = nullptr, *d_k = nullptr,
            *d_v = nullptr;
@@ -305,6 +307,7 @@ void test_dense_ex_fused_cases(OnecatSession sess, OnecatStream stream,
       CHECK_CUDA(cudaMalloc(&d_v, static_cast<size_t>(m) * 256 * sizeof(__half)));
       CHECK_CUDA(cudaMemcpy(d_a, h_a.data(), h_a.size() * sizeof(__half),
                             cudaMemcpyHostToDevice));
+      CHECK_CUDA(cudaDeviceSynchronize());
       CHECK_CUDA(cudaDeviceSynchronize());
       const void* wc[1] = {w.d_qpn8};
       const void* ws_p[1] = {w.d_scales};
@@ -365,13 +368,14 @@ void test_dense_ex_fused_cases(OnecatSession sess, OnecatStream stream,
   {
     PerChannelWeights w;
     w.init(8704, 5120, false, rng, stream);
-    for (int m : {1, 5, 8, 16, 32, 64, 80}) {
+    for (int m : {1, 5, 8, 16, 20, 32, 64, 80, 128}) {
       auto h_a = make_input(m, 5120, rng);
       void *d_a = nullptr, *d_out = nullptr;
       CHECK_CUDA(cudaMalloc(&d_a, h_a.size() * sizeof(__half)));
       CHECK_CUDA(cudaMalloc(&d_out, static_cast<size_t>(m) * 4352 * sizeof(__half)));
       CHECK_CUDA(cudaMemcpy(d_a, h_a.data(), h_a.size() * sizeof(__half),
                             cudaMemcpyHostToDevice));
+      CHECK_CUDA(cudaDeviceSynchronize());
       CHECK_CUDA(cudaDeviceSynchronize());
       const void* wc[1] = {w.d_qpn8};
       const void* ws_p[1] = {w.d_scales};
@@ -426,6 +430,188 @@ void test_dense_ex_fused_cases(OnecatSession sess, OnecatStream stream,
       CHECK_CUDA(cudaFree(d_out));
     }
     w.destroy();
+  }
+
+  // 4. Per-Channel FP8 DirectPush TP4 (out_proj N=5120, K=1536 & down_proj K=4352)
+  for (int k_dp : {1536, 4352}) {
+    PerChannelWeights w;
+    w.init(5120, k_dp, false, rng, stream);
+    uint32_t* d_gen = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_gen, sizeof(uint32_t)));
+    CHECK_CUDA(cudaMemset(d_gen, 0, sizeof(uint32_t)));
+    for (int m : {20, 32, 64, 80, 128}) {
+      auto h_a = make_input(m, k_dp, rng);
+      const size_t out_bytes = static_cast<size_t>(m) * 5120 * sizeof(__half);
+      void *d_a = nullptr, *d_out = nullptr;
+      void *s0[3] = {}, *s1[3] = {};
+      CHECK_CUDA(cudaMalloc(&d_a, h_a.size() * sizeof(__half)));
+      CHECK_CUDA(cudaMalloc(&d_out, out_bytes));
+      for (int p = 0; p < 3; ++p) {
+        CHECK_CUDA(cudaMalloc(&s0[p], out_bytes));
+        CHECK_CUDA(cudaMalloc(&s1[p], out_bytes));
+        CHECK_CUDA(cudaMemset(s1[p], 0, out_bytes));
+      }
+      CHECK_CUDA(cudaMemcpy(d_a, h_a.data(), h_a.size() * sizeof(__half),
+                            cudaMemcpyHostToDevice));
+      CHECK_CUDA(cudaDeviceSynchronize());
+      const void* wc[1] = {w.d_qpn8};
+      const void* ws_p[1] = {w.d_scales};
+      const void* wz[1] = {nullptr};
+      float gs[1] = {1.0f};
+      void* outs[1] = {d_out};
+      int32_t wn[1] = {5120};
+      int32_t on[1] = {5120};
+      OnecatDenseLinearExDesc ex{};
+      ex.a_fp16 = d_a;
+      ex.w_codes = wc;
+      ex.w_scales = ws_p;
+      ex.w_zeros = wz;
+      ex.global_scales = gs;
+      ex.outputs = outs;
+      ex.w_n_list = wn;
+      ex.out_n_list = on;
+      ex.workspace = d_ws;
+      ex.workspace_bytes = ws_bytes;
+      ex.num_weights = 1;
+      ex.num_outs = 1;
+      ex.m = m;
+      ex.k = k_dp;
+      ex.block_n = 1;
+      ex.block_k = k_dp;
+      ex.weight_dtype = ONECAT_DTYPE_FP8_E4M3;
+      ex.layout = ONECAT_LAYOUT_FP8_QPN8;
+      ex.push_world_size = 4;
+      ex.push_gen = d_gen;
+      ex.slot0_peer0 = s0[0];
+      ex.slot0_peer1 = s0[1];
+      ex.slot0_peer2 = s0[2];
+      ex.slot1_peer0 = s1[0];
+      ex.slot1_peer1 = s1[1];
+      ex.slot1_peer2 = s1[2];
+      CHECK_OK(onecat_dense_linear_ex(sess, &ex, stream));
+      CHECK_OK(onecat_session_sync(sess));
+      std::vector<__half> h_out(static_cast<size_t>(m) * 5120);
+      std::vector<__half> h_p(static_cast<size_t>(m) * 5120);
+      CHECK_CUDA(cudaMemcpy(h_out.data(), d_out, out_bytes, cudaMemcpyDeviceToHost));
+      verify_subset("dense_ex_fp8_rows_dp4", h_out, h_a, w, m, 0, 5120, nullptr,
+                    2e-2, 2e-2);
+      for (int p = 0; p < 3; ++p) {
+        CHECK_CUDA(cudaMemcpy(h_p.data(), s1[p], out_bytes, cudaMemcpyDeviceToHost));
+        if (std::memcmp(h_out.data(), h_p.data(), out_bytes) != 0) {
+          std::fprintf(stderr, "FAIL fp8_rows_dp4 peer %d mismatch M=%d K=%d\n",
+                       p, m, k_dp);
+          std::exit(1);
+        }
+      }
+      CHECK_CUDA(cudaFree(d_a));
+      CHECK_CUDA(cudaFree(d_out));
+      for (int p = 0; p < 3; ++p) {
+        CHECK_CUDA(cudaFree(s0[p]));
+        CHECK_CUDA(cudaFree(s1[p]));
+      }
+    }
+    CHECK_CUDA(cudaFree(d_gen));
+    w.destroy();
+  }
+
+  // 5. INT8-QPN8 row-streamed DFlash2 shapes (m8_qkv split3, m8_o alpha=1/256, m8_fc K=25600)
+  {
+    struct Int8Case {
+      const char* name;
+      int n, k, num_outs;
+      int32_t ns[3];
+      float alpha;
+    };
+    const Int8Case icases[] = {
+        {"int8_rows_m8_qkv", 1536, 5120, 3, {1024, 256, 256}, 1.0f},
+        {"int8_rows_m8_o", 5120, 1024, 1, {5120, 0, 0}, 1.0f / 256.0f},
+        {"int8_rows_m8_gate_up", 8704, 5120, 1, {8704, 0, 0}, 1.0f},
+        {"int8_rows_m8_fc", 5120, 25600, 1, {5120, 0, 0}, 1.0f},
+    };
+    for (const auto& cs : icases) {
+      auto h_w = make_input(cs.n, cs.k, rng);
+      void *d_w = nullptr, *d_codes = nullptr, *d_sc = nullptr;
+      CHECK_CUDA(cudaMalloc(&d_w, h_w.size() * sizeof(__half)));
+      CHECK_CUDA(cudaMalloc(&d_codes, static_cast<size_t>(cs.n) * cs.k));
+      CHECK_CUDA(cudaMalloc(
+          &d_sc, static_cast<size_t>(cs.k / 128) * cs.n * sizeof(__half)));
+      CHECK_CUDA(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(__half),
+                            cudaMemcpyHostToDevice));
+      CHECK_CUDA(cudaDeviceSynchronize());
+      const void* srcs[1] = {d_w};
+      int32_t sn[1] = {cs.n};
+      CHECK_OK(onecat_int8_qpn8_quant_pack_fp16(srcs, sn, 1, d_codes, d_sc,
+                                                cs.k, stream));
+      CHECK_OK(onecat_session_sync(sess));
+      for (int m : {20, 32, 64, 128}) {
+        auto h_a = make_input(m, cs.k, rng);
+        void *d_a = nullptr, *d_ref = nullptr;
+        void* d_outs[3] = {};
+        CHECK_CUDA(cudaMalloc(&d_a, h_a.size() * sizeof(__half)));
+        CHECK_CUDA(cudaMalloc(&d_ref, static_cast<size_t>(m) * cs.n * sizeof(__half)));
+        CHECK_CUDA(cudaMemcpy(d_a, h_a.data(), h_a.size() * sizeof(__half),
+                              cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        for (int o = 0; o < cs.num_outs; ++o) {
+          CHECK_CUDA(cudaMalloc(
+              &d_outs[o], static_cast<size_t>(m) * cs.ns[o] * sizeof(__half)));
+        }
+        OnecatGemmFp16Desc ref_d{};
+        ref_d.a = d_a;
+        ref_d.b = d_w;
+        ref_d.c = d_ref;
+        ref_d.m = m;
+        ref_d.n = cs.n;
+        ref_d.k = cs.k;
+        ref_d.alpha = cs.alpha;
+        ref_d.accumulate_fp32 = true;
+        CHECK_OK(onecat_gemm_fp16(sess, &ref_d, stream));
+        OnecatGemmInt8Qpn8Desc qd{};
+        qd.a = d_a;
+        qd.codes = d_codes;
+        qd.scales_f16 = d_sc;
+        qd.outputs = d_outs;
+        qd.n_list = cs.ns;
+        qd.num_outs = cs.num_outs;
+        qd.m = m;
+        qd.k = cs.k;
+        qd.alpha = cs.alpha;
+        CHECK_OK(onecat_gemm_int8_qpn8_sm70(&qd, stream));
+        CHECK_OK(onecat_session_sync(sess));
+        std::vector<__half> h_ref(static_cast<size_t>(m) * cs.n);
+        CHECK_CUDA(cudaMemcpy(h_ref.data(), d_ref, h_ref.size() * sizeof(__half),
+                              cudaMemcpyDeviceToHost));
+        double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+        int col_off = 0;
+        for (int o = 0; o < cs.num_outs; ++o) {
+          std::vector<__half> h_o(static_cast<size_t>(m) * cs.ns[o]);
+          CHECK_CUDA(cudaMemcpy(h_o.data(), d_outs[o], h_o.size() * sizeof(__half),
+                                cudaMemcpyDeviceToHost));
+          for (int r = 0; r < m; r += std::max(1, m / 8)) {
+            for (int c = 0; c < cs.ns[o]; c += 7) {
+              const double rf = __half2float(h_ref[static_cast<size_t>(r) * cs.n + col_off + c]);
+              const double gt = __half2float(h_o[static_cast<size_t>(r) * cs.ns[o] + c]);
+              sum_sq_err += (gt - rf) * (gt - rf);
+              sum_sq_ref += rf * rf;
+            }
+          }
+          col_off += cs.ns[o];
+          CHECK_CUDA(cudaFree(d_outs[o]));
+        }
+        const double rel_l2 = std::sqrt(sum_sq_err / std::max(1e-12, sum_sq_ref));
+        if (rel_l2 > 1.5e-2) {
+          std::fprintf(stderr, "FAIL %s M=%d rel_l2=%.5f\n", cs.name, m, rel_l2);
+          std::exit(1);
+        }
+        std::printf("PASS %-36s M=%-3d N=%-5d K=%-5d rel_l2=%.5f\n", cs.name, m,
+                    cs.n, cs.k, rel_l2);
+        CHECK_CUDA(cudaFree(d_a));
+        CHECK_CUDA(cudaFree(d_ref));
+      }
+      CHECK_CUDA(cudaFree(d_w));
+      CHECK_CUDA(cudaFree(d_codes));
+      CHECK_CUDA(cudaFree(d_sc));
+    }
   }
 }
 

@@ -640,6 +640,11 @@ pub(crate) fn emit_fp8_fused_full_attn_qkv(
     }
     let cols = qw_m.shape[1];
     let (q_rows, k_rows, v_rows) = (qw_m.shape[0], kw_m.shape[0], vw_m.shape[0]);
+    let exp_q_rows = num_heads * head_dim * if attn_output_gate { 2 } else { 1 };
+    let exp_kv_rows = num_kv_heads * head_dim;
+    if q_rows != exp_q_rows || k_rows != exp_kv_rows || v_rows != exp_kv_rows {
+        return Ok(None);
+    }
     let (qs_rows, qs_cols) = fp8_scale_dims(qs_m, &qs_k)?;
     let (ks_rows, ks_cols) = fp8_scale_dims(ks_m, &ks_k)?;
     let (vs_rows, vs_cols) = fp8_scale_dims(vs_m, &vs_k)?;

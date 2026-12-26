@@ -29,6 +29,7 @@ using onecat::sm70::dense_detail::MultiWeightPod;
 using onecat::sm70::dense_detail::ResolvedWeightTile;
 using onecat::sm70::dense_detail::resolve_out_tile;
 using onecat::sm70::dense_detail::resolve_weight_tile;
+using onecat::sm70::dense_detail::dp_push_rotated_v4;
 using onecat::sm70::nvfp4_detail::DirectPushMailbox;
 using onecat::sm70::nvfp4_detail::dp_escape_u16;
 using onecat::sm70::nvfp4_detail::dp_ld_cv_u32;
@@ -187,13 +188,12 @@ __launch_bounds__(TileCols* SplitK,
                               static_cast<size_t>(lane_col >> 3);
           const uint4 pack_v4 = make_uint4(w0, w1, w2, w3);
           uint4* const tx0 = (slot == 0u) ? mb.slot0[0] : mb.slot1[0];
-          dp_st_vol_v4(tx0 + pack, pack_v4);
-          if constexpr (PushWorld == 4) {
-            uint4* const tx1 = (slot == 0u) ? mb.slot0[1] : mb.slot1[1];
-            uint4* const tx2 = (slot == 0u) ? mb.slot0[2] : mb.slot1[2];
-            dp_st_vol_v4(tx1 + pack, pack_v4);
-            dp_st_vol_v4(tx2 + pack, pack_v4);
-          }
+          uint4* const tx1 =
+              (PushWorld == 4) ? ((slot == 0u) ? mb.slot0[1] : mb.slot1[1]) : nullptr;
+          uint4* const tx2 =
+              (PushWorld == 4) ? ((slot == 0u) ? mb.slot0[2] : mb.slot1[2]) : nullptr;
+          dp_push_rotated_v4<PushWorld>(tx0, tx1, tx2, pack, pack_v4,
+                                        out_tile + row);
         }
       }
     }
@@ -663,13 +663,12 @@ __global__ __launch_bounds__(Split* TileCols, MinBlocks)
                                 static_cast<size_t>(lane_col >> 3);
             const uint4 pack_v4 = make_uint4(w0, w1, w2, w3);
             uint4* const tx0 = (slot == 0u) ? mb.slot0[0] : mb.slot1[0];
-            dp_st_vol_v4(tx0 + pack, pack_v4);
-            if constexpr (PushWorld == 4) {
-              uint4* const tx1 = (slot == 0u) ? mb.slot0[1] : mb.slot1[1];
-              uint4* const tx2 = (slot == 0u) ? mb.slot0[2] : mb.slot1[2];
-              dp_st_vol_v4(tx1 + pack, pack_v4);
-              dp_st_vol_v4(tx2 + pack, pack_v4);
-            }
+            uint4* const tx1 =
+                (PushWorld == 4) ? ((slot == 0u) ? mb.slot0[1] : mb.slot1[1]) : nullptr;
+            uint4* const tx2 =
+                (PushWorld == 4) ? ((slot == 0u) ? mb.slot0[2] : mb.slot1[2]) : nullptr;
+            dp_push_rotated_v4<PushWorld>(tx0, tx1, tx2, pack, pack_v4,
+                                          out_tile + row);
           }
         }
       }
