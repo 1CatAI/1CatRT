@@ -6,7 +6,7 @@
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, bail};
-use onecat_ops::{DeviceBuffer, DevicePtr, Event, OnecatKvCodec, PinnedBuf};
+use onecat_ops::{DeviceBuffer, DevicePtr, Event, OnecatKvCodec, OnecatStream, PinnedBuf};
 use onecat_weights::WeightArena;
 
 use onecat_plan::ModelConfig;
@@ -16,6 +16,7 @@ use crate::blocks::{
     VocabParallelEmbed,
 };
 use crate::blocks::{SplitSave, SplitSavePlan};
+use crate::hostkv_view::HostKvViews;
 use crate::{DraftTopKDist, LinearWeight};
 
 use super::m8_pack::{PackedDsaFusedM8, PackedFp16M8};
@@ -255,8 +256,9 @@ pub(super) struct Mistral5DsaKvLayer {
     pub(super) v_cache: DeviceBuffer,
     pub(super) k_scales: Option<DeviceBuffer>,
     pub(super) v_scales: Option<DeviceBuffer>,
-    pub(super) idx_k_cache_i8: DeviceBuffer,
-    pub(super) idx_k_scales_fp32: DeviceBuffer,
+    /// One interleaved row per physical block: `[idx_k | idx_s]` bytes, so the host KV
+    /// snapshot copies a block's whole index record with one contiguous transfer.
+    pub(super) idx_cache: DeviceBuffer,
 }
 
 /// Pool of all 8 trunk DSA layers' DCP-sharded KV + indexer key caches.
@@ -303,6 +305,10 @@ pub(super) struct Mistral5Scratch {
     pub(super) d_idx_pairs_local: DeviceBuffer,
     pub(super) d_idx_pairs_ag: DeviceBuffer,
     pub(super) d_idx_topk: DeviceBuffer,
+    /// `[max_tokens, DSA_TOPK_PAGES]` i32 logical pages per row (host KV sparse reads).
+    pub(super) d_topk_pages: DeviceBuffer,
+    /// `[IDX_SCORE_CHUNK_ROWS, dsa_topk]` u32 ordered keys matching `d_idx_topk`.
+    pub(super) d_idx_keys: DeviceBuffer,
     pub(super) idx_score_chunk_rows: usize,
     pub(super) idx_max_owned_blocks: usize,
     pub(super) d_ffn_inter: DeviceBuffer,
@@ -565,6 +571,7 @@ pub(super) struct Mistral5Shared {
     pub(super) graph_max_kv_len: i32,
     pub(super) max_blocks_per_seq_cap: usize,
     pub(super) idx_score_stride: usize,
+    pub(super) hostkv: Option<crate::HostKvDevice>,
 }
 
 impl Mistral5Shared {
@@ -663,6 +670,9 @@ pub(super) struct Mistral5ExecView<'a> {
     pub(super) d_gdn_state_slots: &'a DeviceBuffer,
     pub(super) d_embed_local_ids: Option<&'a DeviceBuffer>,
     pub(super) allow_fused_1stage_ar: bool,
+    pub(super) hostkv: Option<&'a dyn HostKvViews>,
+    /// This step may leave a partial page for another execution path.
+    pub(super) prefill: bool,
 }
 
 /// All rank-local runtime buffers, state pools, KV caches, and optional MTP3 state for Mistral 5.
@@ -685,6 +695,7 @@ pub(super) struct Mistral5RuntimeAlloc {
     pub(super) d_verify_out_gdn_slots: DeviceBuffer,
     pub(super) pre_kv_free_bytes: usize,
     pub(super) warmup_floor_bytes: usize,
+    pub(super) hostkv: Option<crate::HostKvDevice>,
 }
 
 /// Full rank-local Mistral 5 (`NemoChonk`) execution engine implementing `ModelRunner`.
@@ -706,6 +717,10 @@ pub struct Mistral5Rank {
     pub(super) pre_kv_free_bytes: usize,
     pub(super) warmup_floor_bytes: usize,
     pub(super) vision: super::vision::Mistral5VisionState,
+    pub(super) hostkv: Option<Box<dyn HostKvViews>>,
+    pub(super) hostkv_snapshots: Option<crate::hostkv_snapshot::DeviceSnapshotIo>,
+    /// Stream of the owning session, on which host KV slots are lent to the Prefill Lane.
+    pub(super) compute_stream: OnecatStream,
 }
 
 impl Mistral5Rank {
@@ -719,6 +734,8 @@ impl Mistral5Rank {
             d_gdn_state_slots: &self.d_gdn_state_slots,
             d_embed_local_ids: None,
             allow_fused_1stage_ar: true,
+            hostkv: self.hostkv.as_deref().map(|h| h as &dyn HostKvViews),
+            prefill: false,
         }
     }
 }

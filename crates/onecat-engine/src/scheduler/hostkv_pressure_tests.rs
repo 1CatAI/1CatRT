@@ -7,6 +7,7 @@ use super::*;
 fn tight_scheduler(blocks: usize, slots: usize) -> ContinuousScheduler {
     let mut s = scheduler(2, blocks, slots, false, false);
     let budget = Budget {
+        dcp: 1,
         pages_per_owner: blocks,
         index_bytes: INDEX_BYTES,
         state_bytes: STATE_BYTES,

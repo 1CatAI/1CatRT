@@ -5,6 +5,8 @@
 
 mod buffers;
 mod dsa;
+mod high_capacity;
+mod hostkv_snapshot;
 mod layers;
 mod m8_pack;
 mod moe;
@@ -31,6 +33,7 @@ use onecat_weights::WeightArena;
 use crate::blocks::{ModelContext, SpecGpuTimer, SplitSavePlan};
 
 use buffers::MIB;
+pub use high_capacity::{HostKvRankMemory, measure_hostkv_rank};
 use m8_pack::{MIN_FREE_AFTER_STATIC_M8, estimate_static_m8_bytes};
 pub use types::{Mistral5BlockSpec, Mistral5Rank, build_mistral5_blocks};
 use types::{Mistral5Shared, Mistral5Weights, StaticM8Dims};
@@ -209,6 +212,8 @@ impl Mistral5Rank {
         let stream = sess.compute_stream();
         let vision = Mistral5VisionState::from_arena(&arena, tp)?;
         let has_vision = vision.has_vision();
+        // Must be measured before `load_mistral5_weights` takes the arena.
+        let planned_hostkv = high_capacity::HostKvLoad::resolve(sess, &arena, model_cfg, plan, rank)?;
         let weights =
             weights::load_mistral5_weights(sess, arena, model_cfg, plan, &blocks, rank, stream)?;
         let alloc = buffers::alloc_mistral5_runtime(
@@ -219,6 +224,7 @@ impl Mistral5Rank {
             num_gdp_layers,
             num_dsa_layers,
             has_vision,
+            planned_hostkv.as_ref(),
             rank,
             stream,
         )?;
@@ -298,9 +304,14 @@ impl Mistral5Rank {
             graph_max_kv_len: alloc.graph_max_kv_len,
             max_blocks_per_seq_cap: alloc.max_blocks_per_seq_cap,
             idx_score_stride: alloc.idx_score_stride,
+            hostkv: alloc.hostkv,
         });
 
-        Ok(Self {
+        let hostkv = match shared.hostkv.as_ref() {
+            Some(host) => Some(host.main_views(sess, stream)?),
+            None => None,
+        };
+        let mut runner = Self {
             shared,
             lm_head: alloc.lm_head,
             step_io: alloc.step_io,
@@ -316,7 +327,14 @@ impl Mistral5Rank {
             pre_kv_free_bytes: alloc.pre_kv_free_bytes,
             warmup_floor_bytes: alloc.warmup_floor_bytes,
             vision,
-        })
+            hostkv: None,
+            hostkv_snapshots: None,
+            compute_stream: stream,
+        };
+        if let Some(views) = hostkv {
+            runner.attach_hostkv(views)?;
+        }
+        Ok(runner)
     }
 
     /// Number of Gated DeltaProduct (GDP) linear-attention layers in this Mistral 5 model.

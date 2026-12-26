@@ -30,6 +30,7 @@ impl Rig {
                 .with_hybrid_prefix_cache(16, 4)
                 .with_hostkv_main_window(Some(64));
         let budget = Budget {
+            dcp: 1,
             pages_per_owner: 128,
             index_bytes: 32,
             state_bytes: 128,

@@ -18,6 +18,7 @@ const STATE: usize = 29_062_160;
 fn layout() -> Layout {
     let geometry = Geometry {
         tp: TP as u64,
+        dcp: TP as u64 / 2,
         main_layers: 12,
         draft: Draft::Mtp {
             layers: 1,
@@ -25,6 +26,7 @@ fn layout() -> Layout {
         },
         page: PageBytes::new(16, 4096, 64).unwrap(),
         index: IndexBytes(WIDTH as u64),
+        index_owner_only: false,
     };
     let shape = Shape {
         context: 524_288,
@@ -72,6 +74,7 @@ struct Instance {
 impl Instance {
     fn new(pages: usize, payload: usize) -> Self {
         let budget = Budget {
+            dcp: TP / 2,
             pages_per_owner: pages,
             index_bytes: LAYERS * WIDTH * TP,
             state_bytes: STATE * TP,

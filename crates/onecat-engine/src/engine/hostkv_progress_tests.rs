@@ -79,6 +79,8 @@ fn wake_report(rank: usize) -> RankInitReport {
             host_pages: BLOCKS * 2,
             ram_budget_bytes: 64 << 20,
             kv_page_bytes: 16_640,
+            dcp: 1,
+            index_copies: 2,
             payload: 1 << 20,
             main_window: BLOCKS,
             lane: false,

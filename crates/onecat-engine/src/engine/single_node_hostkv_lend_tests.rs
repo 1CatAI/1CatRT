@@ -175,6 +175,7 @@ fn enable_history(scheduler: &mut ContinuousScheduler) {
         .enable_hostkv(
             RANKS,
             Budget {
+                dcp: RANKS / 2,
                 pages_per_owner: 2048,
                 index_bytes: 16,
                 state_bytes: 64,

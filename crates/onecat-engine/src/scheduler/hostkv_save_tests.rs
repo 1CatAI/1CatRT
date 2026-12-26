@@ -25,6 +25,7 @@ impl Rig {
             history: History::new(
                 tp,
                 Budget {
+                    dcp: tp / 2,
                     pages_per_owner: blocks,
                     index_bytes: 1,
                     state_bytes: 8,
@@ -384,6 +385,7 @@ fn zero_snapshot_ram_skips_only_the_save_and_counts_the_attempt() {
             s.enable_hostkv(
                 tp,
                 Budget {
+                    dcp: tp / 2,
                     pages_per_owner: BLOCKS,
                     state_bytes: 4097 * tp,
                     index_bytes: 512 * tp,

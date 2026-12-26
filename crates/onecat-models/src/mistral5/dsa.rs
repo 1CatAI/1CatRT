@@ -12,15 +12,22 @@ use onecat_ops::linear as ops_linear;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatDcpLseCombineDesc, OnecatDcpMqaKvWriteDesc,
-    OnecatDcpTokenSparseMqaDesc, OnecatDsaIndexerPrepDesc, OnecatDtype, OnecatGemmFp16Desc,
-    OnecatKvCodec, OnecatLayerNormDesc, OnecatMlaIndexInt8Desc, OnecatMlaTopkLocalDesc,
-    OnecatMlaTopkMergeDesc, OnecatStream, Session,
+    OnecatDcpTokenSparseMqaDesc, OnecatDsaIndexerPrepDesc, OnecatDsaTopkPagesDesc, OnecatDtype,
+    OnecatGemmFp16Desc, OnecatKvCodec, OnecatLayerNormDesc, OnecatMlaIndexInt8Desc,
+    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatStream, Session,
 };
 
 use crate::blocks::require_comm;
+use crate::hostkv_pool::{HOSTKV_PHYS_DUMMY, HOSTKV_VIRTUAL_DUMMY};
+use crate::hostkv_view::{HostKvLayer, KvReadRequest, KvWriteRequest};
 
 use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed, forward_m8_packed_split};
 use super::types::{Mistral5DsaKvLayer, Mistral5DsaWeights, Mistral5ExecView};
+
+/// Selected pages per host-KV read row for the DSA attention. One page holds 16
+/// tokens, so 128 pages hold the full `dsa_topk` token budget; the 129th slot is
+/// the host-KV per-row capacity cap (`MAX_ROW_PAGES`).
+pub(super) const DSA_TOPK_PAGES: usize = 129;
 
 /// Reusable input descriptor for one Mistral 5 DSA attention layer (trunk or MTP).
 pub(super) struct DsaLayerArgs<'a> {
@@ -32,6 +39,7 @@ pub(super) struct DsaLayerArgs<'a> {
     pub(super) token_to_seq: DevicePtr,
     pub(super) positions: DevicePtr,
     pub(super) seq_lens: DevicePtr,
+    pub(super) query_start: DevicePtr,
     pub(super) out_attn: DeviceMutPtr,
     pub(super) num_seqs: i32,
     pub(super) num_tokens: i32,
@@ -39,6 +47,9 @@ pub(super) struct DsaLayerArgs<'a> {
     pub(super) max_kv_len: i32,
     pub(super) max_blocks_per_seq: i32,
     pub(super) defer_output_ar: bool,
+    /// `HostKvLayer::Main(li)` for trunk layers whose KV may live in host memory.
+    pub(super) hostkv_layer: Option<HostKvLayer>,
+    pub(super) logical_slots: DevicePtr,
 }
 
 /// Resolves a non-truncating 8-aligned `score_stride` and dynamic row `chunk` for Mode-A
@@ -308,33 +319,64 @@ impl Mistral5ExecView<'_> {
         stream: OnecatStream,
     ) -> Result<()> {
         let sh = self.shared;
-        let kv_desc = OnecatDcpMqaKvWriteDesc {
-            k_src_fp16,
-            v_src_fp16,
-            k_cache: args.kv_layer.k_cache.as_mut_ptr(),
-            v_cache: args.kv_layer.v_cache.as_mut_ptr(),
-            k_scales: DeviceMutPtr::from_opt_buf(args.kv_layer.k_scales.as_ref())
-                .as_typed_mut_ptr::<f32>(),
-            v_scales: DeviceMutPtr::from_opt_buf(args.kv_layer.v_scales.as_ref())
-                .as_typed_mut_ptr::<f32>(),
-            block_table: args.block_table.as_typed_ptr::<i32>(),
-            token_to_seq: args.token_to_seq.as_typed_ptr::<i32>(),
-            positions: args.positions.as_typed_ptr::<i32>(),
-            num_tokens: args.num_tokens,
-            k_row_stride: kv_stride,
-            v_row_stride: kv_stride,
-            num_kv_heads: 1,
-            head_dim: sh.head_dim,
-            max_blocks_per_seq: args.max_blocks_per_seq,
-            block_size: sh.dsa_kv.block_size,
-            dcp_size: sh.dcp_size.max(1) as i32,
-            dcp_rank: sh.dcp_rank as i32,
-            virtual_dummy_block: sh.dsa_kv.virtual_dummy_block,
-            phys_dummy_block: sh.dsa_kv.phys_dummy_block,
-            kv_codec: args.kv_codec as i32,
-            fp8_amax_floor: 0.0,
+        let run = |k_cache: *mut std::ffi::c_void,
+                   v_cache: *mut std::ffi::c_void,
+                   k_scales: *mut f32,
+                   v_scales: *mut f32,
+                   slots: *const i32|
+         -> Result<()> {
+            let kv_desc = OnecatDcpMqaKvWriteDesc {
+                k_src_fp16,
+                v_src_fp16,
+                k_cache,
+                v_cache,
+                k_scales,
+                v_scales,
+                block_table: args.block_table.as_typed_ptr::<i32>(),
+                token_to_seq: args.token_to_seq.as_typed_ptr::<i32>(),
+                positions: args.positions.as_typed_ptr::<i32>(),
+                num_tokens: args.num_tokens,
+                k_row_stride: kv_stride,
+                v_row_stride: kv_stride,
+                num_kv_heads: 1,
+                head_dim: sh.head_dim,
+                max_blocks_per_seq: args.max_blocks_per_seq,
+                block_size: sh.dsa_kv.block_size,
+                dcp_size: sh.dcp_size.max(1) as i32,
+                dcp_rank: sh.dcp_rank as i32,
+                virtual_dummy_block: sh.dsa_kv.virtual_dummy_block,
+                phys_dummy_block: sh.dsa_kv.phys_dummy_block,
+                kv_codec: args.kv_codec as i32,
+                fp8_amax_floor: 0.0,
+                slots,
+            };
+            ops_mla::dcp_mqa_kv_write(&kv_desc, stream)
         };
-        ops_mla::dcp_mqa_kv_write(&kv_desc, stream)
+        if let (Some(hostkv), Some(layer)) = (self.hostkv, args.hostkv_layer) {
+            let req = KvWriteRequest {
+                prefill: self.prefill,
+                more_draft: false,
+                layer,
+                logical_slots: args.logical_slots,
+                num_tokens: args.num_tokens,
+            };
+            let view = hostkv.prepare_write(&req, stream)?;
+            run(
+                view.bases.k.as_mut_ptr(),
+                view.bases.v.as_mut_ptr(),
+                view.bases.k_scales.as_typed_mut_ptr::<f32>(),
+                view.bases.v_scales.as_typed_mut_ptr::<f32>(),
+                view.slots.as_typed_ptr::<i32>(),
+            )?;
+            return hostkv.after_write(&req, stream);
+        }
+        run(
+            args.kv_layer.k_cache.as_mut_ptr(),
+            args.kv_layer.v_cache.as_mut_ptr(),
+            DeviceMutPtr::from_opt_buf(args.kv_layer.k_scales.as_ref()).as_typed_mut_ptr::<f32>(),
+            DeviceMutPtr::from_opt_buf(args.kv_layer.v_scales.as_ref()).as_typed_mut_ptr::<f32>(),
+            ptr::null(),
+        )
     }
 
     fn run_dsa_indexer_prep(
@@ -347,13 +389,17 @@ impl Mistral5ExecView<'_> {
         stream: OnecatStream,
     ) -> Result<()> {
         let (sh, sc, idx) = (self.shared, self.scratch, &args.dsa.indexer);
+        let (idx_k, idx_s) = (
+            sh.dsa_kv.idx_k_bytes_per_block,
+            sh.dsa_kv.idx_s_bytes_per_block,
+        );
         let prep_desc = OnecatDsaIndexerPrepDesc {
             k_raw_fp16: sc.d_idx_kw.as_ptr(),
             k_norm_weight_fp16: idx.k_norm_w.as_ptr(),
             k_norm_bias_fp16: idx.k_norm_b.as_ptr(),
             weights_raw_fp16: weights_raw,
-            k_cache_i8: args.kv_layer.idx_k_cache_i8.as_mut_ptr(),
-            k_scales_fp32: DeviceMutPtr::from_buf(&args.kv_layer.idx_k_scales_fp32)
+            k_cache_i8: args.kv_layer.idx_cache.as_mut_ptr(),
+            k_scales_fp32: DeviceMutPtr::from_buf_offset(&args.kv_layer.idx_cache, idx_k)
                 .as_typed_mut_ptr::<f32>(),
             q_weights_out_fp32: q_weights_out,
             block_table: args.block_table.as_typed_ptr::<i32>(),
@@ -369,6 +415,8 @@ impl Mistral5ExecView<'_> {
             phys_dummy_block: sh.dsa_kv.phys_dummy_block,
             norm_eps: sh.dsa_norm_eps,
             weights_scale,
+            k_cache_row_stride: (idx_k + idx_s) as i32,
+            k_scales_row_stride: idx_s as i32,
         };
         ops_mla::dsa_indexer_prep_int8(&prep_desc, stream)
     }
@@ -424,6 +472,15 @@ impl Mistral5ExecView<'_> {
             args.num_tokens as usize,
         );
         let topk_u = topk as usize;
+        // MTP steps pass `hostkv_layer: None` and stay on the native path.
+        let hostkv_on = self.hostkv.is_some() && args.hostkv_layer.is_some();
+        if hostkv_on {
+            ensure!(
+                sh.dsa_kv.block_size == 16,
+                "host KV DSA page selection requires block_size 16, got {}",
+                sh.dsa_kv.block_size
+            );
+        }
 
         // Exact short-context fast path: when `max_kv_len <= dsa_topk`, every causal token
         // `0..=pos` is strictly included in top-K. Populate `idx_k_cache_i8` for future
@@ -549,17 +606,25 @@ impl Mistral5ExecView<'_> {
             chunk.saturating_mul(active_stride) <= score_buf_elems,
             "Mistral5 DSA d_idx_scores under-sized: {chunk} * {active_stride} > {score_buf_elems}"
         );
-        if dcp > 1 {
+        if dcp > 1 || hostkv_on {
+            // Both DCP AllGather and the host-KV 1-rank merge consume the local pairs.
             let by_pl = (sc.d_idx_pairs_local.len() / 8)
                 .checked_div(topk_u)
                 .unwrap_or(1);
+            chunk = chunk.min(by_pl).max(1);
+        }
+        if dcp > 1 {
             let by_pa = (sc.d_idx_pairs_ag.len() / 8)
                 .checked_div(dcp * topk_u)
                 .unwrap_or(1);
-            chunk = chunk.min(by_pl).min(by_pa).max(1);
+            chunk = chunk.min(by_pa).max(1);
         }
 
         let (q_row_b, w_row_b) = ((idx_heads * idx_dim) as usize * 2, (idx_heads as usize) * 4);
+        let (idx_k, idx_s) = (
+            sh.dsa_kv.idx_k_bytes_per_block,
+            sh.dsa_kv.idx_s_bytes_per_block,
+        );
         let mut row_start = 0usize;
         while row_start < num_tokens_u {
             let rows = (num_tokens_u - row_start).min(chunk);
@@ -577,8 +642,8 @@ impl Mistral5ExecView<'_> {
 
             let score_desc = OnecatMlaIndexInt8Desc {
                 q_idx_fp16: q_ptr.as_ptr(),
-                k_idx_cache_i8: args.kv_layer.idx_k_cache_i8.as_ptr(),
-                k_idx_scales_fp32: DevicePtr::from_buf(&args.kv_layer.idx_k_scales_fp32)
+                k_idx_cache_i8: args.kv_layer.idx_cache.as_ptr(),
+                k_idx_scales_fp32: DevicePtr::from_buf_offset(&args.kv_layer.idx_cache, idx_k)
                     .as_typed_ptr::<f32>(),
                 q_weights_fp32: w_ptr.as_typed_ptr::<f32>(),
                 block_table: args.block_table.as_typed_ptr::<i32>(),
@@ -602,6 +667,8 @@ impl Mistral5ExecView<'_> {
                 virtual_dummy_block: sh.dsa_kv.virtual_dummy_block,
                 phys_dummy_block: sh.dsa_kv.phys_dummy_block,
                 q_is_ag_layout: q_flags,
+                k_cache_row_stride: (idx_k + idx_s) as i32,
+                k_scales_row_stride: idx_s as i32,
                 ..Default::default()
             };
             ops_mla::attn_mla_index_score_int8_dcp(sess, &score_desc, stream)?;
@@ -613,12 +680,12 @@ impl Mistral5ExecView<'_> {
                 positions: pos_ptr.as_typed_ptr::<i32>(),
                 owned_lb: DevicePtr::from_buf(&sc.d_idx_owned_lb).as_typed_ptr::<i32>(),
                 owned_counts: DevicePtr::from_buf(&sc.d_idx_owned_counts).as_typed_ptr::<i32>(),
-                out_topk_i32: if dcp > 1 {
+                out_topk_i32: if dcp > 1 || hostkv_on {
                     ptr::null_mut()
                 } else {
                     tk_out.as_typed_mut_ptr::<i32>()
                 },
-                out_pairs_u64: if dcp > 1 {
+                out_pairs_u64: if dcp > 1 || hostkv_on {
                     DeviceMutPtr::from_buf(&sc.d_idx_pairs_local).as_typed_mut_ptr::<u64>()
                 } else {
                     ptr::null_mut()
@@ -634,26 +701,56 @@ impl Mistral5ExecView<'_> {
             };
             ops_mla::attn_mla_index_topk_local(&topk_desc, stream)?;
 
-            if dcp > 1 {
-                let comm_ref = require_comm(comm, "Mistral5 DSA topk pairs AllGather")?;
-                ops_comm::all_gather(
-                    comm_ref,
-                    DevicePtr::from_buf(&sc.d_idx_pairs_local),
-                    DeviceMutPtr::from_buf(&sc.d_idx_pairs_ag),
-                    rows * topk_u * 8,
-                    OnecatDtype::ONECAT_DTYPE_UINT8,
-                    stream,
-                )?;
+            if dcp > 1 || hostkv_on {
+                let (gathered, merge_dcp) = if dcp > 1 {
+                    let comm_ref = require_comm(comm, "Mistral5 DSA topk pairs AllGather")?;
+                    ops_comm::all_gather(
+                        comm_ref,
+                        DevicePtr::from_buf(&sc.d_idx_pairs_local),
+                        DeviceMutPtr::from_buf(&sc.d_idx_pairs_ag),
+                        rows * topk_u * 8,
+                        OnecatDtype::ONECAT_DTYPE_UINT8,
+                        stream,
+                    )?;
+                    (DevicePtr::from_buf(&sc.d_idx_pairs_ag), dcp as i32)
+                } else {
+                    (DevicePtr::from_buf(&sc.d_idx_pairs_local), 1)
+                };
                 let merge_desc = OnecatMlaTopkMergeDesc {
-                    gathered_pairs_u64: DevicePtr::from_buf(&sc.d_idx_pairs_ag)
-                        .as_typed_ptr::<u64>(),
+                    gathered_pairs_u64: gathered.as_typed_ptr::<u64>(),
                     out_topk_i32: tk_out.as_typed_mut_ptr::<i32>(),
                     num_rows: rows as i32,
-                    dcp_size: dcp as i32,
+                    dcp_size: merge_dcp,
                     topk,
                     sort_ascending: 0,
+                    out_keys_u32: if hostkv_on {
+                        DeviceMutPtr::from_buf(&sc.d_idx_keys).as_typed_mut_ptr::<u32>()
+                    } else {
+                        ptr::null_mut()
+                    },
                 };
                 ops_mla::attn_mla_index_topk_merge(&merge_desc, stream)?;
+            }
+
+            if hostkv_on {
+                // Select up to 128 pages from the merged top-K, then expand them back
+                // in place so the native sparse attention consumes the same token list.
+                let pages_desc = OnecatDsaTopkPagesDesc {
+                    topk_tokens: tk_out.as_const().as_typed_ptr::<i32>(),
+                    topk_keys: DevicePtr::from_buf(&sc.d_idx_keys).as_typed_ptr::<u32>(),
+                    out_topk_pages: DeviceMutPtr::from_buf_offset(
+                        &sc.d_topk_pages,
+                        row_start * DSA_TOPK_PAGES * 4,
+                    )
+                    .as_typed_mut_ptr::<i32>(),
+                    out_expanded_tokens: tk_out.as_typed_mut_ptr::<i32>(),
+                    num_rows: rows as i32,
+                    topk,
+                    max_pages: DSA_TOPK_PAGES as i32,
+                    page_tokens: block_size,
+                    max_selected_pages: (DSA_TOPK_PAGES as i32).min(topk / block_size),
+                };
+                ops_mla::dsa_topk_pages(&pages_desc, stream)?;
             }
             row_start += rows;
         }
@@ -726,15 +823,60 @@ impl Mistral5ExecView<'_> {
         } else {
             DevicePtr::from_buf(&sc.d_idx_topk).as_typed_ptr::<i32>()
         };
+        let (k_p, v_p, ks_p, vs_p, bt_p, vdummy, pdummy) =
+            if let (Some(hostkv), Some(layer)) = (self.hostkv, args.hostkv_layer) {
+                let (topk_pages, topk_num_pages) = if dense_causal {
+                    (DevicePtr::null(), 0)
+                } else {
+                    (DevicePtr::from_buf(&sc.d_topk_pages), DSA_TOPK_PAGES as i32)
+                };
+                let view = hostkv.resolve_read(
+                    &KvReadRequest {
+                        layer,
+                        block_table: args.block_table,
+                        topk_pages,
+                        topk_num_pages,
+                        seq_lens: args.seq_lens,
+                        query_start: args.query_start,
+                        query_positions: args.positions,
+                        token_to_seq: args.token_to_seq,
+                        num_seqs: args.num_seqs,
+                        num_tokens: args.num_tokens,
+                        max_q_len: args.max_q_len,
+                        max_kv_len: args.max_kv_len,
+                        max_blocks_per_seq: args.max_blocks_per_seq,
+                        workspace: ws_ptr,
+                        workspace_bytes: ws_bytes,
+                    },
+                    stream,
+                )?;
+                (
+                    view.bases.k.as_ptr(),
+                    view.bases.v.as_ptr(),
+                    view.bases.k_scales.as_const().as_typed_ptr::<f32>(),
+                    view.bases.v_scales.as_const().as_typed_ptr::<f32>(),
+                    view.block_table.as_typed_ptr::<i32>(),
+                    HOSTKV_VIRTUAL_DUMMY,
+                    HOSTKV_PHYS_DUMMY,
+                )
+            } else {
+                (
+                    args.kv_layer.k_cache.as_ptr(),
+                    args.kv_layer.v_cache.as_ptr(),
+                    DevicePtr::from_opt_buf(args.kv_layer.k_scales.as_ref()).as_typed_ptr::<f32>(),
+                    DevicePtr::from_opt_buf(args.kv_layer.v_scales.as_ref()).as_typed_ptr::<f32>(),
+                    args.block_table.as_typed_ptr::<i32>(),
+                    sh.dsa_kv.virtual_dummy_block,
+                    sh.dsa_kv.phys_dummy_block,
+                )
+            };
         let mqa_desc = OnecatDcpTokenSparseMqaDesc {
             q: q_ptr,
-            k_cache: args.kv_layer.k_cache.as_ptr(),
-            v_cache: args.kv_layer.v_cache.as_ptr(),
-            k_scales: DevicePtr::from_opt_buf(args.kv_layer.k_scales.as_ref())
-                .as_typed_ptr::<f32>(),
-            v_scales: DevicePtr::from_opt_buf(args.kv_layer.v_scales.as_ref())
-                .as_typed_ptr::<f32>(),
-            block_table: args.block_table.as_typed_ptr::<i32>(),
+            k_cache: k_p,
+            v_cache: v_p,
+            k_scales: ks_p,
+            v_scales: vs_p,
+            block_table: bt_p,
             topk_tokens: topk_ptr,
             token_to_seq: args.token_to_seq.as_typed_ptr::<i32>(),
             seq_lens: args.seq_lens.as_typed_ptr::<i32>(),
@@ -756,8 +898,8 @@ impl Mistral5ExecView<'_> {
             block_size: sh.dsa_kv.block_size,
             dcp_size: dcp as i32,
             dcp_rank: sh.dcp_rank as i32,
-            virtual_dummy_block: sh.dsa_kv.virtual_dummy_block,
-            phys_dummy_block: sh.dsa_kv.phys_dummy_block,
+            virtual_dummy_block: vdummy,
+            phys_dummy_block: pdummy,
             q_is_ag_layout: q_is_ag,
             softmax_scale: (head_dim as f32).powf(-0.5),
             kv_codec: args.kv_codec,

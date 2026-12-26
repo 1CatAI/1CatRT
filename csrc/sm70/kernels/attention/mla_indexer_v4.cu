@@ -217,7 +217,8 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
     int32_t max_blocks_per_seq, int32_t max_owned_blocks, int32_t ratio,
     int32_t score_stride, int32_t dcp_size, int32_t dcp_mask, int32_t dcp_shift,
     int32_t dcp_rank, int32_t virtual_dummy_block, int32_t phys_dummy_block,
-    int32_t q_layout, int32_t t_tile) {
+    int32_t q_layout, int32_t t_tile, int32_t k_cache_row_stride,
+    int32_t k_scales_row_stride) {
   static_assert(kH == 32 || kH == 8 || kH == 4, "kH must be 32, 8, or 4");
   constexpr int kD = 128, kKTile = 128, kLD = kD + 8;
   constexpr int kHeadGroups = (kH + 7) / 8;
@@ -429,8 +430,12 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
               const int64_t ridx = (j < loaded_valid_cols) ? s_row_idx[j] : -1;
               if (ridx >= 0) {
                 raw_buf[u] = __ldg(reinterpret_cast<const uint4*>(
-                    k_idx_cache_i8 + ridx * kD + c));
-                sc_buf[u] = __ldg(k_idx_scales_fp32 + ridx * 2 + (c >> 6));
+                    k_idx_cache_i8 + ridx * k_cache_row_stride + c));
+                sc_buf[u] = __ldg(
+                    reinterpret_cast<const float*>(
+                        reinterpret_cast<const int8_t*>(k_idx_scales_fp32) +
+                        ridx * k_scales_row_stride) +
+                    (c >> 6));
                 ok_buf[u] = true;
               } else {
                 raw_buf[u] = make_uint4(0u, 0u, 0u, 0u);
@@ -623,7 +628,8 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
     int32_t num_rows, int32_t page_size_comp, int32_t max_blocks_per_seq,
     int32_t ratio, int32_t score_stride, int32_t num_cand_blocks,
     int32_t dcp_size, int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
-    int32_t virtual_dummy_block, int32_t phys_dummy_block, int32_t q_layout) {
+    int32_t virtual_dummy_block, int32_t phys_dummy_block, int32_t q_layout,
+    int32_t k_cache_row_stride, int32_t k_scales_row_stride) {
   static_assert(kH == 32 || kH == 8 || kH == 4, "kH must be 32, 8, or 4");
   constexpr int kD = 128, kKTile = 64, kLD = kD + 8, kHeadGroups = (kH + 7) / 8;
 
@@ -807,8 +813,12 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
               const int64_t row_idx =
                   static_cast<int64_t>(s_own_pb[bi_loc]) * page_size_comp + rib;
               raw_buf[u] = __ldg(reinterpret_cast<const uint4*>(
-                  k_idx_cache_i8 + row_idx * kD + c));
-              sc_buf[u] = __ldg(k_idx_scales_fp32 + row_idx * 2 + (c >> 6));
+                  k_idx_cache_i8 + row_idx * k_cache_row_stride + c));
+              sc_buf[u] = __ldg(
+                  reinterpret_cast<const float*>(
+                      reinterpret_cast<const int8_t*>(k_idx_scales_fp32) +
+                      row_idx * k_scales_row_stride) +
+                  (c >> 6));
               ok_buf[u] = true;
             }
           }
@@ -954,6 +964,16 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
         "onecat_attn_mla_index_score_int8_dcp: invalid Mode B args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  const int32_t cache_stride =
+      (desc->k_cache_row_stride > 0) ? desc->k_cache_row_stride : 128;
+  const int32_t scales_stride =
+      (desc->k_scales_row_stride > 0) ? desc->k_scales_row_stride : 8;
+  if (cache_stride < 128 || scales_stride < 8 || (cache_stride & 15) != 0 ||
+      (scales_stride & 7) != 0) {
+    onecat::detail::set_last_error(
+        "onecat_attn_mla_index_score_int8_dcp: invalid row strides");
+    return ONECAT_ERR_INVALID_ARG;
+  }
 
   const int target_dev = (sess != nullptr)
                              ? onecat::detail::unwrap_device(sess)
@@ -986,7 +1006,7 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
           desc->page_size_comp, desc->max_blocks_per_seq, desc->ratio,
           desc->score_stride, desc->num_cand_blocks, dcp_size, dcp_mask,
           dcp_shift, desc->dcp_rank, desc->virtual_dummy_block,
-          desc->phys_dummy_block, q_layout);
+          desc->phys_dummy_block, q_layout, cache_stride, scales_stride);
     };
     if (desc->idx_heads == 32) {
       launch_b(mla_index_score_int8_mode_b_kernel<32>);
@@ -1068,7 +1088,8 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
             desc->num_rows, g.rows, idx_dcp_pow2_shift(page),
             desc->max_blocks_per_seq, desc->max_owned_blocks, desc->ratio,
             desc->score_stride, dcp_mask, dcp_shift, desc->dcp_rank,
-            desc->virtual_dummy_block, desc->phys_dummy_block);
+            desc->virtual_dummy_block, desc->phys_dummy_block, cache_stride,
+            scales_stride);
     return onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_attn_mla_index_score_int8_dcp(h4)");
   }
@@ -1098,7 +1119,7 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
         bm_ptr, desc->num_rows, desc->page_size_comp, desc->max_blocks_per_seq,
         desc->max_owned_blocks, desc->ratio, desc->score_stride, dcp_size,
         dcp_mask, dcp_shift, desc->dcp_rank, desc->virtual_dummy_block,
-        desc->phys_dummy_block, q_layout, t_tile);
+        desc->phys_dummy_block, q_layout, t_tile, cache_stride, scales_stride);
   };
   auto* bm_h = static_cast<__half*>(desc->out_blk_max_fp16);
   if (desc->idx_heads == 32) {

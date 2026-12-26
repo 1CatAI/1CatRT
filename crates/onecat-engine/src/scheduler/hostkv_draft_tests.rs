@@ -21,6 +21,7 @@ fn scheduler(pages: usize, chunk: usize, lane: bool) -> ContinuousScheduler {
     let blocks = 1024;
     let mut pool = PagedKvPool::new(blocks, BS, true).with_dcp_size(TP / 2);
     let budget = Budget {
+        dcp: TP / 2,
         pages_per_owner: blocks,
         index_bytes: 1,
         state_bytes: 1,

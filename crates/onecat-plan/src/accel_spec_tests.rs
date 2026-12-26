@@ -141,6 +141,33 @@ fn the_manifest_describes_the_main_layers_indexer_only() {
     );
 }
 
+#[test]
+fn mistral5_indexer_and_mtp_layer_are_probed_from_native_names() {
+    let tmp = TempDir::new("m5_indexer");
+    let tensors: Vec<_> = [
+        ("layers.5.attention.indexer.wk.weight", 128i64),
+        ("layers.5.attention.indexer.wq_b.weight", 512),
+        ("layers.5.attention.indexer.k_norm.weight", 128),
+        ("layers.12.attention.indexer.wk.weight", 128),
+        ("layers.12.attention.indexer.wq_b.weight", 512),
+        ("layers.12.attention.indexer.k_norm.weight", 128),
+        ("mtp.layers.0.attention.indexer.wk.weight", 128),
+        ("mtp.layers.0.attention.indexer.wq_b.weight", 512),
+        ("mtp.layers.0.attention.indexer.k_norm.weight", 128),
+        ("mtp.layers.0.attention.wq.weight", 512),
+        ("mtp.layers.0.attention.wk.weight", 128),
+    ]
+    .into_iter()
+    .map(|(name, outer)| json!({ "name": name, "shape": [outer, 64] }))
+    .collect();
+    write_onecw_manifest(&tmp.0.join("rank0.1cw"), &tensors);
+    let probe = super::probe_onecw_pack(&tmp.0).unwrap();
+    assert_eq!(probe.qsa_indexer, QsaIndexer::Present { rows: 640, dim: 128 });
+    assert_eq!(probe.main_qsa_layers, 2);
+    assert_eq!(probe.mtp_qsa_layers, 1);
+    assert_eq!(probe.mtp_kv_layers, 1);
+}
+
 fn write_qwen4_config(dir: &Path, num_layers: usize, mtp_layers: Option<usize>) {
     let mut text = json!({
         "model_type": "qwen4_moe_text",

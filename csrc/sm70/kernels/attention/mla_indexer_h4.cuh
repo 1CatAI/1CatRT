@@ -52,7 +52,8 @@ void mla_index_score_int8_h4_kernel(
     int32_t num_rows, int32_t rows_per_cta, int32_t page_shift,
     int32_t max_blocks_per_seq, int32_t max_owned_blocks, int32_t ratio,
     int32_t score_stride, int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
-    int32_t virtual_dummy_block, int32_t phys_dummy_block) {
+    int32_t virtual_dummy_block, int32_t phys_dummy_block,
+    int32_t k_cache_row_stride, int32_t k_scales_row_stride) {
   constexpr int32_t kNoKey = 0x7FFFFFF0;  // later than any position
   extern __shared__ __half s_q[][kIdx4Pitch];
   __shared__ alignas(16) float s_w[kIdx4MaxRows + 1][4];
@@ -133,10 +134,11 @@ void mla_index_score_int8_h4_kernel(
 #pragma unroll
       for (int c = 0; c < 2; ++c) {
         const int64_t at = max(krow[c], 0);
-        const uint4* src =
-            reinterpret_cast<const uint4*>(k_idx_cache_i8 + at * kIdx4Dim);
-        scale[c] =
-            __ldcs(reinterpret_cast<const float2*>(k_idx_scales_fp32) + at);
+        const uint4* src = reinterpret_cast<const uint4*>(
+            k_idx_cache_i8 + at * k_cache_row_stride);
+        scale[c] = __ldcs(reinterpret_cast<const float2*>(
+            reinterpret_cast<const int8_t*>(k_idx_scales_fp32) +
+            at * k_scales_row_stride));
         if (krow[c] < 0) scale[c] = make_float2(0.0f, 0.0f);
 #pragma unroll
         for (int u = 0; u < 8; ++u) raw[c][u] = __ldcs(src + u);

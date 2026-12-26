@@ -55,10 +55,13 @@ impl Layout {
             return 0;
         }
         let tp = self.geometry.tp;
-        // A record is on a slab page of its own on every rank.
-        let blocks = payload / self.geometry.index_block_bytes().max(1);
+        let geometry = &self.geometry;
+        // The coordinator keeps one record per global block; a rank stores a page of
+        // `snapshot_index_bytes` for each record it holds.
+        let blocks = payload / geometry.index_block_bytes().max(1);
+        let pages = payload / geometry.snapshot_index_bytes().max(1);
         let states = payload / state.max(1);
-        let records = blocks + states;
+        let records = pages + states;
         let slabs = 2 * (payload / MIN_FULL_SLAB + states + 1) + SPARE_SLABS;
         let chain = self.context_pages();
         let rank = table_bytes(records, RANK_ENTRY_BYTES)
@@ -67,7 +70,7 @@ impl Layout {
             + chain * RANK_TRANSFER_BYTES
             + RANK_FIXED_BYTES * COPY_DEPTH as u64;
         let shared = table_bytes(blocks, RECORD_ENTRY_BYTES)
-            + records * RETIRED_BYTES
+            + (blocks + states) * RETIRED_BYTES
             + states * (chain * 8 + ENDPOINT_BYTES)
             + chain * SHARED_TRANSFER_BYTES * COPY_DEPTH as u64;
         rank + shared.div_ceil(tp)
@@ -94,7 +97,8 @@ impl Layout {
     pub fn snapshot_payload(&self, room: u64, state: u64) -> u64 {
         let payload = self.slab_capacity(room, state);
         // State and index records never share a slab, so each rounds up by itself.
-        let first = align_up(state, GRANULE) + align_up(self.geometry.index_block_bytes(), GRANULE);
+        let first = align_up(state, GRANULE)
+            + align_up(self.geometry.snapshot_index_bytes(), GRANULE);
         if payload < first { 0 } else { payload }
     }
 }

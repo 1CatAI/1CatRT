@@ -9,6 +9,7 @@ fn history(dcp: usize, pages_per_owner: usize) -> History {
     History::new(
         2 * dcp,
         Budget {
+            dcp,
             pages_per_owner,
             index_bytes: 1,
             state_bytes: 1,
@@ -582,6 +583,7 @@ impl Tight {
             history: History::new(
                 tp,
                 Budget {
+                    dcp,
                     pages_per_owner: blocks / dcp + extra,
                     index_bytes: 1,
                     state_bytes: 1,

@@ -125,6 +125,8 @@ struct Shard {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
+    /// DCP width: global blocks are spread over this many owners.
+    pub dcp: usize,
     pub pages_per_owner: usize,
     /// One global block of encoded indices, all layers and ranks combined.
     pub index_bytes: usize,
@@ -159,10 +161,12 @@ pub struct History {
 
 impl History {
     pub fn new(tp: usize, budget: Budget) -> Option<Self> {
-        if !matches!(tp, 2 | 4) || budget.pages_per_owner > i32::MAX as usize {
+        if !matches!((tp, budget.dcp), (2, 1) | (4, 2) | (4, 4))
+            || budget.pages_per_owner > i32::MAX as usize
+        {
             return None;
         }
-        let dcp = tp / 2;
+        let dcp = budget.dcp;
         let n = budget.pages_per_owner;
         // Count draining records toward this limit even after they yielded
         // their pages. A concurrent save can use only remaining entries.

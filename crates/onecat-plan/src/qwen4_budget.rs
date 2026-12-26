@@ -11,7 +11,7 @@ use crate::compute_dynamic_prefix_gdn_slots_plan;
 use crate::config::EngineConfig;
 use crate::lane::PrefillLanePlan;
 use crate::lane_policy::LanePolicy;
-use crate::model_config::{ModelConfig, QuantScheme};
+use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::qsa_index::{QSA_INDEX_DIM, QsaIndexMode};
 
 use super::vram_budget::{
@@ -224,8 +224,14 @@ pub(crate) fn estimate_qwen4_base(
         model_cfg.mtp_num_hidden_layers.max(1)
     };
 
+    let is_m5 = model_cfg.family == ModelFamily::Mistral5;
     let estimated_weights_bytes = match pack_probe.filter(|p| p.arena_bytes > 0) {
         Some(p) => p.arena_bytes,
+        None if is_m5 => crate::mistral5_config::estimate_mistral5_weights_bytes(
+            config,
+            model_cfg,
+            mtp_kv_layers,
+        ),
         None => estimate_qwen4_weights_bytes(
             config,
             model_cfg,
@@ -253,9 +259,14 @@ pub(crate) fn estimate_qwen4_base(
     let gdn_v_local = model_cfg.linear_num_value_heads / tp;
     let gdn_qkv_local = 2 * gdn_k_local * model_cfg.linear_key_head_dim
         + gdn_v_local * model_cfg.linear_value_head_dim;
-    let gdn_slot_bytes = gdn_slot_bytes_per_rank(model_cfg, tp);
+    let gdn_slot_bytes = if is_m5 {
+        crate::mistral5_config::mistral5_gdp_slot_bytes_per_rank(model_cfg, tp)
+    } else {
+        gdn_slot_bytes_per_rank(model_cfg, tp)
+    };
 
-    let replay_eligible = mtp_steps > 0
+    let replay_eligible = !is_m5
+        && mtp_steps > 0
         && num_gdn_layers > 0
         && model_cfg.linear_key_head_dim == 128
         && model_cfg.linear_value_head_dim == 128
@@ -278,22 +289,32 @@ pub(crate) fn estimate_qwen4_base(
     let base_gdn_no_lane =
         ((phys_gdn_no_lane + 1) as u64).saturating_mul(gdn_slot_bytes) + replay_bytes;
 
-    let runtime_and_scratch_bytes = estimate_qwen4_scratch_bytes(
-        config,
-        model_cfg,
-        dcp_size,
-        lane_policy.nvlink_full_mesh,
-        total_vram_bytes,
-        max_step_tokens,
-        max_batch,
-        mtp_steps,
-        spec_rbuf_nmax,
-        use_hc,
-        has_dflash2,
-        num_kv_layers,
-        num_gdn_layers,
-        pack_probe,
-    );
+    let runtime_and_scratch_bytes = if is_m5 {
+        crate::mistral5_config::estimate_mistral5_scratch_bytes(
+            config,
+            model_cfg,
+            (dcp_size, max_step_tokens, max_batch, mtp_steps),
+            mtp_kv_layers,
+            usable_vram_bytes.saturating_sub(estimated_weights_bytes),
+        )
+    } else {
+        estimate_qwen4_scratch_bytes(
+            config,
+            model_cfg,
+            dcp_size,
+            lane_policy.nvlink_full_mesh,
+            total_vram_bytes,
+            max_step_tokens,
+            max_batch,
+            mtp_steps,
+            spec_rbuf_nmax,
+            use_hc,
+            has_dflash2,
+            num_kv_layers,
+            num_gdn_layers,
+            pack_probe,
+        )
+    };
 
     let free_before_lane = usable_vram_bytes
         .saturating_sub(estimated_weights_bytes.saturating_add(base_gdn_no_lane))

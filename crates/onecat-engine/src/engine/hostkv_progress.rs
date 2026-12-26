@@ -33,6 +33,11 @@ pub(super) struct HistoryConfig {
     kv_page_bytes: u64,
     pub(super) main_window: usize,
     lane: bool,
+    /// DCP width the host arena was planned with.
+    dcp: usize,
+    /// Ranks that hold a copy of each global block's index record (Qwen4: all,
+    /// Mistral5: the block's DCP owner only).
+    index_copies: usize,
 }
 
 impl HistoryConfig {
@@ -56,6 +61,8 @@ impl HistoryConfig {
             kv_page_bytes: geometry.page_bytes() * (geometry.tp / geometry.dcp()),
             main_window: budget.main_window,
             lane: budget.lane_window != 0,
+            dcp: geometry.dcp() as usize,
+            index_copies: geometry.index_copies() as usize,
         })
     }
 }
@@ -73,8 +80,9 @@ pub(super) fn configure(
     if let Some(config) = config {
         let tp = reports.len();
         let budget = Budget {
+            dcp: config.dcp,
             pages_per_owner: config.host_pages,
-            index_bytes: config.layout.index_page_bytes * tp,
+            index_bytes: config.layout.index_page_bytes * config.index_copies,
             state_bytes: config.layout.state_bytes * tp,
             prefix_bytes: config.payload * tp,
         };

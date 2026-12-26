@@ -18,7 +18,9 @@ use crate::blocks::{
     GdnPoolConfig, HybridGdnPool, LmHeadConfig, StepDeviceStaging, StepStagingConfig,
     UnifiedLmHead, resolve_max_batch,
 };
+use crate::{HOSTKV_PHYS_DUMMY, HOSTKV_VIRTUAL_DUMMY};
 
+use super::high_capacity::HostKvLoad;
 use super::moe::moe_normed_scratch_bytes;
 use super::types::{
     Mistral5DsaKvLayer, Mistral5DsaKvPool, Mistral5MtpState, Mistral5RuntimeAlloc, Mistral5Scratch,
@@ -221,8 +223,7 @@ impl Mistral5DsaKvPool {
                     f(vs, sc_b)?;
                 }
             }
-            f(&l.idx_k_cache_i8, self.idx_k_bytes_per_block)?;
-            f(&l.idx_k_scales_fp32, self.idx_s_bytes_per_block)
+            f(&l.idx_cache, self.idx_k_bytes_per_block + self.idx_s_bytes_per_block)
         };
         for l in &self.layers {
             visit(l, self.kv_bytes_per_block, self.kv_scale_bytes_per_block)?;
@@ -354,8 +355,22 @@ fn alloc_dsa_kv_layer(
     sess: &Session,
     l: &DsaKvBlockLayout,
     is_mtp: bool,
+    hostkv: bool,
     stream: OnecatStream,
 ) -> Result<Mistral5DsaKvLayer> {
+    if hostkv && !is_mtp {
+        // The host KV pool owns the trunk pages; only the index rows stay native.
+        return Ok(Mistral5DsaKvLayer {
+            k_cache: sess.alloc_buffer(0)?,
+            v_cache: sess.alloc_buffer(0)?,
+            k_scales: None,
+            v_scales: None,
+            idx_cache: sess.alloc_zeroed(
+                l.phys_blocks * (l.blk.idx_k_bytes_per_block + l.blk.idx_s_bytes_per_block),
+                stream,
+            )?,
+        });
+    }
     let (kv_b, sc_b) = if is_mtp {
         (l.blk.mtp_kv_bytes_per_block, 0)
     } else {
@@ -372,8 +387,7 @@ fn alloc_dsa_kv_layer(
         v_cache: z(kv_b)?,
         k_scales,
         v_scales,
-        idx_k_cache_i8: z(l.blk.idx_k_bytes_per_block)?,
-        idx_k_scales_fp32: z(l.blk.idx_s_bytes_per_block)?,
+        idx_cache: z(l.blk.idx_k_bytes_per_block + l.blk.idx_s_bytes_per_block)?,
     })
 }
 
@@ -433,9 +447,11 @@ pub(super) fn alloc_mistral5_scratch(
         d_idx_scores: b(IDX_SCORE_BUF_BASE_ROWS * idx_stride * 2)?,
         d_idx_owned_lb: z(max_batch * max_bt * 4)?,
         d_idx_owned_counts: z(max_batch * 4)?,
-        d_idx_pairs_local: opt(dm, IDX_SCORE_CHUNK_ROWS * topk * 8)?,
+        d_idx_pairs_local: b(IDX_SCORE_CHUNK_ROWS * topk * 8)?,
         d_idx_pairs_ag: opt(dm, tp * IDX_SCORE_CHUNK_ROWS * topk * 8)?,
         d_idx_topk: z(mt * topk * 4)?,
+        d_topk_pages: z(mt * super::dsa::DSA_TOPK_PAGES * 4)?,
+        d_idx_keys: b(IDX_SCORE_CHUNK_ROWS * topk * 4)?,
         idx_score_chunk_rows: IDX_SCORE_CHUNK_ROWS,
         idx_max_owned_blocks: max_bt,
         d_ffn_inter: b(mt * ffn_inter * 2)?,
@@ -506,6 +522,7 @@ pub(super) fn alloc_mistral5_runtime(
     num_gdp_layers: usize,
     num_dsa_layers: usize,
     has_vision: bool,
+    hostkv: Option<&HostKvLoad>,
     rank: usize,
     stream: OnecatStream,
 ) -> Result<Mistral5RuntimeAlloc> {
@@ -649,7 +666,7 @@ pub(super) fn alloc_mistral5_runtime(
     let free_after = pre_kv_free.saturating_sub(
         base_gdn_b + mtp_res + step_io_res + prefill_lane_res + warmup_res + KV_SAFETY_MARGIN_BYTES,
     );
-    let (_, prefix_budget_bytes) = prefix_slots_with_ratio(
+    let (_, native_prefix_budget_bytes) = prefix_slots_with_ratio(
         plan.enable_prefix_cache,
         num_gdp_layers,
         conv_sb,
@@ -659,6 +676,10 @@ pub(super) fn alloc_mistral5_runtime(
         min_kv_b,
         plan.scheduler.prefix_state_vram_ratio,
     );
+    let prefix_budget_bytes = match hostkv {
+        Some(planned) => planned.snapshot_gdn_bytes,
+        None => native_prefix_budget_bytes,
+    };
     let gdn_pool = HybridGdnPool::alloc_with_conv_dim(
         sess,
         &GdnPoolConfig {
@@ -683,25 +704,39 @@ pub(super) fn alloc_mistral5_runtime(
     let d_verify_out_gdn_slots = sess.alloc_zeroed(verify_out_cap * 4, stream)?;
 
     let vision_res = usize::from(has_vision) * MISTRAL5_VISION_SCRATCH_RESERVE_BYTES;
-    let kv_layout = compute_dsa_kv_block_layout(DsaKvLayoutArgs {
-        free_vram_bytes: device_query(sess.device_id())?.free_vram_bytes as usize,
-        safety_margin_bytes: KV_SAFETY_MARGIN_BYTES
-            + step_io_res
-            + mtp_res
-            + warmup_res
-            + prefill_lane_res
-            + vision_res,
-        kv_codec_kind: plan.kv_codec,
-        num_dsa_layers,
-        has_mtp,
-        block_size,
-        local_kv_heads: lkv,
-        head_dim,
-        dsa_head_dim: dsa_hd,
-        dcp_size,
-        max_context: plan.max_context,
-        plan_kv_capacity_tokens: plan.vram.kv_capacity_tokens,
-    })?;
+    let kv_layout = match hostkv {
+        // Host KV owns the trunk pages; keep the block numbers the plan charged and
+        // the index rows on this rank at `dcp`-th of the global block numbers.
+        Some(planned) => DsaKvBlockLayout {
+            kv_codec,
+            block_size,
+            dcp_size,
+            blk: blk_b,
+            usable_virtual_blocks: planned.blocks,
+            phys_blocks: planned.blocks.div_ceil(dcp_size).max(1) + 1,
+            virtual_dummy_block: HOSTKV_VIRTUAL_DUMMY,
+            phys_dummy_block: HOSTKV_PHYS_DUMMY,
+        },
+        None => compute_dsa_kv_block_layout(DsaKvLayoutArgs {
+            free_vram_bytes: device_query(sess.device_id())?.free_vram_bytes as usize,
+            safety_margin_bytes: KV_SAFETY_MARGIN_BYTES
+                + step_io_res
+                + mtp_res
+                + warmup_res
+                + prefill_lane_res
+                + vision_res,
+            kv_codec_kind: plan.kv_codec,
+            num_dsa_layers,
+            has_mtp,
+            block_size,
+            local_kv_heads: lkv,
+            head_dim,
+            dsa_head_dim: dsa_hd,
+            dcp_size,
+            max_context: plan.max_context,
+            plan_kv_capacity_tokens: plan.vram.kv_capacity_tokens,
+        })?,
+    };
     if rank == 0 && kv_layout.usable_virtual_blocks.saturating_mul(block_size) < plan.max_context {
         warn!(
             kv_tokens = kv_layout.usable_virtual_blocks * block_size,
@@ -740,11 +775,11 @@ pub(super) fn alloc_mistral5_runtime(
         idx_k_bytes_per_block: kv_layout.blk.idx_k_bytes_per_block,
         idx_s_bytes_per_block: kv_layout.blk.idx_s_bytes_per_block,
         layers: (0..num_dsa_layers)
-            .map(|_| alloc_dsa_kv_layer(sess, &kv_layout, false, stream))
+            .map(|_| alloc_dsa_kv_layer(sess, &kv_layout, false, hostkv.is_some(), stream))
             .collect::<Result<Vec<_>>>()?,
     };
     let mtp_kv_layer = has_mtp
-        .then(|| alloc_dsa_kv_layer(sess, &kv_layout, true, stream))
+        .then(|| alloc_dsa_kv_layer(sess, &kv_layout, true, false, stream))
         .transpose()?;
     let mtp_dims = [
         hidden,
@@ -796,5 +831,6 @@ pub(super) fn alloc_mistral5_runtime(
         d_verify_out_gdn_slots,
         pre_kv_free_bytes: pre_kv_free,
         warmup_floor_bytes: prefill_lane_res.saturating_add(256 * MIB),
+        hostkv: hostkv.map(|h| h.place(sess, stream)).transpose()?,
     })
 }

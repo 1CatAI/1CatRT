@@ -369,6 +369,8 @@ impl DeepseekV41Rank {
                     virtual_dummy_block: self.dummy_kv_block,
                     phys_dummy_block: self.phys_dummy_kv_block,
                     q_is_ag_layout: q_layout_flags,
+                    k_cache_row_stride: 0,
+                    k_scales_row_stride: 0,
                 },
                 stream,
             )?;
@@ -406,6 +408,7 @@ impl DeepseekV41Rank {
                             dcp_size: dcp as i32,
                             topk,
                             sort_ascending: sort_asc,
+                            out_keys_u32: std::ptr::null_mut(),
                         },
                         stream,
                     )

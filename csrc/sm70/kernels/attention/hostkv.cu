@@ -56,11 +56,14 @@ __device__ __forceinline__ void count(const Layer& l, int idx, uint64_t n = 1) {
     atomicAdd(reinterpret_cast<unsigned long long*>(l.stats + idx), n);
 }
 
+__device__ __forceinline__ int dcp_shift(int dcp) {
+  return dcp == 4 ? 2 : (dcp == 2 ? 1 : 0);
+}
 __device__ __forceinline__ int owner(const Layer& l, int b) {
   return b & (l.dcp_size - 1);
 }
 __device__ __forceinline__ int local_id(const Layer& l, int b) {
-  return b >> (l.dcp_size - 1);
+  return b >> dcp_shift(l.dcp_size);
 }
 __device__ __forceinline__ int encoded(const Layer& l, int page) {
   return page * l.dcp_size + l.dcp_rank;
@@ -118,7 +121,7 @@ __global__ void apply_bindings(const Binding* changes, int n, Binding* dst,
   Binding update = changes[i];
   if (unsigned(update.block) < unsigned(blocks) &&
       (update.block & (dcp - 1)) == rank)
-    dst[update.block >> (dcp - 1)] = update;
+    dst[update.block >> dcp_shift(dcp)] = update;
 }
 
 // One warp per shortened block. A stale forward map can point into the
@@ -533,7 +536,8 @@ __global__ void resolve_small(Layer l, Read r) {
 bool valid(const Layer* l) {
   return l && l->k && l->v && l->ram && l->bindings && l->tags && l->page_map &&
          l->state && l->boundary && l->scratch && l->blocks > 0 &&
-         l->host_pages > 0 && (l->dcp_size == 1 || l->dcp_size == 2) &&
+         l->host_pages > 0 &&
+         (l->dcp_size == 1 || l->dcp_size == 2 || l->dcp_size == 4) &&
          unsigned(l->dcp_rank) < unsigned(l->dcp_size) &&
          l->local_blocks >=
              (l->blocks + l->dcp_size - 1 - l->dcp_rank) / l->dcp_size &&
@@ -570,8 +574,8 @@ OnecatStatus onecat_hostkv_bind(const Binding* changes, int32_t n, Binding* dst,
                                 int32_t blocks, int32_t dcp, int32_t rank,
                                 OnecatStream stream) {
   if (n == 0) return ONECAT_OK;
-  if (n < 0 || !changes || !dst || blocks <= 0 || (dcp != 1 && dcp != 2) ||
-      unsigned(rank) >= unsigned(dcp))
+  if (n < 0 || !changes || !dst || blocks <= 0 ||
+      (dcp != 1 && dcp != 2 && dcp != 4) || unsigned(rank) >= unsigned(dcp))
     return invalid("hostkv_bind: invalid binding span");
   return launch(stream, "hostkv_bind", [&](cudaStream_t s) {
     apply_bindings<<<(n + 255) / 256, 256, 0, s>>>(changes, n, dst, blocks, dcp,

@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20401;
+pub const ONECAT_ABI_VERSION: u32 = 20404;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -5433,6 +5433,8 @@ pub struct OnecatMlaIndexInt8Desc {
     pub virtual_dummy_block: i32,
     pub phys_dummy_block: i32,
     pub q_is_ag_layout: i32,
+    pub k_cache_row_stride: i32,
+    pub k_scales_row_stride: i32,
 }
 
 impl Default for OnecatMlaIndexInt8Desc {
@@ -5465,6 +5467,8 @@ impl Default for OnecatMlaIndexInt8Desc {
             virtual_dummy_block: -1,
             phys_dummy_block: -1,
             q_is_ag_layout: 0,
+            k_cache_row_stride: 0,
+            k_scales_row_stride: 0,
         }
     }
 }
@@ -5522,6 +5526,7 @@ pub struct OnecatMlaTopkMergeDesc {
     pub dcp_size: i32,
     pub topk: i32,
     pub sort_ascending: i32,
+    pub out_keys_u32: *mut u32,
 }
 
 impl Default for OnecatMlaTopkMergeDesc {
@@ -5533,6 +5538,37 @@ impl Default for OnecatMlaTopkMergeDesc {
             dcp_size: 4,
             topk: 512,
             sort_ascending: 1,
+            out_keys_u32: std::ptr::null_mut(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatDsaTopkPagesDesc {
+    pub topk_tokens: *const i32,
+    pub topk_keys: *const u32,
+    pub out_topk_pages: *mut i32,
+    pub out_expanded_tokens: *mut i32,
+    pub num_rows: i32,
+    pub topk: i32,
+    pub max_pages: i32,
+    pub page_tokens: i32,
+    pub max_selected_pages: i32,
+}
+
+impl Default for OnecatDsaTopkPagesDesc {
+    fn default() -> Self {
+        Self {
+            topk_tokens: std::ptr::null(),
+            topk_keys: std::ptr::null(),
+            out_topk_pages: std::ptr::null_mut(),
+            out_expanded_tokens: std::ptr::null_mut(),
+            num_rows: 0,
+            topk: 0,
+            max_pages: 0,
+            page_tokens: 16,
+            max_selected_pages: 0,
         }
     }
 }
@@ -5948,6 +5984,8 @@ pub struct OnecatDsaIndexerPrepDesc {
     pub phys_dummy_block: i32,
     pub norm_eps: f32,
     pub weights_scale: f32,
+    pub k_cache_row_stride: i32,
+    pub k_scales_row_stride: i32,
 }
 
 impl Default for OnecatDsaIndexerPrepDesc {
@@ -5973,6 +6011,8 @@ impl Default for OnecatDsaIndexerPrepDesc {
             phys_dummy_block: -1,
             norm_eps: 1e-6,
             weights_scale: 1.0,
+            k_cache_row_stride: 0,
+            k_scales_row_stride: 0,
         }
     }
 }
@@ -6002,6 +6042,7 @@ pub struct OnecatDcpMqaKvWriteDesc {
     pub phys_dummy_block: i32,
     pub kv_codec: i32,
     pub fp8_amax_floor: f32,
+    pub slots: *const i32,
 }
 
 impl Default for OnecatDcpMqaKvWriteDesc {
@@ -6029,6 +6070,7 @@ impl Default for OnecatDcpMqaKvWriteDesc {
             phys_dummy_block: -1,
             kv_codec: 0,
             fp8_amax_floor: 0.0,
+            slots: std::ptr::null(),
         }
     }
 }
@@ -7664,6 +7706,10 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_attn_mla_index_topk_merge(
         desc: *const OnecatMlaTopkMergeDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_dsa_topk_pages(
+        desc: *const OnecatDsaTopkPagesDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_mla_dcp_int8(

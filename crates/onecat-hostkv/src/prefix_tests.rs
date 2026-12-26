@@ -6,6 +6,7 @@ fn history(tp: usize, n: usize, cap: usize) -> History {
     History::new(
         tp,
         Budget {
+            dcp: tp / 2,
             pages_per_owner: n,
             index_bytes: 1,
             state_bytes: 10,

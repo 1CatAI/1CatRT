@@ -120,15 +120,15 @@ fn regions_tile_the_pool() {
 /// Writers and readers reach the same page; the peer rank skips it.
 #[test]
 fn entries_resolve_through_native_kernels() {
-    for dcp in [(1, 0), (2, 0), (2, 1)] {
+    for dcp in [(1, 0), (2, 0), (2, 1), (4, 0), (4, 1), (4, 2), (4, 3)] {
         let l = HostKvPoolLayout::new(small(true, 9, 1, dcp)).unwrap();
         let (d, r) = (dcp.0 as i32, dcp.1 as i32);
         for page in 0..l.total_pages() {
             let (v, p) = (HOSTKV_VIRTUAL_DUMMY, HOSTKV_PHYS_DUMMY);
             let entry = l.read_entry(page);
             assert_eq!(dcp_filter(entry, d, r, v, p), page as i32);
-            if d == 2 {
-                assert_eq!(dcp_filter(entry, d, 1 - r, v, p), -1);
+            if d > 1 {
+                assert_eq!(dcp_filter(entry, d, (r + 1) % d, v, p), -1);
             }
             assert_eq!(l.write_slot(page, 15) / 16, page as i32);
         }
@@ -250,7 +250,7 @@ fn invalid_shapes_are_rejected() {
             ..ok
         },
         HostKvPoolShape { lane: false, ..ok },
-        HostKvPoolShape { dcp_size: 4, ..ok },
+        HostKvPoolShape { dcp_size: 3, ..ok },
         HostKvPoolShape { dcp_rank: 2, ..ok },
     ];
     // Both shapes without lending stay valid.

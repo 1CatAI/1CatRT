@@ -217,22 +217,28 @@ impl Draft {
 /// Model and rank geometry of the growing KV.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Geometry {
-    /// TP width t; DCP width is t/2 so each rank owns one local KV head.
+    /// TP width t.
     pub tp: u64,
+    /// DCP width: each owner takes every `dcp`-th global block; ranks of one
+    /// owner keep 1/dcp of it. Qwen4 is TP/2; Mistral5 MQA-1 is TP.
+    pub dcp: u64,
     /// Main QSA layers (QFN 12, 35B 10).
     pub main_layers: u64,
     pub draft: Draft,
     /// Main and MTP page on one rank.
     pub page: PageBytes,
     pub index: IndexBytes,
+    /// Qwen4 keeps every global block's index row on every rank; Mistral5
+    /// stores it only on the block's DCP owner, at `dcp` times the row width.
+    pub index_owner_only: bool,
 }
 
 impl Geometry {
     pub fn validate(&self) -> Result<(), LayoutError> {
-        if self.tp != 2 && self.tp != 4 {
+        if !matches!((self.tp, self.dcp), (2, 1) | (4, 2) | (4, 4)) {
             return Err(LayoutError::Unsupported(format!(
-                "high-capacity host KV needs PP1 TP2/DCP1 or TP4/DCP2, got TP{}",
-                self.tp
+                "high-capacity host KV needs PP1 TP2/DCP1, TP4/DCP2 or TP4/DCP4, got TP{}/DCP{}",
+                self.tp, self.dcp
             )));
         }
         self.page.validate()?;
@@ -249,7 +255,7 @@ impl Geometry {
     }
 
     pub const fn dcp(&self) -> u64 {
-        self.tp / 2
+        self.dcp
     }
 
     /// Layers with host history (N): main plus loaded MTP layers.
@@ -270,6 +276,26 @@ impl Geometry {
     /// Index bytes per global block on one rank, all N layers.
     pub const fn index_block_bytes(&self) -> u64 {
         self.layers() * self.index.0
+    }
+
+    /// Index bytes of one global block on one rank as stored: an owner-only
+    /// backend carries `dcp` global blocks' worth in each record.
+    pub const fn snapshot_index_bytes(&self) -> u64 {
+        self.index_block_bytes() * if self.index_owner_only { self.dcp } else { 1 }
+    }
+
+    /// Ranks that hold a copy of each global block's index record.
+    pub const fn index_copies(&self) -> u64 {
+        if self.index_owner_only { 1 } else { self.tp }
+    }
+
+    /// Index records one rank stores for `global_pages` global blocks.
+    pub const fn snapshot_index_blocks(&self, global_pages: u64) -> u64 {
+        if self.index_owner_only {
+            global_pages.div_ceil(self.dcp)
+        } else {
+            global_pages
+        }
     }
 }
 

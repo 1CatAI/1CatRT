@@ -562,8 +562,8 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_local_prefill_kernel(
 __global__
 __launch_bounds__(1024, 1) void mla_index_topk_merge_reg_unsorted_kernel(
     const uint64_t* __restrict__ gathered_pairs_u64,
-    int32_t* __restrict__ out_topk_i32, int32_t num_rows, int32_t dcp_size,
-    int32_t topk) {
+    int32_t* __restrict__ out_topk_i32, uint32_t* __restrict__ out_keys_u32,
+    int32_t num_rows, int32_t dcp_size, int32_t topk) {
   constexpr int kThreads = 1024;
 
   __shared__ union {
@@ -583,6 +583,10 @@ __launch_bounds__(1024, 1) void mla_index_topk_merge_reg_unsorted_kernel(
   const int32_t total_in = dcp_size * topk;
   const uint32_t target = static_cast<uint32_t>(topk);
   int32_t* out_row = out_topk_i32 + static_cast<int64_t>(row) * topk;
+  uint32_t* keys_row =
+      (out_keys_u32 != nullptr)
+          ? (out_keys_u32 + static_cast<int64_t>(row) * topk)
+          : nullptr;
 
   const bool tk_pow2 = ((topk & (topk - 1)) == 0);
   const int32_t tk_shift = tk_pow2 ? idx_topk_pow2_shift(topk) : -1;
@@ -750,6 +754,9 @@ __launch_bounds__(1024, 1) void mla_index_topk_merge_reg_unsorted_kernel(
   if (gt_mask != 0u) {
     auto emit_gt = [&](uint64_t p, uint32_t bit) {
       if ((gt_mask & (1u << bit)) != 0u && gt_pos < gt_total) {
+        if (keys_row != nullptr) {
+          keys_row[gt_pos] = static_cast<uint32_t>(p >> 32);
+        }
         dst[gt_pos++] = static_cast<int32_t>(p & 0xFFFFFFFFu);
       }
     };
@@ -770,9 +777,15 @@ __launch_bounds__(1024, 1) void mla_index_topk_merge_reg_unsorted_kernel(
         uint32_t eq_pos = eq_done + loc_eq;
         eq_done += s_state[5];
         if ((e2 & 1u) != 0u && eq_pos < eq_need) {
+          if (keys_row != nullptr) {
+            keys_row[gt_total + eq_pos] = static_cast<uint32_t>(pa >> 32);
+          }
           dst[gt_total + (eq_pos++)] = static_cast<int32_t>(pa & 0xFFFFFFFFu);
         }
         if ((e2 & 2u) != 0u && eq_pos < eq_need) {
+          if (keys_row != nullptr) {
+            keys_row[gt_total + eq_pos] = static_cast<uint32_t>(pb >> 32);
+          }
           dst[gt_total + (eq_pos++)] = static_cast<int32_t>(pb & 0xFFFFFFFFu);
         }
       };
@@ -788,6 +801,9 @@ __launch_bounds__(1024, 1) void mla_index_topk_merge_reg_unsorted_kernel(
         const uint32_t eq_pos = eq_done + loc_eq;
         eq_done += s_state[5];
         if (is_eq && eq_pos < eq_need) {
+          if (keys_row != nullptr) {
+            keys_row[gt_total + eq_pos] = static_cast<uint32_t>(px >> 32);
+          }
           dst[gt_total + eq_pos] = static_cast<int32_t>(px & 0xFFFFFFFFu);
         }
       };
@@ -824,12 +840,19 @@ __launch_bounds__(1024, 1) void mla_index_topk_merge_reg_unsorted_kernel(
       out_row[p] = -1;
     }
   }
+  if (keys_row != nullptr) {
+    for (uint32_t p = written + static_cast<uint32_t>(tid); p < target;
+         p += kThreads) {
+      keys_row[p] = 0u;
+    }
+  }
 }
 
 __global__ __launch_bounds__(256, 4) void mla_index_topk_merge_kernel(
     const uint64_t* __restrict__ gathered_pairs_u64,
-    int32_t* __restrict__ out_topk_i32, int32_t num_rows, int32_t dcp_size,
-    int32_t topk, int32_t sort_ascending) {
+    int32_t* __restrict__ out_topk_i32, uint32_t* __restrict__ out_keys_u32,
+    int32_t num_rows, int32_t dcp_size, int32_t topk,
+    int32_t sort_ascending) {
   constexpr int kThreads = 256;
   constexpr int kWarps = 8;
   constexpr int kMaxSort = 2048;
@@ -849,6 +872,10 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_merge_kernel(
 
   const int32_t total_in = dcp_size * topk;
   int32_t* out_row = out_topk_i32 + static_cast<int64_t>(row) * topk;
+  uint32_t* keys_row =
+      (out_keys_u32 != nullptr)
+          ? (out_keys_u32 + static_cast<int64_t>(row) * topk)
+          : nullptr;
 
   const bool tk_pow2 = ((topk & (topk - 1)) == 0);
   const int32_t tk_shift = tk_pow2 ? idx_topk_pow2_shift(topk) : -1;
@@ -921,6 +948,9 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_merge_kernel(
       const uint32_t dst_p = out_written + loc;
       out_written += s_state[2];
       if (take && dst_p < static_cast<uint32_t>(topk)) {
+        if (keys_row != nullptr) {
+          keys_row[dst_p] = static_cast<uint32_t>(p >> 32);
+        }
         dst_buf[dst_p] = static_cast<int32_t>(p & 0xFFFFFFFFu);
       }
       __syncthreads();
@@ -939,6 +969,7 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_merge_kernel(
     for (uint32_t p = written + static_cast<uint32_t>(tid);
          p < static_cast<uint32_t>(topk); p += kThreads) {
       out_row[p] = -1;
+      if (keys_row != nullptr) keys_row[p] = 0u;
     }
     return;
   }
@@ -1148,6 +1179,12 @@ OnecatStatus onecat_attn_mla_index_topk_merge(
         "onecat_attn_mla_index_topk_merge: sort_ascending requires topk <= 2048");
     return ONECAT_ERR_UNSUPPORTED;
   }
+  if (desc->out_keys_u32 != nullptr && desc->sort_ascending != 0) {
+    onecat::detail::set_last_error(
+        "onecat_attn_mla_index_topk_merge: out_keys_u32 requires "
+        "sort_ascending == 0");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -1159,15 +1196,15 @@ OnecatStatus onecat_attn_mla_index_topk_merge(
   if (desc->sort_ascending == 0 && desc->num_rows <= 4096 && total_in <= 8192) {
     mla_index_topk_merge_reg_unsorted_kernel<<<
         static_cast<unsigned int>(desc->num_rows), 1024u, 0, cu_stream>>>(
-        desc->gathered_pairs_u64, desc->out_topk_i32, desc->num_rows,
-        desc->dcp_size, desc->topk);
+        desc->gathered_pairs_u64, desc->out_topk_i32, desc->out_keys_u32,
+        desc->num_rows, desc->dcp_size, desc->topk);
     return onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_attn_mla_index_topk_merge(reg1024)");
   }
   mla_index_topk_merge_kernel<<<static_cast<unsigned int>(desc->num_rows), 256,
                                 0, cu_stream>>>(
-      desc->gathered_pairs_u64, desc->out_topk_i32, desc->num_rows,
-      desc->dcp_size, desc->topk, desc->sort_ascending);
+      desc->gathered_pairs_u64, desc->out_topk_i32, desc->out_keys_u32,
+      desc->num_rows, desc->dcp_size, desc->topk, desc->sort_ascending);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_attn_mla_index_topk_merge");
 }

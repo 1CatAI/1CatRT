@@ -9,6 +9,7 @@ fn history(cap: usize) -> History {
     History::new(
         4,
         Budget {
+            dcp: 2,
             pages_per_owner: 8,
             index_bytes: 1,
             state_bytes: 10,
@@ -227,6 +228,7 @@ fn saved_history(key: &PrefixKey) -> History {
     let mut h = History::new(
         2,
         Budget {
+            dcp: 1,
             pages_per_owner: 8,
             index_bytes: 1,
             state_bytes: 10,

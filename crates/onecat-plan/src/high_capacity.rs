@@ -271,18 +271,19 @@ impl HostKvBudget {
         // target ratio, don't reduce B: let the store keep what fits or decline.
         let state = PageShape::new(usize::try_from(checkpoint_bytes)?, 1)?;
         let index = PageShape::new(
-            usize::try_from(layout.geometry.index_block_bytes())?,
+            usize::try_from(layout.geometry.snapshot_index_bytes())?,
             usize::try_from(layout.geometry.layers())?,
         )?;
         let mut pages = layout.geometry.local_blocks(fitted.blocks);
         let mut high = MAX_BLOCKS;
         while pages < high {
             let candidate = pages + (high - pages).div_ceil(2);
-            // KV pages are local to an owner. Every rank stores its index for
-            // every global page, regardless of which owner holds the KV.
+            // KV pages are local to an owner. Each rank stores an index record for
+            // every global block (Qwen4) or only for its own blocks (Mistral5), whose
+            // record then carries `dcp` blocks' rows.
             let global_pages = candidate * layout.geometry.dcp();
             let snapshots = state.packed_bytes(global_pages.div_ceil(context_pages))
-                + index.packed_bytes(global_pages);
+                + index.packed_bytes(layout.geometry.snapshot_index_blocks(global_pages));
             let host = layout.host(fitted.blocks, candidate)?.total();
             let fits = u128::from(host) + snapshots <= u128::from(share) && {
                 let snapshots = snapshots as u64;

@@ -61,6 +61,7 @@ fn scheduler_with_budget(
     s.enable_hostkv(
         tp,
         Budget {
+            dcp: tp / 2,
             pages_per_owner: 2 * blocks,
             index_bytes: INDEX_BYTES,
             state_bytes: STATE_BYTES,

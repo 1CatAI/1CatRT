@@ -19,8 +19,8 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20401u,
-                "expected 1CatRT 2.0.0 ABI 20401");
+  static_assert(ONECAT_ABI_VERSION == 20404u,
+                "expected 1CatRT 2.0.0 ABI 20404");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 160);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 176);
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {
@@ -116,8 +116,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 163u) {
-    std::fprintf(stderr, "[FAIL] expected 163 guarded ABI structs, got %zu\n",
+  if (num_structs != 164u) {
+    std::fprintf(stderr, "[FAIL] expected 164 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }

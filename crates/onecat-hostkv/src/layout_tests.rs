@@ -129,10 +129,12 @@ fn page(enc: KvEncoding) -> PageBytes {
 fn geometry(tp: u64, main: u64, enc: KvEncoding, index: IndexBytes, steps: u64) -> Geometry {
     Geometry {
         tp,
+        dcp: tp / 2,
         main_layers: main,
         draft: Draft::Mtp { layers: 1, steps },
         page: page(enc),
         index,
+        index_owner_only: false,
     }
 }
 

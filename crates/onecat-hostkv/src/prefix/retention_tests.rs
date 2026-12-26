@@ -144,6 +144,7 @@ fn a_mapped_state_sharing_all_indices_cannot_fix_a_pageable_shortfall() {
     let mut h = History::new_with_segment(
         2,
         Budget {
+            dcp: 1,
             pages_per_owner: 7,
             index_bytes: 8192,
             state_bytes: 32768,

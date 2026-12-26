@@ -322,7 +322,7 @@ fn mistral5_act_cols(c: &ModelConfig, tp: usize, base_h_mult: usize) -> usize {
 
 /// Per-rank bytes for one Mistral 5 GDP recurrent slot across all 32 `M` layers:
 /// FP32 state `[n_v_heads/tp, qk_head_dim, v_head_dim]` (`[24/tp, 128, 64]`) + FP16 conv state.
-pub(crate) fn mistral5_gdp_slot_bytes_per_rank(c: &ModelConfig, tp_size: usize) -> u64 {
+pub fn mistral5_gdp_slot_bytes_per_rank(c: &ModelConfig, tp_size: usize) -> u64 {
     let tp = tp_size.max(1);
     let lv = (c.linear_num_value_heads / tp) as u64;
     let conv_k = c.linear_conv_kernel_dim.saturating_sub(1) as u64;
@@ -332,7 +332,7 @@ pub(crate) fn mistral5_gdp_slot_bytes_per_rank(c: &ModelConfig, tp_size: usize) 
 }
 
 /// Estimates per-rank VRAM reserved by Mistral 5's Same-GPU Mini-PD v2 Prefill Lane.
-pub(crate) fn estimate_mistral5_lane_reserve_bytes(
+pub fn estimate_mistral5_lane_reserve_bytes(
     config: &EngineConfig,
     c: &ModelConfig,
     max_chunk_tokens: usize,
@@ -524,7 +524,7 @@ fn compute_mistral5_kv_block_bytes(
     (main_b + idx_b + mtp_b).max(1)
 }
 
-fn estimate_mistral5_weights_bytes(
+pub fn estimate_mistral5_weights_bytes(
     config: &EngineConfig,
     c: &ModelConfig,
     mtp_kv_layers: usize,
@@ -742,7 +742,7 @@ pub(crate) fn estimate_mistral5_lm_qpn_bytes(
     }
 }
 
-fn estimate_mistral5_scratch_bytes(
+pub fn estimate_mistral5_scratch_bytes(
     config: &EngineConfig,
     c: &ModelConfig,
     dims: (usize, usize, usize, usize),

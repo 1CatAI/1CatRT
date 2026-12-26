@@ -58,6 +58,25 @@ __device__ __forceinline__ int64_t dsa_resolve_dcp_slot_row(
   return static_cast<int64_t>(pb) * block_size + off;
 }
 
+// Host KV supplies the physical token row of every token directly. Negative
+// rows belong to a DCP peer and are skipped, like the filter above.
+__device__ __forceinline__ int64_t dsa_resolve_slot_row(
+    int32_t tok, const int32_t* __restrict__ slots,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ token_to_seq,
+    const int32_t* __restrict__ positions, int32_t max_blocks_per_seq,
+    int32_t block_size, int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
+    int32_t virtual_dummy_block, int32_t phys_dummy_block) {
+  if (slots != nullptr) {
+    const int32_t row = __ldg(slots + tok);
+    return (row < 0) ? -1 : static_cast<int64_t>(row);
+  }
+  return dsa_resolve_dcp_slot_row(tok, block_table, token_to_seq, positions,
+                                  max_blocks_per_seq, block_size, dcp_mask,
+                                  dcp_shift, dcp_rank, virtual_dummy_block,
+                                  phys_dummy_block);
+}
+
 // Branchless finite FP32 -> OCP FP8 E4M3FN round-to-nearest-even (max 448.0).
 // Zero LUT, zero local memory (lmem == 0B) on SM70.
 __device__ __forceinline__ uint8_t dsa_fp32_to_fp8_e4m3fn(float x) {
@@ -333,7 +352,8 @@ __global__ __launch_bounds__(64, 16) void dsa_indexer_prep_int8_kernel(
     int32_t idx_heads, int32_t max_blocks_per_seq, int32_t block_size,
     int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
     int32_t virtual_dummy_block, int32_t phys_dummy_block, float norm_eps,
-    float weights_scale) {
+    float weights_scale, int32_t k_cache_row_stride,
+    int32_t k_scales_row_stride) {
   __shared__ float s_warp[2];
 
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
@@ -390,7 +410,7 @@ __global__ __launch_bounds__(64, 16) void dsa_indexer_prep_int8_kernel(
   const uint8_t q0 = dsa_quant_sym_i8(nf.x, inv_scale);
   const uint8_t q1 = dsa_quant_sym_i8(nf.y, inv_scale);
 
-  int8_t* dst_grp = k_cache_i8 + dst_row * 128 + (grp << 6);
+  int8_t* dst_grp = k_cache_i8 + dst_row * k_cache_row_stride + (grp << 6);
   if ((reinterpret_cast<uintptr_t>(dst_grp) & 1u) == 0u) {
     reinterpret_cast<uint16_t*>(dst_grp)[lane] =
         static_cast<uint16_t>(static_cast<uint32_t>(q0) |
@@ -399,7 +419,8 @@ __global__ __launch_bounds__(64, 16) void dsa_indexer_prep_int8_kernel(
     dst_grp[lane * 2] = static_cast<int8_t>(q0);
     dst_grp[lane * 2 + 1] = static_cast<int8_t>(q1);
   }
-  if (lane == 0) k_scales_fp32[dst_row * 2 + grp] = scale;
+  if (lane == 0)
+    k_scales_fp32[dst_row * (k_scales_row_stride >> 2) + grp] = scale;
 }
 
 // ============================================================================
@@ -423,14 +444,16 @@ __global__ __launch_bounds__(64, 16) void dcp_mqa_kv_write_d256_kernel(
     int32_t k_row_stride, int32_t v_row_stride, int32_t num_kv_heads,
     int32_t max_blocks_per_seq, int32_t block_size, int32_t dcp_mask,
     int32_t dcp_shift, int32_t dcp_rank, int32_t virtual_dummy_block,
-    int32_t phys_dummy_block, float fp8_amax_floor) {
+    int32_t phys_dummy_block, float fp8_amax_floor,
+    const int32_t* __restrict__ slots) {
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   const int32_t kvh = static_cast<int32_t>(blockIdx.y);
   if (tok >= num_tokens || kvh >= num_kv_heads) return;
 
-  const int64_t slot_row = dsa_resolve_dcp_slot_row(
-      tok, block_table, token_to_seq, positions, max_blocks_per_seq, block_size,
-      dcp_mask, dcp_shift, dcp_rank, virtual_dummy_block, phys_dummy_block);
+  const int64_t slot_row = dsa_resolve_slot_row(
+      tok, slots, block_table, token_to_seq, positions, max_blocks_per_seq,
+      block_size, dcp_mask, dcp_shift, dcp_rank, virtual_dummy_block,
+      phys_dummy_block);
   if (slot_row < 0) return;
 
   const int64_t slot_h = slot_row * num_kv_heads + kvh;
@@ -506,14 +529,15 @@ __global__ __launch_bounds__(64, 16) void dcp_mqa_kv_write_generic_kernel(
     int32_t head_dim, int32_t max_blocks_per_seq, int32_t block_size,
     int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
     int32_t virtual_dummy_block, int32_t phys_dummy_block,
-    float fp8_amax_floor) {
+    float fp8_amax_floor, const int32_t* __restrict__ slots) {
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   const int32_t kvh = static_cast<int32_t>(blockIdx.y);
   if (tok >= num_tokens || kvh >= num_kv_heads) return;
 
-  const int64_t slot_row = dsa_resolve_dcp_slot_row(
-      tok, block_table, token_to_seq, positions, max_blocks_per_seq, block_size,
-      dcp_mask, dcp_shift, dcp_rank, virtual_dummy_block, phys_dummy_block);
+  const int64_t slot_row = dsa_resolve_slot_row(
+      tok, slots, block_table, token_to_seq, positions, max_blocks_per_seq,
+      block_size, dcp_mask, dcp_shift, dcp_rank, virtual_dummy_block,
+      phys_dummy_block);
   if (slot_row < 0) return;
 
   const int64_t slot_h = slot_row * num_kv_heads + kvh;
@@ -582,7 +606,7 @@ OnecatStatus dispatch_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
         v_stride, desc->num_kv_heads, desc->max_blocks_per_seq,
         desc->block_size, dcp_mask, dcp_shift, desc->dcp_rank,
         desc->virtual_dummy_block, desc->phys_dummy_block,
-        desc->fp8_amax_floor);
+        desc->fp8_amax_floor, desc->slots);
   } else {
     dcp_mqa_kv_write_generic_kernel<kCodec><<<grid, 64, 0, cu_stream>>>(
         static_cast<const __half*>(desc->k_src_fp16),
@@ -592,7 +616,7 @@ OnecatStatus dispatch_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
         v_stride, desc->num_kv_heads, desc->head_dim, desc->max_blocks_per_seq,
         desc->block_size, dcp_mask, dcp_shift, desc->dcp_rank,
         desc->virtual_dummy_block, desc->phys_dummy_block,
-        desc->fp8_amax_floor);
+        desc->fp8_amax_floor, desc->slots);
   }
   return check_kernel_launch("onecat_dcp_mqa_kv_write");
 }
@@ -689,6 +713,16 @@ OnecatStatus onecat_dsa_indexer_prep_int8(const OnecatDsaIndexerPrepDesc* desc,
     return onecat::detail::check_cuda(dev_guard.err,
                                       "onecat_dsa_indexer_prep_int8");
   }
+  const int32_t cache_stride =
+      (desc->k_cache_row_stride > 0) ? desc->k_cache_row_stride : 128;
+  const int32_t scales_stride =
+      (desc->k_scales_row_stride > 0) ? desc->k_scales_row_stride : 8;
+  if (cache_stride < 128 || scales_stride < 8 || (cache_stride & 15) != 0 ||
+      (scales_stride & 7) != 0) {
+    onecat::detail::set_last_error(
+        "onecat_dsa_indexer_prep_int8: invalid row strides");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   dsa_indexer_prep_int8_kernel<<<static_cast<unsigned int>(desc->num_tokens),
                                  64, 0, cu_stream>>>(
@@ -701,7 +735,8 @@ OnecatStatus onecat_dsa_indexer_prep_int8(const OnecatDsaIndexerPrepDesc* desc,
       desc->positions, desc->num_tokens, desc->idx_heads,
       desc->max_blocks_per_seq, desc->block_size, dcp_size - 1,
       dsa_pow2_shift(dcp_size), desc->dcp_rank, desc->virtual_dummy_block,
-      desc->phys_dummy_block, desc->norm_eps, desc->weights_scale);
+      desc->phys_dummy_block, desc->norm_eps, desc->weights_scale, cache_stride,
+      scales_stride);
   return check_kernel_launch("onecat_dsa_indexer_prep_int8");
 }
 
@@ -718,10 +753,13 @@ OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
     return ONECAT_ERR_INVALID_ARG;
   }
   const int32_t dcp_size = (desc->dcp_size > 0) ? desc->dcp_size : 1;
+  const bool needs_table = desc->slots == nullptr;
   if (desc->k_src_fp16 == nullptr || desc->v_src_fp16 == nullptr ||
       desc->k_cache == nullptr || desc->v_cache == nullptr ||
-      desc->block_table == nullptr || desc->token_to_seq == nullptr ||
-      desc->positions == nullptr || desc->num_kv_heads <= 0 ||
+      (needs_table && (desc->block_table == nullptr ||
+                       desc->token_to_seq == nullptr ||
+                       desc->positions == nullptr)) ||
+      desc->num_kv_heads <= 0 ||
       desc->head_dim <= 0 || desc->max_blocks_per_seq <= 0 ||
       desc->block_size <= 0 || (dcp_size & (dcp_size - 1)) != 0 ||
       desc->dcp_rank < 0 || desc->dcp_rank >= dcp_size ||

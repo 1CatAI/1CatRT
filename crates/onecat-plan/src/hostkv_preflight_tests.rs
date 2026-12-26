@@ -771,3 +771,103 @@ fn a_full_batch_can_hold_its_checkpoint_sources_before_lending_the_surplus() {
         }
     }
 }
+
+fn m5() -> ModelConfig {
+    crate::mistral5_config::from_mistral_params_value(&json!({
+        "dim": 3072, "n_layers": 72, "head_dim": 256, "hidden_dim": 12288,
+        "n_heads": 16, "n_kv_heads": 1, "rope_theta": 10000.0, "norm_eps": 1e-05,
+        "vocab_size": 262144, "tied_embeddings": false, "max_position_embeddings": 1048576,
+        "nope": "nope",
+        "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "rope_head_dim": 0,
+                "match_nope": true, "norm_eps": 1e-06, "fp8_indexer": true, "fp8_kv_cache": true},
+        "moe": {"num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16,
+                "expert_hidden_dim": 4096, "num_shared_experts": 1, "expert_latent_dim": 768,
+                "shortcut_moe_pos1": true, "experts_fake_quant": "mxfp4",
+                "renorm_strategy": "NORMALIZED_SIGMOID"},
+        "mtp": {"n_layers": 1, "depth": 3, "is_moe": true, "nope": "nope",
+                "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "fp8_indexer": true, "fp8_kv_cache": false}},
+        "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+        "gdp": {"n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64,
+                "conv_kernel_size": 4, "num_householder": 3},
+        "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}},
+        "quantization": {"qformat_weight": "fp8_e4m3", "qscheme_weight": "BLOCK"},
+        "converted": {"PackMxfp4RoutedExperts": true}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn mistral5_plans_tp4_dcp4_with_mtp_outside_the_host_pool() {
+    let model = m5();
+    assert_eq!(model.family, ModelFamily::Mistral5);
+    assert_eq!(model.num_kv_layers(), 8);
+    assert_eq!(model.num_gdn_layers(), 32);
+    let hw = test_devices(4, true);
+    let cfg = EngineConfig {
+        max_context: 386_000,
+        mtp_steps: 5,
+        ..config(4)
+    };
+    let policy = SchedulerPolicyConfig {
+        hostkv_ram_gb: Some(40.0),
+        ..Default::default()
+    };
+    let plan =
+        SM70ExecutionPlan::resolve_with_hostkv_probe(&cfg, &hw, &model, true, policy, |gib| {
+            assert_eq!(gib, 40.0);
+            Ok(40 * GIB)
+        })
+        .unwrap();
+    assert_eq!(plan.dcp_size, 4);
+    assert_eq!(plan.max_context, 386_000);
+    let fit = plan.high_capacity.unwrap();
+    let layout = fit.layout().unwrap();
+    let g = layout.geometry;
+    assert_eq!((g.tp, g.dcp, g.main_layers), (4, 4, 8));
+    assert_eq!(
+        g.draft,
+        Draft::Mtp {
+            layers: 0,
+            steps: 5
+        }
+    );
+    assert_eq!(g.layers(), 8);
+    assert_eq!(g.page.tokens, 16);
+    assert_eq!((g.page.data, g.page.scale), (4096, 64));
+    // 128 INT8 index bytes + 2 FP32 scales per token over one DCP owner.
+    assert_eq!(g.index.0, 544);
+    assert!(fit.blocks as u64 > layout.context_pages());
+    assert_eq!(fit.decode_slots, 16 * 6 * 129);
+}
+
+/// `--kv-backend hostkv` defaults `--qsa-index` to `sharded-fp16`. Mistral5 keeps
+/// its DSA index rows in the per-block index buffers, so that default must not
+/// reject its plan and must not change its index geometry.
+#[test]
+fn mistral5_plans_with_the_qsa_index_default_of_hostkv() {
+    let model = m5();
+    let hw = test_devices(4, true);
+    let cfg = EngineConfig {
+        max_context: 386_000,
+        mtp_steps: 5,
+        ..config(4)
+    };
+    for mode in [
+        crate::QsaIndexMode::ShardedFp16,
+        crate::QsaIndexMode::ShardedInt8,
+    ] {
+        let policy = SchedulerPolicyConfig {
+            hostkv_ram_gb: Some(40.0),
+            qsa_index: mode,
+            ..Default::default()
+        };
+        let plan =
+            SM70ExecutionPlan::resolve_with_hostkv_probe(&cfg, &hw, &model, true, policy, |_| {
+                Ok(40 * GIB)
+            })
+            .unwrap_or_else(|e| panic!("{mode:?}: {e:#}"));
+        let layout = plan.high_capacity.as_ref().unwrap().layout().unwrap();
+        assert_eq!(layout.geometry.index.0, 544, "{mode:?}");
+        assert_eq!(layout.geometry.layers(), 8, "{mode:?}");
+    }
+}

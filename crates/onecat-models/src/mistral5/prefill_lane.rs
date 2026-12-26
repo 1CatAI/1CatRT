@@ -15,7 +15,8 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 
 use crate::blocks::{StepDeviceStaging, StepStagingConfig};
-use crate::{PrefillLaneChunkInput, PrefillLaneRunner};
+use crate::hostkv_view::{HostKvViews, sync_bindings};
+use crate::{HostKvBinding, PrefillLaneChunkInput, PrefillLaneRunner};
 
 use super::buffers::alloc_mistral5_scratch;
 use super::mtp::MtpStepArgs;
@@ -26,6 +27,9 @@ struct Mistral5LaneMtpScratch {
     d_eh_cat: DeviceBuffer,
     d_x: DeviceBuffer,
 }
+
+/// Sequences one Prefill Lane chunk may carry.
+pub(super) const MAX_LANE_SEQS: usize = 4;
 
 impl Mistral5LaneMtpScratch {
     fn alloc(
@@ -44,6 +48,8 @@ impl Mistral5LaneMtpScratch {
 
 /// Concurrent Same-GPU Mini-PD prefill lane runner for Mistral 5 (Wide-Res + GDP + DCP-DSA + MoE).
 pub(super) struct Mistral5PrefillLaneRunner {
+    // The Lane's own views of the pool in `shared`, dropped before it like the scratch above.
+    hostkv: Option<Box<dyn HostKvViews>>,
     shared: Arc<Mistral5Shared>,
     scratch: Mistral5Scratch,
     step_io: StepDeviceStaging,
@@ -62,7 +68,7 @@ impl Mistral5PrefillLaneRunner {
         stream: OnecatStream,
     ) -> Result<Self> {
         let max_chunk_tokens = max_chunk_tokens.max(1);
-        let max_lane_seqs = 4usize;
+        let max_lane_seqs = MAX_LANE_SEQS;
 
         let sc_cfg = shared.scratch_cfg(max_chunk_tokens, max_lane_seqs);
         let scratch = alloc_mistral5_scratch(lane_sess, &sc_cfg, stream)?;
@@ -97,6 +103,10 @@ impl Mistral5PrefillLaneRunner {
         } else {
             None
         };
+        let hostkv = match shared.hostkv.as_ref() {
+            Some(host) => Some(host.lane_views(lane_sess, max_chunk_tokens, stream)?),
+            None => None,
+        };
         let d_gdn_state_slots = lane_sess.alloc_zeroed(max_lane_seqs * 4, stream)?;
         let phys_dummy_gdn = shared.gdn_pool.phys_dummy_slot;
 
@@ -104,6 +114,7 @@ impl Mistral5PrefillLaneRunner {
         ops_mem::stream_sync(stream)?;
 
         Ok(Self {
+            hostkv,
             shared,
             scratch,
             step_io,
@@ -125,11 +136,21 @@ impl Mistral5PrefillLaneRunner {
             d_gdn_state_slots: &self.d_gdn_state_slots,
             d_embed_local_ids: self.d_embed_local_ids.as_ref(),
             allow_fused_1stage_ar: false,
+            hostkv: self.hostkv.as_deref().map(|h| h as &dyn HostKvViews),
+            prefill: true,
         }
     }
 }
 
 impl PrefillLaneRunner for Mistral5PrefillLaneRunner {
+    fn hostkv_sync_bindings(
+        &mut self,
+        updates: &[HostKvBinding],
+        stream: OnecatStream,
+    ) -> Result<()> {
+        sync_bindings(self.hostkv.as_deref_mut(), updates, stream)
+    }
+
     #[inline]
     fn max_chunk_tokens(&self) -> usize {
         self.max_chunk_tokens

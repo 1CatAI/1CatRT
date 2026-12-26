@@ -235,6 +235,7 @@ fn a_yielded_restore_frees_its_sources_and_leaves_the_index_count_at_once() {
     // One RAM page per native block, the least a plan can offer.
     let mut s = scheduler(2, 4, 3, false, false);
     let budget = Budget {
+        dcp: 1,
         pages_per_owner: 4,
         index_bytes: INDEX_BYTES,
         state_bytes: STATE_BYTES,

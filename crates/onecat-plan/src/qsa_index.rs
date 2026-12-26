@@ -133,6 +133,11 @@ impl ModelConfig {
         if !mode.is_sharded() {
             return Ok(());
         }
+        // Mistral5 keeps its DSA index rows in the per-block index buffers; the
+        // QSA index sharding modes do not apply to it.
+        if self.family == ModelFamily::Mistral5 {
+            return Ok(());
+        }
         let indexer = self.qsa_indexer_with(pack);
         ensure!(
             self.family == ModelFamily::Qwen4Moe && indexer != QsaIndexer::Absent,

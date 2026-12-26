@@ -11,13 +11,13 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use onecat_models::blocks::GraphBucketPolicy;
-use onecat_models::qwen4_moe::measure_hostkv_rank;
+use onecat_models::{mistral5, qwen4_moe};
 use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
     build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
 };
 use onecat_ops::{Comm, GraphCache, OnecatStream, Session, device_query, stream_sync};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
@@ -423,8 +423,13 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             Some(fit) => {
                 let measured = loaded.and_then(|(arena, memory)| {
                     let plan = fit.rank_plan();
-                    let room = measure_hostkv_rank(&ctx.sess, &arena, &ctx.model_cfg, &plan)
-                        .context("measure the memory left for Host KV")?;
+                    let room = match ctx.model_cfg.family {
+                        ModelFamily::Mistral5 => {
+                            mistral5::measure_hostkv_rank(&ctx.sess, &arena, &ctx.model_cfg, &plan)
+                        }
+                        _ => qwen4_moe::measure_hostkv_rank(&ctx.sess, &arena, &ctx.model_cfg, &plan),
+                    }
+                    .context("measure the memory left for Host KV")?;
                     Ok((arena, memory, room))
                 });
                 fit.join(ctx.rank, &ctx.graph_barrier, measured, hostkv_fit::probe)?

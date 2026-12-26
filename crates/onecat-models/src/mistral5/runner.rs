@@ -17,6 +17,7 @@ use crate::blocks::{
     ForwardOutcome, PoolingStrategy, SpecGpuTiming, StepCancelContext, build_dummy_embed_step,
     pool_and_normalize, read_fp16_hidden_f32,
 };
+use crate::hostkv_view::HostKvViews;
 use crate::{
     GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepInput,
 };
@@ -88,7 +89,7 @@ impl ModelRunner for Mistral5Rank {
         stream: OnecatStream,
     ) -> Result<ForwardOutcome> {
         let split = self.split.take();
-        let ev = Mistral5ExecView {
+        let mut ev = Mistral5ExecView {
             split,
             shared: &self.shared,
             scratch: &self.scratch,
@@ -96,7 +97,10 @@ impl ModelRunner for Mistral5Rank {
             d_gdn_state_slots: &self.d_gdn_state_slots,
             d_embed_local_ids: None,
             allow_fused_1stage_ar: true,
+            hostkv: self.hostkv.as_deref().map(|h| h as &dyn HostKvViews),
+            prefill: false,
         };
+        ev.prefill = logit_token_indices.is_some();
         let completed = ev.forward_backbone(
             sess,
             comm,
@@ -299,6 +303,28 @@ impl ModelRunner for Mistral5Rank {
     }
 
     #[inline]
+    fn hostkv_device(&self) -> Option<&crate::HostKvDevice> {
+        self.shared.hostkv.as_ref()
+    }
+
+    fn hostkv_sync_bindings(
+        &mut self,
+        updates: &[crate::HostKvBinding],
+        stream: OnecatStream,
+    ) -> Result<()> {
+        crate::hostkv_view::sync_bindings(self.hostkv.as_deref_mut(), updates, stream)
+    }
+
+    fn hostkv_lend(&mut self, lending: bool) -> Result<()> {
+        let stream = self.compute_stream;
+        let views = self.hostkv.as_deref_mut();
+        crate::hostkv_view::lend(views, lending, stream)
+    }
+
+    fn hostkv_snapshot(&mut self) -> Option<&mut dyn crate::HostKvSnapshotRunner> {
+        Some(self)
+    }
+
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
         Some(&self.shared.ctx.accel)
     }
@@ -536,6 +562,8 @@ impl ModelRunner for Mistral5Rank {
             d_gdn_state_slots: &self.d_gdn_state_slots,
             d_embed_local_ids: None,
             allow_fused_1stage_ar: true,
+            hostkv: self.hostkv.as_deref().map(|h| h as &dyn HostKvViews),
+            prefill: false,
         };
         ev.forward_backbone(sess, comm, dims, None, Some(&mut self.vision), None, stream)?;
         let hidden = read_fp16_hidden_f32(
@@ -615,5 +643,21 @@ impl ModelRunner for Mistral5Rank {
             max_chunk_tokens,
             stream,
         )?)))
+    }
+}
+
+impl Mistral5Rank {
+    pub(super) fn attach_hostkv(&mut self, views: Box<dyn HostKvViews>) -> Result<()> {
+        ensure!(self.hostkv.is_none(), "Host KV views already attached on this rank");
+        ensure!(
+            self.shared.dsa_kv.block_size == 16,
+            "Host KV needs 16-token DSA KV blocks"
+        );
+        ensure!(
+            self.shared.dsa_topk.max(1) as usize <= 129 * 16,
+            "Host KV page selection needs dsa_topk <= 2064"
+        );
+        self.hostkv = Some(views);
+        Ok(())
     }
 }

@@ -131,6 +131,8 @@ typedef struct OnecatMlaIndexInt8Desc {
   int32_t virtual_dummy_block;
   int32_t phys_dummy_block;
   int32_t q_is_ag_layout;          // 0: [num_rows, H, 128]; 1: [dcp_size, num_rows, H/dcp, 128]
+  int32_t k_cache_row_stride;      // Bytes per token row in k_idx_cache_i8 (<= 0 => 128)
+  int32_t k_scales_row_stride;     // Bytes per token row in k_idx_scales_fp32 (<= 0 => 8)
 } OnecatMlaIndexInt8Desc;
 
 OnecatStatus onecat_attn_mla_index_score_int8_dcp(
@@ -170,10 +172,31 @@ typedef struct OnecatMlaTopkMergeDesc {
   int32_t dcp_size;                    // 2, 4, 8
   int32_t topk;                        // 512 or 2048
   int32_t sort_ascending;              // 1: sort valid global IDs ascending
+  uint32_t* out_keys_u32;              // Optional [num_rows, topk] ordered FP16 keys
+                                       // (0 invalid); requires sort_ascending == 0
 } OnecatMlaTopkMergeDesc;
 
 OnecatStatus onecat_attn_mla_index_topk_merge(
     const OnecatMlaTopkMergeDesc* desc, OnecatStream stream);
+
+// Maps the merged per-query top-K token IDs to a page selection for page-granular KV pools.
+// Each row selects up to `max_selected_pages` distinct pages by their highest token key and
+// overwrites `out_expanded_tokens` with every token of those pages (rest -1). Page IDs are
+// block-table columns (`token_id / page_tokens`). `out_expanded_tokens` may alias `topk_tokens`.
+typedef struct OnecatDsaTopkPagesDesc {
+  const int32_t* topk_tokens;        // [num_rows, topk] token IDs (-1 padded)
+  const uint32_t* topk_keys;         // [num_rows, topk] ordered keys matching topk_tokens
+  int32_t* out_topk_pages;           // [num_rows, max_pages] page IDs (-1 padded)
+  int32_t* out_expanded_tokens;      // [num_rows, topk] expanded token IDs (-1 padded)
+  int32_t num_rows;
+  int32_t topk;                      // <= 2048
+  int32_t max_pages;                 // capacity of an out_topk_pages row (<= 129)
+  int32_t page_tokens;               // tokens per page (16)
+  int32_t max_selected_pages;        // <= min(max_pages, topk / page_tokens)
+} OnecatDsaTopkPagesDesc;
+
+OnecatStatus onecat_dsa_topk_pages(
+    const OnecatDsaTopkPagesDesc* desc, OnecatStream stream);
 
 // ---- DCP-Sharded INT8 MLA Attention + FP32 LSE / Sink / InvRoPE Combine ----
 
@@ -338,6 +361,8 @@ typedef struct OnecatDsaIndexerPrepDesc {
   int32_t phys_dummy_block;        // Local physical dummy block mapped from virtual_dummy_block
   float norm_eps;                  // e.g. 1e-6f
   float weights_scale;             // e.g. (head_dim * idx_heads)^(-0.5)
+  int32_t k_cache_row_stride;      // Bytes per token row in k_cache_i8 (<= 0 => 128)
+  int32_t k_scales_row_stride;     // Bytes per token row in k_scales_fp32 (<= 0 => 8)
 } OnecatDsaIndexerPrepDesc;
 
 OnecatStatus onecat_dsa_indexer_prep_int8(const OnecatDsaIndexerPrepDesc* desc,
@@ -366,6 +391,8 @@ typedef struct OnecatDcpMqaKvWriteDesc {
   int32_t phys_dummy_block;
   int32_t kv_codec;                // OnecatKvCodec: ONECAT_KV_FP16, ONECAT_KV_FP8_E4M3, ONECAT_KV_INT8_PER_TOKEN_HEAD
   float fp8_amax_floor;            // e.g. 0.0f or 1e-10f
+  const int32_t* slots;            // Optional [num_tokens] physical token slots (host KV); NULL
+                                   // resolves through block_table. Negative rows are skipped.
 } OnecatDcpMqaKvWriteDesc;
 
 OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,

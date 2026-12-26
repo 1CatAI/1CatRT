@@ -71,6 +71,15 @@ impl DraftPlan {
         }
         out.draft = match spec.0 {
             SpecAccelPolicy::MtpAutoregressive => {
+                if model.family == ModelFamily::Mistral5 {
+                    // Mistral5 keeps its native FP16 MTP KV in its own arena: its page is
+                    // wider than the main INT8 page the host history is laid out for.
+                    out.draft = Draft::Mtp {
+                        layers: 0,
+                        steps: spec.1.min(5) as u64,
+                    };
+                    return Ok(out);
+                }
                 let layers = pack.map_or(model.mtp_num_hidden_layers.max(1), |p| p.mtp_kv_layers);
                 // Native prompt seeding and post-verify sync only write layer 0.
                 // Multiple draft steps reuse that layer, not multiple history pools.
@@ -223,20 +232,22 @@ impl HighCapacityInputs<'_> {
         ensure!(
             cfg.pp_size == 1
                 && !self.scheduler.pd_role.is_disaggregated()
-                && model.family == ModelFamily::Qwen4Moe,
-            "Host KV requires colocated PP1 Qwen4 with all attention layers using QSA"
+                && matches!(model.family, ModelFamily::Qwen4Moe | ModelFamily::Mistral5),
+            "Host KV requires colocated PP1 Qwen4 or Mistral5 with all attention layers using QSA"
         );
         ensure!(
-            matches!((cfg.tp_size, self.dcp_size), (2, 1) | (4, 2)),
-            "Host KV requires TP2/DCP1 or TP4/DCP2 (got TP{}/DCP{})",
+            matches!((cfg.tp_size, self.dcp_size), (2, 1) | (4, 2) | (4, 4)),
+            "Host KV requires TP2/DCP1, TP4/DCP2 or TP4/DCP4 (got TP{}/DCP{})",
             cfg.tp_size,
             self.dcp_size
         );
         ensure!(
-            model.num_key_value_heads == 2
-                && model.head_dim == 256
-                && cfg.block_size == PAGE_TOKENS as usize,
-            "Host KV requires two KV heads, head_dim 256 and block size 16"
+            model.num_key_value_heads == 2 || model.family == ModelFamily::Mistral5,
+            "Host KV requires two KV heads (or Mistral5 MQA-1)"
+        );
+        ensure!(
+            model.head_dim == 256 && cfg.block_size == PAGE_TOKENS as usize,
+            "Host KV requires head_dim 256 and block size 16"
         );
         ensure!(
             self.devices
@@ -385,21 +396,46 @@ impl HighCapacityInputs<'_> {
             },
         };
         let w = shape.context.div_ceil(PAGE_TOKENS);
+        // Active state pools and the first GPU snapshot are distinct from a RAM
+        // snapshot. The raw-K rings cover each native main and MTP QSA layer;
+        // Mistral5 (DSA) keeps its index K in the per-block index buffers instead.
+        let is_m5 = self.model.family == ModelFamily::Mistral5;
+        // Mistral5 DSA stores 128 INT8 index bytes + 2 FP32 scales per token on
+        // the DCP owner; Qwen4 QSA index modes do not describe it.
+        let m5_index = {
+            let dsa_hd = if self.model.dsa_head_dim > 0 {
+                self.model.dsa_head_dim.max(64)
+            } else {
+                128
+            };
+            let idx_w = dsa_hd + (dsa_hd / 64).max(1) * 4;
+            (cfg.block_size as u64 * idx_w as u64).div_ceil(self.dcp_size.max(1) as u64)
+        };
         let geometry = Geometry {
             tp: cfg.tp_size as u64,
+            dcp: self.dcp_size as u64,
             main_layers: self.model.num_kv_layers() as u64,
             draft: draft.draft,
             page: page_bytes(cfg.kv_codec, 1, 256)?,
-            index: IndexBytes(self.scheduler.qsa_index.block_bytes(
-                cfg.tp_size,
-                cfg.block_size,
-                crate::QSA_INDEX_DIM,
-            ) as u64),
+            index: IndexBytes(if is_m5 {
+                m5_index
+            } else {
+                self.scheduler.qsa_index.block_bytes(
+                    cfg.tp_size,
+                    cfg.block_size,
+                    crate::QSA_INDEX_DIM,
+                ) as u64
+            }),
+            index_owner_only: is_m5,
         };
-        // Active state pools and the first GPU snapshot are distinct from a RAM
-        // snapshot. The raw-K rings cover each native main and MTP QSA layer.
-        let raw_k = geometry.layers() * QSA_RAW_K_BYTES;
-        let ple_conv = if self
+        let raw_k = if is_m5 {
+            0
+        } else {
+            geometry.layers() * QSA_RAW_K_BYTES
+        };
+        let ple_conv = if is_m5 {
+            0
+        } else if self
             .pack
             .map_or(self.model.num_experts >= 512, |p| p.has_ple)
         {
@@ -417,7 +453,11 @@ impl HighCapacityInputs<'_> {
                 0
             }) as u64
             + base.spec_max_batch as u64 * k1;
-        let gdn_slot = gdn_slot_bytes_per_rank(self.model, cfg.tp_size);
+        let gdn_slot = if is_m5 {
+            crate::mistral5_config::mistral5_gdp_slot_bytes_per_rank(self.model, cfg.tp_size)
+        } else {
+            gdn_slot_bytes_per_rank(self.model, cfg.tp_size)
+        };
         let gdn_extra =
             (raw_k + ple_conv) * logical_slots + gdn_slot * FIRST_GPU_SNAPSHOT_SLOTS as u64;
         let rope = (l.max(1024) as u64) * ((self.model.rotary_dim + draft.df_head_dim) as u64) * 4;

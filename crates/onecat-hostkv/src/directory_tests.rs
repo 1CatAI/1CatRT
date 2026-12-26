@@ -48,6 +48,7 @@ fn layout(tp: u64, context: u64) -> Layout {
     Layout::new(
         Geometry {
             tp,
+            dcp: tp / 2,
             main_layers: 12,
             draft: Draft::Mtp {
                 layers: 1,
@@ -55,6 +56,7 @@ fn layout(tp: u64, context: u64) -> Layout {
             },
             page: PageBytes::new(16, 4096, 64).unwrap(),
             index: IndexBytes(132 * 4 / tp),
+            index_owner_only: false,
         },
         Shape {
             context,
@@ -150,6 +152,7 @@ fn key_chains_and_records_stay_within_their_charge() {
         let payload = l.snapshot_payload(24 << 20, state);
         let dcp = l.geometry.dcp() as usize;
         let budget = Budget {
+            dcp,
             pages_per_owner: PAGES / dcp,
             index_bytes: (l.geometry.index_block_bytes() * tp) as usize,
             state_bytes: (state * tp) as usize,
@@ -201,6 +204,7 @@ fn key_chains_and_records_stay_within_their_charge() {
 #[test]
 fn no_snapshot_ram_means_no_directory() {
     let budget = Budget {
+        dcp: 2,
         pages_per_owner: 8,
         index_bytes: 4 * 1_716,
         state_bytes: 4 * STATE as usize,

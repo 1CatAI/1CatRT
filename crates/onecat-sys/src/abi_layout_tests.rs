@@ -10277,6 +10277,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMlaIndexInt8Desc, q_is_ag_layout),
     ),
     (
+        "OnecatMlaIndexInt8Desc",
+        Some("k_cache_row_stride"),
+        offset_of!(ffi::OnecatMlaIndexInt8Desc, k_cache_row_stride),
+    ),
+    (
+        "OnecatMlaIndexInt8Desc",
+        Some("k_scales_row_stride"),
+        offset_of!(ffi::OnecatMlaIndexInt8Desc, k_scales_row_stride),
+    ),
+    (
         "OnecatMlaTopkLocalDesc",
         None,
         size_of::<ffi::OnecatMlaTopkLocalDesc>(),
@@ -10395,6 +10405,61 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMlaTopkMergeDesc",
         Some("sort_ascending"),
         offset_of!(ffi::OnecatMlaTopkMergeDesc, sort_ascending),
+    ),
+    (
+        "OnecatMlaTopkMergeDesc",
+        Some("out_keys_u32"),
+        offset_of!(ffi::OnecatMlaTopkMergeDesc, out_keys_u32),
+    ),
+    (
+        "OnecatDsaTopkPagesDesc",
+        None,
+        size_of::<ffi::OnecatDsaTopkPagesDesc>(),
+    ),
+    (
+        "OnecatDsaTopkPagesDesc",
+        Some("topk_tokens"),
+        offset_of!(ffi::OnecatDsaTopkPagesDesc, topk_tokens),
+    ),
+    (
+        "OnecatDsaTopkPagesDesc",
+        Some("topk_keys"),
+        offset_of!(ffi::OnecatDsaTopkPagesDesc, topk_keys),
+    ),
+    (
+        "OnecatDsaTopkPagesDesc",
+        Some("out_topk_pages"),
+        offset_of!(ffi::OnecatDsaTopkPagesDesc, out_topk_pages),
+    ),
+    (
+        "OnecatDsaTopkPagesDesc",
+        Some("out_expanded_tokens"),
+        offset_of!(ffi::OnecatDsaTopkPagesDesc, out_expanded_tokens),
+    ),
+    (
+        "OnecatDsaTopkPagesDesc",
+        Some("num_rows"),
+        offset_of!(ffi::OnecatDsaTopkPagesDesc, num_rows),
+    ),
+    (
+        "OnecatDsaTopkPagesDesc",
+        Some("topk"),
+        offset_of!(ffi::OnecatDsaTopkPagesDesc, topk),
+    ),
+    (
+        "OnecatDsaTopkPagesDesc",
+        Some("max_pages"),
+        offset_of!(ffi::OnecatDsaTopkPagesDesc, max_pages),
+    ),
+    (
+        "OnecatDsaTopkPagesDesc",
+        Some("page_tokens"),
+        offset_of!(ffi::OnecatDsaTopkPagesDesc, page_tokens),
+    ),
+    (
+        "OnecatDsaTopkPagesDesc",
+        Some("max_selected_pages"),
+        offset_of!(ffi::OnecatDsaTopkPagesDesc, max_selected_pages),
     ),
     (
         "OnecatMlaDcpInt8AttnDesc",
@@ -11467,6 +11532,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatDsaIndexerPrepDesc, weights_scale),
     ),
     (
+        "OnecatDsaIndexerPrepDesc",
+        Some("k_cache_row_stride"),
+        offset_of!(ffi::OnecatDsaIndexerPrepDesc, k_cache_row_stride),
+    ),
+    (
+        "OnecatDsaIndexerPrepDesc",
+        Some("k_scales_row_stride"),
+        offset_of!(ffi::OnecatDsaIndexerPrepDesc, k_scales_row_stride),
+    ),
+    (
         "OnecatDcpMqaKvWriteDesc",
         None,
         size_of::<ffi::OnecatDcpMqaKvWriteDesc>(),
@@ -11580,6 +11655,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatDcpMqaKvWriteDesc",
         Some("fp8_amax_floor"),
         offset_of!(ffi::OnecatDcpMqaKvWriteDesc, fp8_amax_floor),
+    ),
+    (
+        "OnecatDcpMqaKvWriteDesc",
+        Some("slots"),
+        offset_of!(ffi::OnecatDcpMqaKvWriteDesc, slots),
     ),
     (
         "OnecatHostKvBinding",

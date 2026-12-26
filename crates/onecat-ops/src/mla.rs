@@ -5,11 +5,12 @@
 use anyhow::Result;
 use onecat_sys::ffi::{
     OnecatC2PoolNormDesc, OnecatDcpMqaKvWriteDesc, OnecatDsaIndexerPrepDesc,
-    OnecatKvBlockTransferDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc,
-    OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc,
-    OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc,
-    OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
-    OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
+    OnecatDsaTopkPagesDesc, OnecatKvBlockTransferDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc,
+    OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc,
+    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc,
+    OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc,
+    OnecatMlaTopkMergeDesc, OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc,
+    OnecatRopeTailDesc, OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -316,6 +317,12 @@ pub fn attn_mla_index_topk_merge(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_mla_index_topk_merge(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn dsa_topk_pages(desc: &OnecatDsaTopkPagesDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_dsa_topk_pages(desc, stream) })?;
     Ok(())
 }
 

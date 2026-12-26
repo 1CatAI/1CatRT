@@ -19,6 +19,7 @@ fn qfn_layout(tp: u64, lane: bool) -> Layout {
     Layout::new(
         Geometry {
             tp,
+            dcp: tp / 2,
             main_layers: 12,
             draft: Draft::Mtp {
                 layers: 1,
@@ -26,6 +27,7 @@ fn qfn_layout(tp: u64, lane: bool) -> Layout {
             },
             page: PageBytes::new(16, 4096, 64).unwrap(),
             index: IndexBytes(1024),
+            index_owner_only: false,
         },
         Shape {
             context: 524_288,

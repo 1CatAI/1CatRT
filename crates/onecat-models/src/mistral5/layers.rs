@@ -345,6 +345,7 @@ impl Mistral5ExecView<'_> {
 
         for b_idx in 0..num_blocks {
             if pacer.before_layer(b_idx)? {
+                self.hostkv.map_or(Ok(()), |h| h.end_segment(stream))?;
                 return Ok(false);
             }
             let block = &sh.weights.blocks[b_idx];
@@ -383,6 +384,7 @@ impl Mistral5ExecView<'_> {
                         token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq),
                         positions: DevicePtr::from_buf(&self.step_io.d_positions),
                         seq_lens: DevicePtr::from_buf(&self.step_io.d_seq_lens),
+                        query_start: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
                         out_attn: DeviceMutPtr::from_buf(&sc.d_update),
                         num_seqs,
                         num_tokens,
@@ -390,6 +392,8 @@ impl Mistral5ExecView<'_> {
                         max_kv_len: dims.max_kv_len,
                         max_blocks_per_seq: dims.max_blocks_per_seq,
                         defer_output_ar: fuse_ar,
+                        hostkv_layer: Some(crate::hostkv_view::HostKvLayer::Main(li)),
+                        logical_slots: DevicePtr::from_buf(&self.step_io.d_slot_mapping),
                     };
                     self.forward_dsa_layer(sess, comm, &dsa_args, &mut mode_a_compacted, stream)?;
                 }
@@ -472,7 +476,9 @@ impl Mistral5ExecView<'_> {
             }
             pacer.after_layer(b_idx, stream)?;
         }
-        Ok(!pacer.check_before_head(num_blocks))
+        let done = !pacer.check_before_head(num_blocks);
+        self.hostkv.map_or(Ok(()), |h| h.end_segment(stream))?;
+        Ok(done)
     }
 
     #[allow(clippy::too_many_arguments)]

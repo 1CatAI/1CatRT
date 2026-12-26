@@ -222,6 +222,7 @@ impl Mistral5ExecView<'_> {
             token_to_seq: a.t2s,
             positions: a.pos,
             seq_lens: a.sl,
+            query_start: DevicePtr::null(),
             out_attn: DeviceMutPtr::null(),
             num_seqs,
             num_tokens,
@@ -229,6 +230,8 @@ impl Mistral5ExecView<'_> {
             max_kv_len,
             max_blocks_per_seq,
             defer_output_ar: false,
+            hostkv_layer: None,
+            logical_slots: DevicePtr::null(),
         };
         self.forward_dsa_kv_only(sess, &dsa_args, stream)
     }
@@ -320,6 +323,7 @@ impl Mistral5ExecView<'_> {
             token_to_seq: a.t2s,
             positions: a.pos,
             seq_lens: a.sl,
+            query_start: DevicePtr::null(),
             out_attn: upd_m,
             num_seqs,
             num_tokens,
@@ -327,6 +331,8 @@ impl Mistral5ExecView<'_> {
             max_kv_len,
             max_blocks_per_seq,
             defer_output_ar: fuse_mtp_ar,
+            hostkv_layer: None,
+            logical_slots: DevicePtr::null(),
         };
         self.forward_dsa_layer(sess, comm, &dsa_args, &mut mode_a_compacted, stream)?;
 

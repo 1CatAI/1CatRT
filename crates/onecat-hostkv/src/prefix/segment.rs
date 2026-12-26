@@ -72,12 +72,12 @@ impl Layout {
         let g = &self.geometry;
         let needed = state.div_ceil(g.page_bytes());
         let spare = pages.saturating_sub(g.local_blocks(blocks));
-        if needed == 0 || needed > spare || g.index_block_bytes() == 0 {
+        if needed == 0 || needed > spare || g.snapshot_index_bytes() == 0 {
             return (ordinary, None);
         }
         // Each distinct endpoint needs at least one index record. These
         // always live in ordinary slabs, even for a mapped checkpoint.
-        let Ok(index) = PageShape::new(g.index_block_bytes() as usize, 1) else {
+        let Ok(index) = PageShape::new(g.snapshot_index_bytes() as usize, 1) else {
             return (ordinary, None);
         };
         let count = largest_fit(spare / needed, |n| {
@@ -133,9 +133,10 @@ impl History {
         }
         let (payload, segment) = layout.snapshot_capacity(blocks, pages, room, state);
         let budget = Budget {
+            dcp: g.dcp() as usize,
             pages_per_owner: pages as usize,
             state_bytes: (state * g.tp) as usize,
-            index_bytes: (g.index_block_bytes() * g.tp) as usize,
+            index_bytes: (g.snapshot_index_bytes() * g.index_copies()) as usize,
             prefix_bytes: (payload * g.tp) as usize,
         };
         Self::new_with_segment(g.tp as usize, budget, segment)

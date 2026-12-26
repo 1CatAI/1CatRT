@@ -82,7 +82,7 @@ impl HostKvPoolLayout {
             "host KV pool: page geometry and Main write rows must be positive"
         );
         ensure!(
-            matches!(s.dcp_size, 1 | 2) && s.dcp_rank < s.dcp_size,
+            matches!(s.dcp_size, 1 | 2 | 4) && s.dcp_rank < s.dcp_size,
             "host KV pool: unsupported DCP rank {}/{}",
             s.dcp_rank,
             s.dcp_size

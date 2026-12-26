@@ -167,6 +167,11 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     // QSA projection rows and norm width by main layer.
     let mut qsa_rows = BTreeMap::<usize, usize>::new();
     let mut qsa_dims = BTreeMap::<usize, usize>::new();
+    // Mistral5 names its indexer `attention.indexer.{wk,wq_b}` rather than
+    // `self_attn.indexer.index_qk_proj`: the joined rows are `wk` + `wq_b`, and
+    // `k_norm` carries the width.
+    let mut m5_rows = BTreeMap::<usize, usize>::new();
+    let mut m5_dims = BTreeMap::<usize, usize>::new();
     let mut mtp_layer_mask: u16 = 0;
     let mut has_raw_nvfp4_moe = false;
     let mut has_fp8_block_moe = false;
@@ -221,6 +226,44 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         {
             mtp_qsa.insert(layer);
         }
+        // Mistral5: `layers.N.attention.indexer.{wk,wq_b,k_norm}.weight` and the
+        // same names under `mtp.layers.N.`.
+        if let Some((layer, part)) = name
+            .strip_prefix("layers.")
+            .and_then(|rest| rest.split_once(".attention.indexer."))
+            && let Ok(layer) = layer.parse::<usize>()
+        {
+            let outer = t.shape.first().map_or(0, |&d| d.max(0) as usize);
+            if part == "wk.weight" || part == "wq_b.weight" {
+                *m5_rows.entry(layer).or_default() += outer;
+            } else if part == "k_norm.weight" {
+                m5_dims.insert(layer, outer);
+            }
+        }
+        if let Some((layer, _)) = name
+            .strip_prefix("mtp.layers.")
+            .and_then(|rest| rest.split_once(".attention.indexer.wk."))
+            && layer.parse::<usize>().is_ok()
+        {
+            mtp_qsa.insert(layer);
+        }
+        if let Some(rest) = name.strip_prefix("mtp.layers.")
+            && let Some((idx_str, suffix)) = rest.split_once('.')
+            // Mistral5 names the MTP attention projection `attention.wq.weight`.
+            && matches!(
+                suffix,
+                "attention.q_proj.weight"
+                    | "attention.q_proj.weight_packed"
+                    | "attention.q_proj.qweight"
+                    | "attention.wq.weight"
+                    | "attention.wq.weight_packed"
+                    | "attention.wq.qweight"
+            )
+            && let Ok(idx) = idx_str.parse::<usize>()
+            && idx < 16
+        {
+            mtp_layer_mask |= 1u16 << idx;
+        }
         has_ple |= name.ends_with(".ple.conv1d.weight");
         if let Some(rest) = name.strip_prefix("mtp.layers.")
             && let Some((idx_str, suffix)) = rest.split_once('.')
@@ -270,6 +313,14 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         DFlash2Geometry::default()
     };
     let mtp_kv_layers = mtp_layer_mask.trailing_ones() as usize;
+    // Mistral5's indexer is `wk` + `wq_b` with `k_norm` as width; fold it into
+    // the same rows/width figures the Qwen4 probe produces.
+    for (layer, rows) in m5_rows {
+        qsa_rows.insert(layer, rows);
+    }
+    for (layer, dim) in m5_dims {
+        qsa_dims.entry(layer).or_insert(dim);
+    }
     let vision_left_out = crate::vision_switch::vision_bytes_left_out(
         manifest.tensors.iter().map(|t| (t.name.as_str(), t.nbytes)),
     );
