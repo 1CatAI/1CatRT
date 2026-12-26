@@ -14,6 +14,7 @@ use crate::state_pool_budget::PrefixStateKind;
 const DEEPSEEK_EXTRA_EOS: &[i32] = &[1, 128805];
 const MISTRAL5_EXTRA_EOS: &[i32] = &[2];
 const MUSE_GLIMMER_EXTRA_EOS: &[i32] = &[200_001, 200_008];
+const HY4_EXTRA_EOS: &[i32] = &[120_025];
 
 /// Declarative execution capabilities and policy invariants for a [`ModelFamily`].
 ///
@@ -158,6 +159,20 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+            },
+            Self::HyV4Flash => ModelCapabilities {
+                supports_dynamic_k: true,
+                supports_decode_lookahead: false,
+                uses_physical_kv_positions: false,
+                supports_decode_graph_with_rope_deltas: false,
+                supports_pipeline_parallel: false,
+                has_non_gdn_recurrent_prefix_state: false,
+                extra_eos_token_ids: HY4_EXTRA_EOS,
+                uses_deepseek_prompt_format: false,
+                bos_prefix: None,
+                fixed_kv_codec: Some(KvCodecKind::Fp16),
+                supports_l2_hicache: false,
+                supports_l2_state_offload: false,
             },
         }
     }
@@ -314,6 +329,7 @@ impl ModelConfig {
             ModelFamily::DeepseekV41 => PrefixStateKind::Recurrent,
             ModelFamily::MuseGlimmer => PrefixStateKind::SlidingWindow,
             ModelFamily::Inkling2 => PrefixStateKind::HybridRecurrentAndSwa,
+            ModelFamily::HyV4Flash => PrefixStateKind::None,
         }
     }
 

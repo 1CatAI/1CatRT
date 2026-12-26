@@ -543,7 +543,8 @@ pub(crate) fn resolve_reasoning_parse(
     family: ParserFamily,
     rendered: &RenderedPrompt,
 ) -> ReasoningParse {
-    let opened_by_prompt = rendered.text.trim_end().ends_with("<think>");
+    let tail = rendered.text.trim_end();
+    let opened_by_prompt = tail.ends_with("<think>") || tail.ends_with("<think:opensource>");
     let requested = enable_thinking != Some(false);
     ReasoningParse {
         parse_reasoning: requested

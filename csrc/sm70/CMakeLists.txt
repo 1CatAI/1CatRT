@@ -263,3 +263,5 @@ add_custom_target(v2_audit
   COMMENT "Running 1Cat v2 source/ELF hygiene gate & SM70 PTX/SASS zero-spill audit"
   VERBATIM
 )
+
+onecat_add_test_if_exists(test_ihc_mla_latent tests/test_ihc_mla_latent)

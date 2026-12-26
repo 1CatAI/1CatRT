@@ -91,6 +91,7 @@ fn eval_str_method(s: &str, method: &str, args: &[Value]) -> Result<Value, Error
             let parts = split_lines_python(s, keepends);
             Ok(Value::from(parts))
         }
+        "format" => eval_str_format(s, args),
         "join" => {
             expect_arg_count(method, args, 1, 1)?;
             let iter = args[0].try_iter()?;
@@ -465,4 +466,51 @@ fn require_str<'a>(val: &'a Value, method: &str) -> Result<&'a str, Error> {
             format!("{method} expects a string argument"),
         )
     })
+}
+
+fn eval_str_format(s: &str, args: &[Value]) -> Result<Value, Error> {
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut chars = s.chars().peekable();
+    let mut auto_idx = 0usize;
+    while let Some(c) = chars.next() {
+        if c == '{' {
+            if chars.peek() == Some(&'{') {
+                chars.next();
+                out.push('{');
+                continue;
+            }
+            let mut spec = String::new();
+            for nc in chars.by_ref() {
+                if nc == '}' {
+                    break;
+                }
+                spec.push(nc);
+            }
+            let idx = if spec.is_empty() {
+                let i = auto_idx;
+                auto_idx += 1;
+                i
+            } else if let Ok(i) = spec.parse::<usize>() {
+                i
+            } else {
+                return Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!("unsupported format placeholder {{{spec}}}"),
+                ));
+            };
+            let arg = args.get(idx).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!("format argument index {idx} out of range"),
+                )
+            })?;
+            out.push_str(&arg.to_string());
+        } else if c == '}' && chars.peek() == Some(&'}') {
+            chars.next();
+            out.push('}');
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(Value::from(out))
 }

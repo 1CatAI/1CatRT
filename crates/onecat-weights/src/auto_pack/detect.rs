@@ -15,6 +15,7 @@ use crate::pack_dsv41::{
     DsparkPackOptions, Dsv41PackOptions, pack_deepseek_v41_dspark, pack_deepseek_v41_stage,
 };
 use crate::pack_gemma4::{Gemma4PackOptions, pack_gemma4_to_onecw};
+use crate::pack_hy4::pack_hy4_to_onecw;
 use crate::pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 use crate::pack_mistral5::{Mistral5PackOptions, is_mistral5_params_json, pack_mistral5_to_onecw};
 use crate::pack_muse_glimmer::{MuseGlimmerPackOptions, pack_muse_glimmer_to_onecw};
@@ -304,6 +305,9 @@ pub(super) fn dispatch_specialized_family(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
+    if arch.contains("hyv4flash") || arch.contains("hy_v4_flash") || mt.contains("hy_v4_flash") {
+        return Ok(Some(pack_hy4_to_onecw(cfg_dir, cfg_dir, out_dir, opts)?));
+    }
     if arch.contains("mistral5")
         || mt.contains("mistral5")
         || arch.contains("nemochonk")

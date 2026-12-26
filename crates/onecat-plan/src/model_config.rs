@@ -20,6 +20,7 @@ pub enum ModelFamily {
     Gemma4,
     Mistral5,
     MuseGlimmer,
+    HyV4Flash,
 }
 
 impl ModelFamily {
@@ -32,6 +33,7 @@ impl ModelFamily {
             Self::Gemma4 => "gemma4",
             Self::Mistral5 => "mistral5",
             Self::MuseGlimmer => "muse_glimmer",
+            Self::HyV4Flash => "hy_v4_flash",
         }
     }
 }
@@ -181,6 +183,8 @@ pub struct ModelConfig {
     // Token IDs
     pub bos_token_id: Option<i32>,
     pub eos_token_ids: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hy4: Option<crate::Hy4FlashConfig>,
 }
 
 impl ModelConfig {
@@ -215,9 +219,9 @@ impl ModelConfig {
             model_dir: model_dir.to_owned(),
             pack_dir: pack_dir.to_owned(),
         });
-        cfg.has_dflash2 = crate::accel::pack_has_dflash2(pack_dir);
+        cfg.has_dflash2 |=
+            crate::accel::pack_has_dflash2(pack_dir) || crate::accel::pack_has_dflash2(model_dir);
 
-        // Merge EOS token IDs from generation_config.json when present.
         let gen_cfg_path = model_dir.join("generation_config.json");
         if gen_cfg_path.exists()
             && let Ok(gen_text) = fs::read_to_string(&gen_cfg_path)
@@ -233,6 +237,7 @@ impl ModelConfig {
             cfg.eos_token_ids = match cfg.family {
                 ModelFamily::Mistral5 => vec![2],
                 ModelFamily::MuseGlimmer => vec![200_001, 200_008],
+                ModelFamily::HyV4Flash => vec![120_025],
                 // Safe Qwen3.5/3.8 defaults (<|im_end|>, <|endoftext|>)
                 _ => vec![248046, 248044, 151645, 151643],
             };
@@ -516,8 +521,10 @@ impl ModelConfig {
             dsa_norm_eps: 0.0,
             bos_token_id,
             eos_token_ids,
+            hy4: None,
         };
         crate::mistral5_config::apply_mistral5_json_overrides(&mut cfg, root, text);
+        crate::hy4_config::apply_hy4_json_overrides(&mut cfg, root, text);
         Ok(cfg)
     }
 
@@ -573,23 +580,23 @@ fn detect_family(arch: &str, model_type: &str, num_experts: usize) -> ModelFamil
         ModelFamily::Mistral5
     } else if a.contains("gemma4") || m.contains("gemma4") {
         ModelFamily::Gemma4
-    } else if a.contains("muse_glimmer")
-        || a.contains("museglimmer")
-        || m.contains("muse_glimmer")
-        || m.contains("museglimmer")
+    } else if [&a, &m]
+        .iter()
+        .any(|s| s.contains("muse_glimmer") || s.contains("museglimmer"))
     {
         ModelFamily::MuseGlimmer
     } else if a.contains("qwen4")
         || m.contains("qwen4")
-        || ((a.contains("qwen3_5")
-            || a.contains("qwen3_6")
-            || m.contains("qwen3_5")
-            || m.contains("qwen3_6"))
-            && num_experts > 0)
+        || (num_experts > 0
+            && [&a, &m]
+                .iter()
+                .any(|s| s.contains("qwen3_5") || s.contains("qwen3_6")))
     {
         ModelFamily::Qwen4Moe
     } else if a.contains("deepseek") || m.contains("deepseek") {
         ModelFamily::DeepseekV41
+    } else if a.contains("hyv4") || m.contains("hy_v4_flash") {
+        ModelFamily::HyV4Flash
     } else if a.contains("inkling") || m.contains("inkling") {
         ModelFamily::Inkling2
     } else {
@@ -731,7 +738,9 @@ fn parse_layer_types(
                 "qsa" | "qsa_attention" | "sparse_attention" | "dsa" | "dsa_attention" => {
                     LayerKind::QsaAttention
                 }
-                "mla" | "mla_attention" => LayerKind::MlaAttention,
+                "mla" | "mla_attention" | "deepseek_sparse_attention" | "indexed_attention" => {
+                    LayerKind::MlaAttention
+                }
                 "moe_ffn" | "moe" => LayerKind::MoeFfn,
                 "dense_ffn" | "ffn" | "mlp" => LayerKind::DenseFfn,
                 other => bail!("unknown layer_type '{other}' in config.json"),
@@ -761,7 +770,7 @@ fn parse_layer_types(
                 }
                 ModelFamily::Qwen4Moe | ModelFamily::Mistral5 if is_full => LayerKind::QsaAttention,
                 ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => LayerKind::LinearAttention,
-                ModelFamily::DeepseekV41 => LayerKind::MlaAttention,
+                ModelFamily::DeepseekV41 | ModelFamily::HyV4Flash => LayerKind::MlaAttention,
                 _ => LayerKind::FullAttention,
             }
         })

@@ -472,11 +472,12 @@ pub(crate) fn repack_wna16_in_arena(
         sc_name: String,
         qz_name: Option<String>,
         qw_offset: usize,
-        qw_nbytes: usize,
+        qw_slice_bytes: usize,
         sc_offset: usize,
-        sc_nbytes: usize,
+        sc_slice_bytes: usize,
         qz_offset: usize,
-        qz_nbytes: usize,
+        qz_slice_bytes: usize,
+        num_experts: usize,
         n: i32,
         k: i32,
         bits: i32,
@@ -501,15 +502,35 @@ pub(crate) fn repack_wna16_in_arena(
             OnecatDtype::ONECAT_DTYPE_W8A16 => 8,
             _ => continue,
         };
-        if lt.layout != OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR || lt.shape.len() != 2 {
+        if lt.layout != OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR {
             continue;
         }
-        let n = lt.shape[0] as i32;
-        let k = lt.shape[1] as i32;
-        let group_size = if lt.quant_group_size <= 0 {
-            k
+        let (num_experts, n, k_raw) = match lt.shape.as_slice() {
+            [n, k] => (1usize, *n as i32, *k as i32),
+            [e, n, k] if *e > 0 => (*e as usize, *n as i32, *k as i32),
+            _ => continue,
+        };
+        let shape_elems = (num_experts as u64)
+            .saturating_mul(n.max(0) as u64)
+            .saturating_mul(k_raw.max(0) as u64);
+        let k = if bits == 4 && shape_elems == lt.nbytes {
+            k_raw * 2
         } else {
+            k_raw
+        };
+        let sc_name = format!("{prefix}.scales");
+        let Some(sc) = tensors.get(&sc_name) else {
+            continue;
+        };
+        let ng = match sc.shape.as_slice() {
+            [_, g] if *g > 0 => *g as i32,
+            [_, _, g] if *g > 0 => *g as i32,
+            _ => 1,
+        };
+        let group_size = if lt.quant_group_size > 0 {
             lt.quant_group_size
+        } else {
+            k / ng.max(1)
         };
         if n <= 0
             || k <= 0
@@ -527,10 +548,6 @@ pub(crate) fn repack_wna16_in_arena(
             );
             continue;
         }
-        let sc_name = format!("{prefix}.scales");
-        let Some(sc) = tensors.get(&sc_name) else {
-            continue;
-        };
         let qz_key = format!("{prefix}.qzeros");
         let (qz_name, qz_offset, qz_nbytes, has_zero_point, zeros_are_fp16) =
             match tensors.get(&qz_key) {
@@ -543,19 +560,29 @@ pub(crate) fn repack_wna16_in_arena(
                 ),
                 None => (None, 0, 0, false, false),
             };
-        max_qw = max_qw.max(lt.nbytes as usize);
-        max_sc = max_sc.max(sc.nbytes as usize);
-        max_qz = max_qz.max(qz_nbytes);
+        let qw_slice_bytes = (lt.nbytes as usize) / num_experts;
+        let sc_slice_bytes = (sc.nbytes as usize) / num_experts;
+        let qz_slice_bytes = qz_nbytes / num_experts;
+        if qw_slice_bytes * num_experts != lt.nbytes as usize
+            || sc_slice_bytes * num_experts != sc.nbytes as usize
+            || qz_slice_bytes * num_experts != qz_nbytes
+        {
+            continue;
+        }
+        max_qw = max_qw.max(qw_slice_bytes);
+        max_sc = max_sc.max(sc_slice_bytes);
+        max_qz = max_qz.max(qz_slice_bytes);
         items.push(Wna16RepackItem {
             qw_name: tm.name.clone(),
             sc_name,
             qz_name,
             qw_offset: lt.offset as usize,
-            qw_nbytes: lt.nbytes as usize,
+            qw_slice_bytes,
             sc_offset: sc.offset as usize,
-            sc_nbytes: sc.nbytes as usize,
+            sc_slice_bytes,
             qz_offset,
-            qz_nbytes,
+            qz_slice_bytes,
+            num_experts,
             n,
             k,
             bits,
@@ -573,81 +600,94 @@ pub(crate) fn repack_wna16_in_arena(
     let stage_qz = sess.alloc_buffer(max_qz)?;
     let stream = sess.compute_stream();
     let mut repacked = 0usize;
+    let mut unsupported = false;
     for item in &items {
-        let raw_qw = DeviceMutPtr::from_buf_offset(arena, item.qw_offset);
-        let raw_sc = DeviceMutPtr::from_buf_offset(arena, item.sc_offset);
-        let (raw_qz, dst_qz) = if item.has_zero_point {
-            (
-                DeviceMutPtr::from_buf_offset(arena, item.qz_offset),
-                DeviceMutPtr::from_buf(&stage_qz),
-            )
-        } else {
-            (DeviceMutPtr::null(), DeviceMutPtr::null())
-        };
-        let args = Wna16RepackArgs {
-            src_qweight: raw_qw.as_const(),
-            src_scales: raw_sc.as_const(),
-            src_qzeros: raw_qz.as_const(),
-            dst_qweight: DeviceMutPtr::from_buf(&stage_qw),
-            dst_scales: DeviceMutPtr::from_buf(&stage_sc),
-            dst_qzeros: dst_qz,
-            n: item.n,
-            k: item.k,
-            bits: item.bits,
-            group_size: item.group_size,
-            has_zero_point: item.has_zero_point,
-            zeros_are_fp16: item.zeros_are_fp16,
-        };
-        match ops_linear::repack_wna16_to_qpn(sess, &args, stream) {
-            Ok(()) => {
-                ops_mem::memcpy_d2d_async(
-                    raw_qw,
-                    DevicePtr::from_buf(&stage_qw),
-                    item.qw_nbytes,
-                    stream,
-                )?;
-                ops_mem::memcpy_d2d_async(
-                    raw_sc,
-                    DevicePtr::from_buf(&stage_sc),
-                    item.sc_nbytes,
-                    stream,
-                )?;
-                if item.has_zero_point {
+        for e in 0..item.num_experts {
+            let raw_qw =
+                DeviceMutPtr::from_buf_offset(arena, item.qw_offset + e * item.qw_slice_bytes);
+            let raw_sc =
+                DeviceMutPtr::from_buf_offset(arena, item.sc_offset + e * item.sc_slice_bytes);
+            let (raw_qz, dst_qz) = if item.has_zero_point {
+                (
+                    DeviceMutPtr::from_buf_offset(arena, item.qz_offset + e * item.qz_slice_bytes),
+                    DeviceMutPtr::from_buf(&stage_qz),
+                )
+            } else {
+                (DeviceMutPtr::null(), DeviceMutPtr::null())
+            };
+            let args = Wna16RepackArgs {
+                src_qweight: raw_qw.as_const(),
+                src_scales: raw_sc.as_const(),
+                src_qzeros: raw_qz.as_const(),
+                dst_qweight: DeviceMutPtr::from_buf(&stage_qw),
+                dst_scales: DeviceMutPtr::from_buf(&stage_sc),
+                dst_qzeros: dst_qz,
+                n: item.n,
+                k: item.k,
+                bits: item.bits,
+                group_size: item.group_size,
+                has_zero_point: item.has_zero_point,
+                zeros_are_fp16: item.zeros_are_fp16,
+            };
+            match ops_linear::repack_wna16_to_qpn(sess, &args, stream) {
+                Ok(()) => {
                     ops_mem::memcpy_d2d_async(
-                        raw_qz,
-                        DevicePtr::from_buf(&stage_qz),
-                        item.qz_nbytes,
+                        raw_qw,
+                        DevicePtr::from_buf(&stage_qw),
+                        item.qw_slice_bytes,
                         stream,
                     )?;
-                }
-                if let Some(t) = tensors.get_mut(&item.qw_name) {
-                    t.layout = OnecatQuantLayout::ONECAT_LAYOUT_AWQ_QPN;
-                }
-                if let Some(t) = tensors.get_mut(&item.sc_name) {
-                    t.layout = OnecatQuantLayout::ONECAT_LAYOUT_AWQ_QPN;
-                    if t.shape.len() == 2 {
-                        t.shape.swap(0, 1);
+                    ops_mem::memcpy_d2d_async(
+                        raw_sc,
+                        DevicePtr::from_buf(&stage_sc),
+                        item.sc_slice_bytes,
+                        stream,
+                    )?;
+                    if item.has_zero_point {
+                        ops_mem::memcpy_d2d_async(
+                            raw_qz,
+                            DevicePtr::from_buf(&stage_qz),
+                            item.qz_slice_bytes,
+                            stream,
+                        )?;
                     }
                 }
-                if let Some(ref qz_name) = item.qz_name
-                    && let Some(t) = tensors.get_mut(qz_name)
-                {
-                    t.layout = OnecatQuantLayout::ONECAT_LAYOUT_AWQ_QPN;
-                    if t.shape.len() == 2 {
-                        t.shape.swap(0, 1);
-                    }
+                Err(err) if !strict_plan && is_unsupported(&err) => {
+                    warn!(
+                        name = %item.qw_name,
+                        "onecat_repack_wna16_to_qpn returned UNSUPPORTED; keeping ROW_MAJOR"
+                    );
+                    unsupported = true;
+                    break;
                 }
-                repacked += 1;
+                Err(err) => return Err(err),
             }
-            Err(e) if !strict_plan && is_unsupported(&e) => {
-                warn!(
-                    name = %item.qw_name,
-                    "onecat_repack_wna16_to_qpn returned UNSUPPORTED; keeping ROW_MAJOR"
-                );
-                break;
-            }
-            Err(e) => return Err(e),
         }
+        if unsupported {
+            break;
+        }
+        if let Some(t) = tensors.get_mut(&item.qw_name) {
+            t.layout = OnecatQuantLayout::ONECAT_LAYOUT_AWQ_QPN;
+        }
+        if let Some(t) = tensors.get_mut(&item.sc_name) {
+            t.layout = OnecatQuantLayout::ONECAT_LAYOUT_AWQ_QPN;
+            if t.shape.len() == 2 {
+                t.shape.swap(0, 1);
+            } else if t.shape.len() == 3 {
+                t.shape.swap(1, 2);
+            }
+        }
+        if let Some(ref qz_name) = item.qz_name
+            && let Some(t) = tensors.get_mut(qz_name)
+        {
+            t.layout = OnecatQuantLayout::ONECAT_LAYOUT_AWQ_QPN;
+            if t.shape.len() == 2 {
+                t.shape.swap(0, 1);
+            } else if t.shape.len() == 3 {
+                t.shape.swap(1, 2);
+            }
+        }
+        repacked += 1;
     }
     stream_sync(stream)?;
     Ok(repacked)

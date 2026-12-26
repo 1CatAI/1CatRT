@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+// 1CatRT — Hy4 / Hy4.1-Flash configuration parsing (hybrid 1:3 Sparse/SWA MLA,
+// iHC 4-stream, LatentMoE 512E, 4x Engram tables, Gated Ratio-4 Compressed Indexer,
+// and DFly2 / DFly2.1 5-layer speculative drafter).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::model_config::{ModelConfig, ModelFamily};
+
+/// Per-layer Engram table prime vocab sizes (1-based `layer_id` in config -> 0-based `layer_idx`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hy4EngramLayerSpec {
+    pub layer_idx: usize,
+    pub config_layer_id: usize,
+    pub primes: Vec<i64>,
+}
+
+/// Architecture-specific parameters for `ModelFamily::HyV4Flash` (Hy4-Flash & Hy4.1-Flash).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Hy4FlashConfig {
+    pub is_swa_layer: Vec<bool>,
+    pub is_dense_mlp_layer: Vec<bool>,
+    pub q_lora_rank: usize,
+    pub kv_lora_rank: usize,
+    pub qk_nope_head_dim: usize,
+    pub qk_rope_head_dim: usize,
+    pub v_head_dim: usize,
+    pub sparse_num_heads: usize,
+    pub swa_num_heads: usize,
+    pub sliding_window: usize,
+    pub sparse_rope_theta: f64,
+    pub swa_rope_theta: f64,
+    pub hc_mult: usize,
+    pub hc_magnitude: f32,
+    pub hc_eps: f32,
+    pub swiglu_limit: f32,
+    pub sandwich_norm: bool,
+    pub compressed_indexer_ratio: usize,
+    pub compressed_indexer_num_heads: usize,
+    pub compressed_indexer_head_dim: usize,
+    pub compressed_indexer_group_topk: usize,
+    pub engram_max_ngram_size: usize,
+    pub engram_n_head_per_ngram: usize,
+    pub engram_head_dim: usize,
+    pub engram_pad_id: i32,
+    pub engram_seed: u64,
+    pub engram_layers: Vec<Hy4EngramLayerSpec>,
+    // DFly2 / DFly2.1 speculative draft configuration
+    pub dfly_num_layers: usize,
+    pub dfly_block_size: usize,
+    pub dfly_intermediate_size: usize,
+    pub dfly_mask_token_id: i32,
+    pub dfly_target_kv_layers: Vec<usize>,
+    pub dfly_sample_from_anchor: bool,
+    pub dfly_use_fuse012: bool,
+    pub dfly_enable_logit_correction: bool,
+    pub dfly_logit_correction_rank: usize,
+    pub dfly_logit_correction_inter: usize,
+    pub dfly_logit_correction_num_slots: usize,
+    pub dfly_enable_confidence_head: bool,
+    pub dfly_confidence_head_with_lc: bool,
+}
+
+impl Hy4FlashConfig {
+    pub fn num_sparse_layers(&self) -> usize {
+        self.is_swa_layer.iter().filter(|&&s| !s).count()
+    }
+
+    pub fn num_swa_layers(&self) -> usize {
+        self.is_swa_layer.iter().filter(|&&s| s).count()
+    }
+
+    /// Unified FP16 MLA KV + sparse compressed-indexer bytes per KV block (16 tokens default).
+    pub fn kv_bytes_per_block(&self, num_layers: usize, block_size: u64) -> u64 {
+        let kv_b = (num_layers as u64) * block_size * (self.kv_head_dim() as u64) * 2;
+        let groups = block_size.div_ceil(self.compressed_indexer_ratio.max(1) as u64);
+        let idx_b = (self.num_sparse_layers() as u64)
+            * groups
+            * (self.compressed_indexer_head_dim as u64)
+            * 2;
+        kv_b + idx_b
+    }
+
+    pub fn kv_head_dim(&self) -> usize {
+        self.kv_lora_rank + self.qk_rope_head_dim
+    }
+}
+
+fn opt_usize(v: &Value, key: &str, default: usize) -> usize {
+    v.get(key)
+        .and_then(Value::as_u64)
+        .map_or(default, |n| n as usize)
+}
+
+fn opt_f64(v: &Value, key: &str, default: f64) -> f64 {
+    v.get(key).and_then(Value::as_f64).unwrap_or(default)
+}
+
+fn opt_bool(v: &Value, key: &str, default: bool) -> bool {
+    v.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+pub(crate) fn apply_hy4_json_overrides(cfg: &mut ModelConfig, root: &Value, text: &Value) {
+    if cfg.family != ModelFamily::HyV4Flash {
+        return;
+    }
+
+    let num_layers = cfg.num_hidden_layers;
+    let is_swa_layer: Vec<bool> =
+        if let Some(arr) = text.get("layer_types").and_then(Value::as_array) {
+            arr.iter()
+                .map(|v| v.as_str() == Some("sliding_attention"))
+                .collect()
+        } else if let Some(arr) = text.get("swa_pattern").and_then(Value::as_array) {
+            arr.iter().map(|v| v.as_i64() == Some(1)).collect()
+        } else {
+            (0..num_layers)
+                .map(|i| !(i < 2 || (i - 1) % 4 == 0))
+                .collect()
+        };
+
+    let is_dense_mlp_layer: Vec<bool> =
+        if let Some(arr) = text.get("mlp_layer_types").and_then(Value::as_array) {
+            arr.iter().map(|v| v.as_str() == Some("dense")).collect()
+        } else {
+            let first_k = opt_usize(text, "first_k_dense_replace", 1);
+            (0..num_layers).map(|i| i < first_k).collect()
+        };
+
+    let q_lora_rank = opt_usize(text, "q_lora_rank", 1024);
+    let kv_lora_rank = opt_usize(text, "kv_lora_rank", 512);
+    let qk_nope_head_dim = opt_usize(text, "qk_nope_head_dim", 192);
+    let qk_rope_head_dim = opt_usize(text, "qk_rope_head_dim", 64);
+    let v_head_dim = opt_usize(text, "v_head_dim", 256);
+    let sparse_num_heads = opt_usize(text, "num_attention_heads", 32);
+    let swa_num_heads = opt_usize(text, "swa_num_attention_heads", 64);
+    let sliding_window = opt_usize(text, "sliding_window", 512);
+
+    let rope = text.get("rope_parameters");
+    let sparse_rope_theta = rope
+        .and_then(|r| {
+            r.get("deepseek_sparse_attention")
+                .or_else(|| r.get("indexed_attention"))
+                .or_else(|| r.get("sparse_attention"))
+        })
+        .and_then(|r| r.get("rope_theta"))
+        .and_then(Value::as_f64)
+        .unwrap_or(10_000_000.0);
+    let swa_rope_theta = rope
+        .and_then(|r| r.get("sliding_attention"))
+        .and_then(|r| r.get("rope_theta"))
+        .and_then(Value::as_f64)
+        .unwrap_or(10_000.0);
+
+    // Parse MRoPE section from nested rope_parameters
+    if cfg.mrope_section.is_none()
+        && let Some(sec) = rope
+            .and_then(|r| {
+                r.get("deepseek_sparse_attention")
+                    .or_else(|| r.get("sliding_attention"))
+            })
+            .and_then(|r| r.get("mrope_section"))
+            .and_then(Value::as_array)
+        && sec.len() == 3
+        && let (Some(a), Some(b), Some(c)) = (sec[0].as_i64(), sec[1].as_i64(), sec[2].as_i64())
+    {
+        cfg.mrope_section = Some([a as i32, b as i32, c as i32]);
+        cfg.mrope_interleaved = Some(true);
+    }
+
+    let engram_max_ngram_size = opt_usize(text, "engram_max_ngram_size", 3);
+    let engram_n_head_per_ngram = opt_usize(text, "engram_n_head_per_ngram", 8);
+    let engram_n_embed_per_ngram = opt_usize(text, "engram_n_embed_per_ngram", 768);
+    let engram_head_dim = engram_n_embed_per_ngram / engram_n_head_per_ngram.max(1);
+    let engram_pad_id = text
+        .get("engram_pad_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(120_002) as i32;
+    let engram_seed = text.get("engram_seed").and_then(Value::as_u64).unwrap_or(0);
+
+    let mut engram_layers = Vec::new();
+    if let Some(ids) = text.get("engram_layer_ids").and_then(Value::as_array) {
+        let groups = text.get("engram_layer_head_vocab_sizes");
+        for id_v in ids {
+            if let Some(cfg_id) = id_v.as_u64() {
+                let cfg_id = cfg_id as usize;
+                // Config uses 1-based layer IDs [2, 12, 22, 32] -> 0-based model.layers.{1, 11, 21, 31}.
+                let layer_idx = cfg_id.saturating_sub(1);
+                let mut primes = Vec::new();
+                if let Some(orders) = groups
+                    .and_then(|g| g.get(cfg_id.to_string()))
+                    .and_then(Value::as_array)
+                {
+                    for order in orders {
+                        if let Some(arr) = order.as_array() {
+                            for p in arr {
+                                if let Some(pv) = p.as_i64() {
+                                    primes.push(pv);
+                                }
+                            }
+                        }
+                    }
+                }
+                engram_layers.push(Hy4EngramLayerSpec {
+                    layer_idx,
+                    config_layer_id: cfg_id,
+                    primes,
+                });
+            }
+        }
+    }
+
+    let dfly_num_layers = opt_usize(root, "dfly_num_hidden_layers", 0);
+    let dfly_block_size = opt_usize(
+        root,
+        "dfly_block_size",
+        if dfly_num_layers > 0 { 6 } else { 0 },
+    );
+    let dfly_intermediate_size = opt_usize(root, "dfly_intermediate_size", 9216);
+    let dfly_mask_token_id = root
+        .get("dfly_mask_token_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(120_009) as i32;
+    let dfly_target_kv_layers: Vec<usize> = root
+        .get("dfly_target_kv_layers")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_u64)
+                .map(|v| v as usize)
+                .collect()
+        })
+        .unwrap_or_default();
+    let dfly_sample_from_anchor = opt_bool(root, "dfly_sample_from_anchor", false);
+    let dfly_use_fuse012 = opt_bool(root, "dfly_use_mtp_fuse012", false)
+        || root.get("dfly_mtp_fusion").and_then(Value::as_str) == Some("fuse012");
+    let dfly_enable_logit_correction = opt_bool(root, "dfly_enable_logit_correction", false);
+    let dfly_logit_correction_rank = opt_usize(root, "dfly_logit_correction_rank", 128);
+    let dfly_logit_correction_inter =
+        opt_usize(root, "dfly_logit_correction_intermediate_size", 3072);
+    let dfly_logit_correction_num_slots = opt_usize(
+        root,
+        "dfly_logit_correction_num_slots",
+        if dfly_enable_logit_correction { 7 } else { 0 },
+    );
+    let dfly_enable_confidence_head = opt_bool(root, "dfly_enable_confidence_head", false);
+    let dfly_confidence_head_with_lc = opt_bool(root, "dfly_confidence_head_with_lc", false);
+
+    // Normalize top-level ModelConfig fields for shared engine/budget math:
+    cfg.num_experts = opt_usize(text, "n_routed_experts", cfg.num_experts);
+    cfg.num_experts_per_tok = opt_usize(text, "num_experts_per_tok", 16);
+    cfg.moe_intermediate_size = opt_usize(text, "moe_intermediate_size", 1536);
+    cfg.moe_latent_dim = opt_usize(text, "routed_expert_hidden_size", 1536);
+    cfg.shared_expert_intermediate_size = cfg.moe_intermediate_size;
+    cfg.moe_routed_scale = opt_f64(text, "routed_scaling_factor", 3.998) as f32;
+    cfg.num_key_value_heads = 1; // MLA absorbed latent KV (1 latent head of dim 576)
+    cfg.head_dim = kv_lora_rank + qk_rope_head_dim;
+    cfg.rotary_dim = qk_rope_head_dim;
+    cfg.rope_theta = sparse_rope_theta;
+    cfg.attn_output_gate = opt_bool(text, "gated_mla", true);
+    cfg.gemma_rms_norm = false;
+    cfg.has_dflash2 = dfly_num_layers > 0;
+    if dfly_num_layers > 0 {
+        cfg.mtp_num_hidden_layers = dfly_num_layers;
+    }
+
+    cfg.hy4 = Some(Hy4FlashConfig {
+        is_swa_layer,
+        is_dense_mlp_layer,
+        q_lora_rank,
+        kv_lora_rank,
+        qk_nope_head_dim,
+        qk_rope_head_dim,
+        v_head_dim,
+        sparse_num_heads,
+        swa_num_heads,
+        sliding_window,
+        sparse_rope_theta,
+        swa_rope_theta,
+        hc_mult: opt_usize(text, "hc_mult", 4),
+        hc_magnitude: opt_f64(text, "hc_magnitude", 2.0) as f32,
+        hc_eps: opt_f64(text, "hc_eps", 1e-6) as f32,
+        swiglu_limit: opt_f64(text, "swiglu_limit", 10.0) as f32,
+        sandwich_norm: opt_bool(text, "sandwich_norm", true),
+        compressed_indexer_ratio: opt_usize(text, "compressed_indexer_compress_ratio", 4),
+        compressed_indexer_num_heads: opt_usize(text, "compressed_indexer_num_attention_heads", 16),
+        compressed_indexer_head_dim: opt_usize(text, "compressed_indexer_head_dim", 128),
+        compressed_indexer_group_topk: opt_usize(text, "compressed_indexer_group_topk", 512),
+        engram_max_ngram_size,
+        engram_n_head_per_ngram,
+        engram_head_dim,
+        engram_pad_id,
+        engram_seed,
+        engram_layers,
+        dfly_num_layers,
+        dfly_block_size,
+        dfly_intermediate_size,
+        dfly_mask_token_id,
+        dfly_target_kv_layers,
+        dfly_sample_from_anchor,
+        dfly_use_fuse012,
+        dfly_enable_logit_correction,
+        dfly_logit_correction_rank,
+        dfly_logit_correction_inter,
+        dfly_logit_correction_num_slots,
+        dfly_enable_confidence_head,
+        dfly_confidence_head_with_lc,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model_config::ModelConfig;
+
+    #[test]
+    fn parses_hy41_flash_config_and_kv_budget() {
+        let mut layer_types = Vec::with_capacity(42);
+        for i in 0..42 {
+            if i < 2 || (i - 1) % 4 == 0 {
+                layer_types.push("indexed_attention");
+            } else {
+                layer_types.push("sliding_attention");
+            }
+        }
+        let mut mlp_types = vec!["moe"; 42];
+        mlp_types[0] = "dense";
+        let cfg_json = serde_json::json!({
+            "architectures": ["HyV4FlashForConditionalGeneration"],
+            "model_type": "hy_v4_flash",
+            "vocab_size": 128000,
+            "hidden_size": 3072,
+            "intermediate_size": 10240,
+            "num_hidden_layers": 42,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "rms_norm_eps": 1e-6,
+            "layer_types": layer_types,
+            "mlp_layer_types": mlp_types,
+            "q_lora_rank": 1024,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "swa_num_attention_heads": 32,
+            "sliding_window": 4096,
+            "num_routed_experts": 512,
+            "num_experts_per_tok": 16,
+            "moe_latent_dim": 1536,
+            "moe_intermediate_size": 768,
+            "engram_layer_ids": [2, 12, 22, 32],
+            "engram_vocab_size": [131072, 131072],
+            "dfly_num_hidden_layers": 5,
+            "dfly_block_size": 8,
+            "dfly_target_kv_layers": [26, 29, 32, 35, 38],
+            "dfly_sample_from_anchor": true,
+            "dfly_mtp_fusion": "fuse012",
+            "dfly_enable_logit_correction": true,
+            "dfly_logit_correction_rank": 128,
+            "dfly_logit_correction_intermediate_size": 1024
+        });
+        let cfg = ModelConfig::from_json_value(&cfg_json).expect("parse hy41 config");
+        assert_eq!(cfg.family, ModelFamily::HyV4Flash);
+        let hy4 = cfg.hy4.as_ref().expect("hy4 subconfig present");
+        assert_eq!(hy4.num_sparse_layers(), 12);
+        assert_eq!(hy4.num_swa_layers(), 30);
+        assert_eq!(hy4.engram_layers.len(), 4);
+        assert_eq!(hy4.dfly_num_layers, 5);
+        assert_eq!(hy4.dfly_block_size, 8);
+        assert!(hy4.dfly_sample_from_anchor);
+        assert!(hy4.dfly_enable_logit_correction);
+        assert_eq!(hy4.dfly_logit_correction_rank, 128);
+        // 42 * 16 * 576 * 2 + 12 * 4 * 128 * 2 = 774144 + 12288 = 786432 bytes/block
+        assert_eq!(hy4.kv_bytes_per_block(42, 16), 786_432);
+    }
+}

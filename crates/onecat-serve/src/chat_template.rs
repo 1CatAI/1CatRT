@@ -10,6 +10,7 @@ mod muse_glimmer_chat;
 use std::fs;
 use std::path::Path;
 
+use minijinja::value::Kwargs;
 use minijinja::{Environment, Error as MiniJinjaError, ErrorKind, UndefinedBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -501,6 +502,18 @@ impl ChatTemplateRenderer {
         ) && map.get("enable_thinking") == Some(&Value::Bool(false))
         {
             map.insert("reasoning_effort".to_string(), Value::String("none".into()));
+        } else if self
+            .hf_template
+            .as_ref()
+            .and_then(|e| e.get_template("hf_chat").ok())
+            .is_some_and(|t| t.source().contains("no_think"))
+            && !map.contains_key("reasoning_effort")
+            && map.get("enable_thinking") == Some(&Value::Bool(false))
+        {
+            map.insert(
+                "reasoning_effort".to_string(),
+                Value::String("no_think".into()),
+            );
         }
         Value::Object(map)
     }
@@ -600,6 +613,7 @@ fn make_env<'s>() -> Environment<'s> {
     env.set_undefined_behavior(UndefinedBehavior::Chainable);
     env.set_unknown_method_callback(pycompat_unknown_method);
     env.add_filter(APPEND, append);
+    env.add_filter("tojson", pycompat_tojson);
     env.add_function(
         "raise_exception",
         |msg: String| -> Result<String, MiniJinjaError> {
@@ -617,6 +631,7 @@ fn make_env<'s>() -> Environment<'s> {
 pub fn detect_implicit_thinking(prompt: &str) -> bool {
     let tail = prompt.trim_end();
     if tail.ends_with("<think>")
+        || tail.ends_with("<think:opensource>")
         || tail.ends_with("[THINK]")
         || tail.ends_with("<|content_thinking|>")
         || tail.ends_with("<|channel>thought")
@@ -626,6 +641,8 @@ pub fn detect_implicit_thinking(prompt: &str) -> bool {
     const GEN_ANCHORS: &[&str] = &[
         "<|im_start|>assistant",
         "<｜Assistant｜>",
+        "<｜hy_middle:opensource｜>",
+        "<｜hy_middle｜>",
         "<|message_model|>",
         "<|turn>model",
         "<|start_header_id|>assistant<|end_header_id|>",
@@ -643,6 +660,7 @@ pub fn detect_implicit_thinking(prompt: &str) -> bool {
         ),
         ("[THINK]", &["[/THINK]"]),
         ("<think>", &["</think>"]),
+        ("<think:opensource>", &["</think:opensource>"]),
     ];
     let after_gen = &prompt[gen_anchor..];
     THINKING
@@ -725,3 +743,20 @@ fn extract_chat_template_value(val: Option<&Value>) -> Option<String> {
 #[cfg(test)]
 #[path = "chat_template_tests.rs"]
 mod tests;
+
+fn pycompat_tojson(value: minijinja::Value, kwargs: Kwargs) -> Result<String, MiniJinjaError> {
+    let indent: Option<usize> = kwargs.get("indent").ok().flatten();
+    let _ensure_ascii: Option<bool> = kwargs.get("ensure_ascii").ok().flatten();
+    let _sort_keys: Option<bool> = kwargs.get("sort_keys").ok().flatten();
+    let json_val = serde_json::to_value(&value).map_err(|e| {
+        MiniJinjaError::new(ErrorKind::InvalidOperation, format!("tojson failed: {e}"))
+    })?;
+    let rendered = if indent.is_some() {
+        serde_json::to_string_pretty(&json_val)
+    } else {
+        serde_json::to_string(&json_val)
+    };
+    rendered.map_err(|e| {
+        MiniJinjaError::new(ErrorKind::InvalidOperation, format!("tojson failed: {e}"))
+    })
+}

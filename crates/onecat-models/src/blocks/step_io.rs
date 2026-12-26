@@ -680,7 +680,7 @@ impl StepDeviceStaging {
         };
         let flags = [
             !self.d_slot_mapping.is_empty(),
-            false,
+            !self.d_token_to_seq.is_empty(),
             !self.d_state_slots.is_empty(),
         ];
         for b in 0..actual_b {
@@ -706,6 +706,9 @@ impl StepDeviceStaging {
                 self.h_pad_positions[idx] = (base + delta + j as i32).max(0);
                 if flags[0] {
                     self.h_pad_slots[idx] = round.verify_slot_mapping[idx];
+                }
+                if flags[1] {
+                    self.h_pad_token_to_seq[idx] = b as i32;
                 }
             }
         }

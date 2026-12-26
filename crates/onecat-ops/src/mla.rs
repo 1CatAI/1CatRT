@@ -449,3 +449,39 @@ pub fn dcp_mqa_kv_write(desc: &OnecatDcpMqaKvWriteDesc, stream: OnecatStream) ->
     check(unsafe { ffi::onecat_dcp_mqa_kv_write(desc, stream) })?;
     Ok(())
 }
+
+#[inline]
+pub fn mla_interleaved_rope_join_fp16(
+    desc: &ffi::OnecatInterleavedRopeJoinDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_mla_interleaved_rope_join_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_latent_fp16(
+    desc: &ffi::OnecatMlaLatentAttnDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_latent_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn compressed_indexer_pool_fp16(
+    desc: &ffi::OnecatCompressedIndexPoolDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_compressed_indexer_pool_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn compressed_indexer_topk_fp16(
+    desc: &ffi::OnecatCompressedIndexTopkDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_compressed_indexer_topk_fp16(desc, stream) })?;
+    Ok(())
+}

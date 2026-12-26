@@ -147,9 +147,10 @@ impl VramBudget {
         let block_size = config.block_size.max(1);
         let max_indexable = (i32::MAX as usize) / block_size - 1;
         let hard_max = match model_cfg.family {
-            ModelFamily::Qwen35Dense | ModelFamily::Inkling2 | ModelFamily::MuseGlimmer => {
-                conservative
-            }
+            ModelFamily::Qwen35Dense
+            | ModelFamily::Inkling2
+            | ModelFamily::MuseGlimmer
+            | ModelFamily::HyV4Flash => conservative,
             ModelFamily::DeepseekV41 => {
                 let arena_cap = 2_250_000usize.saturating_mul(block_size);
                 let phys_blocks = (self.usable_vram_bytes / self.kv_block_bytes.max(1)) as usize;

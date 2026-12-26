@@ -515,3 +515,63 @@ pub fn moe_gate_sigmoid_bias_topk_fp16(
     check(unsafe { ffi::onecat_moe_gate_sigmoid_bias_topk_fp16(desc, stream) })?;
     Ok(())
 }
+
+#[inline]
+pub fn ihc_init_fp16(
+    embed_fp16: DevicePtr,
+    streams_fp16: DeviceMutPtr,
+    num_tokens: i32,
+    hidden_size: i32,
+    hc_mult: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_ihc_init_fp16(
+            embed_fp16.as_ptr(),
+            streams_fp16.as_mut_ptr(),
+            num_tokens,
+            hidden_size,
+            hc_mult,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn ihc_pre_fp16(desc: &ffi::OnecatIhcPreDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_ihc_pre_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn ihc_post_fp16(desc: &ffi::OnecatIhcPostDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_ihc_post_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn ngram_fp8_dequant_norm_fp16(
+    desc: &ffi::OnecatNgramFp8DequantNormDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_ngram_fp8_dequant_norm_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn ngram_multihead_gate_add_fp16(
+    desc: &ffi::OnecatNgramMultiheadGateAddDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_ngram_multihead_gate_add_fp16(desc, stream) })?;
+    Ok(())
+}
+
+pub fn channel_gate_add_fp16(
+    desc: &ffi::OnecatChannelGateAddDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_channel_gate_add_fp16(desc, stream) })?;
+    Ok(())
+}

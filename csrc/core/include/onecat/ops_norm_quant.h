@@ -658,6 +658,93 @@ OnecatStatus onecat_moe_sigmoid_bias_topk_fp32(
 OnecatStatus onecat_moe_gate_sigmoid_bias_topk_fp16(
     const OnecatMoeSigmoidTopkDesc* desc, OnecatStream stream);
 
+// ---- Independent Hyper-Connections (iHC, No Sinkhorn) ----
+OnecatStatus onecat_ihc_init_fp16(const void* embed_fp16, void* streams_fp16,
+                                  int32_t num_tokens, int32_t hidden_size,
+                                  int32_t hc_mult, OnecatStream stream);
+
+typedef struct OnecatIhcPreDesc {
+  const void* streams_fp16;
+  const float* fn_weight_fp32;
+  const float* scale_fp32;
+  const float* base_fp32;
+  const void* norm_w_fp16;
+  void* out_fp16;
+  float* out_post_fp32;
+  int32_t num_tokens;
+  int32_t hidden_size;
+  int32_t hc_mult;
+  float magnitude;
+  float hc_eps;
+  float norm_eps;
+  float block_norm_eps;
+  bool has_post;
+} OnecatIhcPreDesc;
+
+OnecatStatus onecat_ihc_pre_fp16(const OnecatIhcPreDesc* desc,
+                                 OnecatStream stream);
+
+typedef struct OnecatIhcPostDesc {
+  const void* block_out_fp16;
+  const float* post_fp32;
+  void* streams_inout_fp16;
+  int32_t num_tokens;
+  int32_t hidden_size;
+  int32_t hc_mult;
+} OnecatIhcPostDesc;
+
+OnecatStatus onecat_ihc_post_fp16(const OnecatIhcPostDesc* desc,
+                                  OnecatStream stream);
+
+// ---- Multi-Head FP8 N-Gram Embedding Dequant+Norm & Gated Residual Add ----
+typedef struct OnecatNgramFp8DequantNormDesc {
+  const uint8_t* raw_fp8;
+  const void* scales_bf16;
+  const uint8_t* owned_mask;
+  const void* head_norm_w_fp16;
+  void* out_fp16;
+  int32_t num_tokens;
+  int32_t local_heads;
+  int32_t head_dim;
+  float eps;
+} OnecatNgramFp8DequantNormDesc;
+
+OnecatStatus onecat_ngram_fp8_dequant_norm_fp16(
+    const OnecatNgramFp8DequantNormDesc* desc, OnecatStream stream);
+
+typedef struct OnecatNgramMultiheadGateAddDesc {
+  void* streams_inout_fp16;
+  const uint8_t* valid_mask;
+  const void* keys_fp16;
+  const void* value_fp16;
+  const void* norm_key_w_fp16;
+  const void* norm_query_w_fp16;
+  const void* pre_gamma_fp16;
+  const void* per_hc_scales_fp16;
+  int32_t num_tokens;
+  int32_t hc_mult;
+  int32_t hidden_size;
+  float eps;
+} OnecatNgramMultiheadGateAddDesc;
+
+OnecatStatus onecat_ngram_multihead_gate_add_fp16(
+    const OnecatNgramMultiheadGateAddDesc* desc, OnecatStream stream);
+
+typedef struct OnecatChannelGateAddDesc {
+  void* dst_inout_fp16;
+  const void* src_fp16;
+  const float* gate0_fp32;
+  const float* gate1_fp32;
+  const float* gate2_fp32;
+  int32_t batch_size;
+  int32_t block_width;
+  int32_t hidden_size;
+} OnecatChannelGateAddDesc;
+
+OnecatStatus onecat_channel_gate_add_fp16(
+    const OnecatChannelGateAddDesc* desc, OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif
+

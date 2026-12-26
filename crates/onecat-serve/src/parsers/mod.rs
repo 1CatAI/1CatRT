@@ -13,6 +13,8 @@ mod hermes;
 #[cfg(test)]
 mod hermes_tests;
 mod hermes_xml;
+#[cfg(test)]
+mod hy4_tests;
 mod inkling;
 mod mistral_tools;
 pub(crate) mod muse_glimmer;
@@ -36,7 +38,7 @@ use crate::chat_template::mistral_chat::is_mistral_ident;
 use crate::chat_templates_deepseek::is_deepseek_v41_ident;
 
 pub(crate) use gemma4::find_gemma4_close_tag;
-pub(crate) use glm::has_glm_closed_call;
+pub(crate) use glm::{has_glm_closed_call, has_hy4_closed_call};
 pub(crate) use hermes::{find_hermes_close_tag, find_json_close_tag};
 pub(crate) use mistral_tools::has_mistral_closed_call;
 pub(crate) use muse_glimmer::{has_muse_glimmer_closed_call, is_muse_glimmer_ident};
@@ -68,6 +70,7 @@ pub enum ParserFamily {
     Mistral5,
     MuseGlimmer,
     Glm,
+    HyV4,
     Generic,
 }
 
@@ -91,6 +94,8 @@ impl ParserFamily {
             Some(Self::MuseGlimmer)
         } else if s.contains("glm") {
             Some(Self::Glm)
+        } else if s.contains("hy_v4") || s.contains("hyv4") || s.contains("hy4") {
+            Some(Self::HyV4)
         } else if s.contains("qwen4") {
             Some(Self::Qwen4)
         } else if s.contains("qwen") {
@@ -123,6 +128,7 @@ impl ParserFamily {
             "mistral" | "mistral5" | "nemochonk" | "tekken" => Some(Self::Mistral5),
             "muse_glimmer" | "muse-glimmer" | "museglimmer" | "atem" => Some(Self::MuseGlimmer),
             "glm" | "glm4" | "glm45" | "glm47" | "glm5" => Some(Self::Glm),
+            "hy4" | "hy_v4" | "hy_v4_flash" | "hyv4" => Some(Self::HyV4),
             "generic" | "default" => Some(Self::Generic),
             _ => None,
         }
@@ -140,6 +146,7 @@ impl ParserFamily {
             Self::Gemma4 => ReasoningStyle::Gemma4,
             Self::Mistral5 => ReasoningStyle::MistralThink,
             Self::MuseGlimmer => ReasoningStyle::MuseGlimmer,
+            Self::HyV4 => ReasoningStyle::HyV4Think,
         }
     }
 
@@ -153,6 +160,7 @@ impl ParserFamily {
             Self::Mistral5 => ToolParserKind::Mistral,
             Self::MuseGlimmer => ToolParserKind::MuseGlimmer,
             Self::Glm => ToolParserKind::Glm,
+            Self::HyV4 => ToolParserKind::HyV4,
         }
     }
 
@@ -167,6 +175,7 @@ impl ParserFamily {
             Self::Mistral5 => "mistral5",
             Self::MuseGlimmer => "muse_glimmer",
             Self::Glm => "glm",
+            Self::HyV4 => "hy_v4",
             Self::Generic => "generic",
         }
     }
