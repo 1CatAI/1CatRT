@@ -367,13 +367,22 @@ pub(super) fn prepare_step_lockstep(
     input: &StepInput,
     stream: OnecatStream,
 ) -> Result<()> {
+    let drain_res =
+        if ctx.world_size > 1 && !input.is_pure_decode && !input.vision_inputs.is_empty() {
+            onecat_ops::stream_sync(stream)
+        } else {
+            Ok(())
+        };
     let runner = st.runner.as_mut();
     run_lockstep_cuda_alloc(
         ctx.world_size,
         &ctx.graph_barrier,
         &ctx.lockstep_failed_gen,
         &mut st.lockstep_gen,
-        || runner.prepare_step(&ctx.sess, input, stream),
+        || {
+            drain_res?;
+            runner.prepare_step(&ctx.sess, input, stream)
+        },
     )
 }
 

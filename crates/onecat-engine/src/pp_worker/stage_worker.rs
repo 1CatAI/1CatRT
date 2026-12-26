@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Local TP4 PP Stage Worker Pool, Dedicated IB Streams & Async Recv Queue.
 
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -335,6 +335,7 @@ impl LocalPpStagePool {
         let tp_barrier = Arc::new(Barrier::new(world_size));
         let graph_abort = Arc::new(AtomicBool::new(false));
         let recv_ok = Arc::new(AtomicBool::new(true));
+        let lockstep_failed_gen = Arc::new(AtomicU64::new(0));
         let (init_tx, init_rx) = std_mpsc::channel::<Result<StageRankInit>>();
         let cmd_bus = Arc::new(StageCmdBus::new(world_size));
         let (all_done_tx, done_rx) = std_mpsc::channel::<RankDone>();
@@ -357,6 +358,7 @@ impl LocalPpStagePool {
             let barrier_c = Arc::clone(&tp_barrier);
             let abort_c = Arc::clone(&graph_abort);
             let recv_ok_c = Arc::clone(&recv_ok);
+            let lockstep_failed_gen_c = Arc::clone(&lockstep_failed_gen);
             let init_tx_c = init_tx.clone();
 
             let h = thread::Builder::new()
@@ -378,6 +380,7 @@ impl LocalPpStagePool {
                         barrier_c,
                         abort_c,
                         recv_ok_c,
+                        lockstep_failed_gen_c,
                         init_tx_c,
                         cmd_bus_c,
                         done_tx,
@@ -635,6 +638,7 @@ fn stage_rank_worker_main(
     tp_barrier: Arc<Barrier>,
     graph_abort: Arc<AtomicBool>,
     recv_ok: Arc<AtomicBool>,
+    lockstep_failed_gen: Arc<AtomicU64>,
     init_tx: std_mpsc::Sender<Result<StageRankInit>>,
     cmd_bus: Arc<StageCmdBus>,
     done_tx: std_mpsc::Sender<RankDone>,
@@ -692,6 +696,7 @@ fn stage_rank_worker_main(
     let raw_send_stream = pp_send_stream.as_ref().map(Stream::raw);
     let vocab_size = model_cfg.vocab_size as i32;
     let mut next_cmd_seq = 0u64;
+    let mut lockstep_gen = 0u64;
     while let Some(cmd) = cmd_bus.recv(&mut next_cmd_seq) {
         match cmd {
             StageRankCmd::Shutdown => break,
@@ -711,6 +716,8 @@ fn stage_rank_worker_main(
                     &mut async_state,
                     &tp_barrier,
                     &recv_ok,
+                    &lockstep_failed_gen,
+                    &mut lockstep_gen,
                     step_seq,
                     async_recv_gen,
                     ib_recv_shared.as_deref(),
