@@ -514,6 +514,58 @@ void test_dense_ex_fused_cases(OnecatSession sess, OnecatStream stream,
     w.destroy();
   }
 
+  // More than 160 column tiles: 12 warps a block, whose sums take 72 or 84 KB
+  // from 41 rows a slice. Turing allows 64 KB, there the older path runs.
+  {
+    const int n = 6656, k = 1536;
+    PerChannelWeights w;
+    w.init(n, k, false, rng, stream);
+    for (int m : {20, 40, 48, 64, 128, 200}) {
+      auto h_a = make_input(m, k, rng);
+      std::vector<__half> h_out(static_cast<size_t>(m) * n);
+      const size_t out_bytes = h_out.size() * sizeof(__half);
+      void *d_a = nullptr, *d_out = nullptr;
+      CHECK_CUDA(cudaMalloc(&d_a, h_a.size() * sizeof(__half)));
+      CHECK_CUDA(cudaMalloc(&d_out, out_bytes));
+      CHECK_CUDA(cudaMemcpy(d_a, h_a.data(), h_a.size() * sizeof(__half),
+                            cudaMemcpyHostToDevice));
+      CHECK_CUDA(cudaDeviceSynchronize());
+      const void* wc[1] = {w.d_qpn8};
+      const void* ws_p[1] = {w.d_scales};
+      const void* wz[1] = {nullptr};
+      float gs[1] = {1.0f};
+      void* outs[1] = {d_out};
+      int32_t n_list[1] = {n};
+      OnecatDenseLinearExDesc ex{};
+      ex.a_fp16 = d_a;
+      ex.w_codes = wc;
+      ex.w_scales = ws_p;
+      ex.w_zeros = wz;
+      ex.global_scales = gs;
+      ex.outputs = outs;
+      ex.w_n_list = n_list;
+      ex.out_n_list = n_list;
+      ex.workspace = d_ws;
+      ex.workspace_bytes = ws_bytes;
+      ex.num_weights = 1;
+      ex.num_outs = 1;
+      ex.m = m;
+      ex.k = k;
+      ex.block_n = 1;
+      ex.block_k = k;
+      ex.weight_dtype = ONECAT_DTYPE_FP8_E4M3;
+      ex.layout = ONECAT_LAYOUT_FP8_QPN8;
+      CHECK_OK(onecat_dense_linear_ex(sess, &ex, stream));
+      CHECK_OK(onecat_session_sync(sess));
+      CHECK_CUDA(cudaMemcpy(h_out.data(), d_out, out_bytes, cudaMemcpyDeviceToHost));
+      verify_subset("dense_ex_fp8_rows_wide", h_out, h_a, w, m, 0, n, nullptr,
+                    2e-2, 2e-2);
+      CHECK_CUDA(cudaFree(d_a));
+      CHECK_CUDA(cudaFree(d_out));
+    }
+    w.destroy();
+  }
+
   // 5. INT8-QPN8 row-streamed DFlash2 shapes (m8_qkv split3, m8_o alpha=1/256, m8_fc K=25600)
   {
     struct Int8Case {

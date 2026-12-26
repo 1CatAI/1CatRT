@@ -20,6 +20,7 @@
 #include <atomic>
 #include <type_traits>
 
+#include "../common/target_arch.hpp"
 #include "fp8_rows_sm70.cuh"
 
 namespace onecat::sm70::dense_detail {
@@ -438,6 +439,13 @@ OnecatStatus launch_kernel(const Fp8RowsCall& call) {
       cmax(2 * kPieces * RT * 8 * 16,
            sum_tiles(RT, kWarps, Gated) * kWarps * (Gated ? 2 : 1) * 1024);
   static_assert(kSmem <= 88 * 1024);
+  // The slot of a direct push is static shared memory on top. Where a block
+  // cannot hold both (Turing: 12 warps from six row tiles, a push of eight),
+  // the older path takes the call.
+  constexpr size_t kStatic = PushWorld > 0 ? sizeof(uint32_t) : 0;
+  if constexpr (kSmem + kStatic > kMaxSmemPerBlockBytes) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   static std::atomic<uint32_t> devices{0u};
   if ((devices.load(std::memory_order_relaxed) >> call.device & 1u) == 0u) {
     const cudaError_t err = cudaFuncSetAttribute(
