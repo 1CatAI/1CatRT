@@ -91,6 +91,25 @@ impl PpCoordinator {
             };
             match reply {
                 StageStepReply::Standard { tokens, logprobs } => {
+                    if is_output_step {
+                        let b = step.input.num_seqs as usize;
+                        for (s, &tok) in tokens.iter().enumerate().take(b) {
+                            let slot = step.input.state_slots[s];
+                            let end = step.input.query_start_loc[s + 1] as usize;
+                            let last_pos = if end > 0 {
+                                step.input.positions[end - 1]
+                            } else {
+                                0
+                            };
+                            if slot >= 0 && last_pos >= 0 {
+                                self.suffix_drafter.append_at(
+                                    slot,
+                                    (last_pos as usize) + 1,
+                                    &[tok],
+                                );
+                            }
+                        }
+                    }
                     return Ok(PpStepResult {
                         accepted_per_seq: tokens.into_iter().map(|t| vec![t]).collect(),
                         logprobs: (!logprobs.is_empty()).then_some(logprobs),
@@ -120,8 +139,17 @@ impl PpCoordinator {
                             d.copy_from_slice(
                                 &drafts[s * DSPARK_BLOCK_SIZE..(s + 1) * DSPARK_BLOCK_SIZE],
                             );
-                            self.spec_slots[slot as usize].pending_drafts =
-                                Some((last_pos + 1, tokens[s], d));
+                            if last_pos >= 0 {
+                                self.suffix_drafter.append_at(
+                                    slot,
+                                    (last_pos as usize) + 1,
+                                    &[tokens[s]],
+                                );
+                            }
+                            let origin = self.suffix_drafter.refine_draft(slot, &mut d);
+                            let st = &mut self.spec_slots[slot as usize];
+                            st.pending_drafts = Some((last_pos + 1, tokens[s], d));
+                            st.pending_draft_origin = origin;
                         }
                     }
                     return Ok(PpStepResult {
@@ -218,8 +246,9 @@ impl PpCoordinator {
                         results[i] = pr.accepted_tokens;
                         verify_lens[i] = pr.verify_len;
                         if let Some(d) = pr.new_drafts {
-                            self.spec_slots[slot as usize].pending_drafts =
-                                Some((pos + (acc_cnt as i32), last_tok, d));
+                            let st = &mut self.spec_slots[slot as usize];
+                            st.pending_drafts = Some((pos + (acc_cnt as i32), last_tok, d));
+                            st.pending_draft_origin = pr.new_draft_origin;
                         }
                         self.dspark_rounds += 1;
                         self.dspark_accepted_tokens += acc_cnt as u64;
@@ -394,18 +423,26 @@ impl PpCoordinator {
                         let next_tok = acc_slice[acc_cnt - 1];
                         let known_blocks = self.known_blocks_for_seq(&step, orig_i);
 
+                        let raw_drafts = if new_drafts.len() == vb * DSPARK_BLOCK_SIZE {
+                            let mut d = [0i32; DSPARK_BLOCK_SIZE];
+                            d.copy_from_slice(
+                                &new_drafts
+                                    [s_idx * DSPARK_BLOCK_SIZE..(s_idx + 1) * DSPARK_BLOCK_SIZE],
+                            );
+                            Some(d)
+                        } else {
+                            None
+                        };
+                        let refined = self
+                            .finalize_verify_seq_drafts(slot, pos, mb_vk, acc_slice, raw_drafts);
                         {
                             let st = &mut self.spec_slots[slot as usize];
                             st.prune_unreached((pos as usize) + acc_cnt - 1, self.block_size);
                             self.maintenance
                                 .queue_kv_copies(st.drain_ready_copies(known_blocks));
-                            if new_drafts.len() == vb * DSPARK_BLOCK_SIZE {
-                                let mut d = [0i32; DSPARK_BLOCK_SIZE];
-                                d.copy_from_slice(
-                                    &new_drafts[s_idx * DSPARK_BLOCK_SIZE
-                                        ..(s_idx + 1) * DSPARK_BLOCK_SIZE],
-                                );
+                            if let Some((d, origin)) = refined {
                                 st.pending_drafts = Some((next_pos, next_tok, d));
+                                st.pending_draft_origin = origin;
                             }
                         }
 
@@ -481,6 +518,12 @@ impl PpCoordinator {
                     }
                 };
                 for (&orig_i, tok) in plain_indices.iter().zip(toks) {
+                    let slot = step.input.state_slots[orig_i];
+                    let pos = step.input.positions[orig_i];
+                    if slot >= 0 && pos >= 0 {
+                        self.suffix_drafter
+                            .append_at(slot, (pos as usize) + 1, &[tok]);
+                    }
                     results[orig_i] = vec![tok];
                 }
                 if let Some(sub_lps) = sub_lps {
@@ -562,6 +605,12 @@ impl PpCoordinator {
                 }
             };
             for (&orig_i, tok) in standard_indices.iter().zip(decoded) {
+                let slot = step.input.state_slots[orig_i];
+                let pos = step.input.positions[orig_i];
+                if slot >= 0 && pos >= 0 {
+                    self.suffix_drafter
+                        .append_at(slot, (pos as usize) + 1, &[tok]);
+                }
                 results[orig_i] = vec![tok];
             }
             if let Some(sub_lps) = sub_lps {

@@ -275,6 +275,17 @@ pub(super) fn pp_coordinator_loop(
         // Always allow DSpark5 at step granularity; `PpCoordinator::execute_step_multi` isolates
         // individual masked / logprobs sequences per-seq without stalling other seqs.
         let allow_dspark = true;
+        if pp_coord.hybrid_suffix_enabled() {
+            for (s, meta) in scheduled.seqs.iter().enumerate() {
+                if let Some(&slot) = scheduled.input.state_slots.get(s)
+                    && slot >= 0
+                    && !pp_coord.suffix_slot_matches_seq(slot, meta.seq_id)
+                    && let Some((prompt, generated)) = scheduler.active_seq_tokens(meta.seq_id)
+                {
+                    pp_coord.seed_suffix_slot(slot, meta.seq_id, prompt, generated);
+                }
+            }
+        }
         let step_offset = step_counter;
         step_counter = step_counter.wrapping_add(1);
 
@@ -430,6 +441,7 @@ pub(super) fn pp_coordinator_loop(
             }
         }
 
+        spec_telemetry.hybrid_suffix = pp_coord.hybrid_suffix_stats();
         update_stats(
             &shared,
             &scheduler,
