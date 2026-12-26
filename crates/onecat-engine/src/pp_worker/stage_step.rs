@@ -56,6 +56,8 @@ fn log_pp_prof(
     }
 }
 
+use crate::engine::host_state_slab::HostStateSlab;
+
 use super::adaptive_verify::{engram_pre_graph_key, resolve_step_graph_and_xfer, verify_graph_key};
 use super::ib_ring::PpIbRecvShared;
 use super::stage_step_spec::{
@@ -77,9 +79,12 @@ pub(super) fn execute_pp_rank_step(
     runner: &mut DeepseekV41Rank,
     graph_cache: &GraphCache,
     sb: &mut StageSamplerBufs,
+    state_slab: &mut Option<HostStateSlab>,
     async_state: &mut StageAsyncState,
     tp_barrier: &Barrier,
     recv_ok: &AtomicBool,
+    lockstep_failed_gen: &AtomicU64,
+    lockstep_gen: &mut u64,
     step_seq: u64,
     async_recv_gen: Option<u64>,
     ib_recv_shared: Option<&PpIbRecvShared>,
@@ -204,6 +209,19 @@ pub(super) fn execute_pp_rank_step(
                 }
             }
         }
+    }
+
+    if let Some(slab) = state_slab.as_mut() {
+        slab.execute_pp_step_ops(
+            runner,
+            &step.state_l2_demote_ops,
+            &step.state_l2_promote_ops,
+            world_size,
+            tp_barrier,
+            lockstep_failed_gen,
+            lockstep_gen,
+            stream,
+        )?;
     }
 
     if !step.restore_state_copies.is_empty() {
