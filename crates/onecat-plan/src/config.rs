@@ -4,8 +4,11 @@
 
 use std::path::PathBuf;
 
-use onecat_ops::OnecatKvCodec;
+use anyhow::{Result, bail};
+use onecat_ops::{DeviceInfo, OnecatKvCodec};
 use serde::{Deserialize, Serialize};
+
+use crate::topology::has_nvlink_p2p_topology;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +77,19 @@ fn default_true() -> bool {
     true
 }
 
+/// Which parts of the engine's state live in host RAM instead of VRAM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostMemory {
+    /// L2 pinned CPU RAM HiCache capacity in GiB (`0.0` disables L2 offload).
+    #[serde(default)]
+    pub hicache_cpu_gb: f32,
+    /// Keep the token embedding of the pipeline stage that holds it in host RAM (mapped, read over
+    /// UVA by the gather kernel) instead of VRAM. The plan resolves whether it applies; see
+    /// `SM70ExecutionPlan::embed_on_host`.
+    #[serde(default)]
+    pub embed_on_host: bool,
+}
+
 /// Strongly-typed 1Cat 2.0 Engine Configuration (25 fields; strictly <= 25).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
@@ -101,9 +117,9 @@ pub struct EngineConfig {
     pub repack_qpn2_on_load: bool,
     /// Speculative draft steps (0 disables; 1..=7 supports MTP4, DSpark5, DFlash2-7).
     pub mtp_steps: usize,
-    /// L2 pinned CPU RAM HiCache capacity in GiB (`0.0` disables L2 offload).
+    /// State kept in host RAM instead of VRAM (HiCache KV offload, token embedding).
     #[serde(default)]
-    pub hicache_cpu_gb: f32,
+    pub host_memory: HostMemory,
     /// Adaptive Speculative Decoding (dynamically adjusts active draft width `k` in `2..=mtp_steps`;
     /// `false` forces fixed `mtp_steps` for historical regression benchmarks).
     #[serde(default = "default_true")]
@@ -136,7 +152,7 @@ impl Default for EngineConfig {
             loader_threads: 2,
             repack_qpn2_on_load: true,
             mtp_steps: 4,
-            hicache_cpu_gb: 0.0,
+            host_memory: HostMemory::default(),
             spec_dynamic: true,
         }
     }
@@ -154,6 +170,71 @@ impl EngineConfig {
         } else {
             self.devices.clone()
         }
+    }
+
+    /// Whether `--devices` names the cards of every pipeline stage (`tp_size * pp_size` entries,
+    /// stage `s` on entries `s * tp_size ..`). Otherwise a process lists only its own stage's cards
+    /// (one stage per node) and cannot know the cards of the other stages.
+    pub fn lists_all_stages(&self) -> bool {
+        self.pp_size > 1 && self.resolved_devices().len() == self.world_size()
+    }
+
+    /// True when the plan is computed from the cards' total VRAM only (`total * gpu_memory_util`).
+    /// Every pipeline stage is its own process that plans the whole pipeline; a plan built on the
+    /// free VRAM each process measures would differ between them (layer split, KV blocks, context).
+    /// Each stage instead checks before loading that its own cards have free what it cannot run
+    /// without (`PpStagePlan::check_card_free`), which is less than the planned budget.
+    pub fn plans_from_total_vram(&self) -> bool {
+        self.pp_size > 1
+    }
+
+    /// The cards this process's pipeline stage runs on. When the list covers all stages, every
+    /// process plans from the whole list (so all arrive at the same layer split) and uses only
+    /// its own `tp_size` entries here; without pipeline parallelism it is the whole list.
+    pub fn stage_devices(&self) -> Result<Vec<i32>> {
+        let all = self.resolved_devices();
+        if !self.lists_all_stages() {
+            return Ok(all);
+        }
+        match all.chunks(self.tp_size).nth(self.pp_stage) {
+            Some(cards) => Ok(cards.to_vec()),
+            None => bail!(
+                "pp_stage {} is outside the {} pipeline stages",
+                self.pp_stage,
+                self.pp_size
+            ),
+        }
+    }
+
+    /// The card groups whose members exchange tensor-parallel collectives: one group per pipeline
+    /// stage when the list covers all stages, otherwise the whole list (no pipeline parallelism, or
+    /// only the cards of this process's stage). Topology (NVLink mesh) is judged inside each group,
+    /// never across stages.
+    pub fn tp_groups(&self) -> Vec<Vec<i32>> {
+        let all = self.resolved_devices();
+        if self.lists_all_stages() {
+            all.chunks(self.tp_size).map(<[i32]>::to_vec).collect()
+        } else {
+            vec![all]
+        }
+    }
+
+    /// Whether every tensor-parallel group of the plan is fully NVLink-meshed (or, for eight cards, a
+    /// 2x4 dual-island bridge, see `has_nvlink_p2p_topology`). A pipeline stage's
+    /// collectives run inside its own group, so a list that names the cards of all stages is judged
+    /// group by group: two stages that are each fully meshed (a DGX-1 style cube mesh) are meshed
+    /// although the cards of different stages are not connected to each other.
+    pub fn nvlink_full_mesh(&self, hw_infos: &[DeviceInfo]) -> bool {
+        if self.tp_size <= 1 {
+            return true;
+        }
+        self.tp_groups().iter().all(|group| {
+            let members: Vec<&DeviceInfo> = group
+                .iter()
+                .filter_map(|&id| hw_infos.iter().find(|h| h.device_id == id))
+                .collect();
+            has_nvlink_p2p_topology(&members, group)
+        })
     }
 
     pub fn effective_served_name(&self) -> String {
@@ -234,7 +315,9 @@ mod tests {
         assert_eq!(cfg.pp_size, 1);
         assert_eq!(cfg.prefill_chunk, 4096);
         assert!(cfg.enable_prefix_cache);
-        assert_eq!(cfg.hicache_cpu_gb, 0.0);
+        assert_eq!(cfg.host_memory, HostMemory::default());
+        assert_eq!(cfg.host_memory.hicache_cpu_gb, 0.0);
+        assert!(!cfg.host_memory.embed_on_host);
         assert!(cfg.spec_dynamic);
         assert_eq!(cfg.world_size(), 4);
         assert_eq!(cfg.resolved_devices(), vec![0, 1, 2, 3]);

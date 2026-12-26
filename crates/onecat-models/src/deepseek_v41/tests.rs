@@ -15,6 +15,8 @@ use onecat_weights::{LoadOptions, WeightArena};
 use crate::{ModelRunner, StepInput};
 
 use super::DeepseekV41Rank;
+use super::types::{dsv41_compress_ratio, dsv41_cut_is_legal, dsv41_is_kv_source};
+use super::weights::StageKvTopology;
 
 fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bool) -> Result<()> {
     let pack_root = std::env::var("ONECAT_TEST_PACK_DIR")
@@ -84,6 +86,8 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
                     chunk_bytes: 16 * 1024 * 1024,
                     repack_qpn2: false,
                     strict_plan: false,
+                    host_resident: Vec::new(),
+                    host_shared: Default::default(),
                 };
                 let arena = WeightArena::load_rank(
                     &sess,
@@ -95,8 +99,6 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
                 )?;
                 let mut runner =
                     DeepseekV41Rank::new_with_pp(&sess, arena, &model_cfg, &plan, rank, None)?;
-                // Same boundary as the PP worker. This isolated stage has no IB peer.
-                runner.set_pp_external_io(true);
                 if let Some(dp) = &dspark_path {
                     let loaded = runner.load_dspark(&sess, Some(&comm), dp, 4)?;
                     assert!(loaded, "DSpark5 sidecar must load on Stage 3");
@@ -329,4 +331,27 @@ fn bench_stage3_dspark5_and_verify6() -> Result<()> {
 #[ignore]
 fn bench_stage0_verify6() -> Result<()> {
     run_stage_verify6_and_dspark_bench("Stage0", 0, false)
+}
+
+/// The planner sizes a stage's KV from `dsv41_stage_comp_cache_ratios`; the runner allocates the
+/// caches `StageKvTopology` (the imported one) and `bind_stage_layers` (one per KV source in range)
+/// name. Both must agree for every stage that starts at a legal cut.
+#[test]
+fn planner_and_runner_agree_on_the_compressed_caches_of_every_stage() {
+    for first in (0..40).filter(|&layer| dsv41_cut_is_legal(layer)) {
+        for end in first + 1..=40 {
+            let topology = StageKvTopology::resolve(first, end, 40).unwrap();
+            let mut runner = topology.comp_cache_ratios;
+            runner.extend(
+                (first..end)
+                    .filter(|&layer| dsv41_is_kv_source(layer))
+                    .map(dsv41_compress_ratio),
+            );
+            assert_eq!(
+                runner,
+                onecat_plan::dsv41_stage_comp_cache_ratios(first, end),
+                "layers {first}..{end}"
+            );
+        }
+    }
 }

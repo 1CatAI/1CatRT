@@ -9,16 +9,18 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::{
-    DSPARK_VERIFY_K, DsparkDraftTicket, PP_RING_SLOTS, PdStageKvView,
+use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, PdStageKvView};
+use onecat_models::{
+    DraftTicket, PP_RING_SLOTS, PipelineStage, PipelineStageVisitor, StageBuilder,
+    visit_pipeline_stage,
 };
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
 };
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
-use onecat_weights::{LoadTimings, WeightArena};
-use tracing::info;
+use onecat_weights::{LoadTimings, SharedHostTensors, WeightArena};
+use tracing::{error, info};
 
 use crate::request::TokenLogprobInfo;
 
@@ -105,12 +107,12 @@ pub(super) enum StageRankReply {
         accepted_counts: Vec<i32>,
         accepted_tokens: Vec<i32>,
         logprobs: Vec<Option<TokenLogprobInfo>>,
-        ticket: DsparkDraftTicket,
+        ticket: DraftTicket,
     },
     PendingVerifyDsparkGreedy {
         verify_k: usize,
         input_token_ids: Vec<i32>,
-        ticket: DsparkDraftTicket,
+        ticket: DraftTicket,
     },
 }
 
@@ -251,7 +253,8 @@ impl LocalPpStagePool {
             );
         }
 
-        let devices = plan.devices.clone();
+        // The plan lists the cards of all stages; this stage runs on its own.
+        let devices = config.stage_devices()?;
         let world_size = devices.len();
         WeightArena::validate_pack(
             &config.pack_dir,
@@ -335,6 +338,8 @@ impl LocalPpStagePool {
         let tp_barrier = Arc::new(Barrier::new(world_size));
         let graph_abort = Arc::new(AtomicBool::new(false));
         let recv_ok = Arc::new(AtomicBool::new(true));
+        // The stage's ranks are threads of this process: a host tensor they all hold alike is pinned once.
+        let host_shared = Arc::new(SharedHostTensors::default());
         let (init_tx, init_rx) = std_mpsc::channel::<Result<StageRankInit>>();
         let cmd_bus = Arc::new(StageCmdBus::new(world_size));
         let (all_done_tx, done_rx) = std_mpsc::channel::<RankDone>();
@@ -349,40 +354,28 @@ impl LocalPpStagePool {
             let recv_shared = ib_recv_shared.clone();
             let cmd_bus_c = Arc::clone(&cmd_bus);
             let done_tx = all_done_tx.clone();
-
-            let cfg_c = config.clone();
-            let dspark_dir = dspark_dir.clone();
-            let mcfg_c = model_cfg.clone();
-            let plan_c = plan.clone();
-            let barrier_c = Arc::clone(&tp_barrier);
-            let abort_c = Arc::clone(&graph_abort);
-            let recv_ok_c = Arc::clone(&recv_ok);
-            let init_tx_c = init_tx.clone();
-
-            let h = thread::Builder::new()
-                .name(format!("onecat-pp{}-r{rank}", config.pp_stage))
-                .spawn(move || {
-                    stage_rank_worker_main(
-                        rank,
-                        world_size,
-                        sess,
-                        tp_comm,
-                        dcp_comm,
-                        send_comm,
-                        send_stream,
-                        recv_shared,
-                        cfg_c,
-                        dspark_dir,
-                        mcfg_c,
-                        plan_c,
-                        barrier_c,
-                        abort_c,
-                        recv_ok_c,
-                        init_tx_c,
-                        cmd_bus_c,
-                        done_tx,
-                    );
-                })
+            let visitor = SpawnRank {
+                rank,
+                world_size,
+                sess,
+                tp_comm,
+                dcp_comm,
+                send_comm,
+                send_stream,
+                recv_shared,
+                config: config.clone(),
+                dspark_dir: dspark_dir.clone(),
+                model_cfg: model_cfg.clone(),
+                plan: plan.clone(),
+                tp_barrier: Arc::clone(&tp_barrier),
+                graph_abort: Arc::clone(&graph_abort),
+                recv_ok: Arc::clone(&recv_ok),
+                host_shared: Arc::clone(&host_shared),
+                init_tx: init_tx.clone(),
+                cmd_bus: cmd_bus_c,
+                done_tx,
+            };
+            let h = visit_pipeline_stage(model_cfg, visitor)?
                 .with_context(|| format!("failed to spawn PP stage rank {rank} thread"))?;
             threads.push(h);
         }
@@ -618,8 +611,78 @@ impl Drop for LocalPpStagePool {
     }
 }
 
+/// Everything one rank thread needs; the model family's runner type is learned from the visitor
+/// call, so the engine names neither a family nor a runner.
+struct SpawnRank {
+    rank: usize,
+    world_size: usize,
+    sess: Session,
+    tp_comm: Option<Comm>,
+    dcp_comm: Option<Comm>,
+    send_comm: Option<Comm>,
+    send_stream: Option<Stream>,
+    recv_shared: Option<Arc<PpIbRecvShared>>,
+    config: EngineConfig,
+    dspark_dir: Option<std::path::PathBuf>,
+    model_cfg: ModelConfig,
+    plan: SM70ExecutionPlan,
+    tp_barrier: Arc<Barrier>,
+    graph_abort: Arc<AtomicBool>,
+    recv_ok: Arc<AtomicBool>,
+    host_shared: Arc<SharedHostTensors>,
+    init_tx: std_mpsc::Sender<Result<StageRankInit>>,
+    cmd_bus: Arc<StageCmdBus>,
+    done_tx: std_mpsc::Sender<RankDone>,
+}
+
+impl PipelineStageVisitor for SpawnRank {
+    type Output = std::io::Result<JoinHandle<()>>;
+
+    fn visit<R: PipelineStage + 'static>(self, build: StageBuilder<R>) -> Self::Output {
+        thread::Builder::new()
+            .name(format!("onecat-pp{}-r{}", self.config.pp_stage, self.rank))
+            .spawn(move || {
+                stage_rank_worker_main::<R>(
+                    self.rank,
+                    self.world_size,
+                    self.sess,
+                    self.tp_comm,
+                    self.dcp_comm,
+                    self.send_comm,
+                    self.send_stream,
+                    self.recv_shared,
+                    self.config,
+                    self.dspark_dir,
+                    self.model_cfg,
+                    self.plan,
+                    self.tp_barrier,
+                    self.graph_abort,
+                    self.recv_ok,
+                    self.host_shared,
+                    self.init_tx,
+                    self.cmd_bus,
+                    self.done_tx,
+                    build,
+                );
+            })
+    }
+}
+
+fn new_stage_async_state(sess: &Session) -> Result<StageAsyncState> {
+    Ok(StageAsyncState {
+        ev_prep_done: Event::new(sess, false)?,
+        ev_verify_done: Event::new(sess, false)?,
+        ev_vtoks_ready: Event::new(sess, false)?,
+        ev_compute_done: [Event::new(sess, false)?, Event::new(sess, false)?],
+        ev_send_done: [Event::new(sess, false)?, Event::new(sess, false)?],
+        ring_tracker: PpRingSlotTracker::default(),
+        prep_pending: false,
+        radix_replica: StageRadixReplica::default(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-fn stage_rank_worker_main(
+fn stage_rank_worker_main<R: PipelineStage>(
     rank: usize,
     world_size: usize,
     sess: Session,
@@ -635,9 +698,11 @@ fn stage_rank_worker_main(
     tp_barrier: Arc<Barrier>,
     graph_abort: Arc<AtomicBool>,
     recv_ok: Arc<AtomicBool>,
+    host_shared: Arc<SharedHostTensors>,
     init_tx: std_mpsc::Sender<Result<StageRankInit>>,
     cmd_bus: Arc<StageCmdBus>,
     done_tx: std_mpsc::Sender<RankDone>,
+    build_runner: StageBuilder<R>,
 ) {
     let init_res = stage_rank_init(
         rank,
@@ -645,45 +710,36 @@ fn stage_rank_worker_main(
         &sess,
         tp_comm.as_ref(),
         dcp_comm,
-        pp_send_comm,
         &config,
         dspark_dir.as_deref(),
         &model_cfg,
         &plan,
         &tp_barrier,
         &graph_abort,
-    );
-    let (mut runner, graph_cache, mut sampler_bufs, report) = match init_res {
-        Ok(ok) => ok,
-        Err(e) => {
-            if let Some(ref shared) = ib_recv_shared {
-                shared.abort(&e.to_string());
+        &host_shared,
+        build_runner,
+    )
+    .and_then(|init| Ok((init, new_stage_async_state(&sess)?)));
+    let ((mut runner, graph_cache, mut sampler_bufs, mut transport, report), mut async_state) =
+        match init_res {
+            Ok(ok) => ok,
+            Err(e) => {
+                // Logged here, before anything of the stage is torn down: destroying a link
+                // communicator blocks until the peer stage destroys its end too.
+                error!(
+                    pp_stage = config.pp_stage,
+                    rank,
+                    error = format!("{e:#}"),
+                    "PP stage rank init failed"
+                );
+                if let Some(ref shared) = ib_recv_shared {
+                    shared.abort(&e.to_string());
+                }
+                let _ = init_tx.send(Err(e));
+                return;
             }
-            let _ = init_tx.send(Err(e));
-            return;
-        }
-    };
-    let mut async_state = match (|| -> Result<StageAsyncState> {
-        Ok(StageAsyncState {
-            ev_prep_done: Event::new(&sess, false)?,
-            ev_verify_done: Event::new(&sess, false)?,
-            ev_vtoks_ready: Event::new(&sess, false)?,
-            ev_compute_done: [Event::new(&sess, false)?, Event::new(&sess, false)?],
-            ev_send_done: [Event::new(&sess, false)?, Event::new(&sess, false)?],
-            ring_tracker: PpRingSlotTracker::default(),
-            prep_pending: false,
-            radix_replica: StageRadixReplica::default(),
-        })
-    })() {
-        Ok(st) => st,
-        Err(e) => {
-            if let Some(ref shared) = ib_recv_shared {
-                shared.abort(&e.to_string());
-            }
-            let _ = init_tx.send(Err(e));
-            return;
-        }
-    };
+        };
+    transport.attach_send_comm(pp_send_comm);
     if init_tx.send(Ok(report)).is_err() {
         return;
     }
@@ -706,6 +762,7 @@ fn stage_rank_worker_main(
                     &sess,
                     tp_comm.as_ref(),
                     &mut runner,
+                    &transport,
                     &graph_cache,
                     &mut sampler_bufs,
                     &mut async_state,
