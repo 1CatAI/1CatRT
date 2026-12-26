@@ -621,16 +621,20 @@ pub(super) fn load_mistral5_weights(
         "model.embed_tokens.weight",
     ]
     .into_iter()
-    .find(|k| arena.has(k))
-    .ok_or_else(|| anyhow::anyhow!("Mistral5 missing embedding table in WeightArena"))?;
-    let mut embed = VocabParallelEmbed::resolve_from_arena(
-        &arena,
-        embed_key,
-        vocab_size,
-        hidden_size,
-        rank,
-        tp_size,
-    )?;
+    .find(|k| arena.has(k));
+    let mut embed = if let Some(ek) = embed_key {
+        VocabParallelEmbed::resolve_from_arena(&arena, ek, vocab_size, hidden_size, rank, tp_size)?
+    } else if std::env::var("ONECAT_HOST_EMBED").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    }) {
+        let dev_ptr = super::vision::load_host_mapped_embed(vocab_size, hidden_size, rank)?;
+        VocabParallelEmbed::from_raw_ptr(dev_ptr, vocab_size, hidden_size, rank, tp_size)
+    } else {
+        anyhow::bail!("Mistral5 missing embedding table in WeightArena");
+    };
     let mtp_cap = if plan.mtp_steps > 0 {
         plan.mtp_steps.clamp(1, 3)
     } else {

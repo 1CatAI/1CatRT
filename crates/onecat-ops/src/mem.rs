@@ -261,6 +261,8 @@ impl From<Option<DeviceMutPtr>> for DeviceMutPtr {
 // PinnedBuf<T> (RAII page-locked host memory via onecat_pinned_alloc/free)
 // ============================================================================
 
+pub use onecat_sys::os::HostMappedRegion;
+
 /// Page-locked (pinned) host buffer backed by `cudaMallocHost` via `onecat_pinned_alloc`.
 pub struct PinnedBuf<T: Copy + Send> {
     ptr: *mut T,

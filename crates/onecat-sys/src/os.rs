@@ -242,3 +242,104 @@ pub fn set_tcp_busy_poll(stream: &TcpStream, usecs: i32) -> bool {
         false
     }
 }
+
+/// Pinned, CUDA UVA host-mapped allocation (`cudaHostAllocPortable | cudaHostAllocMapped`).
+/// Lives in `onecat-sys` so upper crates can map shared weights in host RAM with zero `unsafe`.
+pub struct HostMappedRegion {
+    host_ptr: *mut u8,
+    dev_ptr: *mut libc::c_void,
+    len: usize,
+}
+
+unsafe impl Send for HostMappedRegion {}
+unsafe impl Sync for HostMappedRegion {}
+
+impl HostMappedRegion {
+    /// Allocates `bytes` of portable mapped pinned host memory via `libcudart.so.12`.
+    pub fn alloc(bytes: usize) -> std::io::Result<Self> {
+        type CudaHostAllocFn =
+            unsafe extern "C" fn(*mut *mut libc::c_void, usize, libc::c_uint) -> libc::c_int;
+        type CudaHostGetDevPtrFn = unsafe extern "C" fn(
+            *mut *mut libc::c_void,
+            *mut libc::c_void,
+            libc::c_uint,
+        ) -> libc::c_int;
+        const CUDA_HOST_ALLOC_PORTABLE_MAPPED: libc::c_uint = 0x03;
+
+        if bytes == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "HostMappedRegion::alloc called with 0 bytes",
+            ));
+        }
+        let mut host_ptr: *mut libc::c_void = ptr::null_mut();
+        let mut dev_ptr: *mut libc::c_void = ptr::null_mut();
+        unsafe {
+            let handle = libc::dlopen(
+                c"libcudart.so.12".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_GLOBAL,
+            );
+            let scope = if handle.is_null() {
+                libc::RTLD_DEFAULT
+            } else {
+                handle
+            };
+            let p_alloc = libc::dlsym(scope, c"cudaHostAlloc".as_ptr());
+            let p_gdp = libc::dlsym(scope, c"cudaHostGetDevicePointer".as_ptr());
+            if p_alloc.is_null() || p_gdp.is_null() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "cudaHostAlloc/cudaHostGetDevicePointer symbols not found",
+                ));
+            }
+            let cuda_host_alloc: CudaHostAllocFn = std::mem::transmute(p_alloc);
+            let cuda_host_get_dev_ptr: CudaHostGetDevPtrFn = std::mem::transmute(p_gdp);
+            let rc = cuda_host_alloc(&mut host_ptr, bytes, CUDA_HOST_ALLOC_PORTABLE_MAPPED);
+            if rc != 0 || host_ptr.is_null() {
+                return Err(std::io::Error::other(format!(
+                    "cudaHostAlloc failed rc={rc} bytes={bytes}"
+                )));
+            }
+            let rc2 = cuda_host_get_dev_ptr(&mut dev_ptr, host_ptr, 0);
+            if rc2 != 0 || dev_ptr.is_null() {
+                return Err(std::io::Error::other(format!(
+                    "cudaHostGetDevicePointer failed rc={rc2}"
+                )));
+            }
+        }
+        Ok(Self {
+            host_ptr: host_ptr.cast::<u8>(),
+            dev_ptr,
+            len: bytes,
+        })
+    }
+
+    /// Returns a mutable host slice for `[offset..offset + len]`.
+    pub fn as_mut_slice_at(&mut self, offset: usize, len: usize) -> std::io::Result<&mut [u8]> {
+        let end = offset.checked_add(len).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "slice range overflow")
+        })?;
+        if end > self.len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "slice range out of bounds",
+            ));
+        }
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.host_ptr.add(offset), len) })
+    }
+
+    /// Returns the CUDA device pointer corresponding to byte `offset` in this mapping.
+    pub fn device_ptr_at(&self, offset: usize) -> std::io::Result<*const libc::c_void> {
+        if offset > self.len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "device pointer offset out of bounds",
+            ));
+        }
+        Ok(unsafe {
+            (self.dev_ptr.cast::<u8>())
+                .add(offset)
+                .cast::<libc::c_void>()
+        })
+    }
+}

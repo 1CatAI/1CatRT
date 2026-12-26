@@ -161,17 +161,25 @@ fn compute_warmup_vram_reserve(
     } else {
         0
     };
+    let skip_opt = std::env::var("ONECAT_MISTRAL5_SKIP_OPT_WARMUP").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    });
     let est_m8 = estimate_static_m8_bytes(
         weights,
         StaticM8Dims::from_model_cfg(model_cfg, tp_size, rank),
     );
-    let static_m8_res =
-        if est_m8 > 0 && pre_kv_free >= est_m8.saturating_add(MIN_FREE_AFTER_STATIC_M8) {
-            est_m8.next_multiple_of(MIB)
-        } else {
-            0
-        };
-    let qpn_lm_res = if lm_active && weights.lm_head_weight.as_fp16_ptr().is_some() {
+    let static_m8_res = if !skip_opt
+        && est_m8 > 0
+        && pre_kv_free >= est_m8.saturating_add(MIN_FREE_AFTER_STATIC_M8)
+    {
+        est_m8.next_multiple_of(MIB)
+    } else {
+        0
+    };
+    let qpn_lm_res = if !skip_opt && lm_active && weights.lm_head_weight.as_fp16_ptr().is_some() {
         let (q8, q4) = qpn8_qpn4_bytes(weights.vocab_local, hidden as i32);
         let rem = pre_kv_free.saturating_sub(static_m8_res);
         if q8 > 0 && rem >= q8.saturating_add(2 * GIB) {
@@ -187,6 +195,16 @@ fn compute_warmup_vram_reserve(
     } else {
         0
     };
+    tracing::info!(
+        rank,
+        pre_kv_free_mb = pre_kv_free / MIB,
+        down_rep_mb = down_rep_res / MIB,
+        est_m8_mb = est_m8 / MIB,
+        static_m8_mb = static_m8_res / MIB,
+        qpn_lm_mb = qpn_lm_res / MIB,
+        skip_opt,
+        "mistral5 warmup VRAM reserve breakdown"
+    );
     down_rep_res + static_m8_res + qpn_lm_res
 }
 
@@ -207,7 +225,7 @@ impl Mistral5Rank {
         let num_dsa_layers = blocks.iter().filter(|b| !b.is_gdp).count();
 
         let stream = sess.compute_stream();
-        let vision = Mistral5VisionState::from_arena(&arena, tp)?;
+        let vision = Mistral5VisionState::from_arena(&arena, tp, rank)?;
         let has_vision = vision.has_vision();
         let weights =
             weights::load_mistral5_weights(sess, arena, model_cfg, plan, &blocks, rank, stream)?;

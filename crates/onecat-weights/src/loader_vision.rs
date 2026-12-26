@@ -25,26 +25,59 @@ pub(crate) struct VisionDrop {
     pub skips: Vec<(u64, u64)>,
 }
 
-/// Removes the vision tensors from `m`, and closes every aligned run of the arena that holds
-/// only vision tensors and lies wholly inside the replicated prefix or wholly after it: later
+pub(crate) fn is_mtp_tensor(name: &str) -> bool {
+    name.starts_with("mtp.") || name.contains(".mtp.")
+}
+
+pub(crate) fn is_embed_tensor(name: &str) -> bool {
+    matches!(
+        name,
+        "embed_tokens.weight" | "tok_embeddings.weight" | "model.embed_tokens.weight"
+    )
+}
+
+pub(crate) fn skip_mtp_switched_on() -> bool {
+    std::env::var("ONECAT_SKIP_MTP").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+pub(crate) fn host_embed_switched_on() -> bool {
+    std::env::var("ONECAT_HOST_EMBED").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+/// Removes tensors matching `pred` from `m`, and closes every aligned run of the arena that holds
+/// only removed tensors and lies wholly inside the replicated prefix or wholly after it: later
 /// tensors move down, and the arena, the replicated prefix and this rank's data offset shrink.
-pub(crate) fn drop_vision(m: &mut OnecwManifest, data_bytes: u64) -> VisionDrop {
-    let mut vis: Vec<(u64, u64)> = m
+pub(crate) fn drop_matching(
+    m: &mut OnecwManifest,
+    data_bytes: u64,
+    pred: impl Fn(&str) -> bool,
+) -> VisionDrop {
+    let mut dropped: Vec<(u64, u64)> = m
         .tensors
         .iter()
-        .filter(|t| is_vision_tensor(&t.name))
+        .filter(|t| pred(&t.name))
         .map(|t| (t.offset, t.offset + t.nbytes))
         .collect();
-    if vis.is_empty() {
+    if dropped.is_empty() {
         return VisionDrop::default();
     }
-    vis.sort_unstable();
+    dropped.sort_unstable();
     let mut out = VisionDrop {
-        tensors: vis.len(),
-        tensor_bytes: vis.iter().map(|v| v.1 - v.0).sum(),
+        tensors: dropped.len(),
+        tensor_bytes: dropped.iter().map(|v| v.1 - v.0).sum(),
         ..VisionDrop::default()
     };
-    m.tensors.retain(|t| !is_vision_tensor(&t.name));
+    m.tensors.retain(|t| !pred(&t.name));
     let align = |x: u64| x.div_ceil(ONECW_TENSOR_ALIGN) * ONECW_TENSOR_ALIGN;
     let clear = |lo: u64, hi: u64| {
         !m.tensors
@@ -53,7 +86,7 @@ pub(crate) fn drop_vision(m: &mut OnecwManifest, data_bytes: u64) -> VisionDrop 
     };
     // Merge into runs that no other tensor interrupts.
     let mut runs: Vec<(u64, u64)> = Vec::new();
-    for (lo, hi) in vis {
+    for (lo, hi) in dropped {
         match runs.last_mut() {
             Some(r) if clear(r.0, align(hi.max(r.1))) => r.1 = align(hi.max(r.1)),
             _ => runs.push((lo, align(hi))),
@@ -86,20 +119,37 @@ pub(crate) fn drop_vision(m: &mut OnecwManifest, data_bytes: u64) -> VisionDrop 
     out
 }
 
-/// `drop_vision` when `ONECAT_VISION` switches vision off (logged), else nothing.
+/// Removes the vision tensors from `m`, closing aligned vision-only runs.
+#[allow(dead_code)]
+pub(crate) fn drop_vision(m: &mut OnecwManifest, data_bytes: u64) -> VisionDrop {
+    drop_matching(m, data_bytes, is_vision_tensor)
+}
+
+/// Drops vision (`ONECAT_VISION=0`), MTP (`ONECAT_SKIP_MTP=1`), and/or `embed_tokens`
+/// (`ONECAT_HOST_EMBED=1`) tensors in one pass.
 pub(crate) fn drop_for_load(m: &mut OnecwManifest, data_bytes: u64, rank: usize) -> VisionDrop {
-    if vision_switched_on() {
+    let drop_vis = !vision_switched_on();
+    let drop_mtp = skip_mtp_switched_on();
+    let drop_emb = host_embed_switched_on();
+    if !drop_vis && !drop_mtp && !drop_emb {
         return VisionDrop::default();
     }
-    let d = drop_vision(m, data_bytes);
+    let d = drop_matching(m, data_bytes, |name| {
+        (drop_vis && is_vision_tensor(name))
+            || (drop_mtp && is_mtp_tensor(name))
+            || (drop_emb && is_embed_tensor(name))
+    });
     if d.tensors > 0 {
         tracing::info!(
             rank,
+            drop_vis,
+            drop_mtp,
+            drop_emb,
             tensors = d.tensors,
             tensor_gb = format_args!("{:.3}", d.tensor_bytes as f64 / 1e9),
             freed_gb = format_args!("{:.3}", d.freed as f64 / 1e9),
             runs_skipped = d.skips.len(),
-            "vision off (ONECAT_VISION): vision tensors left out of the weight arena"
+            "dropped optional tensors from weight arena (ONECAT_VISION / ONECAT_SKIP_MTP / ONECAT_HOST_EMBED)"
         );
     }
     d

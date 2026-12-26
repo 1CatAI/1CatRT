@@ -76,8 +76,9 @@ pub(super) struct Mistral5VisionState {
 }
 
 impl Mistral5VisionState {
-    /// Auto-initializes Mistral 5 Pixtral vision tower from `arena` if vision tensors are present.
-    pub(super) fn from_arena(arena: &WeightArena, tp_size: usize) -> Result<Self> {
+    /// Auto-initializes Mistral 5 Pixtral vision tower from `arena` if present, or from pinned
+    /// UVA host-mapped RAM when `ONECAT_HOST_VISION=1` (0 B GPU VRAM for weights).
+    pub(super) fn from_arena(arena: &WeightArena, tp_size: usize, rank: usize) -> Result<Self> {
         let cfg = PixtralVisionConfig {
             num_attention_heads: 16,
             patch_size: PIXTRAL_DEFAULT_PATCH_SIZE,
@@ -86,7 +87,22 @@ impl Mistral5VisionState {
             rope_theta: PIXTRAL_DEFAULT_ROPE_THETA,
             norm_eps: PIXTRAL_DEFAULT_NORM_EPS,
         };
-        let tower = PixtralVisionTower::from_arena(arena, tp_size, &cfg)?;
+        let host_vis = std::env::var("ONECAT_HOST_VISION").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        });
+        let tower = match PixtralVisionTower::from_arena(arena, tp_size, &cfg)? {
+            Some(t) => Some(t),
+            None if host_vis => {
+                let pack_dir = std::env::var("ONECAT_HOST_EMBED_PACK")
+                    .or_else(|_| std::env::var("ONECAT_HOST_VISION_PACK"))
+                    .map_err(|_| anyhow::anyhow!("ONECAT_HOST_VISION=1 requires ONECAT_HOST_EMBED_PACK or ONECAT_HOST_VISION_PACK"))?;
+                load_host_mapped_pixtral(std::path::Path::new(&pack_dir), rank, tp_size, &cfg)?
+            }
+            None => None,
+        };
         Ok(Self {
             tower,
             ws: PixtralWorkspace::default(),
@@ -363,4 +379,199 @@ mod tests {
         let out = extract_pixtral_patch_positions(&pos, 2, 2).unwrap();
         assert_eq!(out, vec![-1, -1, 1, 2]);
     }
+}
+
+/// Loads Mistral 5 Pixtral vision weights from `.1cw` files into pinned UVA host-mapped memory
+/// (`cudaHostAllocMapped | cudaHostAllocPortable`) so GPU weight VRAM cost is 0 B while text
+/// inference keeps the full KV pool and image requests still execute over TB3.
+fn read_onecw_header(p: &std::path::Path) -> Result<(std::fs::File, u64, serde_json::Value)> {
+    use anyhow::Context;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut f =
+        std::fs::File::open(p).with_context(|| format!("failed to open {}", p.display()))?;
+    let mut hdr = [0u8; 80];
+    f.read_exact(&mut hdr)?;
+    let m_off = u64::from_le_bytes(hdr[16..24].try_into().context("bad manifest offset")?);
+    let m_bytes = u64::from_le_bytes(hdr[24..32].try_into().context("bad manifest size")?);
+    let d_off = u64::from_le_bytes(hdr[32..40].try_into().context("bad data offset")?);
+    f.seek(SeekFrom::Start(m_off))?;
+    let mut mb = vec![0u8; m_bytes as usize];
+    f.read_exact(&mut mb)?;
+    let m: serde_json::Value = serde_json::from_slice(&mb)?;
+    Ok((f, d_off, m))
+}
+
+/// Shared UVA host-mapped FP16 embedding table (`cudaHostAllocMapped | cudaHostAllocPortable`).
+/// Keeps `embed_tokens.weight` in pinned system RAM so all TP ranks read rows directly over the
+/// host PCIe link with zero GPU VRAM cost and full CUDA-Graph compatibility.
+pub(super) fn load_host_mapped_embed(
+    vocab_size: i32,
+    hidden_size: i32,
+    rank: usize,
+) -> Result<DevicePtr> {
+    use anyhow::Context;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Clone, Copy)]
+    struct SharedEmbed {
+        dev_ptr: usize,
+        bytes: usize,
+    }
+    static SHARED: OnceLock<SharedEmbed> = OnceLock::new();
+    static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+    let expected_bytes = (vocab_size as usize) * (hidden_size as usize) * 2;
+    if let Some(s) = SHARED.get() {
+        anyhow::ensure!(
+            s.bytes == expected_bytes,
+            "host-mapped embed size mismatch: {} != {}",
+            s.bytes,
+            expected_bytes
+        );
+        return Ok(DevicePtr::from_raw(s.dev_ptr as *const std::ffi::c_void));
+    }
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = SHARED.get() {
+        return Ok(DevicePtr::from_raw(s.dev_ptr as *const std::ffi::c_void));
+    }
+    let pack_dir = std::env::var("ONECAT_HOST_EMBED_PACK")
+        .context("ONECAT_HOST_EMBED=1 requires ONECAT_HOST_EMBED_PACK=<path-to-pack-dir>")?;
+    let rank0_path = std::path::Path::new(&pack_dir).join("rank0.1cw");
+    let t0 = std::time::Instant::now();
+    let (mut f, data_off, m_json) = read_onecw_header(&rank0_path)?;
+    let tensor = m_json["tensors"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().find(|t| {
+                matches!(
+                    t["name"].as_str(),
+                    Some(
+                        "embed_tokens.weight"
+                            | "tok_embeddings.weight"
+                            | "model.embed_tokens.weight"
+                    )
+                )
+            })
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!("embed_tokens.weight not found in {}", rank0_path.display())
+        })?;
+    let t_off = tensor["offset"].as_u64().context("missing tensor offset")?;
+    let t_bytes = tensor["nbytes"].as_u64().context("missing tensor nbytes")? as usize;
+    anyhow::ensure!(
+        t_bytes == expected_bytes,
+        "embed_tokens.weight byte mismatch: file={t_bytes} expected={expected_bytes}"
+    );
+    let mut region = onecat_ops::mem::HostMappedRegion::alloc(expected_bytes)
+        .context("HostMappedRegion::alloc embed_tokens failed")?;
+    f.seek(SeekFrom::Start(data_off + t_off))?;
+    f.read_exact(region.as_mut_slice_at(0, expected_bytes)?)?;
+    let dev_ptr = region.device_ptr_at(0)?;
+    let _ = SHARED.set(SharedEmbed {
+        dev_ptr: dev_ptr as usize,
+        bytes: expected_bytes,
+    });
+    tracing::info!(
+        rank,
+        bytes_mb = expected_bytes / (1024 * 1024),
+        elapsed_s = format_args!("{:.2}", t0.elapsed().as_secs_f64()),
+        "loaded shared UVA host-mapped embed_tokens.weight (0 B GPU VRAM)"
+    );
+    Ok(DevicePtr::from_raw(dev_ptr))
+}
+
+fn load_host_mapped_pixtral(
+    pack_dir: &std::path::Path,
+    rank: usize,
+    tp_size: usize,
+    cfg: &PixtralVisionConfig,
+) -> Result<Option<PixtralVisionTower>> {
+    use anyhow::Context;
+    use std::collections::HashMap;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let is_vis = |name: &str| {
+        name.starts_with("vision_encoder.")
+            || name.starts_with("patch_merger.")
+            || name.starts_with("pre_mm_projector_norm.")
+            || name.starts_with("vision_language_adapter.")
+    };
+    let rank0_path = pack_dir.join("rank0.1cw");
+    let rank_path = pack_dir.join(format!("rank{rank}.1cw"));
+    let (mut f0, d0, m0) = read_onecw_header(&rank0_path)?;
+    let (mut fr, dr, mr) = if rank == 0 {
+        (std::fs::File::open(&rank0_path)?, d0, m0.clone())
+    } else {
+        read_onecw_header(&rank_path)?
+    };
+    let base_r = mr["file_data_offset_in_arena"].as_u64().unwrap_or(0);
+    let arr = mr["tensors"].as_array().context("missing tensors array")?;
+    let mut entries: Vec<(String, Vec<i64>, u64, usize, bool)> = Vec::new();
+    let mut total_aligned = 0usize;
+    for t in arr {
+        let name = t["name"].as_str().unwrap_or("");
+        if !is_vis(name) {
+            continue;
+        }
+        let shape: Vec<i64> = t["shape"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
+            .unwrap_or_default();
+        let off = t["offset"].as_u64().unwrap_or(0);
+        let nbytes = t["nbytes"].as_u64().unwrap_or(0) as usize;
+        let from_r0 = rank == 0 || off < base_r;
+        total_aligned += nbytes.div_ceil(256) * 256;
+        entries.push((name.to_string(), shape, off, nbytes, from_r0));
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+
+    let t0 = std::time::Instant::now();
+    let mut region = onecat_ops::mem::HostMappedRegion::alloc(total_aligned)
+        .context("HostMappedRegion::alloc vision failed")?;
+    let r0_offs: HashMap<&str, u64> = m0["tensors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| Some((t["name"].as_str()?, t["offset"].as_u64()?)))
+        .collect();
+    let mut cursor = 0usize;
+    let mut table: HashMap<String, (Vec<i64>, DevicePtr)> = HashMap::with_capacity(entries.len());
+    for (name, shape, off, nbytes, from_r0) in entries {
+        let dst = region.as_mut_slice_at(cursor, nbytes)?;
+        if from_r0 {
+            let o0 = *r0_offs.get(name.as_str()).unwrap_or(&off);
+            f0.seek(SeekFrom::Start(d0 + o0))?;
+            f0.read_exact(dst)?;
+        } else {
+            fr.seek(SeekFrom::Start(dr + (off - base_r)))?;
+            fr.read_exact(dst)?;
+        }
+        let ptr = region.device_ptr_at(cursor)?;
+        table.insert(name, (shape, DevicePtr::from_raw(ptr)));
+        cursor += nbytes.div_ceil(256) * 256;
+    }
+
+    tracing::info!(
+        rank,
+        tensors = table.len(),
+        bytes_mb = total_aligned / (1024 * 1024),
+        elapsed_s = format_args!("{:.2}", t0.elapsed().as_secs_f64()),
+        "loaded Pixtral vision tower into UVA host-mapped RAM (0 B GPU VRAM for weights)"
+    );
+    PixtralVisionTower::from_tensor_lookup(
+        tp_size,
+        cfg,
+        |name| {
+            table
+                .get(name)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing host-mapped vision tensor {name}"))
+        },
+        |name| table.contains_key(name),
+    )
+    .map(Some)
 }
