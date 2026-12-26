@@ -136,13 +136,13 @@ curl -fsS http://127.0.0.1:18000/v1/chat/completions \
 
 安装到用户目录时，将上面的 `sudo bash -s -- --version 2.1.0` 换成 `bash -s -- --version 2.1.0 --user`，并将 `~/.local/bin` 加入 `PATH`。已安装 CUDA 12 运行库的主机可追加 `--thin` 使用精简包。下载 Ubuntu 安装包后可执行 `sudo apt install ./1catrt_2.1.0_amd64.deb`。
 
-**Docker** · 在 v2.1.0 源码根目录执行。
+**Docker** · 四张 V100 示例。`latest` 跟随 `main` 更新。
 
 ```bash
-docker build -f docker/Dockerfile.v2 -t 1catrt:2.1.0 .
+docker pull ghcr.io/1catai/1catrt:latest
 docker run --gpus all --ipc=host -p 127.0.0.1:18000:18000 \
   -v /models:/models:ro -v ~/.cache/1cat:/var/cache/onecat \
-  1catrt:2.1.0 serve --host 0.0.0.0 --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
+  ghcr.io/1catai/1catrt:latest serve --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
 ```
 
 [单卡 Compose 与 GHCR 部署](docs/sm70_deployment_guide.md)

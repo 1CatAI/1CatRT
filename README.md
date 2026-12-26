@@ -136,13 +136,13 @@ curl -fsS http://127.0.0.1:18000/v1/chat/completions \
 
 For a user install, replace `sudo bash -s -- --version 2.1.0` with `bash -s -- --version 2.1.0 --user` and add `~/.local/bin` to `PATH`. Use `--thin` only with a CUDA 12 runtime already installed. Install the downloaded Ubuntu package with `sudo apt install ./1catrt_2.1.0_amd64.deb`.
 
-**Docker** · Run from the v2.1.0 source root.
+**Docker** · Four V100s. The `latest` image tracks `main`.
 
 ```bash
-docker build -f docker/Dockerfile.v2 -t 1catrt:2.1.0 .
+docker pull ghcr.io/1catai/1catrt:latest
 docker run --gpus all --ipc=host -p 127.0.0.1:18000:18000 \
   -v /models:/models:ro -v ~/.cache/1cat:/var/cache/onecat \
-  1catrt:2.1.0 serve --host 0.0.0.0 --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
+  ghcr.io/1catai/1catrt:latest serve --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
 ```
 
 [Single-GPU Compose and GHCR](docs/sm70_deployment_guide.md)

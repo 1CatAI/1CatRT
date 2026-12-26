@@ -167,10 +167,10 @@ onecat router \
 
 ---
 
-## 五、Docker 与 Compose 部署
+## 五、用 Docker Compose 在单张 V100 上运行
 
-在仓库根目录使用 Docker Compose v2 和 NVIDIA Container Toolkit。以下示例使用一张 V100，宿主机只在 127.0.0.1 开放 API。
-先下载单卡能装下的受支持权重。容器不会下载模型。将以下配置写到本地 `.env`，按实际路径修改：
+安装 Docker Compose v2 和 NVIDIA Container Toolkit。先下载适合单卡的模型，容器不会自动下载权重。
+在仓库根目录创建 `.env`，按实际路径填写：
 
 ```dotenv
 MODEL_DIR=/srv/models
@@ -179,36 +179,29 @@ GPU_ID=0
 ONECAT_PORT=18000
 ```
 
-`MODEL_DIR` 以只读方式挂载到 `/models`，`MODEL_PATH` 是其中的相对目录或 GGUF 文件名。
-容器内的 onecat 用户需要读取权限。命名卷 `packs` 保存转换缓存。
-
-**从源码构建**（默认使用本地标签 `1catrt:local`）：
+容器会只读挂载 `MODEL_DIR`。上例加载宿主机上的 `/srv/models/Qwen2.5-7B-Instruct-AWQ`。
+`MODEL_PATH` 也可以填相对于 `MODEL_DIR` 的 GGUF 文件名。
 
 ```bash
-docker compose config --quiet
-docker compose build
-docker compose run --rm onecat doctor
-docker compose up -d --no-build --pull never
-```
-
-**使用 GHCR**：在 Packages 确认目标版本已发布并可访问后，将
-`ONECAT_IMAGE=ghcr.io/1catai/1catrt:2.X.Y` 加入 `.env`，把 `2.X.Y` 换成实际版本号。
-
-```bash
-docker compose pull onecat
-docker compose up -d --no-build
-```
-
-```bash
+docker compose pull
+docker compose up -d
 docker compose logs -f onecat
-# 在另一个终端检查就绪状态
-curl -fsS http://127.0.0.1:18000/ready
-# 停止服务，保留缓存
-docker compose down
 ```
 
-工作流仅在发布正式版 `v2.X.Y` 时推送对应版本，不回填旧版本。首次发布后维护者需检查 GHCR 包的可见性。
-PR 和手动运行只构建验证。多卡部署需同时修改 `device_ids` 和 `--tp`，并按模型要求配置共享内存。
+另开终端运行 `curl -fsS http://127.0.0.1:18000/ready` 检查服务是否就绪。
+默认仅在宿主机回环地址发布端口。`docker compose down` 停止服务并保留模型缓存。
+
+默认镜像 `ghcr.io/1catai/1catrt:latest` 跟随 `main` 更新。重新执行前两条命令即可更新。
+如需固定版本，在 `.env` 中将 `ONECAT_IMAGE` 设为 GHCR 已发布的完整镜像名，版本号去掉开头的 `v`。
+
+也可以在仓库根目录自行构建。将 `ONECAT_IMAGE=1catrt:local` 写入 `.env`，然后执行：
+
+```bash
+docker build -f docker/Dockerfile.v2 -t 1catrt:local .
+docker compose up -d --pull never
+```
+
+---
 
 ## 六、服务接口、安全加固与验收
 
