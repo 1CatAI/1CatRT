@@ -8,18 +8,35 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::Result;
-use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, PipelineStageConfig};
-use onecat_models::{DeepseekV41Rank, ModelRunner};
+use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
 use onecat_ops::linear::load_gemm_code;
-use onecat_ops::{Comm, GraphCache, Session, stream_sync};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
-use onecat_weights::{LoadOptions, WeightArena};
+use onecat_ops::{Comm, GraphCache, Session, device_query, stream_sync};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, StageLayers};
+use onecat_weights::{LoadOptions, LoadTimings, WeightArena};
 use tracing::{info, warn};
 
 use super::RankCacheEvictor;
 use super::adaptive_verify::{engram_pre_graph_key, verify_capture_shapes, verify_graph_key};
+use super::stage_spec_access::{has_draft, max_verify_k, require_speculator};
+use super::stage_transport::StageTransport;
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
 use super::wire::VERIFY_BATCH_BUCKETS;
+
+/// Checks the headers of the packs a stage loads before any card is touched: the stage's own pack
+/// holds one file per rank of the stage (`width` ranks) for this stage of this pipeline, and so does
+/// the DSpark pack of the last stage. Returns the DSpark directory, which all ranks of the stage
+/// must agree on before they enter collectives.
+pub(super) fn validate_stage_packs(config: &EngineConfig, width: usize) -> Result<Option<PathBuf>> {
+    let stage = config.pp_stage();
+    WeightArena::validate_pack(&config.pack_dir, width, config.pp_size(), stage)?;
+    let dspark_dir = (config.mtp_steps > 0 && stage + 1 == config.pp_size())
+        .then(|| locate_dspark_dir(&config.pack_dir))
+        .flatten();
+    if let Some(dir) = &dspark_dir {
+        WeightArena::validate_pack(dir, width, 1, 0)?;
+    }
+    Ok(dspark_dir)
+}
 
 /// Resolves a DSpark5 sidecar pack directory, accepting flat (`dir/rank0.1cw`) as well as
 /// nested `stage0/` (`dir/stage0/rank0.1cw`) and paired `dsv41_dspark/` layouts (#2016).
@@ -33,7 +50,7 @@ pub(super) fn resolve_dspark_candidate(dir: &std::path::Path) -> Option<PathBuf>
     .find(|cand| cand.join("rank0.1cw").is_file())
 }
 
-pub(super) fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
+fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
     let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -66,56 +83,126 @@ pub(super) fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
     dirs.into_iter().find_map(|d| resolve_dspark_candidate(&d))
 }
 
+/// Loads one rank's weights and builds its stage runner with `build`; returns the runner and the
+/// load timings.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn stage_rank_init(
+fn load_stage_runner<R: PipelineStage>(
+    sess: &Session,
+    tp_comm: Option<&Comm>,
+    dcp_comm: Option<Comm>,
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    plan: &SM70ExecutionPlan,
+    rank: usize,
+    world_size: usize,
+    build: StageBuilder<R>,
+) -> Result<(R, LoadTimings)> {
+    let load_opts = LoadOptions {
+        loader_threads: config.loader_threads,
+        ring_slots: 4,
+        chunk_bytes: 16 * 1024 * 1024,
+        repack_qpn2: config.repack_qpn2_on_load,
+        strict_plan: config.strict_plan,
+    };
+    // The stages plan from total VRAM alone, so each one proves here, before its weights fill the
+    // card, that its own card has free what the stage needs.
+    if let Some(stages) = &plan.pp_stages {
+        let device = sess.device_id();
+        stages.check_card_free(
+            config.pp_stage(),
+            device,
+            device_query(device)?.free_vram_bytes,
+        )?;
+    }
+    let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
+    let arena = WeightArena::load_rank(
+        sess,
+        tp_comm,
+        &config.pack_dir,
+        rank,
+        world_size,
+        &load_opts,
+    )?;
+    drop(_evictor);
+    // The stage runs the layers its pack holds. A pack made with another `--layer-split` than the
+    // plan's is the user's choice; say so, because the plan's numbers for this stage are then
+    // estimates (the runner still sizes its KV from the memory it finds free after loading).
+    if let Some(stages) = &plan.pp_stages {
+        let held = arena.layer_range()?;
+        if let StageLayers::Differs { planned } =
+            stages.check_stage_layers(config.pp_stage(), &held)?
+        {
+            warn!(
+                stage = config.pp_stage(),
+                held = ?held,
+                planned = ?planned,
+                "the weight pack holds other layers than the plan's split {} gives this stage; running the pack's layers",
+                stages.layer_split()
+            );
+        }
+    }
+    let timings = arena.timings.clone();
+
+    let stage = PipelineStageConfig {
+        dcp_comm,
+        pp_stage: config.pp_stage(),
+        pp_size: config.pp_size(),
+    };
+    let runner = build(sess, arena, model_cfg, plan, rank, stage)?;
+    Ok((runner, timings))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_rank_init<R: PipelineStage>(
     rank: usize,
     world_size: usize,
     sess: &Session,
     tp_comm: Option<&Comm>,
     dcp_comm: Option<Comm>,
-    pp_send_comm: Option<Comm>,
     config: &EngineConfig,
     dspark_dir: Option<&std::path::Path>,
     model_cfg: &ModelConfig,
     plan: &SM70ExecutionPlan,
     tp_barrier: &Barrier,
     graph_abort: &AtomicBool,
-) -> Result<(DeepseekV41Rank, GraphCache, StageSamplerBufs, StageRankInit)> {
-    let prep_res = (|| -> Result<(DeepseekV41Rank, onecat_weights::LoadTimings, onecat_ops::OnecatStream)> {
+    build_runner: StageBuilder<R>,
+) -> Result<(
+    R,
+    GraphCache,
+    StageSamplerBufs,
+    StageTransport,
+    StageRankInit,
+)> {
+    let prep_res = (|| -> Result<(R, LoadTimings, StageTransport, onecat_ops::OnecatStream)> {
         sess.bind_thread()?;
         load_gemm_code(sess, sess.compute_stream())?;
-        let load_opts = LoadOptions {
-            loader_threads: config.loader_threads,
-            ring_slots: 4,
-            chunk_bytes: 16 * 1024 * 1024,
-            repack_qpn2: config.repack_qpn2_on_load,
-            strict_plan: config.strict_plan,
-        };
-        let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
-        let arena = WeightArena::load_rank(
+        let (mut runner, timings) = load_stage_runner(
             sess,
             tp_comm,
-            &config.pack_dir,
+            dcp_comm,
+            config,
+            model_cfg,
+            plan,
             rank,
             world_size,
-            &load_opts,
+            build_runner,
         )?;
-        drop(_evictor);
-        let timings = arena.timings.clone();
-
-        let pp_cfg = PipelineStageConfig {
-            pp_recv_comm: None,
-            pp_send_comm,
-            dcp_comm,
-            pp_recv_peer: 0,
-            pp_send_peer: 1,
-            pp_stage: config.pp_stage,
-            pp_size: config.pp_size,
-        };
-        let mut runner =
-            DeepseekV41Rank::new_with_pp(sess, arena, model_cfg, plan, rank, Some(pp_cfg))?;
-        // External PP I/O: local stage forward executes inside CUDA Graphs while IB send/recv stays outside!
-        runner.set_pp_external_io(true);
+        // Boot milestones of a stage: a stage that stalls during init is located by its last line.
+        info!(
+            pp_stage = config.pp_stage(),
+            rank,
+            free_vram_bytes = device_query(sess.device_id())?.free_vram_bytes,
+            "stage runner built"
+        );
+        // The handover transfer stays outside the stage forward so the forward can run inside CUDA Graphs.
+        let transport = StageTransport::new(
+            sess,
+            &runner,
+            rank,
+            world_size,
+            config.pp_stage(),
+            config.pp_size(),
+        )?;
 
         let stream = sess.compute_stream();
         // Pre-warm NVLink P2P-LL handles, preload fused LL AR+mHC module, & pin Direct-P2P MLA
@@ -123,9 +210,13 @@ pub(super) fn stage_rank_init(
         // lazy module loading deadlock under concurrent cross-GPU spin-wait).
         runner.warmup_comm(sess, tp_comm, stream)?;
         if runner.is_last_stage() {
-            super::stage_step_spec::preinit_sparse_state_tls(sess, world_size, model_cfg.vocab_size)?;
+            super::stage_step_spec::preinit_sparse_state_tls(
+                sess,
+                world_size,
+                model_cfg.vocab_size,
+            )?;
         }
-        Ok((runner, timings, stream))
+        Ok((runner, timings, transport, stream))
     })();
     if prep_res.is_err() {
         graph_abort.store(true, Ordering::Release);
@@ -139,13 +230,18 @@ pub(super) fn stage_rank_init(
             .err()
             .unwrap_or_else(|| anyhow::anyhow!("peer TP rank failed during PP stage init")));
     }
-    let (mut runner, timings, stream) = prep_res?;
+    let (mut runner, timings, transport, stream) = prep_res?;
+    info!(
+        pp_stage = config.pp_stage(),
+        rank, "stage transport and comm warmup ready"
+    );
 
     let enable_dspark_cfg = config.mtp_steps > 0;
     if let Some(dspark_dir) = dspark_dir
-        && runner.load_dspark(sess, tp_comm, dspark_dir, config.loader_threads)?
+        && let Some(spec) = runner.speculator()
+        && spec.load_draft(sess, tp_comm, dspark_dir, config.loader_threads)?
     {
-        let draft_buckets = runner.capture_dspark_draft_graphs(
+        let draft_buckets = spec.capture_draft_graphs(
             sess,
             tp_comm,
             &VERIFY_BATCH_BUCKETS,
@@ -154,7 +250,7 @@ pub(super) fn stage_rank_init(
         )?;
         if rank == 0 {
             info!(
-                pp_stage = config.pp_stage,
+                pp_stage = config.pp_stage(),
                 dir = %dspark_dir.display(),
                 draft_buckets = ?draft_buckets,
                 "DSpark5 speculative drafter ready on final PP stage"
@@ -171,18 +267,16 @@ pub(super) fn stage_rank_init(
         .unwrap_or(plan.max_concurrency)
         .max(plan.max_concurrency)
         .max(1);
-    let max_out_tokens = (max_batch * DSPARK_VERIFY_K).max(64);
+    let verify_k_cap = max_verify_k(&runner);
+    let max_out_tokens = (max_batch * verify_k_cap).max(64);
     let sampler_bufs = StageSamplerBufs {
         d_out_tokens: sess.alloc_zeroed(max_out_tokens * 4, stream)?,
         h_out_tokens: PinnedI32Buf::new_zeroed(max_out_tokens)?,
     };
 
     // Capture local stage decode CUDA Graphs in lockstep across local TP4 GPUs.
-    let split_engram_li = runner.engram_split_layer_idx();
-    let local_layers = {
-        let (s, e) = runner.stage_layer_range();
-        e.saturating_sub(s)
-    };
+    let split_layer = runner.graph_split_layer();
+    let local_layers = runner.stage_layers().len();
     let t_graph = Instant::now();
     let mut captured_buckets = Vec::new();
     let is_pd_prefill = plan.scheduler.pd_role == onecat_plan::PdRole::Prefill;
@@ -195,25 +289,28 @@ pub(super) fn stage_rank_init(
 
             let gkey = bucket as u64;
             let cap_res = (|| -> Result<()> {
-                if let Some(split_li) = split_engram_li {
+                if let Some(split_li) = split_layer {
                     graph_cache.begin_capture(stream)?;
-                    let r1 = runner.forward_prepared_layer_range(
-                        sess, tp_comm, dims, None, 0, split_li, true, false, None, stream,
+                    let r1 = runner.forward_graph_segment(
+                        sess,
+                        tp_comm,
+                        dims,
+                        0..split_li,
+                        true,
+                        false,
+                        stream,
                     );
                     let e1 = graph_cache.end_capture(engram_pre_graph_key(gkey), stream);
                     r1?;
                     e1?;
                     graph_cache.begin_capture(stream)?;
-                    let r2 = runner.forward_prepared_layer_range(
+                    let r2 = runner.forward_graph_segment(
                         sess,
                         tp_comm,
                         dims,
-                        None,
-                        split_li,
-                        local_layers,
+                        split_li..local_layers,
                         false,
                         true,
-                        None,
                         stream,
                     );
                     let e2 = graph_cache.end_capture(gkey, stream);
@@ -235,7 +332,7 @@ pub(super) fn stage_rank_init(
 
             if let Err(e) = cap_res {
                 warn!(
-                    pp_stage = config.pp_stage,
+                    pp_stage = config.pp_stage(),
                     rank,
                     bucket,
                     error = %e,
@@ -255,38 +352,45 @@ pub(super) fn stage_rank_init(
     let mut captured_verify_buckets = Vec::new();
     let mut captured_verify_shapes = Vec::new();
     if plan.enable_cudagraph && !is_pd_prefill && enable_dspark_cfg {
+        // Checked once before the lockstep barriers: every rank of the stage fails the same way
+        // here, none is left waiting on a barrier that another rank never reaches.
+        require_speculator(&mut runner)?;
         graph_abort.store(false, Ordering::Release);
         tp_barrier.wait();
         for &(vb, vk) in &verify_capture_shapes(config.spec_dynamic) {
-            if vb > runner.max_batch_cap() {
+            if vb > require_speculator(&mut runner)?.verify_max_batch() {
                 continue;
             }
-            let dims = runner.prepare_verify_capture(sess, vb, vk, stream)?;
+            let dims =
+                require_speculator(&mut runner)?.prepare_verify_capture(sess, vb, vk, stream)?;
             runner.forward_prepared(sess, tp_comm, dims, None, stream)?;
             stream_sync(stream)?;
             tp_barrier.wait();
 
             let gkey = verify_graph_key(vb, vk);
             let cap_res = (|| -> Result<()> {
-                if let Some(split_li) = split_engram_li {
+                if let Some(split_li) = split_layer {
                     graph_cache.begin_capture(stream)?;
-                    let r1 = runner.forward_prepared_layer_range(
-                        sess, tp_comm, dims, None, 0, split_li, true, false, None, stream,
+                    let r1 = runner.forward_graph_segment(
+                        sess,
+                        tp_comm,
+                        dims,
+                        0..split_li,
+                        true,
+                        false,
+                        stream,
                     );
                     let e1 = graph_cache.end_capture(engram_pre_graph_key(gkey), stream);
                     r1?;
                     e1?;
                     graph_cache.begin_capture(stream)?;
-                    let r2 = runner.forward_prepared_layer_range(
+                    let r2 = runner.forward_graph_segment(
                         sess,
                         tp_comm,
                         dims,
-                        None,
-                        split_li,
-                        local_layers,
+                        split_li..local_layers,
                         false,
                         true,
-                        None,
                         stream,
                     );
                     let e2 = graph_cache.end_capture(gkey, stream);
@@ -301,7 +405,7 @@ pub(super) fn stage_rank_init(
                 }
                 Ok(())
             })();
-            runner.end_verify_capture();
+            require_speculator(&mut runner)?.end_verify_capture();
             if cap_res.is_err() {
                 graph_abort.store(true, Ordering::Release);
             }
@@ -309,7 +413,7 @@ pub(super) fn stage_rank_init(
 
             if let Err(e) = cap_res {
                 warn!(
-                    pp_stage = config.pp_stage,
+                    pp_stage = config.pp_stage(),
                     rank,
                     verify_batch = vb,
                     verify_k = vk,
@@ -322,30 +426,32 @@ pub(super) fn stage_rank_init(
                 break;
             }
             captured_verify_shapes.push((vb, vk));
-            if vk == DSPARK_VERIFY_K {
+            if vk == verify_k_cap {
                 captured_verify_buckets.push(vb);
             }
         }
     }
     let graph_s = t_graph.elapsed().as_secs_f64();
+    info!(
+        pp_stage = config.pp_stage(),
+        rank,
+        graph_s = format!("{graph_s:.3}"),
+        buckets = ?captured_buckets,
+        free_vram_bytes = device_query(sess.device_id())?.free_vram_bytes,
+        "stage graphs captured"
+    );
 
     let recv_ring_info = if rank == 0 && !runner.is_first_stage() {
-        let (ring_ptrs, full_ptr, slot_bytes) = runner.pp_recv_ring_ptrs();
-        Some((
-            ring_ptrs,
-            full_ptr,
-            slot_bytes,
-            runner.pp_recv_bytes_per_token(),
-        ))
+        Some(transport.recv_ring_info(&runner))
     } else {
         None
     };
 
-    let pd_kv_view = plan
-        .scheduler
-        .pd_role
-        .is_disaggregated()
-        .then(|| runner.pd_stage_kv_view());
+    let pd_kv_view = if plan.scheduler.pd_role.is_disaggregated() {
+        Some(runner.pd_stage_kv_view()?)
+    } else {
+        None
+    };
 
     let report = StageRankInit {
         rank,
@@ -354,7 +460,7 @@ pub(super) fn stage_rank_init(
         captured_buckets,
         captured_verify_buckets,
         captured_verify_shapes,
-        has_dspark: runner.has_dspark(),
+        has_dspark: has_draft(&runner),
         has_vision_tower: runner.has_vision_tower(),
         usable_kv_blocks: runner.usable_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
@@ -363,7 +469,7 @@ pub(super) fn stage_rank_init(
         recv_ring_info,
         pd_kv_view,
     };
-    Ok((runner, graph_cache, sampler_bufs, report))
+    Ok((runner, graph_cache, sampler_bufs, transport, report))
 }
 
 #[cfg(test)]
