@@ -1124,6 +1124,107 @@ extern "C" OnecatStatus onecat_wide_res_init_fp16(
   return check_kernel_launch("wide_res_init_fp16_kernel");
 }
 
+namespace {
+__device__ __forceinline__ float glp_block_reduce_sum(float v, float* s_red) {
+  for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  if (lane == 0) s_red[warp] = v;
+  __syncthreads();
+  float sum = (threadIdx.x < 8) ? s_red[threadIdx.x] : 0.0f;
+  if (warp == 0) {
+    for (int off = 4; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if (lane == 0) s_red[0] = sum;
+  }
+  __syncthreads();
+  return s_red[0];
+}
+
+__global__ __launch_bounds__(256, 4) void wide_res_glp_read_rmsnorm_fp16_kernel(
+    const half* __restrict__ streams_in, const float* __restrict__ read_logit,
+    const half* __restrict__ norm_weight, const float* __restrict__ glp_vecs,
+    const float* __restrict__ alpha_ptr, half* __restrict__ out,
+    int32_t num_streams, int32_t hidden_size, int32_t rank, float eps) {
+  __shared__ float s_f[8];
+  __shared__ float s_red[32];
+  __shared__ float s_h[4096];
+  __shared__ float s_dot[8];
+  __shared__ float s_alpha;
+  const int tid = threadIdx.x;
+  const int tok = blockIdx.x;
+  if (tid < num_streams) {
+    s_f[tid] = __half2float(__float2half_rn(sigmoid_f32(__ldg(read_logit + tid))));
+  }
+  if (tid == 0) s_alpha = __ldg(alpha_ptr);
+  __syncthreads();
+
+  const size_t tok_base = static_cast<size_t>(tok) * num_streams * hidden_size;
+  for (int i = tid; i < hidden_size; i += 256) {
+    float acc = 0.0f;
+    for (int s = 0; s < num_streams; ++s) {
+      acc = fmaf(s_f[s], __half2float(__ldg(streams_in + tok_base + static_cast<size_t>(s) * hidden_size + i)), acc);
+    }
+    s_h[i] = acc;
+  }
+  __syncthreads();
+
+  const float alpha = s_alpha;
+  if (alpha != 0.0f) {
+    for (int r = 0; r < rank; ++r) {
+      const float* vr = glp_vecs + static_cast<size_t>(r) * hidden_size;
+      float d = 0.0f;
+      for (int i = tid; i < hidden_size; i += 256) {
+        d = fmaf(s_h[i], __ldg(vr + i), d);
+      }
+      const float tot = glp_block_reduce_sum(d, s_red);
+      if (tid == 0) s_dot[r] = tot;
+      __syncthreads();
+    }
+    for (int i = tid; i < hidden_size; i += 256) {
+      float proj = 0.0f;
+      for (int r = 0; r < rank; ++r) {
+        proj = fmaf(s_dot[r], __ldg(glp_vecs + static_cast<size_t>(r) * hidden_size + i), proj);
+      }
+      s_h[i] -= alpha * proj;
+    }
+    __syncthreads();
+  }
+
+  float ss = 0.0f;
+  for (int i = tid; i < hidden_size; i += 256) {
+    ss = fmaf(s_h[i], s_h[i], ss);
+  }
+  const float inv_rms = rsqrtf(glp_block_reduce_sum(ss, s_red) / static_cast<float>(hidden_size) + eps);
+  half* out_row = out + static_cast<size_t>(tok) * hidden_size;
+  for (int i = tid; i < hidden_size; i += 256) {
+    out_row[i] = __float2half_rn(s_h[i] * inv_rms * __half2float(__ldg(norm_weight + i)));
+  }
+}
+}  // namespace
+
+extern "C" OnecatStatus onecat_wide_res_glp_read_rmsnorm_fp16(
+    const void* streams_in, const float* read_logit, const void* norm_weight,
+    const float* glp_vecs, const float* alpha_ptr, void* out,
+    int32_t num_tokens, int32_t num_streams, int32_t hidden_size, int32_t rank,
+    float eps, OnecatStream stream) {
+  if (num_tokens <= 0 || num_streams <= 0 || hidden_size <= 0) return ONECAT_OK;
+  if (num_streams > 8 || hidden_size > 4096 || rank <= 0 || rank > 8) {
+    return invalid_arg("onecat_wide_res_glp_read_rmsnorm_fp16: invalid dims");
+  }
+  if (!streams_in || !read_logit || !norm_weight || !glp_vecs || !alpha_ptr || !out) {
+    return invalid_arg("onecat_wide_res_glp_read_rmsnorm_fp16: null pointer");
+  }
+  onecat::detail::ScopedDevice dev_guard(onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err, "wide_res_glp");
+  }
+  wide_res_glp_read_rmsnorm_fp16_kernel<<<num_tokens, 256, 0, onecat::detail::unwrap_stream(stream)>>>(
+      static_cast<const half*>(streams_in), read_logit,
+      static_cast<const half*>(norm_weight), glp_vecs, alpha_ptr,
+      static_cast<half*>(out), num_streams, hidden_size, rank, eps);
+  return check_kernel_launch("wide_res_glp_read_rmsnorm_fp16_kernel");
+}
+
 extern "C" OnecatStatus onecat_wide_res_write_read_rmsnorm_fp16(
     const OnecatWideResDesc* desc, OnecatStream stream) {
   if (desc == nullptr) {

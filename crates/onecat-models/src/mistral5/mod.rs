@@ -5,6 +5,7 @@
 
 mod buffers;
 mod dsa;
+mod glp;
 mod layers;
 mod m8_pack;
 mod moe;
@@ -316,6 +317,11 @@ impl Mistral5Rank {
             graph_max_kv_len: alloc.graph_max_kv_len,
             max_blocks_per_seq_cap: alloc.max_blocks_per_seq_cap,
             idx_score_stride: alloc.idx_score_stride,
+            glp: glp::GlpSteering::from_env(
+                sess,
+                model_cfg.hidden_size,
+                model_cfg.num_hidden_layers,
+            )?,
         });
 
         Ok(Self {

@@ -7744,6 +7744,20 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatWideResDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_wide_res_glp_read_rmsnorm_fp16(
+        streams_in: *const c_void,
+        read_logit: *const f32,
+        norm_weight: *const c_void,
+        glp_vecs: *const f32,
+        alpha_ptr: *const f32,
+        out: *mut c_void,
+        num_tokens: i32,
+        num_streams: i32,
+        hidden_size: i32,
+        rank: i32,
+        eps: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_clamped_relu2_fp16(
         input: *const c_void,
         output: *mut c_void,

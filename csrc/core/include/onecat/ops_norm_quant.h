@@ -629,6 +629,14 @@ typedef struct OnecatWideResDesc {
 OnecatStatus onecat_wide_res_write_read_rmsnorm_fp16(
     const OnecatWideResDesc* desc, OnecatStream stream);
 
+// Fused Wide-Residual learned read + optional GLP rank-k symmetric projection
+// + RMSNorm (FP16 output). Reads `alpha_ptr` as a device scalar (0.0 = identity).
+OnecatStatus onecat_wide_res_glp_read_rmsnorm_fp16(
+    const void* streams_in, const float* read_logit, const void* norm_weight,
+    const float* glp_vecs, const float* alpha_ptr, void* out,
+    int32_t num_tokens, int32_t num_streams, int32_t hidden_size, int32_t rank,
+    float eps, OnecatStream stream);
+
 // Non-gated tanh-clamped squared ReLU:
 //   clamped = clamp_scale > 0 ? clamp_scale * tanh(x / clamp_scale) : x
 //   out = relu(fp16(clamped))^2  (propagates NaN; supports in-place output == input)

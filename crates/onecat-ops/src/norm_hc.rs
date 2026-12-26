@@ -478,6 +478,44 @@ pub fn wide_res_write_read_rmsnorm_fp16(
     Ok(())
 }
 
+pub struct WideResGlpReadArgs {
+    pub streams_in: DevicePtr,
+    pub read_logit: DevicePtr,
+    pub norm_weight: DevicePtr,
+    pub glp_vecs: DevicePtr,
+    pub alpha_ptr: DevicePtr,
+    pub out: DeviceMutPtr,
+    pub num_tokens: i32,
+    pub num_streams: i32,
+    pub hidden_size: i32,
+    pub rank: i32,
+    pub eps: f32,
+}
+
+#[inline]
+pub fn wide_res_glp_read_rmsnorm_fp16(
+    args: &WideResGlpReadArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_wide_res_glp_read_rmsnorm_fp16(
+            args.streams_in.as_ptr(),
+            args.read_logit.as_typed_ptr::<f32>(),
+            args.norm_weight.as_ptr(),
+            args.glp_vecs.as_typed_ptr::<f32>(),
+            args.alpha_ptr.as_typed_ptr::<f32>(),
+            args.out.as_mut_ptr(),
+            args.num_tokens,
+            args.num_streams,
+            args.hidden_size,
+            args.rank,
+            args.eps,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn clamped_relu2_fp16(
     input: DevicePtr,

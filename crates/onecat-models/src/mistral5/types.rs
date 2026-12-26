@@ -565,6 +565,7 @@ pub(super) struct Mistral5Shared {
     pub(super) graph_max_kv_len: i32,
     pub(super) max_blocks_per_seq_cap: usize,
     pub(super) idx_score_stride: usize,
+    pub(super) glp: Option<super::glp::GlpSteering>,
 }
 
 impl Mistral5Shared {

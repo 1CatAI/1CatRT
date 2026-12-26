@@ -405,12 +405,32 @@ impl Mistral5ExecView<'_> {
                 )
             };
             let upd = DevicePtr::from_buf(&sc.d_update);
+            let glp_vecs = sh.glp.as_ref().and_then(|g| g.layer_vecs(b_idx));
+            let reads_for_ar = if glp_vecs.is_some() {
+                WideReadPair {
+                    r1: DevicePtr::null(),
+                    nw1: DevicePtr::null(),
+                    o1: DeviceMutPtr::null(),
+                    r2: next_reads.r2,
+                    nw2: next_reads.nw2,
+                    o2: next_reads.o2,
+                }
+            } else {
+                WideReadPair {
+                    r1: next_reads.r1,
+                    nw1: next_reads.nw1,
+                    o1: next_reads.o1,
+                    r2: next_reads.r2,
+                    nw2: next_reads.nw2,
+                    o2: next_reads.o2,
+                }
+            };
             if matches!(block.ffn, Mistral5FfnWeights::None) {
                 self.wide_res_ar_step(
                     comm,
                     block.attn_conn,
                     upd,
-                    &next_reads,
+                    &reads_for_ar,
                     num_tokens,
                     fuse_ar_decode,
                     fuse_ar_prefill,
@@ -463,12 +483,28 @@ impl Mistral5ExecView<'_> {
                     comm,
                     ffn_conn,
                     upd,
-                    &next_reads,
+                    &reads_for_ar,
                     num_tokens,
                     fuse_ar_decode,
                     fuse_ar_prefill,
                     stream,
                 )?;
+            }
+            if let (Some(g), Some(vecs)) = (sh.glp.as_ref(), glp_vecs) {
+                let glp_args = ops_norm::WideResGlpReadArgs {
+                    streams_in: DevicePtr::from_buf(&sc.d_streams),
+                    read_logit: next_reads.r1,
+                    norm_weight: next_reads.nw1,
+                    glp_vecs: vecs,
+                    alpha_ptr: g.alpha_ptr(),
+                    out: next_reads.o1,
+                    num_tokens,
+                    num_streams: sh.wide_streams,
+                    hidden_size: sh.ctx.hidden_size,
+                    rank: g.rank,
+                    eps: sh.ctx.rms_eps,
+                };
+                ops_norm::wide_res_glp_read_rmsnorm_fp16(&glp_args, stream)?;
             }
             pacer.after_layer(b_idx, stream)?;
         }
