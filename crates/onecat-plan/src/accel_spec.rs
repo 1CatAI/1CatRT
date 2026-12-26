@@ -82,6 +82,12 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
     /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
     pub(crate) df_sliding_window: Option<i32>,
+    /// Routed experts stored as raw GGML blocks (GGUF packs): their bytes and experts per layer,
+    /// for budgeting a routed-expert host offload before load.
+    pub(crate) gguf_expert_bytes: u64,
+    pub(crate) gguf_num_experts: usize,
+    /// GGUF expert tensors (W13 and W2 of each MoE layer).
+    pub(crate) gguf_expert_tensors: usize,
     /// Optional vision sidecar (`vision_tp{N}/rank0.1cw`) GPU arena bytes when vision is enabled.
     pub(crate) vision_sidecar_bytes: u64,
     /// True when the main `rank0.1cw` pack contains active vision weights (vision enabled).
@@ -176,8 +182,18 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             || dtype.eq_ignore_ascii_case("f16")
             || dtype.eq_ignore_ascii_case("bf16")
     };
+    let (mut gguf_expert_bytes, mut gguf_num_experts, mut gguf_expert_tensors) = (0u64, 0usize, 0);
     for t in &manifest.tensors {
         let name = t.name.as_str();
+        if (name.ends_with(".ffn.experts.w13.weight") || name.ends_with(".ffn.experts.w2.weight"))
+            && t.dtype.to_ascii_lowercase().starts_with("gguf_")
+            && let Some(&e) = t.shape.first()
+            && e > 0
+        {
+            gguf_expert_bytes += t.nbytes;
+            gguf_expert_tensors += 1;
+            gguf_num_experts = gguf_num_experts.max(e as usize);
+        }
         match name {
             "dflash2.meta" | "dflash2.config_meta" => {
                 has_df_meta = true;
@@ -321,6 +337,9 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         has_fp16_dflash2,
         df_kv_geom,
         df_sliding_window,
+        gguf_expert_bytes,
+        gguf_num_experts,
+        gguf_expert_tensors,
         vision_sidecar_bytes,
         has_vision_weights: (has_vision_in_manifest && vision_left_out == 0)
             || vision_sidecar_bytes > 0,

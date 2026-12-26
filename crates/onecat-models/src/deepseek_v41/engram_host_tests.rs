@@ -41,9 +41,10 @@ fn make_single_token_step(token_id: i32, pos: i32, slot: i32) -> StepInput {
 
 fn make_synthetic_host(tag: &str) -> (SharedEngramHost, TempFileGuard) {
     let num_rows = 64usize;
-    let mut raw = vec![0u8; num_rows * DSV41_ENGRAM_ROW_BYTES];
+    let codec = EngramRowCodec::Fp8Rows264;
+    let mut raw = vec![0u8; num_rows * codec.row_bytes()];
     for r in 0..num_rows {
-        let off = r * DSV41_ENGRAM_ROW_BYTES;
+        let off = r * codec.row_bytes();
         raw[off..off + 8].copy_from_slice(&(r as u64).to_le_bytes());
         raw[off + 8] = (r as u8) ^ 0xA5;
     }
@@ -52,7 +53,7 @@ fn make_synthetic_host(tag: &str) -> (SharedEngramHost, TempFileGuard) {
         std::process::id()
     ));
     std::fs::write(&path, &raw).unwrap();
-    let file = File::open(&path).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
     let host = SharedEngramHost {
         token_map: (0..16).collect(),
         primes: [31; DSV41_ENGRAM_HEADS],
@@ -64,11 +65,18 @@ fn make_synthetic_host(tag: &str) -> (SharedEngramHost, TempFileGuard) {
             pack_dir: PathBuf::new(),
         }),
         channel: 0,
-        row_file: Some(Arc::new(file)),
+        rows: Arc::new(EngramRows {
+            file: Some(Arc::new(file)),
+            path: path.clone(),
+            base: 0,
+            codec,
+            row_bias: 0,
+        }),
+        codec,
         row_bias: 0,
         small_path: PathBuf::new(),
         pread_pool: Arc::new(EngramPreadPool::new(2).unwrap()),
-        ram_cache: Arc::new(Mutex::new(EngramRowRamCache::new())),
+        ram_cache: Arc::new(Mutex::new(EngramRowRamCache::new(codec.row_bytes()))),
         ram_pool: Arc::new(EngramRamPool {
             local_slab: None,
             peer: None,

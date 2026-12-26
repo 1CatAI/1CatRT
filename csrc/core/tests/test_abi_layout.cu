@@ -23,6 +23,8 @@ int main() {
                 "expected 1CatRT 2.0.0 ABI 20400");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 160);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 176);
+  static_assert(sizeof(OnecatMoeGgufExpertCacheDesc) == 96);
+  static_assert(offsetof(OnecatMoeGgufExpertCacheDesc, num_routes) == 72);
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {
     std::fprintf(stderr,
                  "[FAIL] onecat_abi_version() returned %u, expected %u\n",
@@ -116,8 +118,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 159u) {
-    std::fprintf(stderr, "[FAIL] expected 159 guarded ABI structs, got %zu\n",
+  if (num_structs != 162u) {
+    std::fprintf(stderr, "[FAIL] expected 162 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -165,6 +167,7 @@ int main() {
       "OnecatCommSandwichNormDesc",
       "OnecatCommSegmentRmsDesc",
       "OnecatCommMoeRouteSumRmsNormDesc",
+      "OnecatMoeGgufExpertCacheDesc",
       "OnecatTieredKvPackDesc",
       "OnecatTieredKvLayerDesc",
       "OnecatTieredKvWriteDesc",

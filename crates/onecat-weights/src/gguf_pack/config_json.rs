@@ -20,6 +20,9 @@ pub fn synthesize_gguf_config_json(gguf_path: &Path, tp_size: usize) -> Result<V
         bail!("tp_size must be 1, 2, 4, or 8 (got {tp_size})");
     }
     let src = GgufSource::open(gguf_path)?;
+    if src.metadata().arch() == Some(crate::pack_dsv41_gguf::DSV41_GGUF_ARCH) {
+        return crate::pack_dsv41_gguf_spec::dsv41_gguf_config_json(&src);
+    }
     let spec = extract_gguf_spec(&src, tp_size)?;
     Ok(build_gguf_config_json(&spec))
 }

@@ -179,6 +179,7 @@ impl DeepseekV41Rank {
             chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: false,
             strict_plan: false,
+            expert_offload: None,
         };
         let arena = WeightArena::load_rank(
             sess,
@@ -354,6 +355,7 @@ impl DeepseekV41Rank {
                     w2_gscales,
                     qpn_prepacked: can_qpn,
                     moe_layout: w13_meta.layout,
+                    gguf: None,
                     shared_gate_up,
                     shared_down,
                 },

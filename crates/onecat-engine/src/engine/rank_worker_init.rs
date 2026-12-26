@@ -18,7 +18,7 @@ use onecat_models::{
 use onecat_ops::linear::load_gemm_code;
 use onecat_ops::{Comm, GraphCache, OnecatStream, Session, device_query, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
-use onecat_weights::{LoadOptions, WeightArena};
+use onecat_weights::{ExpertOffloadConfig, LoadOptions, WeightArena};
 use tracing::{info, warn};
 
 use super::host_kv_slab::{RankHiCacheHost, SharedHostKvRegistry};
@@ -395,6 +395,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: ctx.config.repack_qpn2_on_load,
             strict_plan: ctx.config.strict_plan,
+            expert_offload: ExpertOffloadConfig::from_env()?,
         };
 
         let arena = WeightArena::load_rank(
@@ -410,7 +411,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         let mut rank_plan = ctx.plan.clone();
         let after_load = device_query(ctx.sess.device_id())?;
         rank_plan.vram = ctx.plan.vram.for_loaded_rank(
-            arena.manifest.arena_bytes,
+            arena.arena_bytes() as u64,
             after_load.free_vram_bytes,
             ctx.plan.block_size,
         );

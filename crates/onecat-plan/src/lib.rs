@@ -7,6 +7,7 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+pub mod expert_offload_env;
 mod glimmer_budget;
 pub mod host_kv_budget;
 pub mod inkling2_layout;
@@ -40,6 +41,10 @@ pub use capacity::{
     VISION_WORKSPACE_HEADROOM_BYTES, dflash2_rope_table_bytes, post_kv_aux_headroom_bytes,
 };
 pub use config::{EngineConfig, KvCodecKind};
+pub use expert_offload_env::{
+    EXPERT_CACHE_MIN_KV_ENV, EXPERT_OFFLOAD_FRACTION_ENV, EXPERT_OFFLOAD_PROFILE_ENV,
+    ExpertOffloadSettings, expert_cache_min_kv_from_env, parse_expert_cache_min_kv,
+};
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
     resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,

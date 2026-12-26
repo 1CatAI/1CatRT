@@ -26,7 +26,7 @@ use crate::source::{SourceDtype, WeightSource};
 
 mod config_json;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tokenizer;
 mod tokenizer_refresh;
 #[cfg(test)]
@@ -36,6 +36,7 @@ mod writer_hybrid;
 
 pub use config_json::synthesize_gguf_config_json;
 use config_json::write_gguf_config_json;
+pub(crate) use tokenizer::write_gguf_tokenizer_files;
 pub use tokenizer::{
     GGUF_TOKENIZER_SCHEMA_VERSION, detect_stale_gguf_tokenizer_pack,
     is_gguf_pack_tokenizer_current, synthesize_gguf_tokenizer_json,
@@ -140,6 +141,17 @@ pub fn pack_gguf_to_onecw_with_sidecars(
     let dflash2_dir = sidecars.dflash2_dir;
     if !matches!(tp_size, 1 | 2 | 4 | 8) {
         bail!("tp_size must be 1, 2, 4, or 8 (got {tp_size})");
+    }
+    if crate::pack_dsv41_gguf::is_deepseek41_gguf(gguf_path) && dflash2_dir.is_none() {
+        let opts = crate::pack_dsv41_gguf::Dsv41GgufPackOptions {
+            tp_size,
+            pp_size,
+            dedup_replicated,
+            ..Default::default()
+        };
+        return crate::pack_dsv41_gguf::pack_deepseek_v41_gguf_all_stages(
+            gguf_path, out_dir, &opts,
+        );
     }
     if pp_size != 1 {
         bail!("pure-Rust GGUF auto-packer currently supports pp_size=1 (got {pp_size})");
@@ -698,7 +710,7 @@ fn summarize_layer0_quant(src: &GgufSource, tp_size: usize) -> (Option<String>, 
 }
 
 #[inline]
-pub(super) fn can_pack_native_gguf(
+pub(crate) fn can_pack_native_gguf(
     dtype: SourceDtype,
     col_start: usize,
     col_count: usize,

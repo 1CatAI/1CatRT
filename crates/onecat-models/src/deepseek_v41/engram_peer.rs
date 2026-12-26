@@ -22,7 +22,8 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use tracing::{info, warn};
 
-use super::types::DSV41_ENGRAM_ROW_BYTES;
+use super::engram_io::{EngramRows, open_engram_rows};
+use super::types::EngramRowCodec;
 
 const ENGRAM_PEER_MAGIC: u32 = 0x454E_4752; // "ENGR"
 const ENGRAM_RESP_ALL_HIT: u32 = 0;
@@ -38,12 +39,21 @@ pub(super) struct ChunkedRowSlab {
     start_row: u64,
     num_rows: u64,
     rows_per_chunk: usize,
+    row_bytes: usize,
+    /// Byte offset of row 0 in the file the slab is loaded from.
+    base: u64,
     chunks: Vec<OnceLock<Vec<u8>>>,
     loaded_chunks: AtomicUsize,
 }
 
 impl ChunkedRowSlab {
-    pub(super) fn new(start_row: u64, num_rows: u64, rows_per_chunk: usize) -> Self {
+    pub(super) fn new(
+        start_row: u64,
+        num_rows: u64,
+        rows_per_chunk: usize,
+        row_bytes: usize,
+        base: u64,
+    ) -> Self {
         let rpc = rows_per_chunk.max(1);
         let num_chunks = if num_rows == 0 {
             0
@@ -58,6 +68,8 @@ impl ChunkedRowSlab {
             start_row,
             num_rows,
             rows_per_chunk: rpc,
+            row_bytes,
+            base,
             chunks,
             loaded_chunks: AtomicUsize::new(0),
         }
@@ -85,9 +97,9 @@ impl ChunkedRowSlab {
         }
         let rel = (row_id - self.start_row) as usize;
         let cid = rel / self.rows_per_chunk;
-        let off = (rel % self.rows_per_chunk) * DSV41_ENGRAM_ROW_BYTES;
+        let off = (rel % self.rows_per_chunk) * self.row_bytes;
         let buf = self.chunks.get(cid)?.get()?;
-        buf.get(off..off + DSV41_ENGRAM_ROW_BYTES)
+        buf.get(off..off + self.row_bytes)
     }
 
     pub(super) fn spawn_background_loader(self: &Arc<Self>, path: PathBuf, label: String) {
@@ -119,7 +131,7 @@ impl ChunkedRowSlab {
         let file = File::open(path)
             .with_context(|| format!("failed to open Engram slab file {}", path.display()))?;
         let total_chunks = self.chunks.len();
-        let total_gb = (self.num_rows as f64 * DSV41_ENGRAM_ROW_BYTES as f64) / 1_073_741_824.0;
+        let total_gb = (self.num_rows as f64 * self.row_bytes as f64) / 1_073_741_824.0;
         let numa_interleaved = onecat_ops::host::set_thread_numa_interleave();
         let t0 = Instant::now();
         info!(
@@ -135,8 +147,8 @@ impl ChunkedRowSlab {
         for cid in 0..total_chunks {
             let chunk_start_rel = (cid * self.rows_per_chunk) as u64;
             let rows_in_chunk = (self.num_rows - chunk_start_rel).min(self.rows_per_chunk as u64);
-            let nbytes = (rows_in_chunk as usize) * DSV41_ENGRAM_ROW_BYTES;
-            let file_off = (self.start_row + chunk_start_rel) * (DSV41_ENGRAM_ROW_BYTES as u64);
+            let nbytes = (rows_in_chunk as usize) * self.row_bytes;
+            let file_off = self.base + (self.start_row + chunk_start_rel) * (self.row_bytes as u64);
             let mut buf = vec![0u8; nbytes];
             file.read_exact_at(&mut buf, file_off).with_context(|| {
                 format!("read_exact_at failed at chunk {cid} (off={file_off}, len={nbytes})")
@@ -162,8 +174,15 @@ impl ChunkedRowSlab {
                 }
             }
         }
-        // Flush any trailing OS/NFS readahead pages once the full RAM slab is loaded.
-        onecat_ops::host::fadvise_dontneed(&file, 0, 0);
+        // Flush any trailing OS/NFS readahead pages once the full RAM slab is loaded. A table
+        // inside a shared .gguf drops only its own range: the other layer's rows stay cached.
+        if self.base == 0 {
+            onecat_ops::host::fadvise_dontneed(&file, 0, 0);
+        } else {
+            let start = self.base + self.start_row * self.row_bytes as u64;
+            let len = self.num_rows * self.row_bytes as u64;
+            onecat_ops::host::fadvise_dontneed(&file, start as i64, len as i64);
+        }
         if numa_interleaved {
             onecat_ops::host::reset_thread_numa_policy();
         }
@@ -175,14 +194,16 @@ impl ChunkedRowSlab {
 pub(super) struct EngramPeerClient {
     addr: String,
     pub(super) split_row: u64,
+    row_bytes: usize,
     pool: Mutex<Vec<TcpStream>>,
 }
 
 impl EngramPeerClient {
-    pub(super) fn new(addr: String, split_row: u64) -> Self {
+    pub(super) fn new(addr: String, split_row: u64, row_bytes: usize) -> Self {
         Self {
             addr,
             split_row,
+            row_bytes,
             pool: Mutex::new(Vec::new()),
         }
     }
@@ -214,7 +235,7 @@ impl EngramPeerClient {
         }
     }
 
-    /// Fetches `row_ids` into `dst` (`row_ids.len() * 264` bytes). Returns indices within
+    /// Fetches `row_ids` into `dst` (`row_ids.len() * row_bytes` bytes). Returns indices within
     /// `row_ids` that were NOT satisfied (e.g. peer still loading or temporarily unreachable),
     /// which the caller transparently satisfies from local disk `pread`.
     pub(super) fn fetch_rows(&self, row_ids: &[u64], dst: &mut [u8]) -> Vec<usize> {
@@ -236,7 +257,7 @@ impl EngramPeerClient {
             while !rem_ids.is_empty() {
                 let take = rem_ids.len().min(chunk);
                 let (id_part, rest_ids) = rem_ids.split_at(take);
-                let (dst_part, rest_dst) = rem_dst.split_at_mut(take * DSV41_ENGRAM_ROW_BYTES);
+                let (dst_part, rest_dst) = rem_dst.split_at_mut(take * self.row_bytes);
                 rem_ids = rest_ids;
                 rem_dst = rest_dst;
                 let part_base = base;
@@ -295,8 +316,10 @@ impl EngramPeerClient {
     ) -> Result<Vec<usize>> {
         let count = row_ids.len();
 
+        let rb = self.row_bytes;
+        let peer_magic = peer_magic(rb);
         let mut req = Vec::with_capacity(8 + count * 8);
-        req.extend_from_slice(&ENGRAM_PEER_MAGIC.to_le_bytes());
+        req.extend_from_slice(&peer_magic.to_le_bytes());
         req.extend_from_slice(&(count as u32).to_le_bytes());
         for &rid in row_ids {
             req.extend_from_slice(&rid.to_le_bytes());
@@ -308,12 +331,12 @@ impl EngramPeerClient {
         let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         let resp_count = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
         let flags = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-        if magic != ENGRAM_PEER_MAGIC || resp_count != count {
+        if magic != peer_magic || resp_count != count {
             bail!("invalid Engram peer response header (magic={magic:#x}, count={resp_count})");
         }
 
         let misses = if flags == ENGRAM_RESP_ALL_HIT {
-            conn.read_exact(&mut dst[..count * DSV41_ENGRAM_ROW_BYTES])?;
+            conn.read_exact(&mut dst[..count * rb])?;
             Vec::new()
         } else if flags == ENGRAM_RESP_PARTIAL {
             let bmp_len = count.div_ceil(8);
@@ -323,8 +346,8 @@ impl EngramPeerClient {
             for i in 0..count {
                 let hit = ((bmp[i >> 3] >> (i & 7)) & 1) != 0;
                 if hit {
-                    let off = i * DSV41_ENGRAM_ROW_BYTES;
-                    conn.read_exact(&mut dst[off..off + DSV41_ENGRAM_ROW_BYTES])?;
+                    let off = i * rb;
+                    conn.read_exact(&mut dst[off..off + rb])?;
                 } else {
                     miss_indices.push(i);
                 }
@@ -357,7 +380,7 @@ pub(super) fn has_full_peer_for_layer(layer: usize) -> bool {
 }
 
 impl EngramRamPool {
-    pub(super) fn from_env(layer: usize, row_path: &Path, total_rows: u64) -> Self {
+    pub(super) fn from_env(layer: usize, rows: &EngramRows, total_rows: u64) -> Self {
         let layer_key = format!("ONECAT_ENGRAM_LOCAL_ROWS_{layer:02}");
         let local_rows = std::env::var(&layer_key)
             .ok()
@@ -365,13 +388,15 @@ impl EngramRamPool {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
             .min(total_rows);
-        let local_slab = if local_rows > 0 && row_path.is_file() {
+        let local_slab = if local_rows > 0 && rows.file.is_some() {
             let slab = Arc::new(ChunkedRowSlab::new(
                 0,
                 local_rows,
                 ENGRAM_SLAB_ROWS_PER_CHUNK,
+                rows.row_bytes(),
+                rows.base,
             ));
-            slab.spawn_background_loader(row_path.to_path_buf(), format!("local-L{layer:02}"));
+            slab.spawn_background_loader(rows.path.clone(), format!("local-L{layer:02}"));
             Some(slab)
         } else {
             None
@@ -383,7 +408,7 @@ impl EngramRamPool {
             .and_then(|spec| parse_peer_client_spec(&spec))
             .map(|(addr, split_row)| {
                 info!(layer, addr = %addr, split_row, "attached remote IB Engram RAM peer");
-                Arc::new(EngramPeerClient::new(addr, split_row))
+                Arc::new(EngramPeerClient::new(addr, split_row, rows.row_bytes()))
             });
 
         Self {
@@ -401,6 +426,30 @@ impl EngramRamPool {
                 .as_deref()
                 .is_some_and(|s| s.is_fully_loaded() && s.covers_range(0, self.total_rows))
     }
+}
+
+/// Request/response magic for rows of `row_bytes`: the FP8 rows keep the original "ENGR", so a
+/// client and a server that disagree on the row format refuse each other (the client then
+/// reads from disk) instead of exchanging rows of the wrong width.
+fn peer_magic(row_bytes: usize) -> u32 {
+    let fp8 = EngramRowCodec::Fp8Rows264.row_bytes() as u32;
+    ENGRAM_PEER_MAGIC ^ (((row_bytes as u32) ^ fp8) << 8)
+}
+
+/// Opens the rows an `engram-XX.json` describes, for serving: its own `layer` and `rows`.
+fn open_served_rows(json: &Path) -> Result<(EngramRows, u64)> {
+    let raw = std::fs::read(json).with_context(|| format!("cannot read {}", json.display()))?;
+    let meta: serde_json::Value =
+        serde_json::from_slice(&raw).with_context(|| format!("invalid {}", json.display()))?;
+    let layer = meta["layer"].as_u64().and_then(|n| usize::try_from(n).ok());
+    let rows = meta["rows"].as_u64();
+    let (Some(layer), Some(rows)) = (layer, rows) else {
+        bail!("missing layer or rows in {}", json.display());
+    };
+    Ok((
+        open_engram_rows(&json.with_extension("rows"), layer, rows)?,
+        rows,
+    ))
 }
 
 fn parse_peer_client_spec(spec: &str) -> Option<(String, u64)> {
@@ -426,7 +475,9 @@ fn parse_peer_serve_spec(spec: &str) -> Option<(String, PathBuf, u64, Option<u64
 }
 
 /// Starts a background IB TCP Engram RAM peer server ONCE per process when `ONECAT_ENGRAM_SERVE`
-/// is set (`<bind_addr>;<rows_path>;<start_row>[;<end_row>]`). Runs non-blocking so GPU init and
+/// is set (`<bind_addr>;<rows_path>;<start_row>[;<end_row>]`). `rows_path` is an FP8
+/// `engram-XX.rows` file, or an `engram-XX.json` (which serves the rows it describes, e.g.
+/// IQ4_NL rows inside the Engram .gguf). Runs non-blocking so GPU init and
 /// CUDA Graph capture proceed at full speed while the 44 GiB RAM slab streams in.
 pub fn maybe_start_engram_peer_server() {
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -457,9 +508,16 @@ fn start_peer_server_on(
     opt_end: Option<u64>,
     rows_per_chunk: usize,
 ) -> Result<std::net::SocketAddr> {
-    let meta = std::fs::metadata(&rows_path)
-        .with_context(|| format!("missing Engram serve file {}", rows_path.display()))?;
-    let total_rows = meta.len() / (DSV41_ENGRAM_ROW_BYTES as u64);
+    let (rows_path, row_bytes, base, total_rows) =
+        if rows_path.extension().is_some_and(|e| e == "json") {
+            let (rows, total_rows) = open_served_rows(&rows_path)?;
+            (rows.path.clone(), rows.row_bytes(), rows.base, total_rows)
+        } else {
+            let meta = std::fs::metadata(&rows_path)
+                .with_context(|| format!("missing Engram serve file {}", rows_path.display()))?;
+            let rb = EngramRowCodec::Fp8Rows264.row_bytes();
+            (rows_path, rb, 0, meta.len() / rb as u64)
+        };
     let end_row = opt_end.unwrap_or(total_rows).min(total_rows);
     let num_rows = end_row.saturating_sub(start_row);
     if num_rows == 0 {
@@ -474,7 +532,13 @@ fn start_peer_server_on(
         File::open(&rows_path)
             .with_context(|| format!("open Engram serve backing file {}", rows_path.display()))?,
     );
-    let slab = Arc::new(ChunkedRowSlab::new(start_row, num_rows, rows_per_chunk));
+    let slab = Arc::new(ChunkedRowSlab::new(
+        start_row,
+        num_rows,
+        rows_per_chunk,
+        row_bytes,
+        base,
+    ));
     slab.spawn_background_loader(rows_path, format!("peer-{}", local_addr.port()));
 
     let gather_pool = Arc::new(
@@ -509,7 +573,8 @@ fn start_peer_server_on(
                 let _ = thread::Builder::new()
                     .name("engram-peer-conn".to_string())
                     .spawn(move || {
-                        let _ = handle_peer_connection(stream, &slab_c, &file_c, &pool_c);
+                        let _ =
+                            handle_peer_connection(stream, &slab_c, &file_c, &pool_c, row_bytes);
                     });
             }
         })?;
@@ -522,7 +587,9 @@ fn handle_peer_connection(
     slab: &ChunkedRowSlab,
     backing_file: &File,
     gather_pool: &rayon::ThreadPool,
+    rb: usize,
 ) -> Result<()> {
+    let peer_magic = peer_magic(rb);
     let mut hdr = [0u8; 8];
     let mut id_bytes: Vec<u8> = Vec::new();
     let mut ids: Vec<u64> = Vec::new();
@@ -534,7 +601,7 @@ fn handle_peer_connection(
         }
         let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         let count = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-        if magic != ENGRAM_PEER_MAGIC || count > 2_097_152 {
+        if magic != peer_magic || count > 2_097_152 {
             bail!("invalid Engram peer request header (magic={magic:#x}, count={count})");
         }
         id_bytes.resize(count * 8, 0);
@@ -553,9 +620,9 @@ fn handle_peer_connection(
         // local backing_file pread while the background RAM slab is still streaming in.
         let all_in_range = ids.iter().all(|&rid| slab.contains(rid));
         if all_in_range {
-            let payload_bytes = count * DSV41_ENGRAM_ROW_BYTES;
+            let payload_bytes = count * rb;
             out_buf.resize(12 + payload_bytes, 0);
-            out_buf[0..4].copy_from_slice(&ENGRAM_PEER_MAGIC.to_le_bytes());
+            out_buf[0..4].copy_from_slice(&peer_magic.to_le_bytes());
             out_buf[4..8].copy_from_slice(&(count as u32).to_le_bytes());
             out_buf[8..12].copy_from_slice(&ENGRAM_RESP_ALL_HIT.to_le_bytes());
             let body = &mut out_buf[12..];
@@ -564,19 +631,17 @@ fn handle_peer_connection(
                     dst.copy_from_slice(src);
                     Ok(())
                 } else {
-                    backing_file.read_exact_at(dst, rid * (DSV41_ENGRAM_ROW_BYTES as u64))
+                    backing_file.read_exact_at(dst, slab.base + rid * (rb as u64))
                 }
             };
             if count >= 512 {
                 gather_pool.install(|| {
-                    body.par_chunks_mut(DSV41_ENGRAM_ROW_BYTES)
+                    body.par_chunks_mut(rb)
                         .zip(ids.par_iter())
                         .try_for_each(fill_one)
                 })?;
             } else {
-                body.chunks_mut(DSV41_ENGRAM_ROW_BYTES)
-                    .zip(&ids)
-                    .try_for_each(fill_one)?;
+                body.chunks_mut(rb).zip(&ids).try_for_each(fill_one)?;
             }
             stream.write_all(&out_buf)?;
         } else {
@@ -590,8 +655,8 @@ fn handle_peer_connection(
                 }
             }
             out_buf.clear();
-            out_buf.reserve(12 + bmp_len + hit_count * DSV41_ENGRAM_ROW_BYTES);
-            out_buf.extend_from_slice(&ENGRAM_PEER_MAGIC.to_le_bytes());
+            out_buf.reserve(12 + bmp_len + hit_count * rb);
+            out_buf.extend_from_slice(&peer_magic.to_le_bytes());
             out_buf.extend_from_slice(&(count as u32).to_le_bytes());
             out_buf.extend_from_slice(&ENGRAM_RESP_PARTIAL.to_le_bytes());
             out_buf.extend_from_slice(&bmp);
@@ -608,6 +673,8 @@ fn handle_peer_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DSV41_ENGRAM_ROW_BYTES: usize = EngramRowCodec::Fp8Rows264.row_bytes();
 
     #[test]
     fn engram_peer_and_local_slab_roundtrip_bit_exact() -> Result<()> {
@@ -632,7 +699,7 @@ mod tests {
         // Start loopback peer serving [140..256) in 32-row chunks.
         let addr = start_peer_server_on("127.0.0.1:0", path.clone(), 140, None, 32)?;
         // Wait briefly for the tiny 67 KB synthetic file to load into RAM slab.
-        let client = EngramPeerClient::new(addr.to_string(), 140);
+        let client = EngramPeerClient::new(addr.to_string(), 140, DSV41_ENGRAM_ROW_BYTES);
         let query_ids: Vec<u64> = (140..256).step_by(3).collect();
         let mut dst = vec![0u8; query_ids.len() * DSV41_ENGRAM_ROW_BYTES];
         let mut misses = vec![0usize];
@@ -655,7 +722,7 @@ mod tests {
         }
 
         // Local slab covering [0..100).
-        let local = Arc::new(ChunkedRowSlab::new(0, 100, 32));
+        let local = Arc::new(ChunkedRowSlab::new(0, 100, 32, DSV41_ENGRAM_ROW_BYTES, 0));
         local.load_all_blocking(&path, "test-local")?;
         for rid in 0..100u64 {
             let got = local.get_row(rid).context("local slab hit expected")?;
@@ -664,6 +731,55 @@ mod tests {
             assert_eq!(got, exp);
         }
         assert!(local.get_row(100).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn engram_peer_serves_iq4nl_rows_inside_a_gguf_from_their_json() -> Result<()> {
+        const RB: usize = 144;
+        let dir = std::env::temp_dir().join(format!(
+            "onecat_engram_peer_iq4_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let gguf = dir.join("engram.gguf");
+        let (base, total_rows) = (4096u64, 64u64);
+        let mut raw = vec![0xEEu8; base as usize];
+        raw.extend((0..total_rows as usize * RB).map(|i| (i * 7 % 251) as u8));
+        File::create(&gguf)?.write_all(&raw)?;
+        let json = dir.join("engram-14.json");
+        std::fs::write(
+            &json,
+            serde_json::json!({
+                "layer": 14, "codec": "iq4_nl", "file": "engram.gguf", "offset": base,
+                "rows": total_rows, "row_bytes": RB,
+            })
+            .to_string(),
+        )?;
+        let row = |rid: u64| &raw[(base + rid * RB as u64) as usize..][..RB];
+
+        let addr = start_peer_server_on("127.0.0.1:0", json, 10, None, 16)?;
+        let ids: Vec<u64> = (10..64).step_by(5).collect();
+        let mut dst = vec![0u8; ids.len() * RB];
+        let client = EngramPeerClient::new(addr.to_string(), 10, RB);
+        let mut misses = vec![0usize];
+        for _ in 0..50 {
+            misses = client.fetch_rows(&ids, &mut dst);
+            if misses.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(misses.is_empty());
+        for (got, &rid) in dst.chunks(RB).zip(&ids) {
+            assert_eq!(got, row(rid), "row {rid} mismatch");
+        }
+        // A client expecting FP8 rows is refused by the IQ4_NL server and falls back to disk.
+        let fp8 = EngramPeerClient::new(addr.to_string(), 10, DSV41_ENGRAM_ROW_BYTES);
+        let mut fp8_dst = vec![0u8; DSV41_ENGRAM_ROW_BYTES];
+        assert_eq!(fp8.fetch_rows(&[10], &mut fp8_dst), vec![0]);
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

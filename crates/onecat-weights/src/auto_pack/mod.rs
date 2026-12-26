@@ -19,6 +19,7 @@ use crate::onecw_writer::{OnecwWriteStats, OnecwWriter};
 use crate::pack_dflash2::{
     inspect_dflash2_spec, pack_dflash2_replicated_phase, pack_dflash2_sharded_phase,
 };
+use crate::pack_dsv41_gguf::{is_deepseek41_gguf, pack_stage_with_hf_options};
 use crate::pack_ops::copy_hf_aux_files;
 use crate::pack_wna16::{detect_wna16_config, pack_wna16_to_onecw};
 use crate::safetensors::SafetensorsSource;
@@ -135,7 +136,8 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         return Ok(dir);
     }
     let (tp_size, pp_size, pp_stage) = (opts.tp_size, opts.pp_size, opts.pp_stage);
-    if pp_size != 1 && fmt != SourceFormat::Safetensors {
+    let ds41 = fmt == SourceFormat::Gguf && is_deepseek41_gguf(model_path);
+    if pp_size != 1 && fmt != SourceFormat::Safetensors && !ds41 {
         bail!(
             "direct auto-packing of {} models currently requires pp_size=1 (got pp={pp_size}); pass --pack-dir for multi-node PP",
             fmt.as_str()
@@ -194,6 +196,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         SourceFormat::Safetensors => {
             pack_hf_safetensors_with_options(model_path, staging.path(), opts)?
         }
+        SourceFormat::Gguf if ds41 => pack_stage_with_hf_options(model_path, staging.path(), opts)?,
         SourceFormat::Gguf => crate::gguf_pack::pack_gguf_to_onecw_with_sidecars(
             model_path,
             staging.path(),

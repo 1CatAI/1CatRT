@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use onecat_weights::{
-    GgufPackSidecars, HfPackOptions, OnecwHeader, PackCache, RebalanceStageRequest, SourceFormat,
+    Dsv41GgufPackOptions, GgufPackSidecars, HfPackOptions, OnecwHeader, PackCache,
+    RebalanceStageRequest, SourceFormat, is_deepseek41_gguf, pack_deepseek_v41_gguf_stage,
     pack_gguf_to_onecw_with_sidecars, pack_hf_safetensors_with_options, rebalance_onecw_pp4,
     refresh_gguf_tokenizer_in_pack, resolve_or_prepare_pack_dir_with_options,
 };
@@ -178,6 +179,7 @@ pub(crate) struct PackCliArgs {
     pub(crate) mmproj: Option<PathBuf>,
     pub(crate) qpn2: bool,
     pub(crate) dedup_replicated: bool,
+    pub(crate) engram_gguf: Option<PathBuf>,
     pub(crate) refresh_tokenizer: bool,
 }
 
@@ -198,6 +200,7 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
             || args.pp != 1
             || args.pp_stage != 0
             || args.qpn2
+            || args.engram_gguf.is_some()
         {
             bail!(
                 "--refresh-tokenizer only refreshes tokenizer metadata in-place and cannot be combined with weight-packing options (--dflash2-dir, --dspark-dir, --embed-from, --mmproj, --layer-split, --pp, --pp-stage, --qpn2)"
@@ -225,6 +228,20 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
                 mmproj: args.mmproj,
                 prepack_qpn2: args.qpn2,
                 dedup_replicated: args.dedup_replicated,
+            },
+        )?,
+        SourceFormat::Gguf if is_deepseek41_gguf(&args.model) => pack_deepseek_v41_gguf_stage(
+            &args.model,
+            &args.out,
+            &Dsv41GgufPackOptions {
+                tp_size: args.tp,
+                pp_size: args.pp,
+                pp_stage: args.pp_stage,
+                layer_split: args.layer_split,
+                engram_gguf: args.engram_gguf,
+                dspark_dir: args.dspark_dir,
+                dedup_replicated: args.dedup_replicated,
+                ..Default::default()
             },
         )?,
         SourceFormat::Gguf => pack_gguf_to_onecw_with_sidecars(
@@ -509,6 +526,7 @@ mod tests {
             mmproj: None,
             qpn2: false,
             dedup_replicated: true,
+            engram_gguf: None,
             refresh_tokenizer: true,
         }
     }

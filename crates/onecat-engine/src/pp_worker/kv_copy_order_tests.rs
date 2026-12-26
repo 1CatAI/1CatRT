@@ -190,6 +190,7 @@ impl Cluster {
             bt_tx_sync: SlotBlockTableSync::default(),
             dspark_rounds: 0,
             dspark_accepted_tokens: 0,
+            local_replies: VecDeque::new(),
             _dma_latency_guard: CpuDmaLatencyGuard::acquire_zero_latency(),
             shutdown_sent: false,
         };

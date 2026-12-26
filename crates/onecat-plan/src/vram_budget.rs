@@ -536,7 +536,9 @@ fn compute_generic_vram_budget(
             .ceil() as u64;
     let estimated_weights_bytes = match pack_probe.filter(|p| p.matches_pp_stage(config)) {
         Some(p) => {
-            let base = p.arena_bytes.saturating_add(p.vision_sidecar_bytes);
+            let base = p
+                .resident_arena_bytes()
+                .saturating_add(p.vision_sidecar_bytes);
             if p.needs_pp_external_mtp(config, mtp_steps) {
                 base.saturating_add(mtp_weight_bytes.ceil() as u64)
             } else {

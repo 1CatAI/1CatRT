@@ -742,29 +742,33 @@ impl DeepseekV41Rank {
                 ops_moe::moe_mxfp4_qpn_forward_fp32(sess, &mxfp4_desc, stream)?;
             }
         } else {
-            let moe_desc = OnecatMoeFusedDesc {
-                hidden_states: self.d_block_in.as_ptr(),
-                w13_codes: moe.w13_codes.as_ptr(),
-                w13_scales: moe.w13_scales.as_ptr(),
-                w2_codes: moe.w2_codes.as_ptr(),
-                w2_scales: moe.w2_scales.as_ptr(),
-                expert_ids: self.d_expert_ids.as_ptr() as *const i32,
-                expert_weights: self.d_expert_weights.as_ptr() as *const f32,
-                output: self.d_moe_out_fp32.as_mut_ptr(),
-                workspace: ws_ptr.as_mut_ptr(),
-                workspace_bytes: ws_bytes,
-                num_tokens,
-                num_experts,
-                top_k,
-                hidden_size: self.hidden_size,
-                intermediate_size: self.moe_inter_local,
-                swiglu_limit: DSV41_SWIGLU_LIMIT,
-                layout: moe.moe_layout,
-                block_n: 1,
-                block_k: 32,
-                ..Default::default()
-            };
-            ops_moe::moe_fused_forward_fp32(sess, &moe_desc, stream)?;
+            if let Some(g) = &moe.gguf {
+                self.run_gguf_routed(sess, comm, g, num_experts, top_k, num_tokens, stream)?;
+            } else {
+                let moe_desc = OnecatMoeFusedDesc {
+                    hidden_states: self.d_block_in.as_ptr(),
+                    w13_codes: moe.w13_codes.as_ptr(),
+                    w13_scales: moe.w13_scales.as_ptr(),
+                    w2_codes: moe.w2_codes.as_ptr(),
+                    w2_scales: moe.w2_scales.as_ptr(),
+                    expert_ids: self.d_expert_ids.as_ptr() as *const i32,
+                    expert_weights: self.d_expert_weights.as_ptr() as *const f32,
+                    output: self.d_moe_out_fp32.as_mut_ptr(),
+                    workspace: ws_ptr.as_mut_ptr(),
+                    workspace_bytes: ws_bytes,
+                    num_tokens,
+                    num_experts,
+                    top_k,
+                    hidden_size: self.hidden_size,
+                    intermediate_size: self.moe_inter_local,
+                    swiglu_limit: DSV41_SWIGLU_LIMIT,
+                    layout: moe.moe_layout,
+                    block_n: 1,
+                    block_k: 32,
+                    ..Default::default()
+                };
+                ops_moe::moe_fused_forward_fp32(sess, &moe_desc, stream)?;
+            }
             if overlap_shared {
                 ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
             }

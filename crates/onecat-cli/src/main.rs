@@ -37,7 +37,7 @@ use crate::cli_args::{
     resolve_bench_max_context, resolve_explicit_or_auto_concurrency,
 };
 use crate::doctor::run_doctor;
-use crate::engram_cmd::run_engram;
+use crate::engram_cmd::{run_engram, run_engram_from_gguf};
 use crate::preflight::{
     PreflightInput, preflight_model_and_overlays, resolve_preflight_plan_with_scheduler,
 };
@@ -66,10 +66,17 @@ async fn main() -> Result<()> {
         Commands::Doctor { min_sm_clock, json } => run_doctor(min_sm_clock, json),
         Commands::Engram {
             model,
+            from_gguf,
+            engram,
+            tp,
             out,
             layers,
             no_verify,
-        } => run_engram(&model, &out, &layers, no_verify),
+        } => match (model, from_gguf, engram) {
+            (_, Some(backbone), Some(engram)) => run_engram_from_gguf(&backbone, &engram, &out, tp),
+            (Some(model), None, None) => run_engram(&model, &out, &layers, no_verify),
+            _ => anyhow::bail!("onecat engram needs --model, or --from-gguf with --engram"),
+        },
         Commands::Pack {
             model,
             out,
@@ -83,6 +90,7 @@ async fn main() -> Result<()> {
             mmproj,
             qpn2,
             no_dedup_replicated,
+            engram_gguf,
             refresh_tokenizer,
         } => run_pack(PackCliArgs {
             model,
@@ -97,6 +105,7 @@ async fn main() -> Result<()> {
             mmproj,
             qpn2,
             dedup_replicated: !no_dedup_replicated,
+            engram_gguf,
             refresh_tokenizer,
         }),
         Commands::RebalancePp {
@@ -203,9 +212,11 @@ async fn main() -> Result<()> {
             no_strict,
             json,
             scheduler,
+            offload,
         } => {
             let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
             let hicache_gb = hicache_gb.unwrap_or(0.0);
+            offload.export()?;
             let resolved_tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
             let overlays = PackOverlayArgs {
                 dflash2_dir,
@@ -286,9 +297,11 @@ async fn main() -> Result<()> {
             prefix_mode,
             spec_gpu_timing,
             scheduler,
+            offload,
         } => {
             let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
             let hicache_gb = hicache_gb.unwrap_or(0.0);
+            offload.export()?;
             let resolved_max_concurrency =
                 resolve_bench_max_concurrency(concurrency, max_concurrency)?;
             let resolved_max_context =
@@ -442,6 +455,7 @@ async fn main() -> Result<()> {
             pd_prefill,
             pd_min_prompt,
             scheduler,
+            offload,
         } => {
             let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
             let hicache_gb = hicache_gb.unwrap_or(0.0);
@@ -449,6 +463,7 @@ async fn main() -> Result<()> {
                 .as_deref()
                 .map(cli_args::parse_default_chat_template_kwargs)
                 .transpose()?;
+            offload.export()?;
             let startup_loras: Vec<(String, std::path::PathBuf)> = lora
                 .iter()
                 .map(|spec| parse_lora_spec(spec))
