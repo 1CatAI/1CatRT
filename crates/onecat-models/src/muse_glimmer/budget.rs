@@ -4,10 +4,11 @@
 
 use anyhow::Result;
 use onecat_ops::{Session, device_query};
-use onecat_plan::{SM70ExecutionPlan, VramBudget};
+use onecat_plan::{KvCodecKind, SM70ExecutionPlan, VramBudget};
 use onecat_weights::WeightArena;
+use tracing::info;
 
-use crate::blocks::dflash2::DFlash2Meta;
+use crate::blocks::dflash2::{DFlash2Meta, weights::int8_kv_qpn8_bytes};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn budget_shared_kv_blocks(
@@ -34,10 +35,14 @@ pub(super) fn budget_shared_kv_blocks(
         0
     };
     let main_per_blk = (num_layers * 2 * (main_data + main_scale)).max(1);
+    let qpn8_bytes = df_meta
+        .filter(|_| plan.kv_codec == KvCodecKind::Int8PerTokenHead)
+        .map(|dm| int8_kv_qpn8_bytes(arena, dm.num_layers))
+        .transpose()?;
     let (df_per_blk, df_scratch) = match df_meta {
         Some(dm) => (
             dm.kv_bytes_per_block(tp, block_size, plan.kv_codec),
-            dm.estimate_scratch_vram_bytes(tp, df_max_batch, max_step_tokens)
+            dm.estimate_scratch_with_qpn8(tp, df_max_batch, max_step_tokens, qpn8_bytes)
                 .saturating_add(dm.rope_table_bytes(plan.max_context.max(4096))),
         ),
         None => (0, 0),
@@ -73,6 +78,21 @@ pub(super) fn budget_shared_kv_blocks(
     } else {
         (usable_bytes / per_blk).min(plan.vram.num_kv_blocks.max(1))
     };
+    info!(
+        device = sess.device_id(),
+        free_now,
+        plan_kv = plan.vram.kv_cache_bytes,
+        weight_delta,
+        swa_fixed_bytes,
+        df_scratch,
+        ?qpn8_bytes,
+        graph_headroom,
+        plan_budget,
+        live_budget,
+        per_blk,
+        blocks,
+        "MuseGlimmer KV allocation budget"
+    );
     VramBudget::require_blocks(blocks, 2)?;
     Ok(blocks)
 }

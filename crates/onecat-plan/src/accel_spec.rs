@@ -67,6 +67,8 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) mtp_kv_layers: usize,
     pub(crate) has_raw_nvfp4_moe: bool,
     pub(crate) has_fp8_block_moe: bool,
+    /// NVFP4 is resolved directly and cannot create FP16-derived QPN LM heads.
+    pub(crate) has_nvfp4_lm_head: bool,
     /// Optional `(df_num_layers, df_kv_heads_total, df_head_dim)` read from `dflash2.config_meta`.
     pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
     /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
@@ -256,6 +258,9 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         mtp_kv_layers,
         has_raw_nvfp4_moe,
         has_fp8_block_moe,
+        has_nvfp4_lm_head: manifest.tensors.iter().any(|t| {
+            t.name == "lm_head.weight_packed" && t.dtype.eq_ignore_ascii_case("nvfp4_e2m1")
+        }),
         df_kv_geom,
         df_sliding_window,
         vision_sidecar_bytes,

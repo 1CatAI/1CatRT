@@ -153,6 +153,16 @@ impl DFlash2Meta {
         df_max_batch: usize,
         max_step_tokens: usize,
     ) -> usize {
+        self.estimate_scratch_with_qpn8(tp_size, df_max_batch, max_step_tokens, None)
+    }
+
+    pub(crate) fn estimate_scratch_with_qpn8(
+        &self,
+        tp_size: usize,
+        df_max_batch: usize,
+        max_step_tokens: usize,
+        qpn8_override: Option<usize>,
+    ) -> usize {
         let tp = tp_size.max(1);
         let h = self.hidden_size as usize;
         let k1 = self.max_steps() + 1;
@@ -178,7 +188,11 @@ impl DFlash2Meta {
         let qpn8_bytes = fc_qpn8 + self.num_layers * per_layer_qpn8 + all_ctx_kv_qpn8;
 
         // Add 64 MiB alignment / metadata / graph pool safety margin.
-        tap_bytes + kv_tmp_bytes + draft_act_bytes + qpn8_bytes + 64 * 1024 * 1024
+        tap_bytes
+            + kv_tmp_bytes
+            + draft_act_bytes
+            + qpn8_override.unwrap_or(qpn8_bytes)
+            + 64 * 1024 * 1024
     }
 }
 

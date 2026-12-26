@@ -39,7 +39,9 @@ pub(crate) fn family_aux_headroom_bytes(
         }
         ModelFamily::MuseGlimmer => {
             let local_v = (model_cfg.vocab_size as u64).div_ceil(config.tp_size.max(1) as u64);
-            let qpn_lm = if !model_cfg.tie_word_embeddings {
+            let qpn_lm = if !model_cfg.tie_word_embeddings
+                && !pack_probe.is_some_and(|p| p.has_nvfp4_lm_head)
+            {
                 (local_v.saturating_mul(h_u64) * 3) / 2
             } else {
                 0
@@ -182,4 +184,32 @@ pub(crate) fn ring_split(
         kv_block_bytes: (layout.total_global_bytes_per_block as u64).max(1),
         prefix_slots,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glimmer_qpn_lm_reserve_tracks_packed_head() {
+        let model = ModelConfig::from_json_value(&serde_json::json!({
+            "architectures": ["MuseGlimmerForCausalLM"], "model_type": "muse_glimmer",
+            "vocab_size": 202240, "hidden_size": 6656, "num_hidden_layers": 52,
+            "num_attention_heads": 32, "num_key_value_heads": 2, "head_dim": 128,
+            "tie_word_embeddings": false
+        }))
+        .unwrap();
+        assert_eq!(model.family, ModelFamily::MuseGlimmer);
+        let config = EngineConfig {
+            tp_size: 2,
+            ..EngineConfig::default()
+        };
+        let packed = OnecwPackProbe {
+            has_nvfp4_lm_head: true,
+            ..Default::default()
+        };
+        let estimate = |probe| family_aux_headroom_bytes(&model, &config, probe, 7, 4096, 200704);
+        assert_eq!(estimate(Some(OnecwPackProbe::default())), estimate(None));
+        assert_eq!(estimate(None) - estimate(Some(packed)), 1009582080);
+    }
 }

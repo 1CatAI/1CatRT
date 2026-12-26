@@ -561,19 +561,61 @@ fn pack_all_ctx_kv_qpn8(
     Ok(packed)
 }
 
+fn m8_storage_bytes(n: i32, k: i32) -> Option<(usize, usize)> {
+    (n > 0 && n % 32 == 0 && k > 0 && k % 128 == 0)
+        .then(|| (n as usize * k as usize, n as usize * (k as usize / 128) * 2))
+}
+
+/// QPN8 allocations made by `init` when the INT8 KV path skips fused context packing.
+pub(crate) fn int8_kv_qpn8_bytes(arena: &WeightArena, num_layers: usize) -> Result<usize> {
+    let packed = |n, k| m8_storage_bytes(n, k).map_or(0, |(codes, scales)| codes + scales);
+    let single = |w| match w {
+        LinearWeight::Fp16 { n, k, .. } => packed(n, k),
+        _ => 0,
+    };
+    let mut bytes = single(LinearWeight::resolve(arena, "dflash2.fc")?);
+    for layer in 0..num_layers {
+        let resolve =
+            |name| LinearWeight::resolve(arena, &format!("dflash2.layers.{layer}.{name}"));
+        for name in [
+            "self_attn.o_proj",
+            "attention_conv.kernel_projection",
+            "mlp_conv.kernel_projection",
+            "mlp.gate_up_proj",
+            "mlp.down_proj",
+        ] {
+            bytes += single(resolve(name)?);
+        }
+        if let (
+            LinearWeight::Fp16 { n: q, k: qk, .. },
+            LinearWeight::Fp16 { n: k, k: kk, .. },
+            LinearWeight::Fp16 { n: v, k: vk, .. },
+        ) = (
+            resolve("self_attn.q_proj")?,
+            resolve("self_attn.k_proj")?,
+            resolve("self_attn.v_proj")?,
+        ) && qk == kk
+            && qk == vk
+        {
+            bytes += packed(q + k + v, qk) + packed(k + v, qk);
+        }
+    }
+    Ok(bytes)
+}
+
 pub fn pack_m8_concat(
     sess: &Session,
     slices: &[(DevicePtr, i32)],
     k: i32,
     stream: OnecatStream,
 ) -> Result<Option<PackedM8Weight>> {
-    if slices.is_empty() || slices.len() > 5 || k <= 0 || (k % 128) != 0 {
+    if slices.is_empty() || slices.len() > 5 {
         return Ok(None);
     }
     let total_n: i32 = slices.iter().map(|&(_, n)| n).sum();
-    if total_n <= 0 || (total_n % 32) != 0 {
+    let Some((code_bytes, scale_bytes)) = m8_storage_bytes(total_n, k) else {
         return Ok(None);
-    }
+    };
     let count = slices.len();
     let mut srcs = [DevicePtr::null(); 5];
     let mut ns = [0i32; 5];
@@ -581,8 +623,8 @@ pub fn pack_m8_concat(
         srcs[i] = p;
         ns[i] = n;
     }
-    let codes = sess.alloc_buffer((total_n as usize) * (k as usize))?;
-    let scales_f16 = sess.alloc_buffer(((k / 128) as usize) * (total_n as usize) * 2)?;
+    let codes = sess.alloc_buffer(code_bytes)?;
+    let scales_f16 = sess.alloc_buffer(scale_bytes)?;
     ops_linear::int8_qpn8_quant_pack_fp16(
         &srcs[..count],
         &ns[..count],
@@ -713,4 +755,17 @@ pub(super) fn linear_forward_fast(
         ws_bytes,
         stream,
     )
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::m8_storage_bytes;
+
+    #[test]
+    fn glimmer_draft_qpn8_conv_budget_includes_scales() {
+        let (codes, scales) = m8_storage_bytes(1664, 6656).unwrap();
+        assert_eq!(10 * (codes + scales), 112_486_400);
+        assert_eq!(m8_storage_bytes(1663, 6656), None);
+        assert_eq!(m8_storage_bytes(1664, 6655), None);
+    }
 }
