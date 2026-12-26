@@ -10,6 +10,9 @@ mod adaptive_verify;
 mod block_table_sync;
 mod coordinator;
 mod dspark;
+mod handshake;
+#[cfg(test)]
+mod handshake_tests;
 mod ib_ring;
 pub(crate) mod pd_ctrl;
 mod pd_xfer;
@@ -18,13 +21,19 @@ mod pipeline;
 mod pipeline_tests;
 mod prefill_pipe;
 mod radix_sync;
+mod rank_graphs;
 mod stage_cmd_bus;
 mod stage_sparse_state;
+mod stage_spec_access;
 mod stage_step;
+mod stage_step_io;
 mod stage_step_pack;
 mod stage_step_spec;
+mod stage_transport;
 mod stage_worker;
 mod stage_worker_init;
+#[cfg(test)]
+mod stage_worker_tests;
 mod wire;
 mod wire_codec;
 mod wire_ext;
@@ -36,8 +45,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
-use onecat_ops::{ONECAT_NCCL_ID_BYTES, probe_all_devices, verify_abi_version};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_ops::{probe_all_devices, verify_abi_version};
+use onecat_plan::{AgreedPlanValues, EngineConfig, ModelConfig, SM70ExecutionPlan};
 use tracing::{error, info, warn};
 
 pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
@@ -49,9 +58,10 @@ use crate::engine::teardown_watchdog::TeardownWatchdog;
 
 use self::block_table_sync::SlotBlockTableSync;
 use self::stage_worker::LocalPpStagePool;
+use self::stage_worker_init::validate_stage_packs;
 use self::wire::{
-    PpWireFrame, REPLY_STATUS_ERR, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT, TAG_SHUTDOWN,
-    TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireWriter, connect_with_retry, read_frame, write_frame,
+    PpWireFrame, REPLY_STATUS_ERR, TAG_CLUSTER_READY, TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP,
+    TAG_TOKENS, WireWriter, connect_with_retry, read_frame, write_frame,
 };
 
 // ============================================================================
@@ -71,11 +81,11 @@ pub fn run_pp_worker_with_scheduler_config(
     let t_total = Instant::now();
     let t_boot = Instant::now();
 
-    if config.pp_size < 2 || config.pp_stage == 0 || config.pp_stage >= config.pp_size {
+    if config.pp_size() < 2 || config.pp_stage() == 0 || config.pp_stage() >= config.pp_size() {
         bail!(
             "invalid PP worker config: pp_stage={} pp_size={}",
-            config.pp_stage,
-            config.pp_size
+            config.pp_stage(),
+            config.pp_size()
         );
     }
     let master_str = config
@@ -86,46 +96,45 @@ pub fn run_pp_worker_with_scheduler_config(
     let abi = verify_abi_version()?;
     let hw_infos = probe_all_devices()?;
     let model_cfg = ModelConfig::from_engine_config(&config)?;
-    let plan = SM70ExecutionPlan::resolve_with_scheduler_config(
-        &config,
-        &hw_infos,
-        &model_cfg,
-        model_cfg.dcp_enabled,
-        scheduler_policy,
-    )?;
-    plan.print_manifest();
+    let resolve = |config: &EngineConfig| -> Result<SM70ExecutionPlan> {
+        let plan = SM70ExecutionPlan::resolve_with_scheduler_config(
+            config,
+            &hw_infos,
+            &model_cfg,
+            model_cfg.dcp_enabled,
+            scheduler_policy,
+        )?;
+        plan.print_manifest();
+        Ok(plan)
+    };
+    let mut plan = resolve(&config)?;
     let _dma_latency_guard = CpuDmaLatencyGuard::acquire_zero_latency();
     info!(
         abi_version = abi,
-        pp_stage = config.pp_stage,
-        pp_size = config.pp_size,
+        pp_stage = config.pp_stage(),
+        pp_size = config.pp_size(),
         master = %master_str,
         pm_qos_c0 = _dma_latency_guard.is_active(),
         "booting multi-node PP worker"
     );
 
+    // The packs are checked before this stage says hello, and it plans with the values all stages
+    // agree on before the master hands out the link ids: from then on, the neighbour stages build
+    // their links to this one and wait for it. The device session, the free memory of the card and
+    // the family checks only come after the ids.
+    let dspark_dir = validate_stage_packs(&config, config.stage_devices().len())?;
+    let hello = handshake::StageHello::of(&config, &plan)?;
     let mut master = connect_with_retry(master_str, Duration::from_secs(120))?;
     let _ = master.set_nodelay(true);
 
-    let mut hello = WireWriter::with_capacity(12);
-    hello.u32(config.pp_stage as u32);
-    hello.u32(config.tp_size as u32);
-    hello.u32(config.pp_size as u32);
-    write_frame(&mut master, TAG_HELLO, &hello.buf)?;
+    let link_uids =
+        handshake::join_pipeline(&mut master, &hello, config.pp_size() - 1, |agreed| {
+            plan = resolve(&agreed.applied_to(&config)?)?;
+            Ok(AgreedPlanValues::of(&plan))
+        })?;
 
-    let num_links = config.pp_size - 1;
-    let expected_bytes = num_links * ONECAT_NCCL_ID_BYTES;
-    let (tag, uid_payload) = read_frame(&mut master)?;
-    if tag != TAG_NCCL_INIT || uid_payload.len() != expected_bytes {
-        bail!(
-            "expected TAG_NCCL_INIT ({expected_bytes} bytes for {num_links} PP links), got tag={tag} len={}",
-            uid_payload.len()
-        );
-    }
-    let link_uids: Vec<[u8; ONECAT_NCCL_ID_BYTES]> =
-        uid_payload.as_chunks::<ONECAT_NCCL_ID_BYTES>().0.to_vec();
-
-    let mut pool = LocalPpStagePool::start(&config, &model_cfg, &plan, &link_uids, t_boot)?;
+    let mut pool =
+        LocalPpStagePool::start(&config, &model_cfg, &plan, dspark_dir, &link_uids, t_boot)?;
     write_frame(&mut master, TAG_STAGE_READY, &pool.report.encode())?;
 
     let (ctag, _cpayload) = read_frame(&mut master)?;
@@ -138,12 +147,12 @@ pub fn run_pp_worker_with_scheduler_config(
         let xfer_pool = pool.pd_xfer_pool().ok_or_else(|| {
             anyhow::anyhow!(
                 "PP stage {} missing PdStageXferPool in {:?} mode",
-                config.pp_stage,
+                config.pp_stage(),
                 plan.scheduler.pd_role
             )
         })?;
         Some(pd_ctrl::spawn_stage_pd_ctrl_worker(
-            config.pp_stage,
+            config.pp_stage(),
             master_str,
             xfer_pool,
         )?)
@@ -151,13 +160,13 @@ pub fn run_pp_worker_with_scheduler_config(
         None
     };
 
-    let pp_stage = config.pp_stage;
-    let is_last_stage = pp_stage + 1 == config.pp_size;
+    let pp_stage = config.pp_stage();
+    let is_last_stage = pp_stage + 1 == config.pp_size();
     println!(
         "[1Cat-vLLM {} PP STAGE {}/{} READY] boot_s={:.3} pread_h2d_s={:.3} broadcast_s={:.3} graph_s={:.3} total_s={:.3} buckets={:?} verify_shapes={:?}",
         env!("CARGO_PKG_VERSION"),
         pp_stage,
-        config.pp_size,
+        config.pp_size(),
         pool.report.boot_s,
         pool.report.pread_h2d_s,
         pool.report.broadcast_s,

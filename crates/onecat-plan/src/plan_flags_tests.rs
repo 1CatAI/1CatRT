@@ -30,23 +30,7 @@ fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
 }
 
 fn deepseek_v41_cfg() -> ModelConfig {
-    ModelConfig::from_json_value(&json!({
-        "architectures": ["DeepseekV41ForCausalLM"],
-        "model_type": "deepseek_v41",
-        "quantization_config": {"quant_method": "mxfp4", "scale_fmt": "ue8m0"},
-        "vocab_size": 129280,
-        "hidden_size": 5120,
-        "intermediate_size": 12288,
-        "num_hidden_layers": 40,
-        "num_attention_heads": 64,
-        "num_key_value_heads": 64,
-        "head_dim": 192,
-        "n_routed_experts": 384,
-        "num_experts_per_tok": 8,
-        "moe_intermediate_size": 1536,
-        "shared_expert_intermediate_size": 1536
-    }))
-    .unwrap()
+    crate::fixtures::deepseek_config().unwrap()
 }
 
 fn qwen4_moe_cfg() -> ModelConfig {
@@ -99,8 +83,7 @@ fn dsv41_plan(cfg: &EngineConfig) -> anyhow::Result<SM70ExecutionPlan> {
 
 fn dsv41_pp4_tp4_cfg() -> EngineConfig {
     EngineConfig {
-        tp_size: 4,
-        pp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 4).unwrap(),
         ..EngineConfig::default()
     }
 }
@@ -158,7 +141,7 @@ fn dsv41_reports_the_fixed_int8_kv_codec_and_rejects_other_codecs() {
     // A family with a selectable codec keeps echoing the request.
     let q4_int8 = SM70ExecutionPlan::resolve(
         &EngineConfig {
-            tp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
             kv_codec: KvCodecKind::Int8PerTokenHead,
             ..EngineConfig::default()
         },
@@ -199,7 +182,7 @@ fn dsv41_drops_the_hicache_budget_and_reports_zero() {
     // A family with a host offload path keeps the requested budget untouched.
     let q4_hicache = SM70ExecutionPlan::resolve(
         &EngineConfig {
-            tp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
             hicache_cpu_gb: 64.0,
             ..EngineConfig::default()
         },
@@ -229,7 +212,7 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
     // An FP16 family still gets the hint, and it is real advice: the same request fits once INT8.
     let hw2 = full_mesh_v100s(2);
     let million = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         max_context: 1_048_576,
         strict_plan: true,
         ..EngineConfig::default()
@@ -259,7 +242,7 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
 
     // A family that already stores INT8 cannot gain from the hint, so it is left out.
     let impossible = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         max_context: 100_000_000,
         strict_plan: true,
         ..EngineConfig::default()
@@ -366,7 +349,7 @@ fn muse_glimmer_plan_resolves_nvfp4_and_bf16_defaults() {
 
     nvfp4.has_dflash2 = true;
     let cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 7,
         ..EngineConfig::default()
     };
@@ -439,7 +422,7 @@ fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
     assert_eq!(model.quant_scheme, QuantScheme::Fp8Block);
 
     let cfg = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         strict_plan: true,
         ..EngineConfig::default()
     };
@@ -465,7 +448,7 @@ fn sharded_qsa_needs_the_sm70_scorer_on_every_rank() {
         dim: 128,
     };
     let cfg = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         strict_plan: false,
         max_context: 4096,
         ..EngineConfig::default()
@@ -496,7 +479,7 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
     let q4 = |hicache_cpu_gb: f32| {
         SM70ExecutionPlan::resolve(
             &EngineConfig {
-                tp_size: 4,
+                stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
                 hicache_cpu_gb,
                 ..EngineConfig::default()
             },
