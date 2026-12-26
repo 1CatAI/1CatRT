@@ -361,29 +361,9 @@ impl Mistral5VisionState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extract_pixtral_patch_positions_strips_row_breaks_and_end() {
-        // 2x3 merged grid -> 2 rows of 4 tokens: [p0, p1, p2, BRK, p3, p4, p5, END]
-        let pos = vec![10, 11, 12, 13, 14, 15, 16, 17];
-        let out = extract_pixtral_patch_positions(&pos, 2, 3).unwrap();
-        assert_eq!(out, vec![10, 11, 12, 14, 15, 16]);
-    }
-
-    #[test]
-    fn extract_pixtral_patch_positions_preserves_chunk_boundary_negatives() {
-        let pos = vec![-1, -1, 0, 1, 2, 3]; // 2x2 grid: row 0 = [-1, -1, 0(BRK)], row 1 = [1, 2, 3(END)]
-        let out = extract_pixtral_patch_positions(&pos, 2, 2).unwrap();
-        assert_eq!(out, vec![-1, -1, 1, 2]);
-    }
-}
-
 /// Loads Mistral 5 Pixtral vision weights from `.1cw` files into pinned UVA host-mapped memory
 /// (`cudaHostAllocMapped | cudaHostAllocPortable`) so GPU weight VRAM cost is 0 B while text
-/// inference keeps the full KV pool and image requests still execute over TB3.
+/// inference keeps the full KV pool and image requests still execute over the host PCIe link.
 fn read_onecw_header(p: &std::path::Path) -> Result<(std::fs::File, u64, serde_json::Value)> {
     use anyhow::Context;
     use std::io::{Read, Seek, SeekFrom};
@@ -574,4 +554,24 @@ fn load_host_mapped_pixtral(
         |name| table.contains_key(name),
     )
     .map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_pixtral_patch_positions_strips_row_breaks_and_end() {
+        // 2x3 merged grid -> 2 rows of 4 tokens: [p0, p1, p2, BRK, p3, p4, p5, END]
+        let pos = vec![10, 11, 12, 13, 14, 15, 16, 17];
+        let out = extract_pixtral_patch_positions(&pos, 2, 3).unwrap();
+        assert_eq!(out, vec![10, 11, 12, 14, 15, 16]);
+    }
+
+    #[test]
+    fn extract_pixtral_patch_positions_preserves_chunk_boundary_negatives() {
+        let pos = vec![-1, -1, 0, 1, 2, 3]; // 2x2 grid: row 0 = [-1, -1, 0(BRK)], row 1 = [1, 2, 3(END)]
+        let out = extract_pixtral_patch_positions(&pos, 2, 2).unwrap();
+        assert_eq!(out, vec![-1, -1, 1, 2]);
+    }
 }
