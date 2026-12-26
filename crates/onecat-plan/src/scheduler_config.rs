@@ -159,6 +159,9 @@ impl PdRole {
 /// Strongly-typed SGLang-aligned scheduler & unified prefix-cache configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerPolicyConfig {
+    /// Opt in to Stage-0 hybrid suffix / prompt-lookup drafting in front of DSpark5.
+    #[serde(default)]
+    pub hybrid_suffix_draft: bool,
     #[serde(default)]
     pub schedule_policy: SchedulePolicyKind,
     #[serde(default)]
@@ -214,6 +217,7 @@ fn default_prefill_lane() -> bool {
 impl Default for SchedulerPolicyConfig {
     fn default() -> Self {
         Self {
+            hybrid_suffix_draft: false,
             schedule_policy: SchedulePolicyKind::Lpm,
             radix_eviction_policy: RadixEvictionPolicyKind::StateCost,
             hybrid_checkpoints_level: HybridCheckpointLevelKind::ForkEndpoint,
