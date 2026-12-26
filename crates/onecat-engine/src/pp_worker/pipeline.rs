@@ -19,6 +19,7 @@ use super::wire::{
 };
 
 pub(super) type VerifyReplyTuple = (u32, Vec<i32>, Vec<i32>, Vec<i32>);
+pub(super) type VerifySeqBitmasks = Vec<Option<Vec<u32>>>;
 
 impl PpCoordinator {
     pub(super) fn build_decode_subset_step(
@@ -409,6 +410,7 @@ impl PpCoordinator {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_verify_from_specs(
         &mut self,
         base: &PpStepWire,
@@ -417,12 +419,15 @@ impl PpCoordinator {
         reset_state_slots: Vec<i32>,
         step_offset: u64,
         is_prelaunch: bool,
+        spec_masks: Option<&[Option<VerifySeqBitmasks>]>,
     ) -> Result<PpStepWire> {
         let vb = specs.len();
         let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
         let draft_k = vk - 1;
         let total_toks = vb * vk;
-        let pure_greedy = base.is_pure_greedy();
+        let any_spec_mask =
+            spec_masks.is_some_and(|sm| sm.iter().flatten().any(|v| v.iter().any(Option::is_some)));
+        let pure_greedy = base.is_pure_greedy() && !any_spec_mask;
         let mut verify_stride = 1usize;
         for (_, _, pos, _, known_blocks) in specs {
             let end_lblk = ((*pos as usize) + draft_k) / self.block_size;
@@ -607,7 +612,22 @@ impl PpCoordinator {
             presence_penalties,
             frequency_penalties,
             logit_bias,
-            token_mask_bitmasks: Vec::new(),
+            token_mask_bitmasks: if any_spec_mask {
+                let mut flat = Vec::with_capacity(total_toks);
+                let sm = spec_masks.unwrap_or(&[]);
+                for s_idx in 0..vb {
+                    if let Some(Some(per_pos)) = sm.get(s_idx) {
+                        for j in 0..vk {
+                            flat.push(per_pos.get(j).cloned().flatten());
+                        }
+                    } else {
+                        flat.resize_with(flat.len() + vk, || None);
+                    }
+                }
+                flat
+            } else {
+                Vec::new()
+            },
             want_logprobs: Vec::new(),
             top_logprobs: Vec::new(),
             restore_state_copies: Vec::new(),

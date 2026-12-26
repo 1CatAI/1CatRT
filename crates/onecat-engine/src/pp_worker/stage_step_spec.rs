@@ -266,7 +266,7 @@ pub(super) fn run_verify6_sparse_rejection(
             let mut counts = st.h_counts[..b].to_vec();
             let tokens = st.h_tokens[..total_verify].to_vec();
             if packed_masks.num_masked_rows > 0 {
-                clamp_masked_verify_counts(step, &mut counts);
+                clamp_masked_verify_counts(step, &mut counts, vk);
             }
             if has_pen {
                 st.hist
@@ -472,7 +472,7 @@ pub(super) fn run_verify6_sparse_rejection(
         let (mut counts, tokens) =
             match_spec_samples(&compact_drafts, &st.h_tokens[..total_verify], b, vk);
         if packed_masks.num_masked_rows > 0 {
-            clamp_masked_verify_counts(step, &mut counts);
+            clamp_masked_verify_counts(step, &mut counts, vk);
         }
         if has_pen {
             st.hist

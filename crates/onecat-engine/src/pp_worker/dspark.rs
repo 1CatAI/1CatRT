@@ -6,15 +6,17 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
+use tracing::info;
 
 use crate::request::TokenLogprobInfo;
 
 use super::adaptive_verify::DSPARK_MAX_CONCURRENCY;
 use super::coordinator::{InFlightMb, InFlightSeq, PpCoordinator};
+use super::pipeline::VerifySeqBitmasks;
 use super::radix_sync::plan_micro_batches;
 use super::wire::{
     PpStepResult, PpStepWire, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
-    STEP_MODE_STANDARD, STEP_MODE_VERIFY6_DSPARK, StageStepReply,
+    STEP_MODE_STANDARD, STEP_MODE_VERIFY6_DSPARK, SpecMaskOutcome, StageStepReply,
 };
 
 impl PpCoordinator {
@@ -24,12 +26,15 @@ impl PpCoordinator {
     /// across all PP stages with zero-bubble continuous cross-round pipelining (`C >= 4`),
     /// `#1690` batch-adaptive verify widths (`spec_dynamic`), and zero-extra-RTT RadixCache sync,
     /// returning all `1..=verify_k` accepted tokens per sequence in strict original sequence order.
-    /// Steps with active grammar masks or logprobs requests safely fall back to standard 1-token
-    /// decode so bitmask enforcement and per-token logprobs stay exact.
+    /// Sequences with spec-capable grammar mask providers remain on `STEP_MODE_VERIFY6_DSPARK`
+    /// with per-verify-row bitmasks; single-step-only masks or logprobs requests safely isolate
+    /// into `plain_indices`, while eligible transient fallbacks auto-reseed via a single
+    /// `STEP_MODE_PREFILL_DSPARK` step so they rejoin DSpark5 on the next round.
     pub(crate) fn execute_step_multi(
         &mut self,
         step: Arc<PpStepWire>,
         allow_dspark: bool,
+        spec_mask_fn: &mut dyn FnMut(usize, &[i32]) -> SpecMaskOutcome,
     ) -> Result<PpStepResult> {
         // Observe KV/MLA block allocations, prefix hits, and evictions on Stage 0 (piggybacked
         // onto outgoing `PpWireFrame` with ZERO extra network RTT).
@@ -179,15 +184,19 @@ impl PpCoordinator {
 
         // 3. Synchronized DSpark5 speculative verify path (BOTH greedy AND exact full-vocab /
         //    sparse Top-K stochastic rejection sampling on Stage 3, `C=1..64`) with zero-bubble
-        //    continuous PP4 pipelining (`C=4..64`) and batch-adaptive verify widths. Sequences
-        //    requesting grammar masks or logprobs are isolated per-sequence into `plain_indices`
-        //    so the rest of the batch stays speculative.
+        //    continuous PP pipelining (`C=4..64`) and batch-adaptive verify widths. Spec-capable
+        //    grammar mask providers stay speculative via per-verify-row bitmasks; unsupported
+        //    single-step masks or logprobs isolate into `plain_indices`, and eligible fallbacks
+        //    auto-reseed via `STEP_MODE_PREFILL_DSPARK`.
         if use_dspark && b <= DSPARK_MAX_CONCURRENCY {
             let active_verify_k =
                 self.adaptive_verify
                     .resolve_verify_k(b, self.pp_size, self.spec_dynamic);
             let active_draft_k = active_verify_k.saturating_sub(1);
             let mut verify_indices = Vec::with_capacity(b);
+            let mut seq_spec_masks: Vec<Option<VerifySeqBitmasks>> = vec![None; b];
+            let mut seq_has_mask_provider = vec![false; b];
+            let mut reseed_indices = Vec::new();
             let mut plain_indices = Vec::new();
             let mut ran_dspark = false;
 
@@ -229,15 +238,17 @@ impl PpCoordinator {
                 }
 
                 let known_blocks = self.known_blocks_for_seq(&step, i);
-                let can_verify = !seq_has_mask
-                    && !seq_wants_lp
-                    && slot >= 0
-                    && (slot as usize) < self.spec_slots.len()
-                    && pos + (active_draft_k as i32) < self.graph_max_kv_len
-                    && matches!(
-                        self.spec_slots[slot as usize].pending_drafts,
-                        Some((ep, et, _)) if ep == pos && et == tok
-                    )
+                let slot_ok = slot >= 0 && (slot as usize) < self.spec_slots.len();
+                let kv_ok = pos + (active_draft_k as i32) < self.graph_max_kv_len;
+                let matched_drafts = if slot_ok {
+                    match self.spec_slots[slot as usize].pending_drafts {
+                        Some((ep, et, d)) if ep == pos && et == tok => Some(d),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let staging_ok = slot_ok
                     && self.spec_slots[slot as usize].can_prelaunch_blocks(
                         pos as usize,
                         active_draft_k,
@@ -245,13 +256,83 @@ impl PpCoordinator {
                         self.staging_per_slot,
                         known_blocks,
                     );
-                if can_verify {
-                    verify_indices.push(i);
+
+                let mut fallback_reason: Option<usize> = None;
+                let mut mask_unsupported = false;
+                if seq_wants_lp {
+                    fallback_reason = Some(1);
+                } else if !slot_ok {
+                    fallback_reason = Some(2);
+                } else if !kv_ok {
+                    fallback_reason = Some(3);
+                } else if let Some(drafts) = matched_drafts {
+                    if !staging_ok {
+                        fallback_reason = Some(6);
+                    } else {
+                        match spec_mask_fn(i, &drafts[..active_draft_k]) {
+                            SpecMaskOutcome::None => {
+                                verify_indices.push(i);
+                            }
+                            SpecMaskOutcome::Unconstrained => {
+                                seq_has_mask_provider[i] = true;
+                                verify_indices.push(i);
+                            }
+                            SpecMaskOutcome::PerPosition(per_pos)
+                                if per_pos.len() == active_verify_k =>
+                            {
+                                seq_has_mask_provider[i] = true;
+                                seq_spec_masks[i] = Some(per_pos);
+                                verify_indices.push(i);
+                            }
+                            SpecMaskOutcome::PerPosition(_) | SpecMaskOutcome::Unsupported => {
+                                mask_unsupported = true;
+                                fallback_reason = Some(0);
+                            }
+                        }
+                    }
+                } else if self.spec_slots[slot as usize].pending_drafts.is_none() {
+                    fallback_reason = Some(4);
                 } else {
-                    if slot >= 0 && (slot as usize) < self.spec_slots.len() {
+                    fallback_reason = Some(5);
+                }
+
+                if let Some(reason_idx) = fallback_reason {
+                    if slot_ok {
                         self.spec_slots[slot as usize].pending_drafts = None;
                     }
-                    plain_indices.push(i);
+                    self.plain_fallback_counts[reason_idx] += 1;
+                    self.plain_fallback_total += 1;
+                    let tot = self.plain_fallback_total;
+                    if tot == 1 || tot == 10 || tot == 100 || tot.is_multiple_of(500) {
+                        let c = self.plain_fallback_counts;
+                        info!(
+                            total = tot,
+                            batch = b,
+                            slot,
+                            pos,
+                            mask_unsupported = c[0],
+                            logprobs = c[1],
+                            slot_oob = c[2],
+                            kv_limit = c[3],
+                            missing_drafts = c[4],
+                            mismatch_drafts = c[5],
+                            staging_full = c[6],
+                            "PP DSpark5 fallback to plain/reseed decode"
+                        );
+                    }
+                    // Auto-recover eligible sequences via a single `STEP_MODE_PREFILL_DSPARK`
+                    // step that commits context KV + seeds 5 fresh drafts so the very next step
+                    // rejoins CUDA-Graph DSpark5 instead of remaining permanently trapped.
+                    let can_reseed = !seq_wants_lp
+                        && !mask_unsupported
+                        && slot_ok
+                        && kv_ok
+                        && !matches!(spec_mask_fn(i, &[]), SpecMaskOutcome::Unsupported);
+                    if can_reseed {
+                        reseed_indices.push(i);
+                    } else {
+                        plain_indices.push(i);
+                    }
                 }
             }
 
@@ -259,6 +340,7 @@ impl PpCoordinator {
             struct RunningMb {
                 micro_batch_id: u32,
                 verify_k: usize,
+                has_mask_provider: bool,
                 seqs: Vec<(usize, i32, i32, i32)>, // (orig_i, slot, pos, tok)
             }
             let mut running_mbs: Vec<RunningMb> = Vec::with_capacity(self.pp_size + 1);
@@ -278,6 +360,7 @@ impl PpCoordinator {
                 running_mbs.push(RunningMb {
                     micro_batch_id: mb.micro_batch_id,
                     verify_k: mb.verify_k,
+                    has_mask_provider: false,
                     seqs,
                 });
             }
@@ -297,6 +380,9 @@ impl PpCoordinator {
 
                     let mut specs = Vec::with_capacity(slice.len());
                     let mut seqs = Vec::with_capacity(slice.len());
+                    let mut mb_masks: Vec<Option<VerifySeqBitmasks>> =
+                        Vec::with_capacity(slice.len());
+                    let mut mb_has_mask_provider = false;
                     for &orig_i in slice {
                         let slot = step.input.state_slots[orig_i];
                         let pos = step.input.positions[orig_i];
@@ -304,6 +390,10 @@ impl PpCoordinator {
                         let known_blocks = self.known_blocks_for_seq(&step, orig_i);
                         specs.push((orig_i, slot, pos, tok, known_blocks));
                         seqs.push((orig_i, slot, pos, tok));
+                        if seq_has_mask_provider[orig_i] {
+                            mb_has_mask_provider = true;
+                        }
+                        mb_masks.push(seq_spec_masks[orig_i].take());
                     }
                     let resets = if mb_idx == 0 && !resets_consumed {
                         resets_consumed = true;
@@ -311,6 +401,7 @@ impl PpCoordinator {
                     } else {
                         Vec::new()
                     };
+                    let has_any_mask_data = mb_masks.iter().any(Option::is_some);
                     let verify_step = self.build_verify_from_specs(
                         &step,
                         &specs,
@@ -318,12 +409,14 @@ impl PpCoordinator {
                         resets,
                         step.step_offset,
                         false,
+                        has_any_mask_data.then_some(mb_masks.as_slice()),
                     )?;
                     let frame = self.next_frame(verify_step, STEP_MODE_VERIFY6_DSPARK, mb_id);
                     self.send_and_run_stage0(frame)?;
                     running_mbs.push(RunningMb {
                         micro_batch_id: mb_id,
                         verify_k: active_verify_k,
+                        has_mask_provider: mb_has_mask_provider,
                         seqs,
                     });
                 }
@@ -345,7 +438,7 @@ impl PpCoordinator {
                 // or logprobs), defer sending the next verify wave until right after
                 // `plain_indices` completes so TCP frame order stays strictly FIFO while keeping
                 // the other speculative sequences continuously pipelined across rounds.
-                let defer_prelaunch = !plain_indices.is_empty();
+                let defer_prelaunch = !plain_indices.is_empty() || !reseed_indices.is_empty();
                 let prelaunch_limit =
                     if self.pp_size >= 2 && (1..=self.pp_size).contains(&running_mbs.len()) {
                         running_mbs.len()
@@ -381,7 +474,7 @@ impl PpCoordinator {
                     // Unlock cross-round continuous PP4 prelaunch for BOTH greedy and non-greedy
                     // (`temperature > 0` / penalties): Stage 3 already recorded round-r accepts into
                     // `st.hist` before replying, and `step_offset.wrapping_add(1)` keeps RNG fresh!
-                    let mut can_prelaunch = mb_idx < prelaunch_limit;
+                    let mut can_prelaunch = mb_idx < prelaunch_limit && !mb.has_mask_provider;
 
                     for (s_idx, &(orig_i, slot, pos, _)) in mb.seqs.iter().enumerate() {
                         let acc_cnt = (accepted_counts[s_idx] as usize).clamp(1, mb_vk);
@@ -441,6 +534,7 @@ impl PpCoordinator {
                             Vec::new(),
                             step.step_offset.wrapping_add(1),
                             true,
+                            None,
                         )?;
                         let next_frame =
                             self.next_frame(next_step, STEP_MODE_VERIFY6_DSPARK, mb.micro_batch_id);
@@ -462,6 +556,44 @@ impl PpCoordinator {
                             seqs: next_in_flight_seqs,
                         });
                     }
+                }
+            }
+
+            if !reseed_indices.is_empty() {
+                let mut sub =
+                    self.build_decode_subset_step(&step, &reseed_indices, !resets_consumed);
+                resets_consumed = true;
+                // Eager `STEP_MODE_PREFILL_DSPARK` captures target aux hidden state, commits it
+                // into the final stage DSpark5 KV ring, and drafts 5 lookahead tokens to rejoin DSpark5.
+                sub.graph_bucket = None;
+                let frame = self.next_frame(sub, STEP_MODE_PREFILL_DSPARK, 0);
+                match self.dispatch_frame(frame)? {
+                    StageStepReply::PrefillDspark { tokens, drafts, .. } => {
+                        let n = reseed_indices.len();
+                        for (s_idx, &orig_i) in reseed_indices.iter().enumerate() {
+                            let tok = tokens.get(s_idx).copied().unwrap_or(0);
+                            results[orig_i] = vec![tok];
+                            if drafts.len() == n * DSPARK_BLOCK_SIZE {
+                                let slot = step.input.state_slots[orig_i];
+                                let pos = step.input.positions[orig_i];
+                                if slot >= 0 && (slot as usize) < self.spec_slots.len() {
+                                    let mut d = [0i32; DSPARK_BLOCK_SIZE];
+                                    d.copy_from_slice(
+                                        &drafts[s_idx * DSPARK_BLOCK_SIZE
+                                            ..(s_idx + 1) * DSPARK_BLOCK_SIZE],
+                                    );
+                                    self.spec_slots[slot as usize].pending_drafts =
+                                        Some((pos + 1, tok, d));
+                                }
+                            }
+                        }
+                    }
+                    StageStepReply::Standard { tokens, .. } => {
+                        for (&orig_i, tok) in reseed_indices.iter().zip(tokens) {
+                            results[orig_i] = vec![tok];
+                        }
+                    }
+                    other => bail!("unexpected reply {other:?} for DSpark5 reseed decode subset"),
                 }
             }
 
@@ -504,6 +636,7 @@ impl PpCoordinator {
                     Vec::new(),
                     step.step_offset.wrapping_add(1),
                     true,
+                    None,
                 )?;
                 let next_frame =
                     self.next_frame(next_step, STEP_MODE_VERIFY6_DSPARK, def.micro_batch_id);

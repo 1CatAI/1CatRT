@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use tracing::error;
 
-use crate::pp_worker::{PpCoordinator, PpStepResult, PpStepWire, widest_draft_count};
+use crate::pp_worker::{
+    PpCoordinator, PpStepResult, PpStepWire, SpecMaskOutcome, widest_draft_count,
+};
 use crate::scheduler::{ContinuousScheduler, ScheduledWork};
 use crate::tokenizer::OnecatTokenizer;
 
@@ -331,12 +333,34 @@ pub(super) fn pp_coordinator_loop(
         });
 
         let t_step = Instant::now();
+        let mut resolve_spec_mask = |orig_i: usize, drafts: &[i32]| -> SpecMaskOutcome {
+            let Some(meta) = scheduled.seqs.get(orig_i) else {
+                return SpecMaskOutcome::None;
+            };
+            let Some(ref provider) = meta.token_mask else {
+                return SpecMaskOutcome::None;
+            };
+            if !provider.supports_spec_verify(&meta.generated_prefix) {
+                return SpecMaskOutcome::Unsupported;
+            }
+            if drafts.is_empty() {
+                return SpecMaskOutcome::Unconstrained;
+            }
+            match provider.spec_verify_bitmasks(&meta.generated_prefix, drafts, vocab_size) {
+                Some(per_pos) if per_pos.len() == drafts.len() + 1 => {
+                    SpecMaskOutcome::PerPosition(per_pos)
+                }
+                Some(_) => SpecMaskOutcome::Unsupported,
+                None => SpecMaskOutcome::Unconstrained,
+            }
+        };
+
         let PpStepResult {
             accepted_per_seq,
             logprobs,
             is_dspark_round,
             verify_len_per_seq,
-        } = match pp_coord.execute_step_multi(wire, allow_dspark) {
+        } = match pp_coord.execute_step_multi(wire, allow_dspark, &mut resolve_spec_mask) {
             Ok(res) => res,
             Err(e) => {
                 error!(error = %e, "PP multi-node step failed");
