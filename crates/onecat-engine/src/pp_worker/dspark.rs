@@ -93,7 +93,7 @@ impl PpCoordinator {
                 StageStepReply::Standard { tokens, logprobs } => {
                     if is_output_step {
                         let b = step.input.num_seqs as usize;
-                        for s in 0..b.min(tokens.len()) {
+                        for (s, &tok) in tokens.iter().enumerate().take(b) {
                             let slot = step.input.state_slots[s];
                             let end = step.input.query_start_loc[s + 1] as usize;
                             let last_pos = if end > 0 {
@@ -105,7 +105,7 @@ impl PpCoordinator {
                                 self.suffix_drafter.append_at(
                                     slot,
                                     (last_pos as usize) + 1,
-                                    &[tokens[s]],
+                                    &[tok],
                                 );
                             }
                         }
