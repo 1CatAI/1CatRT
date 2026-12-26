@@ -1,0 +1,86 @@
+name: SM70 container
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/sm70-image.yml
+      - docker/**
+      - compose.yaml
+  workflow_dispatch:
+  release:
+    types: [published]
+
+concurrency:
+  group: sm70-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    outputs:
+      tag: ${{ steps.image.outputs.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate Compose with a single GPU
+        run: MODEL_DIR="$PWD" MODEL_PATH=fixture docker compose config --quiet
+      - name: Build and check the Linux amd64 image without a GPU
+        run: |
+          docker build -f docker/Dockerfile.v2 -t onecat:check \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+          docker run --rm onecat:check --version
+      - name: Select image tag
+        id: image
+        if: github.event_name == 'push' || (github.event_name == 'release' && !github.event.release.prerelease)
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_EVENT_NAME" == release && "$RELEASE_TAG" =~ ^v2\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tag=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save tested image
+        if: steps.image.outputs.tag != ''
+        run: docker save onecat:check | gzip -1 > "$RUNNER_TEMP/sm70.tar.gz"
+      - uses: actions/upload-artifact@v4
+        if: steps.image.outputs.tag != ''
+        with:
+          name: sm70
+          path: ${{ runner.temp }}/sm70.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request' && needs.build.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sm70
+      - name: Publish the tested image to GHCR
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$TAG"
+          docker load -i sm70.tar.gz
+          docker tag onecat:check "$image"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if [[ "$TAG" == latest ]]; then
+            head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+            [[ "$head" == "$GITHUB_SHA" ]] || { echo "Skipping superseded commit"; exit 0; }
+          fi
+          docker push "$image"

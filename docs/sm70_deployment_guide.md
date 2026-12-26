@@ -167,19 +167,38 @@ onecat router \
 
 ---
 
-## 五、Docker 生产容器部署
+## 五、用 Docker Compose 在单张 V100 上运行
 
-`docker/Dockerfile.v2` 构建零 PyTorch、零 Python 的极简 CUDA 12.8 运行时镜像：
+安装 Docker Compose v2 和 NVIDIA Container Toolkit。先下载适合单卡的模型，容器不会自动下载权重。
+在仓库根目录创建 `.env`，按实际路径填写：
+
+```dotenv
+MODEL_DIR=/srv/models
+MODEL_PATH=Qwen2.5-7B-Instruct-AWQ
+GPU_ID=0
+ONECAT_PORT=18000
+```
+
+容器会只读挂载 `MODEL_DIR`。上例加载宿主机上的 `/srv/models/Qwen2.5-7B-Instruct-AWQ`。
+`MODEL_PATH` 也可以填相对于 `MODEL_DIR` 的 GGUF 文件名。
 
 ```bash
-docker build -f docker/Dockerfile.v2 -t 1catrt:2.0.0 .
+docker compose pull
+docker compose up -d
+docker compose logs -f onecat
+```
 
-docker run --gpus all --ipc=host \
-  -p 18000:18000 \
-  -v /path/to/models:/models:ro \
-  -v /path/to/onecat-cache:/var/cache/onecat \
-  1catrt:2.0.0 \
-  serve --model /models/Qwen3.8-27B-QUASAR-NVFP4 --tp 4 --mtp-steps 4 --port 18000
+另开终端运行 `curl -fsS http://127.0.0.1:18000/ready` 检查服务是否就绪。
+默认仅在宿主机回环地址发布端口。`docker compose down` 停止服务并保留模型缓存。
+
+默认镜像 `ghcr.io/1catai/1catrt:latest` 跟随 `main` 更新。重新执行前两条命令即可更新。
+如需固定版本，在 `.env` 中将 `ONECAT_IMAGE` 设为 GHCR 已发布的完整镜像名，版本号去掉开头的 `v`。
+
+如果镜像尚未公开或拉取失败，可以在仓库根目录自行构建。将 `ONECAT_IMAGE=1catrt:local` 写入 `.env`，然后执行：
+
+```bash
+docker build -f docker/Dockerfile.v2 -t 1catrt:local .
+docker compose up -d --pull never
 ```
 
 ---
