@@ -178,27 +178,6 @@ pub struct PixtralVisionTower {
     adapter_w_out: VisionLinear,
 }
 
-fn require_linear(arena: &WeightArena, name: &str) -> Result<VisionLinear> {
-    let (meta, ptr) = arena.get(name)?;
-    if meta.shape.len() != 2 {
-        bail!(
-            "Pixtral vision tensor '{name}' expected 2D, got {:?}",
-            meta.shape
-        );
-    }
-    Ok(VisionLinear {
-        weight: DevicePtr::from_raw(ptr),
-        bias: None,
-        out_features: meta.shape[0] as i32,
-        in_features: meta.shape[1] as i32,
-    })
-}
-
-fn require_norm_ptr(arena: &WeightArena, name: &str) -> Result<DevicePtr> {
-    let (_, ptr) = arena.get(name)?;
-    Ok(DevicePtr::from_raw(ptr))
-}
-
 fn req_buf<'a>(slot: &'a Option<DeviceBuffer>, name: &str) -> Result<&'a DeviceBuffer> {
     slot.as_ref()
         .ok_or_else(|| anyhow::anyhow!("PixtralWorkspace {name} missing"))
@@ -215,8 +194,49 @@ impl PixtralVisionTower {
         if !arena.has("vision_encoder.patch_conv.weight") {
             return Ok(None);
         }
+        Self::build_with(
+            tp_size,
+            cfg,
+            |name| {
+                let (meta, ptr) = arena.get(name)?;
+                Ok((meta.shape.clone(), DevicePtr::from_raw(ptr)))
+            },
+            |name| arena.has(name),
+        )
+        .map(Some)
+    }
+
+    /// Safe constructor backed by caller-provided `(shape, DevicePtr)` lookup (e.g. UVA host-mapped RAM).
+    pub fn from_tensor_lookup(
+        tp_size: usize,
+        cfg: &PixtralVisionConfig,
+        get_t: impl Fn(&str) -> Result<(Vec<i64>, DevicePtr)>,
+        has_t: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
+        Self::build_with(tp_size, cfg, get_t, has_t)
+    }
+
+    fn build_with(
+        tp_size: usize,
+        cfg: &PixtralVisionConfig,
+        get_t: impl Fn(&str) -> Result<(Vec<i64>, DevicePtr)>,
+        has_t: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
+        let req_lin = |name: &str| -> Result<VisionLinear> {
+            let (shape, weight) = get_t(name)?;
+            if shape.len() != 2 {
+                bail!("Pixtral vision tensor '{name}' expected 2D, got {shape:?}");
+            }
+            Ok(VisionLinear {
+                weight,
+                bias: None,
+                out_features: shape[0] as i32,
+                in_features: shape[1] as i32,
+            })
+        };
+        let req_norm = |name: &str| -> Result<DevicePtr> { Ok(get_t(name)?.1) };
         let tp = tp_size.max(1);
-        let patch_conv = require_linear(arena, "vision_encoder.patch_conv.weight")?;
+        let patch_conv = req_lin("vision_encoder.patch_conv.weight")?;
         let hidden_size = patch_conv.out_features as usize;
         let expected_patch_in = 3 * cfg.patch_size * cfg.patch_size;
         if patch_conv.in_features as usize != expected_patch_in {
@@ -225,16 +245,16 @@ impl PixtralVisionTower {
                 patch_conv.in_features
             );
         }
-        let ln_pre = require_norm_ptr(arena, "vision_encoder.ln_pre.weight")?;
-        let pre_mm_projector_norm = require_norm_ptr(arena, "pre_mm_projector_norm.weight")?;
-        let patch_merger = require_linear(arena, "patch_merger.merging_layer.weight")?;
-        let adapter_w_in = require_linear(arena, "vision_language_adapter.w_in.weight")?;
-        let adapter_w_out = require_linear(arena, "vision_language_adapter.w_out.weight")?;
+        let ln_pre = req_norm("vision_encoder.ln_pre.weight")?;
+        let pre_mm_projector_norm = req_norm("pre_mm_projector_norm.weight")?;
+        let patch_merger = req_lin("patch_merger.merging_layer.weight")?;
+        let adapter_w_in = req_lin("vision_language_adapter.w_in.weight")?;
+        let adapter_w_out = req_lin("vision_language_adapter.w_out.weight")?;
         let text_hidden_size = adapter_w_out.out_features as usize;
 
         let num_layers = (0usize..)
             .take_while(|l| {
-                arena.has(&format!(
+                has_t(&format!(
                     "vision_encoder.transformer.layers.{l}.attention.wqkv.weight"
                 ))
             })
@@ -248,12 +268,12 @@ impl PixtralVisionTower {
         let mut local_intermediate_size = 0usize;
         for l in 0..num_layers {
             let base = format!("vision_encoder.transformer.layers.{l}");
-            let attention_norm = require_norm_ptr(arena, &format!("{base}.attention_norm.weight"))?;
-            let wqkv = require_linear(arena, &format!("{base}.attention.wqkv.weight"))?;
-            let wo = require_linear(arena, &format!("{base}.attention.wo.weight"))?;
-            let ffn_norm = require_norm_ptr(arena, &format!("{base}.ffn_norm.weight"))?;
-            let w13 = require_linear(arena, &format!("{base}.feed_forward.w13.weight"))?;
-            let w2 = require_linear(arena, &format!("{base}.feed_forward.w2.weight"))?;
+            let attention_norm = req_norm(&format!("{base}.attention_norm.weight"))?;
+            let wqkv = req_lin(&format!("{base}.attention.wqkv.weight"))?;
+            let wo = req_lin(&format!("{base}.attention.wo.weight"))?;
+            let ffn_norm = req_norm(&format!("{base}.ffn_norm.weight"))?;
+            let w13 = req_lin(&format!("{base}.feed_forward.w13.weight"))?;
+            let w2 = req_lin(&format!("{base}.feed_forward.w2.weight"))?;
             if l == 0 {
                 local_hidden_size = wo.in_features as usize;
                 local_intermediate_size = w2.in_features as usize;
@@ -304,7 +324,7 @@ impl PixtralVisionTower {
             "loaded pure-SM70 Mistral 5 Pixtral VisionTower"
         );
 
-        Ok(Some(Self {
+        Ok(Self {
             hidden_size,
             local_hidden_size,
             intermediate_size,
@@ -326,7 +346,7 @@ impl PixtralVisionTower {
             patch_merger,
             adapter_w_in,
             adapter_w_out,
-        }))
+        })
     }
 
     /// Encodes a batch of pre-resized Pixtral RGB images (dimensions already multiples of

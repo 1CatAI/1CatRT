@@ -377,6 +377,27 @@ impl VocabParallelEmbed {
         })
     }
 
+    /// Builds a non-sharded `VocabParallelEmbed` backed by an external pointer (e.g. UVA host-mapped).
+    pub fn from_raw_ptr(
+        weight: DevicePtr,
+        vocab_size: i32,
+        hidden_size: i32,
+        rank: usize,
+        tp_size: usize,
+    ) -> Self {
+        Self {
+            weight,
+            vocab_size,
+            vocab_local: vocab_size,
+            vocab_offset: 0,
+            hidden_size,
+            rank,
+            tp_size,
+            sharded: false,
+            d_local_ids: None,
+        }
+    }
+
     /// Allocates the tiny `[max_step_tokens]` INT32 token-ID map buffer when `sharded == true`.
     pub fn alloc_scratch(
         &mut self,
