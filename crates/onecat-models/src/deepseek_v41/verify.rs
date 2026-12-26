@@ -347,6 +347,9 @@ impl DeepseekV41Rank {
     ) -> Result<()> {
         let total_toks = batch_bucket * verify_k;
         self.step_image_runs.clear();
+        if let Some(dv) = self.dsv41_vision.as_mut() {
+            dv.clear_prepared();
+        }
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         self.prepare_engram_rows(input, total_toks, async_engram, stream)?;
         self.step_io.prepare_verify_step_replay(
