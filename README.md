@@ -142,8 +142,10 @@ For a user install, replace `sudo bash -s -- --version 2.1.0` with `bash -s -- -
 docker build -f docker/Dockerfile.v2 -t 1catrt:2.1.0 .
 docker run --gpus all --ipc=host -p 127.0.0.1:18000:18000 \
   -v /models:/models:ro -v ~/.cache/1cat:/var/cache/onecat \
-  1catrt:2.1.0 serve --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
+  1catrt:2.1.0 serve --host 0.0.0.0 --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
 ```
+
+[Single-GPU Compose and GHCR](docs/sm70_deployment_guide.md)
 
 **Build from source** · Use CUDA Toolkit 12.8, CMake 3.20+, Ninja, GCC with C++20 and Rust 1.95.0.
 

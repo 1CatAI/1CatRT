@@ -142,8 +142,10 @@ curl -fsS http://127.0.0.1:18000/v1/chat/completions \
 docker build -f docker/Dockerfile.v2 -t 1catrt:2.1.0 .
 docker run --gpus all --ipc=host -p 127.0.0.1:18000:18000 \
   -v /models:/models:ro -v ~/.cache/1cat:/var/cache/onecat \
-  1catrt:2.1.0 serve --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
+  1catrt:2.1.0 serve --host 0.0.0.0 --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
 ```
+
+[单卡 Compose 与 GHCR 部署](docs/sm70_deployment_guide.md)
 
 **源码构建** · 需要 CUDA Toolkit 12.8、CMake 3.20+、Ninja、GCC C++20 和 Rust 1.95.0。
 

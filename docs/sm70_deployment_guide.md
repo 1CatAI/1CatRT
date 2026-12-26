@@ -167,22 +167,48 @@ onecat router \
 
 ---
 
-## 五、Docker 生产容器部署
+## 五、Docker 与 Compose 部署
 
-`docker/Dockerfile.v2` 构建零 PyTorch、零 Python 的极简 CUDA 12.8 运行时镜像：
+在仓库根目录使用 Docker Compose v2 和 NVIDIA Container Toolkit。以下示例使用一张 V100，宿主机只在 127.0.0.1 开放 API。
+先下载单卡能装下的受支持权重。容器不会下载模型。将以下配置写到本地 `.env`，按实际路径修改：
 
-```bash
-docker build -f docker/Dockerfile.v2 -t 1catrt:2.0.0 .
-
-docker run --gpus all --ipc=host \
-  -p 18000:18000 \
-  -v /path/to/models:/models:ro \
-  -v /path/to/onecat-cache:/var/cache/onecat \
-  1catrt:2.0.0 \
-  serve --model /models/Qwen3.8-27B-QUASAR-NVFP4 --tp 4 --mtp-steps 4 --port 18000
+```dotenv
+MODEL_DIR=/srv/models
+MODEL_PATH=Qwen2.5-7B-Instruct-AWQ
+GPU_ID=0
+ONECAT_PORT=18000
 ```
 
----
+`MODEL_DIR` 以只读方式挂载到 `/models`，`MODEL_PATH` 是其中的相对目录或 GGUF 文件名。
+容器内的 onecat 用户需要读取权限。命名卷 `packs` 保存转换缓存。
+
+**从源码构建**（默认使用本地标签 `1catrt:local`）：
+
+```bash
+docker compose config --quiet
+docker compose build
+docker compose run --rm onecat doctor
+docker compose up -d --no-build --pull never
+```
+
+**使用 GHCR**：在 Packages 确认目标版本已发布并可访问后，将
+`ONECAT_IMAGE=ghcr.io/1catai/1catrt:2.X.Y` 加入 `.env`，把 `2.X.Y` 换成实际版本号。
+
+```bash
+docker compose pull onecat
+docker compose up -d --no-build
+```
+
+```bash
+docker compose logs -f onecat
+# 在另一个终端检查就绪状态
+curl -fsS http://127.0.0.1:18000/ready
+# 停止服务，保留缓存
+docker compose down
+```
+
+工作流仅在发布正式版 `v2.X.Y` 时推送对应版本，不回填旧版本。首次发布后维护者需检查 GHCR 包的可见性。
+PR 和手动运行只构建验证。多卡部署需同时修改 `device_ids` 和 `--tp`，并按模型要求配置共享内存。
 
 ## 六、服务接口、安全加固与验收
 
