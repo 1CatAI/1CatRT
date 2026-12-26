@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — FP16 decode GEMM of 2..8 tokens (SM70 real silicon): check and benchmark.
+// 1Cat-vLLM 2.3.0 — FP16 decode GEMM of 1..8 tokens (SM70 / SM75 real silicon): check and benchmark.
 //
 // onecat_gemm_fp16 over the FP16 projections of the models (Qwen4-35B-A3B, DeepSeek-V4.1,
-// GLM-5.3, Qwen3.8-27B, a dense layer) at M = 2..8 rows: every call is judged against a double
+// GLM-5.3, Qwen3.8-27B, a dense layer) at M = 1..8 rows: every call is judged against a double
 // precision host reference (half an FP16 ulp of every result for FP16 output, the FP32
 // accumulation for FP32 output), and timed as a CUDA graph of calls over rotating copies of the
 // weights (the weight stream, not the L2, is what the decode GEMM costs).
@@ -63,6 +63,9 @@ constexpr int kCallsPerGraph = 84;
 constexpr double kReferenceProducts = 2e8;
 // FP32 accumulation over K products on top of the half-ulp rounding of the output.
 constexpr double kAccumulationMargin = 2.0;
+// Bytes behind each output that a call must leave untouched (a 16-row tile of a kernel that
+// lost its column guard writes up to 15 elements of FP32 past the end of the last token).
+constexpr size_t kOutputGuardBytes = 256;
 
 struct Rng {
   uint64_t s;
@@ -177,9 +180,34 @@ const Shape kShapes[] = {
     {"N 1001 (not a multiple of 8), K 1536", 1001, 1536, false, 1.0f},
     {"glm kda bfg_a, accumulate_fp32 off", 320, 4096, false, 1.0f, false},
     {"dsv4.1 router, accumulate_fp32 off", 256, 4096, true, 1.0f, false},
+    // Edges of the tensor-core route: one K window, an output tile (8 or 16 rows) that is empty
+    // or half empty, a long K split over 16 warps with and without FP32 accumulation requested.
+    {"one K window (K 64)", 96, 64, false, 1.0f},
+    {"N 1000 (last 16-row tile half empty)", 1000, 1536, false, 1.0f},
+    {"N 1001, accumulate_fp32 off", 1001, 1536, false, 1.0f, false},
+    {"N 1017 (not a multiple of 8), K 3072", 1017, 3072, false, 1.0f},
+    // A second wave of CTAs that fills a quarter of the SMs or less and K beyond the bound of the
+    // route rule: with a multiple of 8 for N this call goes to cuBLAS, here it must not.
+    {"N 1201 (not a multiple of 8), K 8256", 1201, 8256, false, 1.0f},
+    {"long K 16384, accumulate_fp32 off", 320, 16384, false, 1.0f, false},
+    {"fp32 output, N 1001, alpha 0.5", 1001, 1536, true, 0.5f},
+    // Turing splits K over CTAs for a few tiles on a long K: FP32 output, and a last tile and a
+    // last K slice that are not full (65 K windows in 9 slices).
+    {"narrow fp32 output (N 96, K 4096)", 96, 4096, true, 1.0f},
+    {"N 100, K 4160 (ragged tile and K slice)", 100, 4160, false, 1.0f},
+    // The session scratch caps the slices: 14 tiles x 256 K windows take 18 slices, not 32.
+    {"N 224, K 16384 (slices capped by the scratch)", 224, 16384, false, 1.0f},
+    // The CTA shapes Turing picks by K that no call above takes: 8 warps (K 512), 16 warps on a
+    // short K (K 768), 4 warps on a K around 1024 and for one wave of 4-warp CTAs.
+    {"N 320, K 512", 320, 512, false, 1.0f},
+    {"N 320, K 768", 320, 768, false, 1.0f},
+    {"N 320, K 1024", 320, 1024, false, 1.0f},
+    {"fp32 output, N 2048, K 2048", 2048, 2048, true, 1.0f},
 };
 
-constexpr int kRows[] = {2, 3, 4, 5, 6, 7, 8};
+// M = 1 is not served by the tensor cores (one token wastes seven of the eight MMA columns); it
+// keeps the CUDA-core GEMV and must stay in bound next to the calls that are.
+constexpr int kRows[] = {1, 2, 3, 4, 5, 6, 7, 8};
 
 Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int m) {
   const size_t weight_elems = static_cast<size_t>(sh.n) * sh.k;
@@ -207,7 +235,7 @@ Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int
   const size_t out_elems = static_cast<size_t>(m) * sh.n;
   const size_t out_bytes = out_elems * (sh.out_fp32 ? sizeof(float) : sizeof(__half));
   void* d_out = nullptr;
-  CHECK_CU(cudaMalloc(&d_out, out_bytes));
+  CHECK_CU(cudaMalloc(&d_out, out_bytes + kOutputGuardBytes));
 
   Case c;
   c.name = std::string(sh.name) + " M=" + std::to_string(m) + " N=" + std::to_string(sh.n) +
@@ -229,14 +257,17 @@ Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int
     CHECK_OK(onecat_gemm_fp16(session, &d, stream));
   };
   c.clear_output = [=] {
-    CHECK_CU(cudaMemset(d_out, 0xFF, out_bytes));
+    CHECK_CU(cudaMemset(d_out, 0xFF, out_bytes + kOutputGuardBytes));
     // A memset on the default stream may still be pending when the call under test launches on
     // its own non-blocking stream; it could then overwrite the result.
     CHECK_CU(cudaDeviceSynchronize());
   };
   c.verify = [=, &w, x = std::move(x)]() -> std::string {
-    std::vector<uint8_t> out(out_bytes);
-    CHECK_CU(cudaMemcpy(out.data(), d_out, out_bytes, cudaMemcpyDeviceToHost));
+    std::vector<uint8_t> out(out_bytes + kOutputGuardBytes);
+    CHECK_CU(cudaMemcpy(out.data(), d_out, out.size(), cudaMemcpyDeviceToHost));
+    for (size_t i = out_bytes; i < out.size(); ++i) {
+      if (out[i] != 0xFF) return "wrote behind the output  FAILED";
+    }
     const int stride =
         std::max(1, static_cast<int>(static_cast<double>(out_elems) * sh.k / kReferenceProducts));
     std::vector<double> ref(out_elems, 0.0);
@@ -299,10 +330,15 @@ int main(int argc, char** argv) {
   for (const Shape& sh : kShapes) {
     for (const int m : kRows) {
       const Case c = build_case(session, stream, sh, m);
-      c.clear_output();
-      c.enqueue(cu, 0);
-      CHECK_CU(cudaDeviceSynchronize());
-      const std::string verdict = c.verify();
+      // Two calls, each into a cleared output: a kernel that leaves state behind in the session
+      // (the counters of a split-K reduction) fails the second.
+      std::string verdict;
+      for (int call = 0; call < 2 && verdict.find("FAILED") == std::string::npos; ++call) {
+        c.clear_output();
+        c.enqueue(cu, call);
+        CHECK_CU(cudaDeviceSynchronize());
+        verdict = c.verify();
+      }
       ok &= verdict.find("FAILED") == std::string::npos;
       if (bench) {
         std::printf("%-44s %8.2f us  %s\n", c.name.c_str(), time_call(cu, c), verdict.c_str());
