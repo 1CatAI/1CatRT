@@ -903,6 +903,49 @@ extern "C" OnecatStatus onecat_dequant_nvfp4_to_fp16(
                                     layout, cu_stream);
 }
 
+extern "C" OnecatStatus onecat_gemm_nvfp4_keep(OnecatSession sess,
+                                               const OnecatGemmNvfp4Desc* desc,
+                                               bool unpacked,
+                                               OnecatStream stream) {
+  if (sess == nullptr || desc == nullptr || desc->input == nullptr ||
+      desc->weight_codes == nullptr || desc->weight_scales == nullptr ||
+      desc->output == nullptr || desc->workspace == nullptr || desc->m <= 0 ||
+      desc->n <= 0 || desc->k <= 0) {
+    onecat::detail::set_last_error("onecat_gemm_nvfp4_keep: invalid arg");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const size_t bytes = static_cast<size_t>(desc->n) *
+                       static_cast<size_t>(desc->k) * sizeof(half);
+  if (desc->layout != ONECAT_LAYOUT_NVFP4_QPN2 || (desc->n % 32) != 0 ||
+      (desc->k % 16) != 0 || desc->global_scale != nullptr ||
+      desc->bias != nullptr || desc->fuse_silu_mul ||
+      bytes > desc->workspace_bytes) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_nvfp4_keep: takes a plain QPN2 product whose %zu bytes of "
+        "FP16 weights fit the workspace",
+        bytes);
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const int dev = onecat::sm70::resolve_device(sess, stream);
+  onecat::detail::ScopedDevice dev_guard(dev);
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_gemm_nvfp4_keep");
+  }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  auto* weights = static_cast<half*>(desc->workspace);
+  if (!unpacked) {
+    const OnecatStatus st = launch_dequant_nvfp4_kn_slice(
+        desc->weight_codes, desc->weight_scales, weights, 0, desc->n, 0,
+        desc->n, desc->k, desc->layout, cu_stream);
+    if (st != ONECAT_OK) return st;
+  }
+  // As in onecat_gemm_nvfp4 with room for the whole matrix.
+  return cublaslt_nn_f16_f32acc(
+      sess, dev, desc->n, desc->m, desc->k, desc->global_scale_host * 128.0f,
+      weights, desc->n, static_cast<const half*>(desc->input), desc->k,
+      static_cast<half*>(desc->output), desc->n, cu_stream);
+}
+
 extern "C" OnecatStatus onecat_gemm_nvfp4(OnecatSession sess,
                                           const OnecatGemmNvfp4Desc* desc,
                                           OnecatStream stream) {

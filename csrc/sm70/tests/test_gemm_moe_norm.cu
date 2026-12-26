@@ -700,6 +700,51 @@ bool test_nvfp4(OnecatSession sess, OnecatStream stream) {
       check_metrics(label, compare_f64(ref_fused, got_f), 5e-2, 0.9998);
     }
 
+    // The FP16 weights of a first product serve a second one: the same bits as
+    // onecat_gemm_nvfp4 with room for the whole matrix.
+    if (m == 512) {
+      const size_t out_n = static_cast<size_t>(m) * N;
+      DevBuf d_kept(sess, static_cast<size_t>(N) * K * sizeof(half));
+      DevBuf d_whole(sess, out_n * sizeof(half));
+      OnecatGemmNvfp4Desc desc{};
+      desc.input = d_in.ptr;
+      desc.weight_codes = d_qpn2_codes.ptr;
+      desc.weight_scales = d_qpn2_scales.ptr;
+      desc.global_scale_host = gscale;
+      desc.output = d_whole.ptr;
+      desc.workspace = d_kept.ptr;
+      desc.workspace_bytes = d_kept.bytes;
+      desc.m = m;
+      desc.n = N;
+      desc.k = K;
+      desc.layout = ONECAT_LAYOUT_NVFP4_QPN2;
+      CHECK_OK(onecat_gemm_nvfp4(sess, &desc, stream));
+      std::vector<half> h_whole(out_n);
+      CHECK_OK(copy_d2h(h_whole, d_whole.ptr, stream));
+      CHECK_OK(onecat_memset_async(d_kept.ptr, 0x7E, d_kept.bytes, stream));
+      for (const bool unpacked : {false, true}) {
+        DevBuf d_out(sess, out_n * sizeof(half));
+        desc.output = d_out.ptr;
+        // The second product must not look at the packed weights any more.
+        if (unpacked) desc.weight_codes = d_raw_codes.ptr;
+        CHECK_OK(onecat_gemm_nvfp4_keep(sess, &desc, unpacked, stream));
+        std::vector<half> h_out(out_n);
+        CHECK_OK(copy_d2h(h_out, d_out.ptr, stream));
+        if (std::memcmp(h_out.data(), h_whole.data(), out_n * sizeof(half)) !=
+            0) {
+          std::fprintf(stderr, "[FAIL] nvfp4_gemm_keep unpacked=%d: other bits\n",
+                       static_cast<int>(unpacked));
+          ++g_failures;
+        }
+      }
+      desc.workspace_bytes -= 1;
+      if (onecat_gemm_nvfp4_keep(sess, &desc, false, stream) !=
+          ONECAT_ERR_UNSUPPORTED) {
+        std::fprintf(stderr, "[FAIL] nvfp4_gemm_keep takes too small a workspace\n");
+        ++g_failures;
+      }
+    }
+
     // Also verify zero-workspace fallback on M=64 QPN2.
     if (m == 64) {
       DevBuf d_out_nows(sess, static_cast<size_t>(m) * N * sizeof(half));

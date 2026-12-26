@@ -67,6 +67,14 @@ OnecatStatus onecat_gemm_nvfp4(OnecatSession sess,
                                const OnecatGemmNvfp4Desc* desc,
                                OnecatStream stream);
 
+// The same product for many rows, whose FP16 weights stay in `desc->workspace`:
+// with `unpacked` the call finds them there, as an earlier call with the same
+// weights and workspace has left them. QPN2 without bias, gate or device scale,
+// n * k * 2 bytes of workspace; else ONECAT_ERR_UNSUPPORTED.
+OnecatStatus onecat_gemm_nvfp4_keep(OnecatSession sess,
+                                    const OnecatGemmNvfp4Desc* desc,
+                                    bool unpacked, OnecatStream stream);
+
 // Offline/load-time NVFP4 layout repacker (Raw [N, K/2] + [N, K/16] -> SM70
 // QPN2). Signature preserved for direct onecat-weights loader call site.
 OnecatStatus onecat_repack_nvfp4_to_qpn2(OnecatSession sess,

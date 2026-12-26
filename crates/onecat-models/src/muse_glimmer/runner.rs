@@ -48,6 +48,9 @@ impl ModelRunner for MuseGlimmerRank {
             swa.reset_slots(&input.reset_state_slots);
             swa.stage_step(input, stream)?;
         }
+        if let Some(parts) = self.scratch.parts.as_mut() {
+            parts.stage_step(input, stream)?;
+        }
         self.step_io.upload_step(input, |s| s, stream)
     }
 
@@ -57,6 +60,9 @@ impl ModelRunner for MuseGlimmerRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        if let Some(parts) = self.scratch.parts.as_mut() {
+            parts.clear();
+        }
         self.invalidate_dflash2_block_table();
         if let Some(vis) = self.vision.as_mut() {
             vis.clear_pending();
@@ -83,6 +89,9 @@ impl ModelRunner for MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<()> {
         debug_assert!(input.is_pure_decode);
+        if let Some(parts) = self.scratch.parts.as_mut() {
+            parts.clear();
+        }
         self.invalidate_dflash2_block_table();
         if let Some(vis) = self.vision.as_mut() {
             vis.clear_pending();
@@ -534,6 +543,9 @@ impl ModelRunner for MuseGlimmerRank {
             .reconcile_optional_packs_lockstep(sess, comm, stream)?;
         if self.lm_head.is_sharded() {
             let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
+        }
+        if let Some(parts) = self.scratch.parts.as_mut() {
+            parts.warm_up(comm)?;
         }
         Ok(())
     }

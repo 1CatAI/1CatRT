@@ -22,18 +22,19 @@ use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, DirectPushMailbox, OnecatCommSandwichNormDesc,
-    OnecatDtype, OnecatPagedAttnDesc, OnecatQkNormRopeKvDesc, OnecatRmsNormDesc,
-    OnecatSplit4WayDesc, OnecatStream, Session,
+    OnecatDtype, OnecatPagedAttnDesc, OnecatQkNormRopeKvDesc, OnecatRmsNormDesc, OnecatStream,
+    Session,
 };
 
-use crate::LinearWeight;
-use crate::blocks::dense_ops::{
-    DenseLinearExCall, supports_k16_activation, try_forward_dense_linear_ex,
-};
+use crate::blocks::dense_ops::supports_k16_activation;
 use crate::blocks::dflash2::DFlash2Shared;
 use crate::blocks::{LayerCancelPacer, PagedKvArena, StepCancelContext, require_comm};
 
-use super::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
+use super::parts::TwoParts;
+use super::projections::{
+    MAX_PUSH_ROWS, forward_row_parallel_dp, project_qkvg, project_swiglu_mlp,
+};
+use super::types::{MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn forward_backbone(
@@ -53,6 +54,7 @@ pub(super) fn forward_backbone(
     cancel: Option<StepCancelContext<'_>>,
     stream: OnecatStream,
     vision: Option<&mut super::vision::MuseGlimmerVisionState>,
+    in_parts: bool,
 ) -> Result<bool> {
     if num_tokens <= 0 || num_seqs <= 0 {
         return Ok(true);
@@ -129,6 +131,25 @@ pub(super) fn forward_backbone(
     )?;
 
     let num_layers = sh.layers.len();
+    if let (true, Some(staged), Some(comm)) =
+        (in_parts, sc.parts.as_ref().filter(|p| p.staged()), comm)
+    {
+        let done = TwoParts {
+            sess,
+            comm,
+            sh,
+            sc,
+            swa_kv,
+            df_shared,
+            df_aux_taps,
+            staged,
+            ptrs,
+            max_blocks_per_seq,
+            stream,
+        }
+        .run(&mut pacer)?;
+        return Ok(done && !pacer.check_before_head(num_layers));
+    }
     let in_k16_range = (9..=40).contains(&num_tokens);
     let mut hidden_k16_valid = false;
     for (i, l) in sh.layers.iter().enumerate() {
@@ -141,6 +162,7 @@ pub(super) fn forward_backbone(
             sess,
             l,
             sc,
+            DevicePtr::from_buf(&sc.d_hidden),
             hidden_k16_valid,
             num_tokens,
             q_dim,
@@ -150,75 +172,20 @@ pub(super) fn forward_backbone(
             stream,
         )?;
 
-        // 2b. Weightless QK-Norm + optional RoPE (iRoPE: SWA uses RoPE, global is NoPE) + KV write.
-        let (arena, slot_mapping, block_table) = if l.in_swa_ring {
-            let Some(ring) = swa_kv else {
-                bail!("MuseGlimmer layer {i} keeps its KV in the SWA ring, but no ring was given");
-            };
-            (ring, ptrs.swa_slot_mapping, ptrs.swa_block_table)
-        } else {
-            (&sh.kv_arena, ptrs.slot_mapping, ptrs.block_table)
-        };
-        let kv = arena.layer(l.kv_layer);
-        ops_attention::qk_norm_rope_kv_write(
-            &OnecatQkNormRopeKvDesc {
-                q: sc.d_q.as_mut_ptr(),
-                k: sc.d_k.as_mut_ptr(),
-                v: sc.d_v.as_ptr(),
-                q_norm_w: sh.d_ones_d.as_ptr(),
-                k_norm_w: sh.d_ones_d.as_ptr(),
-                cos_sin_cache: sh.cos_sin_cache.as_ptr(),
-                positions: ptrs.positions.as_typed_ptr::<i32>(),
-                slot_mapping: slot_mapping.as_typed_ptr::<i32>(),
-                k_cache: kv.k_cache.as_mut_ptr(),
-                v_cache: kv.v_cache.as_mut_ptr(),
-                k_scales: kv.k_scales_mut_ptr(),
-                v_scales: kv.v_scales_mut_ptr(),
-                num_tokens,
-                num_q_heads: sh.local_q_heads,
-                num_kv_heads: sh.local_kv_heads,
-                head_dim: sh.head_dim,
-                rotary_dim: l.rotary_dim,
-                block_size: arena.block_size,
-                rms_eps: pre_eps,
-                gemma_norm: false,
-                neox_style: true,
-                kv_codec: arena.kv_codec,
-            },
-            stream,
-        )?;
-
-        // 2c. Gated PagedAttention (`sigmoid(gate) * attn_out`) with per-layer sliding window.
-        let pa_desc = OnecatPagedAttnDesc {
-            q: sc.d_q.as_ptr(),
-            k_cache: kv.k_cache.as_ptr(),
-            v_cache: kv.v_cache.as_ptr(),
-            k_scales: kv.k_scales_ptr(),
-            v_scales: kv.v_scales_ptr(),
-            block_table: block_table.as_typed_ptr::<i32>(),
-            seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
-            query_start_loc: ptrs.query_start_loc.as_typed_ptr::<i32>(),
-            output: sc.d_attn_out.as_mut_ptr(),
-            workspace: ws_ptr.as_mut_ptr(),
-            workspace_bytes: ws_bytes,
+        // 2b, 2c. KV write and gated attention.
+        write_kv_and_attend(
+            sess,
+            sh,
+            sc,
+            swa_kv,
+            i,
+            ptrs,
             num_seqs,
             num_tokens,
             max_q_len,
             max_kv_len,
             max_blocks_per_seq,
-            num_q_heads: sh.local_q_heads,
-            num_kv_heads: sh.local_kv_heads,
-            head_dim: sh.head_dim,
-            block_size: arena.block_size,
-            sliding_window: l.sliding_window,
-            softmax_scale: sh.softmax_scale,
-            kv_codec: arena.kv_codec,
-            is_causal: true,
-        };
-        ops_attention::paged_attention_gated_fp16(
-            sess,
-            &pa_desc,
-            DevicePtr::from_buf(&sc.d_gate),
+            ws_bytes,
             stream,
         )?;
 
@@ -259,6 +226,7 @@ pub(super) fn forward_backbone(
             sess,
             l,
             sc,
+            DevicePtr::from_buf(&sc.d_hidden),
             mlp_in_k16_valid,
             sh.inter_local,
             num_tokens,
@@ -328,225 +296,95 @@ pub(super) fn forward_backbone(
     Ok(!pacer.check_before_head(num_layers))
 }
 
+/// Weightless QK norm and optional RoPE (iRoPE: SWA layers use RoPE, global ones are NoPE), KV
+/// write, and gated paged attention (`sigmoid(gate) * attn_out`) with the layer's sliding window,
+/// from `d_q`, `d_k`, `d_v` and `d_gate` into `d_attn_out`.
 #[allow(clippy::too_many_arguments)]
-#[inline]
-fn project_qkvg(
+pub(super) fn write_kv_and_attend(
     sess: &Session,
-    l: &MuseGlimmerLayerWeights,
+    sh: &MuseGlimmerShared,
     sc: &MuseGlimmerScratch,
-    hidden_k16_valid: bool,
+    swa_kv: Option<&PagedKvArena>,
+    layer: usize,
+    ptrs: &StepPtrs,
+    num_seqs: i32,
     num_tokens: i32,
-    q_dim: i32,
-    kv_dim: i32,
-    ws_ptr: DeviceMutPtr,
-    ws_bytes: usize,
+    max_q_len: i32,
+    max_kv_len: i32,
+    max_blocks_per_seq: i32,
+    workspace_bytes: usize,
     stream: OnecatStream,
 ) -> Result<()> {
-    let a = DevicePtr::from_buf(&sc.d_hidden);
-    let a_k16 = if hidden_k16_valid {
-        DevicePtr::from_buf(&sc.d_hidden_k16)
+    let l = &sh.layers[layer];
+    let (arena, slot_mapping, block_table) = if l.in_swa_ring {
+        let Some(ring) = swa_kv else {
+            bail!("MuseGlimmer layer {layer} keeps its KV in the SWA ring, but no ring was given");
+        };
+        (ring, ptrs.swa_slot_mapping, ptrs.swa_block_table)
     } else {
-        DevicePtr::null()
+        (&sh.kv_arena, ptrs.slot_mapping, ptrs.block_table)
     };
-    if num_tokens <= 512 {
-        let ws = [&l.qkvg_proj];
-        let outs = [
-            (DeviceMutPtr::from_buf(&sc.d_q), q_dim),
-            (DeviceMutPtr::from_buf(&sc.d_gate), q_dim),
-            (DeviceMutPtr::from_buf(&sc.d_k), kv_dim),
-            (DeviceMutPtr::from_buf(&sc.d_v), kv_dim),
-        ];
-        let (ran, _) = try_forward_dense_linear_ex(
-            sess,
-            &DenseLinearExCall {
-                a_fp16: a,
-                a_k16,
-                weights: &ws,
-                outputs: &outs,
-                out_k16: DeviceMutPtr::null(),
-                ba_tail: None,
-                dp: None,
-                num_tokens,
-                fuse_silu_mul: false,
-                ws_ptr,
-                ws_bytes,
-            },
-            stream,
-        )?;
-        if ran {
-            return Ok(());
-        }
-    }
-    l.qkvg_proj.forward(
-        sess,
-        a.as_ptr(),
-        sc.d_gate_up.as_mut_ptr(),
-        num_tokens,
-        ws_ptr.as_mut_ptr(),
-        ws_bytes,
+    let kv = arena.layer(l.kv_layer);
+    ops_attention::qk_norm_rope_kv_write(
+        &OnecatQkNormRopeKvDesc {
+            q: sc.d_q.as_mut_ptr(),
+            k: sc.d_k.as_mut_ptr(),
+            v: sc.d_v.as_ptr(),
+            q_norm_w: sh.d_ones_d.as_ptr(),
+            k_norm_w: sh.d_ones_d.as_ptr(),
+            cos_sin_cache: sh.cos_sin_cache.as_ptr(),
+            positions: ptrs.positions.as_typed_ptr::<i32>(),
+            slot_mapping: slot_mapping.as_typed_ptr::<i32>(),
+            k_cache: kv.k_cache.as_mut_ptr(),
+            v_cache: kv.v_cache.as_mut_ptr(),
+            k_scales: kv.k_scales_mut_ptr(),
+            v_scales: kv.v_scales_mut_ptr(),
+            num_tokens,
+            num_q_heads: sh.local_q_heads,
+            num_kv_heads: sh.local_kv_heads,
+            head_dim: sh.head_dim,
+            rotary_dim: l.rotary_dim,
+            block_size: arena.block_size,
+            rms_eps: sh.meta.rms_norm_eps,
+            gemma_norm: false,
+            neox_style: true,
+            kv_codec: arena.kv_codec,
+        },
         stream,
     )?;
-    ops_tensor::split_4way_fp16(
-        &OnecatSplit4WayDesc {
-            src: sc.d_gate_up.as_ptr(),
-            out0: sc.d_q.as_mut_ptr(),
-            out1: sc.d_gate.as_mut_ptr(),
-            out2: sc.d_k.as_mut_ptr(),
-            out3: sc.d_v.as_mut_ptr(),
-            num_tokens,
-            d0: q_dim,
-            d1: q_dim,
-            d2: kv_dim,
-            d3: kv_dim,
-        },
+    let pa_desc = OnecatPagedAttnDesc {
+        q: sc.d_q.as_ptr(),
+        k_cache: kv.k_cache.as_ptr(),
+        v_cache: kv.v_cache.as_ptr(),
+        k_scales: kv.k_scales_ptr(),
+        v_scales: kv.v_scales_ptr(),
+        block_table: block_table.as_typed_ptr::<i32>(),
+        seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
+        query_start_loc: ptrs.query_start_loc.as_typed_ptr::<i32>(),
+        output: sc.d_attn_out.as_mut_ptr(),
+        workspace: sc.d_workspace.as_mut_ptr(),
+        workspace_bytes,
+        num_seqs,
+        num_tokens,
+        max_q_len,
+        max_kv_len,
+        max_blocks_per_seq,
+        num_q_heads: sh.local_q_heads,
+        num_kv_heads: sh.local_kv_heads,
+        head_dim: sh.head_dim,
+        block_size: arena.block_size,
+        sliding_window: l.sliding_window,
+        softmax_scale: sh.softmax_scale,
+        kv_codec: arena.kv_codec,
+        is_causal: true,
+    };
+    ops_attention::paged_attention_gated_fp16(
+        sess,
+        &pa_desc,
+        DevicePtr::from_buf(&sc.d_gate),
         stream,
     )
 }
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn project_swiglu_mlp(
-    sess: &Session,
-    l: &MuseGlimmerLayerWeights,
-    sc: &MuseGlimmerScratch,
-    hidden_k16_valid: bool,
-    inter_local: i32,
-    num_tokens: i32,
-    ws_ptr: DeviceMutPtr,
-    ws_bytes: usize,
-    stream: OnecatStream,
-) -> Result<bool> {
-    let a = DevicePtr::from_buf(&sc.d_hidden);
-    let a_k16 = if hidden_k16_valid {
-        DevicePtr::from_buf(&sc.d_hidden_k16)
-    } else {
-        DevicePtr::null()
-    };
-    if num_tokens <= 512 {
-        let ws = [&l.mlp_gate_up_proj];
-        let outs = [(DeviceMutPtr::from_buf(&sc.d_mlp_mid), inter_local)];
-        let (ran, wrote_k16) = try_forward_dense_linear_ex(
-            sess,
-            &DenseLinearExCall {
-                a_fp16: a,
-                a_k16,
-                weights: &ws,
-                outputs: &outs,
-                out_k16: DeviceMutPtr::from_buf(&sc.d_mlp_mid_k16),
-                ba_tail: None,
-                dp: None,
-                num_tokens,
-                fuse_silu_mul: true,
-                ws_ptr,
-                ws_bytes,
-            },
-            stream,
-        )?;
-        if ran {
-            return Ok(wrote_k16);
-        }
-    }
-    l.mlp_gate_up_proj.forward(
-        sess,
-        a.as_ptr(),
-        sc.d_gate_up.as_mut_ptr(),
-        num_tokens,
-        ws_ptr.as_mut_ptr(),
-        ws_bytes,
-        stream,
-    )?;
-    ops_norm::silu_and_mul_fp16(
-        DevicePtr::from_buf(&sc.d_gate_up),
-        DeviceMutPtr::from_buf(&sc.d_mlp_mid),
-        num_tokens,
-        inter_local,
-        0.0,
-        stream,
-    )?;
-    Ok(false)
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn forward_row_parallel_dp(
-    sess: &Session,
-    dp: Option<&DirectPushMailbox>,
-    w: &LinearWeight,
-    a_fp16: DevicePtr,
-    a_k16: DevicePtr,
-    out_fp16: DeviceMutPtr,
-    num_tokens: i32,
-    hidden_size: i32,
-    ws_ptr: DeviceMutPtr,
-    ws_bytes: usize,
-    stream: OnecatStream,
-) -> Result<bool> {
-    if let Some(mb) = dp
-        && num_tokens > 0
-        && num_tokens <= MAX_PUSH_ROWS as i32
-        && (num_tokens as i64) * (hidden_size as i64) <= mb.max_elems
-    {
-        let ws = [w];
-        let outs = [(out_fp16, hidden_size)];
-        let (ran_dp, _) = try_forward_dense_linear_ex(
-            sess,
-            &DenseLinearExCall {
-                a_fp16,
-                a_k16,
-                weights: &ws,
-                outputs: &outs,
-                out_k16: DeviceMutPtr::null(),
-                ba_tail: None,
-                dp: Some(mb),
-                num_tokens,
-                fuse_silu_mul: false,
-                ws_ptr,
-                ws_bytes,
-            },
-            stream,
-        )?;
-        if ran_dp {
-            return Ok(true);
-        }
-    }
-    if num_tokens <= 512 {
-        let ws = [w];
-        let outs = [(out_fp16, hidden_size)];
-        let (ran_ex, _) = try_forward_dense_linear_ex(
-            sess,
-            &DenseLinearExCall {
-                a_fp16,
-                a_k16,
-                weights: &ws,
-                outputs: &outs,
-                out_k16: DeviceMutPtr::null(),
-                ba_tail: None,
-                dp: None,
-                num_tokens,
-                fuse_silu_mul: false,
-                ws_ptr,
-                ws_bytes,
-            },
-            stream,
-        )?;
-        if ran_ex {
-            return Ok(false);
-        }
-    }
-    w.forward(
-        sess,
-        a_fp16.as_ptr(),
-        out_fp16.as_mut_ptr(),
-        num_tokens,
-        ws_ptr.as_mut_ptr(),
-        ws_bytes,
-        stream,
-    )?;
-    Ok(false)
-}
-
-/// The most rows `o_proj` and `down_proj` push straight into the peers' mailboxes.
-const MAX_PUSH_ROWS: usize = 256;
 
 /// Whether the ranks share out the rows of a pass in its sandwich norms
 /// (`ops_comm::prefill_sandwich_norm_fp16`): every rank finishes `ceil(num_tokens / tp_size)` rows

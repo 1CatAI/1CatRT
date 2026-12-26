@@ -74,6 +74,13 @@ impl DFlash2Shared {
         Ok(true)
     }
 
+    /// The entry of `d_aux_taps` that takes the residual stream behind target layer `layer`.
+    #[inline]
+    pub fn tap_of_layer(&self, layer: usize) -> Option<usize> {
+        let slot = *self.tap_slot_for_layer.get(layer)?;
+        usize::try_from(slot).ok()
+    }
+
     /// Captures a contiguous `[num_tokens, hidden_size]` FP16 target hidden buffer into caller-owned
     /// `d_aux_taps` after decoder layer `layer_idx` finishes.
     #[inline]

@@ -187,6 +187,33 @@ OnecatStatus onecat_comm_1stage_push_sandwich_norm_fp16(
 OnecatStatus onecat_comm_prefill_sandwich_norm_fp16(
     OnecatComm comm, const OnecatCommSandwichNormDesc* desc, OnecatStream stream);
 
+// ---- Rows of a long prompt, carried by the copy engines ----
+// The ranks share out `num_rows` rows: rank r owns ceil(num_rows / ranks) of them from
+// r * ceil(num_rows / ranks) on. A start call queues the copies behind the work on `stream` and
+// returns; no SM takes part, so `stream` can go on with other rows. `slot` (0 .. 3) names the
+// exchange: the next one in a slot starts after onecat_comm_rows_wait for the last. All ranks make
+// the same calls in the same order. `src`, `stage` and `buf` are the starts of buffers that a rank
+// passes again whenever their address is the same; the offsets are bytes.
+//
+// Creates the copy streams of the caller's rank and waits for the other ranks to do the same.
+// ONECAT_ERR_UNSUPPORTED without full-mesh NVLink between 2 or 4 ranks.
+OnecatStatus onecat_comm_rows_prepare(OnecatComm comm);
+// Sends every peer the rows it owns, from `src` into its `stage`: there the rows of the other ranks
+// lie in rank order, ceil(num_rows / ranks) rows apart.
+OnecatStatus onecat_comm_rows_to_owners(OnecatComm comm, int32_t slot, const void* src,
+                                        size_t src_offset, void* stage, size_t stage_offset,
+                                        int32_t num_rows, size_t row_bytes, OnecatStream stream);
+// Sends the own rows to the same place in every peer's `buf`.
+OnecatStatus onecat_comm_rows_to_all(OnecatComm comm, int32_t slot, void* buf, size_t offset,
+                                     int32_t num_rows, size_t row_bytes, OnecatStream stream);
+// Holds `stream` until the rows of the last start call in `slot` are in and the own ones are sent.
+OnecatStatus onecat_comm_rows_wait(OnecatComm comm, int32_t slot, OnecatStream stream);
+// The sandwich norm of the own rows, with the peers' partial sums in `stage` (as
+// onecat_comm_rows_to_owners leaves them): the bits of onecat_comm_prefill_sandwich_norm_fp16.
+OnecatStatus onecat_comm_sandwich_norm_own_rows_fp16(OnecatComm comm,
+                                                     const OnecatCommSandwichNormDesc* desc,
+                                                     const void* stage, OnecatStream stream);
+
 // 1-stage zero-barrier sentinel-push AllReduce + multi-stream wide residual
 // write + optional dual-read RMSNorm (FP16).
 typedef struct OnecatCommWideResDesc {

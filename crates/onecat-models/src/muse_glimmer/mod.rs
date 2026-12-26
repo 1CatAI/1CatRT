@@ -8,6 +8,8 @@ mod budget;
 mod dflash2;
 mod draft_ring;
 mod layers;
+mod parts;
+mod projections;
 mod runner;
 mod types;
 mod vision;
@@ -221,6 +223,8 @@ impl MuseGlimmerRank {
             local_kv_heads,
             head_dim,
             workspace_bytes,
+            tp,
+            max_batch,
             stream,
         )?;
 
@@ -627,6 +631,7 @@ impl MuseGlimmerRank {
             cancel,
             stream,
             self.vision.as_mut(),
+            true,
         )?;
         if !completed {
             return Ok(ForwardOutcome::Aborted);
