@@ -551,8 +551,8 @@ fn rejects_unsupported_kv_codecs_pp_and_dflash2_fail_fast() {
         ..EngineConfig::default()
     };
 
-    // 1. Reject 4-bit KV codecs (`tq4_nc`, `nvfp4_planar`) instead of silently falling back to FP16.
-    for bad_codec in [KvCodecKind::Tq4Nc, KvCodecKind::Nvfp4Planar] {
+    // 1. Reject unsupported `nvfp4_planar` KV codec (tq4_nc is now supported).
+    for bad_codec in [KvCodecKind::Nvfp4Planar] {
         let err = SM70ExecutionPlan::resolve(
             &EngineConfig {
                 kv_codec: bad_codec,
