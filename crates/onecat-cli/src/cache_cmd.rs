@@ -675,4 +675,28 @@ mod tests {
         assert!(format_pack_done_line(&make(false, false)).contains("| mtp=false dflash2=false |"));
         assert!(format_pack_done_line(&make(true, true)).contains("| mtp=true dflash2=true |"));
     }
+
+    /// A pack made without `--layer-split` (and the auto-pack cache entry, whose name only ignores
+    /// the split while none is given) must be the plan's split for every stage count and layer
+    /// count, not only those with a default of their own. The packer refuses the stage counts of the
+    /// 40-layer checkpoint that have no legal default.
+    #[test]
+    fn the_packer_default_split_is_the_one_the_plan_prescribes() {
+        let deepseek = onecat_plan::fixtures::deepseek_config().unwrap();
+        for num_layers in [40, 43, 61] {
+            let model = onecat_plan::ModelConfig {
+                num_hidden_layers: num_layers,
+                ..deepseek.clone()
+            };
+            for pp_size in 1..=8 {
+                let plan = onecat_plan::pipeline_layer_split(&model, pp_size).unwrap();
+                match onecat_weights::resolve_pp_partition(num_layers, pp_size, None) {
+                    Ok(packer) => {
+                        assert_eq!(plan, packer, "{num_layers} layers over {pp_size} stages");
+                    }
+                    Err(err) => assert!(num_layers == 40 && pp_size > 4, "{err}"),
+                }
+            }
+        }
+    }
 }
