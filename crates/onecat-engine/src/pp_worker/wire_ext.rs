@@ -22,6 +22,19 @@ const EXT_KNOWN_MASK: u8 = EXT_LOGIT_BIAS
     | EXT_BLOCK_TABLE_DELTA
     | EXT_PENALTY_SEEDS;
 
+/// Per-sequence speculative grammar bitmask resolution outcome for PP DSpark5 verify.
+#[derive(Debug, Clone)]
+pub(crate) enum SpecMaskOutcome {
+    /// Sequence has no `TokenMaskProvider` (fully unconstrained, eligible for continuous prelaunch).
+    None,
+    /// Sequence has a spec-capable `TokenMaskProvider`, and all `verify_k` positions are unconstrained.
+    Unconstrained,
+    /// Sequence has a spec-capable `TokenMaskProvider` with exact per-position bitmasks (`len == verify_k`).
+    PerPosition(Vec<Option<Vec<u32>>>),
+    /// Sequence has a single-step-only `TokenMaskProvider` that cannot run speculative verify.
+    Unsupported,
+}
+
 /// Result of one coordinated PP step (standard prefill/decode, Jump-Forward, or DSpark5 verify).
 #[derive(Debug, Clone)]
 pub(crate) struct PpStepResult {

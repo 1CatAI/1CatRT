@@ -44,7 +44,9 @@ use tracing::{error, info, warn};
 pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
 pub use self::pd_ctrl::{PdClusterTransferReport, PdClusterTransport};
 #[allow(unused_imports)]
-pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta, widest_draft_count};
+pub(crate) use self::wire::{
+    PpStepResult, PpStepWire, PrefixControlDelta, SpecMaskOutcome, widest_draft_count,
+};
 
 use crate::engine::teardown_watchdog::TeardownWatchdog;
 

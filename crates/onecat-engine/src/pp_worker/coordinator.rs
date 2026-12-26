@@ -82,6 +82,10 @@ pub(crate) struct PpCoordinator {
     pub(super) bt_tx_sync: SlotBlockTableSync,
     pub(super) dspark_rounds: u64,
     pub(super) dspark_accepted_tokens: u64,
+    /// Per-reason counts of decode sequences falling into `plain_indices` / `reseed_indices`:
+    /// `[mask_unsupported, logprobs, slot_oob, kv_limit, missing_drafts, mismatch_drafts, staging_full]`.
+    pub(super) plain_fallback_counts: [u64; 7],
+    pub(super) plain_fallback_total: u64,
     _dma_latency_guard: CpuDmaLatencyGuard,
     shutdown_sent: bool,
 }
@@ -389,6 +393,8 @@ impl PpCoordinator {
                 bt_tx_sync: SlotBlockTableSync::default(),
                 dspark_rounds: 0,
                 dspark_accepted_tokens: 0,
+                plain_fallback_counts: [0; 7],
+                plain_fallback_total: 0,
                 _dma_latency_guard: dma_latency_guard,
                 shutdown_sent: false,
             },

@@ -15,7 +15,8 @@ use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
 
 use super::*;
 use crate::pp_worker::wire::{
-    REPLY_STATUS_ERR, STEP_MODE_PREFILL_DSPARK, STEP_MODE_VERIFY6_DSPARK,
+    PpStepResult, REPLY_STATUS_ERR, STEP_MODE_PREFILL_DSPARK, STEP_MODE_STANDARD,
+    STEP_MODE_VERIFY6_DSPARK, SpecMaskOutcome,
 };
 
 const BLOCK_SIZE: usize = 16;
@@ -31,12 +32,22 @@ fn text(slot: i32, pos: i32, end: i32) -> i32 {
     }
 }
 
+struct ObservedFrame {
+    mode: u8,
+    mask_len: usize,
+    mask_non_empty: Vec<bool>,
+    graph_bucket: Option<usize>,
+    temperatures_len: usize,
+}
+
 struct Stage {
     /// Where the sequence in slot 0 ends.
     end: i32,
     kv: HashMap<i32, [i32; BLOCK_SIZE]>,
     /// Every copy received: `(step offset of its frame, source, destination)`.
     copies: Vec<(u64, i32, i32)>,
+    /// Every step frame observed by the simulated last stage.
+    frames: Vec<ObservedFrame>,
 }
 
 impl Stage {
@@ -60,6 +71,18 @@ impl Stage {
     /// Checks the KV of the sequences of the step up to their first token, writes the tokens of the
     /// step and accepts every draft.
     fn step(&mut self, frame: &PpWireFrame) -> Result<StageStepReply> {
+        self.frames.push(ObservedFrame {
+            mode: frame.mode,
+            mask_len: frame.step.token_mask_bitmasks.len(),
+            mask_non_empty: frame
+                .step
+                .token_mask_bitmasks
+                .iter()
+                .map(Option::is_some)
+                .collect(),
+            graph_bucket: frame.step.graph_bucket,
+            temperatures_len: frame.step.temperatures.len(),
+        });
         self.copy_kv_blocks(frame)?;
         let input = &frame.step.input;
         let stride = input.max_blocks_per_seq as usize;
@@ -160,6 +183,7 @@ impl Cluster {
             end,
             kv: HashMap::new(),
             copies: Vec::new(),
+            frames: Vec::new(),
         }));
         let served = Arc::clone(&stage);
         // The thread ends with the coordinator's socket.
@@ -190,6 +214,8 @@ impl Cluster {
             bt_tx_sync: SlotBlockTableSync::default(),
             dspark_rounds: 0,
             dspark_accepted_tokens: 0,
+            plain_fallback_counts: [0; 7],
+            plain_fallback_total: 0,
             _dma_latency_guard: CpuDmaLatencyGuard::acquire_zero_latency(),
             shutdown_sent: false,
         };
@@ -211,6 +237,19 @@ impl Cluster {
 
     /// Feeds each slot its text up to and including `ends`, from position `starts` on.
     fn step(&mut self, slots: &[i32], starts: &[i32], ends: &[i32], decode: bool) {
+        let mut no_mask = |_orig_i: usize, _drafts: &[i32]| SpecMaskOutcome::None;
+        let _ = self.step_with_masks(slots, starts, ends, decode, Vec::new(), &mut no_mask);
+    }
+
+    fn step_with_masks(
+        &mut self,
+        slots: &[i32],
+        starts: &[i32],
+        ends: &[i32],
+        decode: bool,
+        token_mask_bitmasks: Vec<Option<Vec<u32>>>,
+        spec_mask_fn: &mut dyn FnMut(usize, &[i32]) -> SpecMaskOutcome,
+    ) -> PpStepResult {
         let seq_lens: Vec<i32> = ends.iter().map(|end| end + 1).collect();
         let known = |len: i32| (len as usize).div_ceil(BLOCK_SIZE);
         let stride = seq_lens.iter().map(|&len| known(len)).max().unwrap();
@@ -263,7 +302,7 @@ impl Cluster {
             presence_penalties: Vec::new(),
             frequency_penalties: Vec::new(),
             logit_bias: Vec::new(),
-            token_mask_bitmasks: Vec::new(),
+            token_mask_bitmasks,
             want_logprobs: Vec::new(),
             top_logprobs: Vec::new(),
             restore_state_copies: Vec::new(),
@@ -273,10 +312,14 @@ impl Cluster {
             seeds: vec![0; slots.len()],
             step_offset: self.step_offset,
         };
-        let result = self.coord.execute_step_multi(Arc::new(step), true).unwrap();
+        let result = self
+            .coord
+            .execute_step_multi(Arc::new(step), true, spec_mask_fn)
+            .unwrap();
         for ((&slot, &end), accepted) in slots.iter().zip(ends).zip(&result.accepted_per_seq) {
             self.next.insert(slot, end + accepted.len() as i32);
         }
+        result
     }
 
     fn prefill(&mut self, slot: i32, tokens: i32) {
@@ -396,4 +439,145 @@ fn hand_a_block_over(ending: Ending, slots: &[i32; 2], owner: NextOwner) -> bool
         .copies
         .iter()
         .any(|(at, src, dst)| *at > last_step && staging_of_ended.contains(src) && *dst == block)
+}
+
+#[test]
+fn grammar_masked_seq_stays_on_dspark_verify_with_per_row_bitmasks() {
+    let mut cluster = Cluster::new(i32::MAX);
+    cluster.prefill(0, 8);
+    cluster.prefill(1, 8);
+    cluster.stage.lock().unwrap().frames.clear();
+
+    // 1. Single masked sequence stays on VERIFY6_DSPARK with per-row masks and no prelaunch.
+    let at_single = vec![cluster.next[&0]];
+    let mut single_mask_fn = |_orig_i: usize, drafts: &[i32]| -> SpecMaskOutcome {
+        let vk = drafts.len() + 1;
+        let mut per_pos = vec![None; vk];
+        per_pos[0] = Some(vec![0b1011]);
+        per_pos[2] = Some(vec![0b0100]);
+        SpecMaskOutcome::PerPosition(per_pos)
+    };
+    let res_single = cluster.step_with_masks(
+        &[0],
+        &at_single,
+        &at_single,
+        true,
+        vec![Some(vec![0b1011])],
+        &mut single_mask_fn,
+    );
+    let vk = DSPARK_BLOCK_SIZE + 1;
+    assert!(res_single.is_dspark_round);
+    assert_eq!(res_single.accepted_per_seq[0].len(), vk);
+    assert_eq!(cluster.coord.plain_fallback_total, 0);
+    assert!(cluster.coord.in_flight.is_empty());
+    {
+        let stage = cluster.stage.lock().unwrap();
+        assert_eq!(stage.frames.len(), 1);
+        let f = &stage.frames[0];
+        assert_eq!(f.mode, STEP_MODE_VERIFY6_DSPARK);
+        assert_eq!(f.mask_len, vk);
+        assert!(f.mask_non_empty[0]);
+        assert!(!f.mask_non_empty[1]);
+        assert!(f.mask_non_empty[2]);
+        // Masked verify forces non-pure-greedy path so per-row masks are enforced even at T=0.
+        assert_eq!(f.temperatures_len, 1);
+    }
+
+    // 2. Mixed batch (`pp_size=3` splits `[0, 1]` into 2 micro-batches): both stay on
+    //    VERIFY6_DSPARK; slot 0 (masked) does NOT prelaunch, while slot 1 (unconstrained)
+    //    continues cross-round prelaunch in `in_flight`.
+    cluster.stage.lock().unwrap().frames.clear();
+    let at = vec![cluster.next[&0], cluster.next[&1]];
+    let mut mixed_mask_fn = |orig_i: usize, drafts: &[i32]| -> SpecMaskOutcome {
+        if orig_i == 0 {
+            let mut per_pos = vec![None; drafts.len() + 1];
+            per_pos[0] = Some(vec![0b1011]);
+            SpecMaskOutcome::PerPosition(per_pos)
+        } else {
+            SpecMaskOutcome::None
+        }
+    };
+    let res = cluster.step_with_masks(
+        &[0, 1],
+        &at,
+        &at,
+        true,
+        vec![Some(vec![0b1011]), None],
+        &mut mixed_mask_fn,
+    );
+    assert!(res.is_dspark_round);
+    assert_eq!(res.accepted_per_seq[0].len(), vk);
+    assert_eq!(res.accepted_per_seq[1].len(), vk);
+    assert_eq!(cluster.coord.plain_fallback_total, 0);
+    assert!(
+        cluster
+            .coord
+            .in_flight
+            .iter()
+            .all(|mb| mb.seqs.iter().all(|s| s.slot == 1)),
+        "masked slot 0 must never be prelaunched cross-round"
+    );
+    assert!(
+        !cluster.coord.in_flight.is_empty(),
+        "unconstrained sibling slot 1 should remain continuously prelaunched"
+    );
+}
+
+#[test]
+fn missing_drafts_auto_reseeds_and_rejoins_dspark_verify() {
+    let mut cluster = Cluster::new(i32::MAX);
+    cluster.prefill(0, 8);
+    // Simulate a transient loss of pending drafts.
+    cluster.coord.spec_slots[0].pending_drafts = None;
+    cluster.stage.lock().unwrap().frames.clear();
+
+    let at1 = vec![cluster.next[&0]];
+    let mut no_mask = |_: usize, _: &[i32]| SpecMaskOutcome::None;
+    let res1 = cluster.step_with_masks(&[0], &at1, &at1, true, Vec::new(), &mut no_mask);
+    assert!(!res1.is_dspark_round);
+    assert_eq!(res1.accepted_per_seq[0].len(), 1);
+    assert_eq!(cluster.coord.plain_fallback_counts[4], 1);
+    assert!(cluster.coord.spec_slots[0].pending_drafts.is_some());
+
+    {
+        let stage = cluster.stage.lock().unwrap();
+        assert_eq!(stage.frames.len(), 1);
+        assert_eq!(stage.frames[0].mode, STEP_MODE_PREFILL_DSPARK);
+        assert_eq!(stage.frames[0].graph_bucket, None);
+    }
+
+    // The very next decode step immediately rejoins DSpark5 speculative verify.
+    let at2 = vec![cluster.next[&0]];
+    let res2 = cluster.step_with_masks(&[0], &at2, &at2, true, Vec::new(), &mut no_mask);
+    assert!(res2.is_dspark_round);
+    assert_eq!(res2.accepted_per_seq[0].len(), DSPARK_BLOCK_SIZE + 1);
+    assert_eq!(cluster.coord.plain_fallback_total, 1);
+    let stage = cluster.stage.lock().unwrap();
+    assert_eq!(stage.frames[1].mode, STEP_MODE_VERIFY6_DSPARK);
+}
+
+#[test]
+fn unsupported_mask_falls_back_to_standard_without_reseed() {
+    let mut cluster = Cluster::new(i32::MAX);
+    cluster.prefill(0, 8);
+    cluster.stage.lock().unwrap().frames.clear();
+
+    let at = vec![cluster.next[&0]];
+    let mut unsupported = |_: usize, _: &[i32]| SpecMaskOutcome::Unsupported;
+    let res = cluster.step_with_masks(
+        &[0],
+        &at,
+        &at,
+        true,
+        vec![Some(vec![0b0001])],
+        &mut unsupported,
+    );
+    assert!(!res.is_dspark_round);
+    assert_eq!(res.accepted_per_seq[0].len(), 1);
+    assert_eq!(cluster.coord.plain_fallback_counts[0], 1);
+    assert!(cluster.coord.spec_slots[0].pending_drafts.is_none());
+
+    let stage = cluster.stage.lock().unwrap();
+    assert_eq!(stage.frames.len(), 1);
+    assert_eq!(stage.frames[0].mode, STEP_MODE_STANDARD);
 }
