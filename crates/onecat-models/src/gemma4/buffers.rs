@@ -89,7 +89,7 @@ impl Gemma4Buffers {
         moe_inter_local: i32,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let tp = plan.tp_size;
+        let tp = plan.tp_size();
         let hidden = meta.hidden_size;
         let local_q_heads = meta.num_attention_heads / tp;
         let sliding_kv_local = (meta.num_key_value_heads / tp).max(1);
@@ -142,9 +142,9 @@ impl Gemma4Buffers {
             + rope_bytes
             + ws_bytes
             + 512 * 1024 * 1024;
-        let live_free_cap = onecat_ops::runtime::device_query(sess.device_id())
+        let live_free_cap = onecat_ops::runtime::device_free_vram(sess.device_id())
             .ok()
-            .map(|q| (q.free_vram_bytes as usize).saturating_sub(act_bytes));
+            .map(|free| (free as usize).saturating_sub(act_bytes));
         let total_blocks = compute_shared_kv_blocks(
             plan,
             meta,

@@ -234,14 +234,14 @@ fn planned(cfg: &ModelConfig, pack: &Path, mode: QsaIndexMode) -> Result<(u64, H
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes: 32 * GIB,
-            free_vram_bytes: 31 * GIB,
+            free_vram_bytes: Some(31 * GIB),
             nvlink_peers_mask: 0b11 & !(1 << id),
             ecc_uncorrected: 0,
             name: "Tesla V100-SXM2-32GB".into(),
         })
         .collect();
     let engine = EngineConfig {
-        tp_size: TP,
+        stage_layout: onecat_plan::StageLayout::uniform(TP, 1).unwrap(),
         pack_dir: pack.to_owned(),
         max_context: 1024,
         max_concurrency: 1,

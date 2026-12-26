@@ -556,9 +556,9 @@ pub(super) fn alloc_kv_and_gdn_caches(
     let extra =
         super::types::qwen4_extra_post_kv_headroom_bytes(plan.max_context, df_meta_early, arena);
     let post_kv_headroom = post_kv_physical_headroom_bytes(&budget_args) + extra;
-    if let Ok(info) = onecat_ops::runtime::device_query(sess.device_id()) {
+    if let Ok(free_vram_bytes) = onecat_ops::runtime::device_free_vram(sess.device_id()) {
         let cap = (arena.manifest.arena_bytes as usize)
-            .saturating_add((info.free_vram_bytes as usize).saturating_sub(post_kv_headroom));
+            .saturating_add((free_vram_bytes as usize).saturating_sub(post_kv_headroom));
         budget_args.usable_vram_bytes = budget_args.usable_vram_bytes.min(cap);
     }
     let mut budget = compute_qwen4_kv_budget(&budget_args);
@@ -567,7 +567,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     let df_ring = df_meta_early
         .and_then(|m| {
             if plan.prefill_lane.enabled
-                || plan.pp_size != 1
+                || plan.pp_size() != 1
                 || !has_qsa_indexer
                 || num_gdn_layers == 0
             {

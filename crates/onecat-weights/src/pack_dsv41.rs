@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use onecat_plan::StageLayout;
 use serde_json::{Value, json};
 use tracing::info;
 
@@ -120,16 +121,8 @@ pub fn resolve_pp_partition(
         }
         return Ok(counts);
     }
-    if num_layers == 40 {
-        let default = match pp_size {
-            2 => Some(vec![20, 20]),
-            3 => Some(vec![14, 14, 12]),
-            4 => Some(vec![8, 12, 12, 8]),
-            _ => None,
-        };
-        if let Some(counts) = default {
-            return Ok(counts);
-        }
+    if let Some(counts) = onecat_plan::dsv41_default_pp_split(num_layers, pp_size) {
+        return Ok(counts);
     }
     let base = num_layers / pp_size;
     let rem = num_layers % pp_size;
@@ -420,9 +413,7 @@ pub fn pack_deepseek_v41_stage(
         .and_then(Value::as_u64)
         .unwrap_or(384) as usize;
     let tp = opts.tp_size;
-    if !matches!(tp, 1 | 2 | 4 | 8) {
-        bail!("DeepSeek-V4.1 packer requires tp_size in {{1, 2, 4, 8}} (got {tp})");
-    }
+    StageLayout::check_width(tp)?;
     if let Some(heads) = text.get("num_attention_heads").and_then(Value::as_u64)
         && !(heads as usize).is_multiple_of(tp)
     {

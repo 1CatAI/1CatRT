@@ -20,9 +20,12 @@ mod prefill_pipe;
 mod radix_sync;
 mod stage_cmd_bus;
 mod stage_sparse_state;
+mod stage_spec_access;
 mod stage_step;
+mod stage_step_io;
 mod stage_step_pack;
 mod stage_step_spec;
+mod stage_transport;
 mod stage_worker;
 mod stage_worker_init;
 mod wire;
@@ -36,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
-use onecat_ops::{ONECAT_NCCL_ID_BYTES, probe_all_devices, verify_abi_version};
+use onecat_ops::{ONECAT_NCCL_ID_BYTES, verify_abi_version};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use tracing::{error, info, warn};
 
@@ -71,11 +74,11 @@ pub fn run_pp_worker_with_scheduler_config(
     let t_total = Instant::now();
     let t_boot = Instant::now();
 
-    if config.pp_size < 2 || config.pp_stage == 0 || config.pp_stage >= config.pp_size {
+    if config.pp_size() < 2 || config.pp_stage() == 0 || config.pp_stage() >= config.pp_size() {
         bail!(
             "invalid PP worker config: pp_stage={} pp_size={}",
-            config.pp_stage,
-            config.pp_size
+            config.pp_stage(),
+            config.pp_size()
         );
     }
     let master_str = config
@@ -84,7 +87,7 @@ pub fn run_pp_worker_with_scheduler_config(
         .ok_or_else(|| anyhow::anyhow!("--pp-master <ip:port> is required for PP worker"))?;
 
     let abi = verify_abi_version()?;
-    let hw_infos = probe_all_devices()?;
+    let hw_infos = SM70ExecutionPlan::probe_devices(&config)?;
     let model_cfg = ModelConfig::from_engine_config(&config)?;
     let plan = SM70ExecutionPlan::resolve_with_scheduler_config(
         &config,
@@ -97,8 +100,8 @@ pub fn run_pp_worker_with_scheduler_config(
     let _dma_latency_guard = CpuDmaLatencyGuard::acquire_zero_latency();
     info!(
         abi_version = abi,
-        pp_stage = config.pp_stage,
-        pp_size = config.pp_size,
+        pp_stage = config.pp_stage(),
+        pp_size = config.pp_size(),
         master = %master_str,
         pm_qos_c0 = _dma_latency_guard.is_active(),
         "booting multi-node PP worker"
@@ -108,12 +111,12 @@ pub fn run_pp_worker_with_scheduler_config(
     let _ = master.set_nodelay(true);
 
     let mut hello = WireWriter::with_capacity(12);
-    hello.u32(config.pp_stage as u32);
-    hello.u32(config.tp_size as u32);
-    hello.u32(config.pp_size as u32);
+    hello.u32(config.pp_stage() as u32);
+    hello.u32(config.tp_size() as u32);
+    hello.u32(config.pp_size() as u32);
     write_frame(&mut master, TAG_HELLO, &hello.buf)?;
 
-    let num_links = config.pp_size - 1;
+    let num_links = config.pp_size() - 1;
     let expected_bytes = num_links * ONECAT_NCCL_ID_BYTES;
     let (tag, uid_payload) = read_frame(&mut master)?;
     if tag != TAG_NCCL_INIT || uid_payload.len() != expected_bytes {
@@ -138,12 +141,12 @@ pub fn run_pp_worker_with_scheduler_config(
         let xfer_pool = pool.pd_xfer_pool().ok_or_else(|| {
             anyhow::anyhow!(
                 "PP stage {} missing PdStageXferPool in {:?} mode",
-                config.pp_stage,
+                config.pp_stage(),
                 plan.scheduler.pd_role
             )
         })?;
         Some(pd_ctrl::spawn_stage_pd_ctrl_worker(
-            config.pp_stage,
+            config.pp_stage(),
             master_str,
             xfer_pool,
         )?)
@@ -151,13 +154,13 @@ pub fn run_pp_worker_with_scheduler_config(
         None
     };
 
-    let pp_stage = config.pp_stage;
-    let is_last_stage = pp_stage + 1 == config.pp_size;
+    let pp_stage = config.pp_stage();
+    let is_last_stage = pp_stage + 1 == config.pp_size();
     println!(
         "[1Cat-vLLM {} PP STAGE {}/{} READY] boot_s={:.3} pread_h2d_s={:.3} broadcast_s={:.3} graph_s={:.3} total_s={:.3} buckets={:?} verify_shapes={:?}",
         env!("CARGO_PKG_VERSION"),
         pp_stage,
-        config.pp_size,
+        config.pp_size(),
         pool.report.boot_s,
         pool.report.pread_h2d_s,
         pool.report.broadcast_s,

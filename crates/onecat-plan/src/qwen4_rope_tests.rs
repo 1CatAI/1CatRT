@@ -94,7 +94,7 @@ fn v100s() -> Vec<DeviceInfo> {
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes: 32 * GIB,
-            free_vram_bytes: 31 * GIB,
+            free_vram_bytes: Some(31 * GIB),
             nvlink_peers_mask: 15 & !(1 << id),
             ecc_uncorrected: 0,
             name: "Tesla V100-SXM2-32GB".to_string(),
@@ -104,7 +104,7 @@ fn v100s() -> Vec<DeviceInfo> {
 
 fn engine_cfg(max_context: usize) -> EngineConfig {
     EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_context,
         max_concurrency: 1,
         mtp_steps: 5,

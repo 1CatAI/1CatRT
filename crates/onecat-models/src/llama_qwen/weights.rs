@@ -47,7 +47,7 @@ pub(super) fn resolve_weights(
     if model_cfg.num_hidden_layers == 0 {
         bail!("num_hidden_layers must be > 0 for LlamaQwenRank");
     }
-    let tp_size = plan.tp_size;
+    let tp_size = plan.tp_size();
     let vocab_size = model_cfg.vocab_size as i32;
     let hidden_size = model_cfg.hidden_size as i32;
     let q_dim_local = ((model_cfg.num_attention_heads / tp_size) * model_cfg.head_dim) as i32;
@@ -229,13 +229,13 @@ mod tests {
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes: 32 * 1024 * 1024 * 1024,
-            free_vram_bytes: 31 * 1024 * 1024 * 1024,
+            free_vram_bytes: Some(31 * 1024 * 1024 * 1024),
             nvlink_peers_mask: 0,
             ecc_uncorrected: 0,
             name: "Tesla V100-SXM2-32GB".to_string(),
         }];
         let cfg = EngineConfig {
-            tp_size: 1,
+            stage_layout: onecat_plan::StageLayout::uniform(1, 1).unwrap(),
             kv_codec: KvCodecKind::Fp16,
             ..EngineConfig::default()
         };

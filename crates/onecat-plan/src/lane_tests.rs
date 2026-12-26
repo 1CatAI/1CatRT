@@ -104,7 +104,7 @@ fn tier_selection_and_budgets() {
 #[test]
 fn qwen4_tp4_reserves_64_main_sms_for_hc_1hop_residency() {
     let cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_concurrency: 16,
         ..EngineConfig::default()
     };
@@ -116,7 +116,7 @@ fn qwen4_tp4_reserves_64_main_sms_for_hc_1hop_residency() {
         sm_clock_mhz: 1530,
         mem_clock_mhz: 877,
         total_vram_bytes: 32 * GIB,
-        free_vram_bytes: 20 * GIB,
+        free_vram_bytes: Some(20 * GIB),
         nvlink_peers_mask: 0b1110,
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-32GB".into(),
@@ -190,7 +190,7 @@ fn qwen35_dense_tp1_tp2_scales_lane_scratch_reserve() {
         sm_clock_mhz: 1530,
         mem_clock_mhz: 877,
         total_vram_bytes: 32 * GIB,
-        free_vram_bytes: 28 * GIB,
+        free_vram_bytes: Some(28 * GIB),
         nvlink_peers_mask: 0b1110,
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-32GB".into(),
@@ -223,7 +223,7 @@ fn qwen35_dense_tp1_tp2_scales_lane_scratch_reserve() {
     }))
     .expect("qwen35 27b config");
     let cfg_tp4 = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_concurrency: 16,
         ..EngineConfig::default()
     };
@@ -245,7 +245,7 @@ fn qwen35_dense_tp1_tp2_scales_lane_scratch_reserve() {
     assert!(plan_32gb.estimated_vram_reserve_bytes > 600 * 1024 * 1024);
 
     let cfg_tp2 = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         max_concurrency: 8,
         ..EngineConfig::default()
     };
@@ -258,7 +258,7 @@ fn qwen35_dense_tp1_tp2_scales_lane_scratch_reserve() {
         plan_tp2.estimated_vram_reserve_bytes / (1024 * 1024)
     );
     let cfg_tp1 = EngineConfig {
-        tp_size: 1,
+        stage_layout: crate::StageLayout::uniform(1, 1).unwrap(),
         max_concurrency: 8,
         ..EngineConfig::default()
     };
@@ -279,7 +279,7 @@ fn qwen35_dense_tp1_tp2_scales_lane_scratch_reserve() {
 #[test]
 fn flash_next_48l_32gb_v100_prefills_on_the_main_stream() {
     let cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_concurrency: 16,
         ..EngineConfig::default()
     };
@@ -291,7 +291,7 @@ fn flash_next_48l_32gb_v100_prefills_on_the_main_stream() {
         sm_clock_mhz: 1530,
         mem_clock_mhz: 877,
         total_vram_bytes: 32 * GIB,
-        free_vram_bytes: 31 * GIB,
+        free_vram_bytes: Some(31 * GIB),
         nvlink_peers_mask: 0b1110,
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-32GB".into(),

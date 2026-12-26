@@ -23,7 +23,7 @@ fn make_v100(id: i32, nvlink_mask: u32, sm_clock_mhz: i32, ecc: u64) -> DeviceIn
         sm_clock_mhz,
         mem_clock_mhz: 877,
         total_vram_bytes: 32 * GIB,
-        free_vram_bytes: 31 * GIB,
+        free_vram_bytes: Some(31 * GIB),
         nvlink_peers_mask: nvlink_mask,
         ecc_uncorrected: ecc,
         name: "Tesla V100-SXM2-32GB".to_string(),
@@ -93,23 +93,7 @@ fn qwen4_moe_cfg() -> ModelConfig {
 }
 
 fn deepseek_v41_cfg() -> ModelConfig {
-    ModelConfig::from_json_value(&json!({
-        "architectures": ["DeepseekV41ForCausalLM"],
-        "model_type": "deepseek_v41",
-        "quantization_config": {"quant_method": "mxfp4", "scale_fmt": "ue8m0"},
-        "vocab_size": 129280,
-        "hidden_size": 5120,
-        "intermediate_size": 12288,
-        "num_hidden_layers": 40,
-        "num_attention_heads": 64,
-        "num_key_value_heads": 64,
-        "head_dim": 192,
-        "n_routed_experts": 384,
-        "num_experts_per_tok": 8,
-        "moe_intermediate_size": 1536,
-        "shared_expert_intermediate_size": 1536
-    }))
-    .unwrap()
+    crate::fixtures::deepseek_config().unwrap()
 }
 
 fn inkling2_cfg() -> ModelConfig {
@@ -310,7 +294,7 @@ fn parses_all_five_model_families_and_generation_config_eos() {
 fn packed_dflash_preserves_verify_acceleration_and_reports_the_selected_drafter() {
     let mut model = qwen35_dense_cfg();
     let cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 4,
         ..Default::default()
     };
@@ -332,7 +316,7 @@ fn resolves_tp1_tp2_tp4_pp4_and_kv_codec_vram_scaling() {
 
     // TP1 Inkling2 FP16
     let cfg1 = EngineConfig {
-        tp_size: 1,
+        stage_layout: crate::StageLayout::uniform(1, 1).unwrap(),
         max_concurrency: 16,
         ..EngineConfig::default()
     };
@@ -345,7 +329,7 @@ fn resolves_tp1_tp2_tp4_pp4_and_kv_codec_vram_scaling() {
     // TP2 Qwen3.5 Dense NVFP4 — compare FP16 vs INT8 vs NVFP4 KV cache capacities
     let q35 = qwen35_dense_cfg();
     let mut cfg2 = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         kv_codec: KvCodecKind::Fp16,
         ..EngineConfig::default()
     };
@@ -366,7 +350,7 @@ fn resolves_tp1_tp2_tp4_pp4_and_kv_codec_vram_scaling() {
 
     // TP4 Qwen4-MoE (num_kv_heads=2 < tp=4 KV replication!)
     let cfg4 = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         ..EngineConfig::default()
     };
     let p_q4 = SM70ExecutionPlan::resolve(&cfg4, &hw4, &qwen4_moe_cfg()).unwrap();
@@ -379,14 +363,13 @@ fn resolves_tp1_tp2_tp4_pp4_and_kv_codec_vram_scaling() {
 
     // TP4 x PP4 DeepSeek-V4.1 MXFP4 (INT8 Group-64 KV + DCP=4 + Window Ring + Layer-20 Pruning)
     let cfg_pp4 = EngineConfig {
-        tp_size: 4,
-        pp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 4).unwrap(),
         mtp_steps: 5,
         ..EngineConfig::default()
     };
     let p_v41 = SM70ExecutionPlan::resolve(&cfg_pp4, &hw4, &deepseek_v41_cfg()).unwrap();
-    assert_eq!(p_v41.tp_size, 4);
-    assert_eq!(p_v41.pp_size, 4);
+    assert_eq!(p_v41.tp_size(), 4);
+    assert_eq!(p_v41.pp_size(), 4);
     assert_eq!(p_v41.dcp_size, 4);
     assert_eq!(p_v41.kernels.attention, "flash_v100_mla_dcp_int8_sm70");
     assert_eq!(p_v41.kernels.moe, "sm70_moe_fused_mxfp4");
@@ -398,7 +381,7 @@ fn resolves_tp1_tp2_tp4_pp4_and_kv_codec_vram_scaling() {
 fn strict_plan_enforces_sm70_clock_ecc_nvlink_and_config_guardrails() {
     let model = inkling2_cfg();
     let mut cfg = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         strict_plan: true,
         min_sm_clock_mhz: 1400,
         ..EngineConfig::default()
@@ -432,9 +415,8 @@ fn strict_plan_enforces_sm70_clock_ecc_nvlink_and_config_guardrails() {
     // 5. Invalid config parameters & VRAM exhaustion rejected.
     let hw4 = full_mesh_v100s(4);
     cfg.strict_plan = true;
-    cfg.tp_size = 3;
-    assert!(SM70ExecutionPlan::resolve(&cfg, &hw4, &model).is_err());
-    cfg.tp_size = 2;
+    // A width without an all-reduce kernel cannot even be put into a config.
+    assert!(crate::StageLayout::uniform(3, 1).is_err());
     cfg.block_size = 12;
     assert!(SM70ExecutionPlan::resolve(&cfg, &hw4, &model).is_err());
     cfg.block_size = 16;
@@ -499,7 +481,7 @@ fn detects_wna16_and_gguf_quant_schemes_and_scales_vram_budgets() {
 
     let hw = full_mesh_v100s(1);
     let cfg = EngineConfig {
-        tp_size: 1,
+        stage_layout: crate::StageLayout::uniform(1, 1).unwrap(),
         ..EngineConfig::default()
     };
     let p_fp16 = SM70ExecutionPlan::resolve(&cfg, &hw, &fp16).unwrap();
@@ -535,7 +517,7 @@ fn qwen4_fp8_int8_and_default_dcp_scale_budgeted_kv_blocks() {
     let q4 = qwen4_moe_cfg();
 
     let mut cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         ..EngineConfig::default()
     };
     // Default DCP=2 for Qwen4-MoE (2 KV heads on TP=4) on both 4x32GB and 4x16GB V100:
@@ -644,23 +626,23 @@ fn qwen4_fp8_int8_and_default_dcp_scale_budgeted_kv_blocks() {
 fn live_memory_limits_only_selected_ranks_and_loaded_arena_is_charged_once() {
     let mut hw = full_mesh_v100s(4);
     let cfg = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         ..Default::default()
     };
     let resolve =
         |devices: &[DeviceInfo]| SM70ExecutionPlan::resolve(&cfg, devices, &qwen35_dense_cfg());
     let original = resolve(&hw).unwrap().vram;
-    hw[3].free_vram_bytes = 0;
+    hw[3].free_vram_bytes = Some(0);
     assert_eq!(
         resolve(&hw).unwrap().vram.num_kv_blocks,
         original.num_kv_blocks
     );
-    hw[1].free_vram_bytes = 30 * GIB;
+    hw[1].free_vram_bytes = Some(30 * GIB);
     assert_eq!(
         resolve(&hw).unwrap().vram.num_kv_blocks,
         original.num_kv_blocks
     );
-    hw[1].free_vram_bytes = 28 * GIB;
+    hw[1].free_vram_bytes = Some(28 * GIB);
     let v = resolve(&hw).unwrap().vram;
     assert!(v.num_kv_blocks < original.num_kv_blocks);
     assert_eq!(v.kv_capacity_tokens, (v.num_kv_blocks - 1) * cfg.block_size);
@@ -679,14 +661,14 @@ fn live_memory_limits_only_selected_ranks_and_loaded_arena_is_charged_once() {
     );
     let tight = v.for_loaded_rank(v.estimated_weights_bytes, 0, cfg.block_size);
     assert!(VramBudget::require_blocks(tight.num_kv_blocks, 16).is_err());
-    hw[1].free_vram_bytes = 0;
+    hw[1].free_vram_bytes = Some(0);
     assert!(resolve(&hw).is_err());
 }
 
 #[test]
 fn actual_capacity_checks_explicit_limit_and_auto_excludes_graph_padding() {
     let mut cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_context: 8192,
         ..Default::default()
     };
@@ -714,7 +696,7 @@ fn actual_capacity_checks_explicit_limit_and_auto_excludes_graph_padding() {
 fn rsi_0048_manifest_labels_kv_codec_as_pre_load_estimate() {
     let hw4 = full_mesh_v100s(4);
     let cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         ..Default::default()
     };
     let q4 = SM70ExecutionPlan::resolve(&cfg, &hw4, &qwen4_moe_cfg()).unwrap();
@@ -737,7 +719,7 @@ fn tp2_27b_prefill_chunk_keeps_4096_on_32gb_and_steps_down_without_oom_on_16gb()
     let mut hw16 = full_mesh_v100s(2);
     for dev in &mut hw16 {
         dev.total_vram_bytes = 16 * GIB;
-        dev.free_vram_bytes = 15 * GIB + 512 * 1024 * 1024;
+        dev.free_vram_bytes = Some(15 * GIB + 512 * 1024 * 1024);
     }
 
     let q35_nvfp4 = qwen35_dense_cfg();
@@ -746,7 +728,7 @@ fn tp2_27b_prefill_chunk_keeps_4096_on_32gb_and_steps_down_without_oom_on_16gb()
 
     // 2x32GB V100: both NVFP4 and FP8 27B keep full prefill_chunk=4096 with >128K FP16 KV!
     let cfg32 = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         max_concurrency: 16,
         max_context: 131_072,
         prefill_chunk: 4096,
@@ -763,7 +745,7 @@ fn tp2_27b_prefill_chunk_keeps_4096_on_32gb_and_steps_down_without_oom_on_16gb()
     // 2x16GB V100: NVFP4 27B safely steps down prefill_chunk (4096 -> 2048 at 0.90 util,
     // 4096 -> 1024 at 0.88 util) instead of starving KV or OOMing.
     let cfg16_90 = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         max_concurrency: 16,
         max_context: 0,
         prefill_chunk: 4096,

@@ -24,7 +24,7 @@ fn mock_v100_16gb(id: i32) -> DeviceInfo {
         sm_clock_mhz: 1530,
         mem_clock_mhz: 877,
         total_vram_bytes: 16 * gib,
-        free_vram_bytes: 15 * gib,
+        free_vram_bytes: Some(15 * gib),
         nvlink_peers_mask: 0b1111 & !(1u32 << id),
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-16GB".to_string(),
@@ -71,7 +71,7 @@ fn mock_qwen4_plan_16gb() -> SM70ExecutionPlan {
     let model = ModelConfig::from_model_dir(&tmp).unwrap();
     let _ = fs::remove_dir_all(&tmp);
     let cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: onecat_plan::StageLayout::uniform(4, 1).unwrap(),
         max_concurrency: 16,
         max_context: 131_328,
         ..EngineConfig::default()
