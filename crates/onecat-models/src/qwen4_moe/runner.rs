@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
+    Comm, DeviceMutPtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
@@ -93,6 +93,7 @@ impl ModelRunner for Qwen4MoeRank {
             .copy_from_host_slice(&self.h_seq_lens_cblocks[..num_seqs], stream)?;
         self.d_gdn_state_slots
             .copy_from_host_slice(&self.h_pad_gdn_state_slots[..num_seqs], stream)?;
+        self.prepare_prefill_split(input);
         if let (Some(ple), Some(ple_scratch)) =
             (self.shared.ple.as_deref(), self.ple_scratch.as_mut())
         {
@@ -312,33 +313,9 @@ impl ModelRunner for Qwen4MoeRank {
         let GraphCaptureDims {
             num_seqs,
             num_tokens,
-            max_q_len,
-            max_kv_len,
-            max_blocks_per_seq,
+            ..
         } = dims;
-        let ptrs = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
-        let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
-        let sp_hc_graph_safe = self.dflash2.is_some() || self.mtp.is_some();
-        let split = self.split.take();
-        let mut view = self.exec_view(sp_hc_graph_safe);
-        view.split = split;
-        let completed = view.forward_target_layers_range_with_ptrs(
-            sess,
-            comm,
-            p2p_ll,
-            &ptrs,
-            0,
-            self.shared.layers.len(),
-            true,
-            true,
-            num_seqs,
-            num_tokens,
-            max_q_len,
-            max_kv_len,
-            max_blocks_per_seq,
-            cancel,
-            stream,
-        )?;
+        let completed = self.forward_prompt_pass(sess, comm, dims, cancel, stream)?;
         self.vision.clear_pending();
         if !completed {
             return Ok(crate::ForwardOutcome::Aborted);
@@ -779,6 +756,10 @@ impl ModelRunner for Qwen4MoeRank {
         Ok(())
     }
 
+    fn prefill_partner_comm(&self) -> Option<&Comm> {
+        self.overlap.as_ref().and_then(|split| split.partner_comm())
+    }
+
     fn create_prefill_lane_runner(
         &self,
         lane_sess: &Session,
@@ -789,6 +770,7 @@ impl ModelRunner for Qwen4MoeRank {
             lane_sess,
             Arc::clone(&self.shared),
             max_chunk_tokens,
+            false,
             stream,
         )?)))
     }

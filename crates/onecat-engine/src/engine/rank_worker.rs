@@ -8,7 +8,7 @@ use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use anyhow::Result;
 use onecat_kv::HiCacheEvictOp;
 use onecat_models::blocks::step_io;
-use onecat_models::{ForwardOutcome, StepCancelContext, StepInput};
+use onecat_models::{ForwardOutcome, PrefillPartnerHome, StepCancelContext, StepInput};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
@@ -31,7 +31,7 @@ use rank_worker_aux::{
     execute_hicache_evicts_lockstep, execute_hicache_prefetches_lockstep,
     execute_state_l2_demotes_lockstep, execute_state_l2_promotes_lockstep,
     execute_state_slab_to_hicache_handoff_lockstep, prepare_step_lockstep,
-    resolve_decode_graph_key, resolve_mtp_graph_bucket, run_mtp_prefill_sync,
+    resolve_decode_graph_key, resolve_mtp_graph_bucket, run_mtp_prefill_sync, send_worker_res,
     sync_tiered_kv_lockstep,
 };
 
@@ -41,6 +41,7 @@ pub(super) fn rank_worker_main(
     world_size: usize,
     sess: Session,
     comm: Option<Comm>,
+    partner_home: Option<PrefillPartnerHome>,
     config: EngineConfig,
     model_cfg: ModelConfig,
     plan: SM70ExecutionPlan,
@@ -72,7 +73,8 @@ pub(super) fn rank_worker_main(
         shared_host_kv,
     };
 
-    let (mut active, report) = match rank_worker_init(&ctx) {
+    // `partner_home` outlives `active`: a runner leases the partner and returns it when dropped.
+    let (mut active, report) = match rank_worker_init(&ctx, partner_home.as_ref()) {
         Ok((state, rep)) => (Some(state), rep),
         Err(e) => {
             let _ = init_tx.send(Err(e));
@@ -254,7 +256,7 @@ pub(super) fn rank_worker_main(
                     ctx.mtp_graph_abort.store(false, Ordering::Release);
                 }
                 ctx.graph_barrier.wait();
-                let res = rank_worker_init(&ctx).map(|(state, rep)| {
+                let res = rank_worker_init(&ctx, partner_home.as_ref()).map(|(state, rep)| {
                     if main_restricted.is_some() {
                         main_restricted =
                             super::rank_worker_init::validate_or_reject_restricted_partition(
@@ -286,7 +288,7 @@ pub(super) fn rank_worker_main(
                 if let Err(ref e) = res {
                     error!(rank = ctx.rank, error = %e, "rank worker step failed");
                 }
-                if send_worker_res(&ctx, &done_tx, res) {
+                if send_worker_res(&ctx, active.as_ref(), &done_tx, res) {
                     break;
                 }
             }
@@ -307,7 +309,7 @@ pub(super) fn rank_worker_main(
                     ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
-                if send_worker_res(&ctx, &done_tx, res) {
+                if send_worker_res(&ctx, active.as_ref(), &done_tx, res) {
                     break;
                 }
             }
@@ -332,7 +334,7 @@ pub(super) fn rank_worker_main(
                     error!(rank = ctx.rank, error = %e, "rank worker mtp round failed");
                 }
                 drop(dispatch);
-                if send_worker_res(&ctx, &done_tx, res) {
+                if send_worker_res(&ctx, active.as_ref(), &done_tx, res) {
                     break;
                 }
             }
@@ -358,7 +360,7 @@ pub(super) fn rank_worker_main(
                         .map(|()| WorkerResult::Synced),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
-                if send_worker_res(&ctx, &done_tx, res) {
+                if send_worker_res(&ctx, active.as_ref(), &done_tx, res) {
                     break;
                 }
             }
@@ -373,23 +375,12 @@ pub(super) fn rank_worker_main(
                     }
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
-                if send_worker_res(&ctx, &done_tx, res) {
+                if send_worker_res(&ctx, active.as_ref(), &done_tx, res) {
                     break;
                 }
             }
         }
     }
-}
-
-fn send_worker_res(
-    ctx: &RankCtx,
-    tx: &std_mpsc::Sender<Result<WorkerResult>>,
-    res: Result<WorkerResult>,
-) -> bool {
-    if let (Err(_), Some(c)) = (&res, ctx.comm.as_ref()) {
-        let _ = onecat_ops::comm::abort(c);
-    }
-    tx.send(res).is_err()
 }
 
 fn execute_rank_embed_chunk(
