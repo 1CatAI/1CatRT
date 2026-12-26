@@ -343,6 +343,7 @@ impl Mistral5ExecView<'_> {
         let mut mode_a_compacted = false;
         let mut pacer = LayerCancelPacer::new(cancel, num_tokens);
 
+        let mut sub_idx = 0usize;
         for b_idx in 0..num_blocks {
             if pacer.before_layer(b_idx)? {
                 return Ok(false);
@@ -405,7 +406,29 @@ impl Mistral5ExecView<'_> {
                 )
             };
             let upd = DevicePtr::from_buf(&sc.d_update);
-            let glp_vecs = sh.glp.as_ref().and_then(|g| g.layer_vecs(b_idx));
+            let mixer_sub = sub_idx;
+            sub_idx += 1;
+            let apply_glp = |layer_sub: usize, rd: &WideReadPair| -> Result<()> {
+                if let Some(g) = sh.glp.as_ref()
+                    && let Some(vecs) = g.layer_vecs(layer_sub)
+                {
+                    let glp_args = ops_norm::WideResGlpReadArgs {
+                        streams_in: DevicePtr::from_buf(&sc.d_streams),
+                        read_logit: rd.r1,
+                        norm_weight: rd.nw1,
+                        glp_vecs: vecs,
+                        alpha_ptr: g.alpha_ptr(),
+                        out: rd.o1,
+                        num_tokens,
+                        num_streams: sh.wide_streams,
+                        hidden_size: sh.ctx.hidden_size,
+                        rank: g.rank,
+                        eps: sh.ctx.rms_eps,
+                    };
+                    ops_norm::wide_res_glp_read_rmsnorm_fp16(&glp_args, stream)?;
+                }
+                Ok(())
+            };
             if matches!(block.ffn, Mistral5FfnWeights::None) {
                 self.wide_res_ar_step(
                     comm,
@@ -417,7 +440,10 @@ impl Mistral5ExecView<'_> {
                     fuse_ar_prefill,
                     stream,
                 )?;
+                apply_glp(mixer_sub, &next_reads)?;
             } else {
+                let ffn_sub = sub_idx;
+                sub_idx += 1;
                 let ffn_conn = block
                     .ffn_conn
                     .ok_or_else(|| anyhow::anyhow!("block {b_idx} FFN missing ffn_conn"))?;
@@ -436,6 +462,7 @@ impl Mistral5ExecView<'_> {
                     fuse_ar_prefill,
                     stream,
                 )?;
+                apply_glp(mixer_sub, &ffn_r)?;
                 match &block.ffn {
                     Mistral5FfnWeights::Dense(dense) => {
                         self.forward_dense_ffn(sess, comm, dense, num_tokens, fuse_ar, stream)?;
@@ -470,22 +497,7 @@ impl Mistral5ExecView<'_> {
                     fuse_ar_prefill,
                     stream,
                 )?;
-            }
-            if let (Some(g), Some(vecs)) = (sh.glp.as_ref(), glp_vecs) {
-                let glp_args = ops_norm::WideResGlpReadArgs {
-                    streams_in: DevicePtr::from_buf(&sc.d_streams),
-                    read_logit: next_reads.r1,
-                    norm_weight: next_reads.nw1,
-                    glp_vecs: vecs,
-                    alpha_ptr: g.alpha_ptr(),
-                    out: next_reads.o1,
-                    num_tokens,
-                    num_streams: sh.wide_streams,
-                    hidden_size: sh.ctx.hidden_size,
-                    rank: g.rank,
-                    eps: sh.ctx.rms_eps,
-                };
-                ops_norm::wide_res_glp_read_rmsnorm_fp16(&glp_args, stream)?;
+                apply_glp(ffn_sub, &next_reads)?;
             }
             pacer.after_layer(b_idx, stream)?;
         }

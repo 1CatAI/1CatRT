@@ -279,6 +279,12 @@ impl Mistral5Rank {
             plan,
         );
 
+        let n_sub: usize = weights
+            .blocks
+            .iter()
+            .map(|b| usize::from(!matches!(b.ffn, types::Mistral5FfnWeights::None)) + 1)
+            .sum();
+        let glp = glp::GlpSteering::from_env(sess, model_cfg.hidden_size, n_sub)?;
         let shared = Arc::new(Mistral5Shared {
             ctx,
             weights,
@@ -317,11 +323,7 @@ impl Mistral5Rank {
             graph_max_kv_len: alloc.graph_max_kv_len,
             max_blocks_per_seq_cap: alloc.max_blocks_per_seq_cap,
             idx_score_stride: alloc.idx_score_stride,
-            glp: glp::GlpSteering::from_env(
-                sess,
-                model_cfg.hidden_size,
-                model_cfg.num_hidden_layers,
-            )?,
+            glp,
         });
 
         Ok(Self {
