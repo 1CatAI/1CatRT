@@ -86,6 +86,83 @@ pub(crate) fn drop_vision(m: &mut OnecwManifest, data_bytes: u64) -> VisionDrop 
     out
 }
 
+/// `ONECAT_EMBED_HOST=1|true|on|yes`: keep `embed_tokens.weight` in pinned host
+/// memory instead of the VRAM arena; the gather kernel reads it over UVA.
+pub(crate) fn embed_host_enabled() -> bool {
+    matches!(
+        std::env::var("ONECAT_EMBED_HOST").ok().as_deref(),
+        Some("1") | Some("true") | Some("on") | Some("yes")
+    )
+}
+
+/// What leaving `embed_tokens.weight` out of the GPU arena did to one rank's manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EmbedHostDrop {
+    /// Arena offset of the table in the pre-remap layout.
+    pub offset: u64,
+    /// Table bytes.
+    pub nbytes: u64,
+    /// Arena bytes freed (aligned run).
+    pub freed: u64,
+    /// File-relative byte ranges of this rank's data not read, ascending.
+    pub skips: Vec<(u64, u64)>,
+}
+
+/// Removes the replicated `embed_tokens.weight` from `m` and closes its aligned run,
+/// exactly like `drop_vision` but for the single input embedding table. The caller loads
+/// the table into pinned host memory from rank 0's file and serves `get()` from there.
+/// Returns `None` when there is no replicated table or its run is not cleanly aligned
+/// and wholly inside the replicated prefix.
+pub(crate) fn drop_embed_host(m: &mut OnecwManifest, data_bytes: u64) -> Option<EmbedHostDrop> {
+    let Some(t) = m
+        .tensors
+        .iter()
+        .find(|t| t.name == "embed_tokens.weight" && t.replicated)
+    else {
+        return None;
+    };
+    let (lo, nbytes) = (t.offset, t.nbytes);
+    let align = |x: u64| x.div_ceil(ONECW_TENSOR_ALIGN) * ONECW_TENSOR_ALIGN;
+    let hi = align(lo + nbytes);
+    if lo % ONECW_TENSOR_ALIGN != 0 || hi > m.arena_bytes || hi > m.replicated_bytes {
+        return None;
+    }
+    if m.tensors.iter().any(|t| {
+        t.name != "embed_tokens.weight" && t.offset < hi && t.offset + t.nbytes > lo
+    }) {
+        return None;
+    }
+    let base = m.file_data_offset_in_arena;
+    m.tensors.retain(|t| t.name != "embed_tokens.weight");
+    for t in &mut m.tensors {
+        if t.offset >= hi {
+            t.offset -= hi - lo;
+        }
+    }
+    let freed = hi - lo;
+    let skips = if lo >= base && hi - base <= data_bytes {
+        vec![(lo - base, hi - base)]
+    } else {
+        Vec::new()
+    };
+    m.arena_bytes -= freed;
+    m.replicated_bytes -= freed;
+    if base > lo {
+        m.file_data_offset_in_arena -= freed;
+    }
+    tracing::info!(
+        tensor_gb = format_args!("{:.3}", nbytes as f64 / 1e9),
+        freed_gb = format_args!("{:.3}", freed as f64 / 1e9),
+        "embed_tokens.weight host-resident (ONECAT_EMBED_HOST): left out of the weight arena"
+    );
+    Some(EmbedHostDrop {
+        offset: lo,
+        nbytes,
+        freed,
+        skips,
+    })
+}
+
 /// `drop_vision` when `ONECAT_VISION` switches vision off (logged), else nothing.
 pub(crate) fn drop_for_load(m: &mut OnecwManifest, data_bytes: u64, rank: usize) -> VisionDrop {
     if vision_switched_on() {
