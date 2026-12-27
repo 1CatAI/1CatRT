@@ -7,7 +7,7 @@ use onecat_plan::{EngineConfig, KvCodecKind, ModelConfig};
 use serde_json::json;
 
 use crate::request::{CancellationToken, SamplingParams};
-use crate::scheduler::{ScheduledSeqMeta, StepCommitStats};
+use crate::scheduler::ScheduledSeqMeta;
 
 use super::*;
 
@@ -91,7 +91,13 @@ fn step_input(q_lens: &[i32], kv_lens: &[i32], pure_decode: bool) -> StepInput {
         query_start_loc: qsl,
         state_slots: vec![0; n],
         reset_state_slots: Vec::new(),
-        logit_token_indices: vec![0; n],
+        logit_token_indices: q_lens
+            .iter()
+            .scan(0, |end, len| {
+                *end += len;
+                Some(*end - 1)
+            })
+            .collect(),
         num_seqs: n as i32,
         num_tokens,
         max_q_len: q_lens.iter().max().copied().unwrap_or(1),
@@ -124,18 +130,10 @@ fn seq_meta(chunk_tokens: usize, produces_output: bool) -> ScheduledSeqMeta {
     }
 }
 
-fn commit(prefill: usize, decode: usize) -> StepCommitStats {
-    StepCommitStats {
-        prefill_tokens: prefill,
-        decode_tokens: decode,
-        ..StepCommitStats::default()
-    }
-}
-
 // Per-GPU constants for `dense_model()` at tp=2, pp=1, FP16 KV, FP16 weights:
 //   L_kv=2, d=64, q=2, kv=1, head_dim=16, dense_inter=64, vocab=500,
 //   weight_B=2.0, act_B=2.0, kv_B=2.0.
-const F_ATTN_PROJ: f64 = 2.0 * 64.0 * (2.0 + 2.0) * 16.0 * 2.0; // 16_384 / token
+const F_ATTN_PROJ: f64 = 16_384.0 + 8_192.0; // QKV + output projection
 const F_SCORES: f64 = 4.0 * 2.0 * 16.0 * 2.0; // 256 / TC unit
 const F_FFN: f64 = 6.0 * 64.0 * 64.0 * 2.0; // 49_152 / token
 const F_UNEMBED: f64 = 2.0 * 64.0 * 500.0; // 64_000 / logits token
@@ -156,7 +154,7 @@ fn dense_prefill_step_matches_hand_computed_constants() {
     let mfu = shared_with(&dense_model(), 2, 1, KvCodecKind::Fp16);
     let input = step_input(&[8], &[8], false);
     let seqs = vec![seq_meta(8, true)];
-    record_standard_step(&mfu, &input, &seqs, &commit(8, 0));
+    record_standard_step(&mfu, &input, &seqs);
 
     // TC = 8×8 = 64; TC_decode = 0 (no decode tokens); logits = 1 producing + 0 = 1.
     let acc = mfu.snapshot().unwrap();
@@ -168,7 +166,7 @@ fn dense_prefill_step_matches_hand_computed_constants() {
     assert_eq!(acc.read_bytes, read as u64, "read {}", acc.read_bytes);
     assert_eq!(acc.write_bytes, write as u64, "write {}", acc.write_bytes);
     // Hand-computed literals (guards against constant typos above).
-    assert_eq!(flops as u64, 604_672);
+    assert_eq!(flops as u64, 670_208);
     assert_eq!(read as u64, 149_120);
     assert_eq!(write as u64, 14_312);
 }
@@ -177,8 +175,8 @@ fn dense_prefill_step_matches_hand_computed_constants() {
 fn qwen4_moe_decode_step_is_order_correct_and_monotonic() {
     let mfu = shared_with(&qwen4_model(), 4, 1, KvCodecKind::Fp16);
     let input = step_input(&[1i32; 8], &[8192i32; 8], true);
-    let seqs: Vec<ScheduledSeqMeta> = (0..8).map(|i| seq_meta(1, i == 7)).collect();
-    record_standard_step(&mfu, &input, &seqs, &commit(0, 8));
+    let seqs: Vec<ScheduledSeqMeta> = (0..8).map(|_| seq_meta(1, true)).collect();
+    record_standard_step(&mfu, &input, &seqs);
 
     // 8 decode tokens at ~8K context on TP4: per-GPU FLOPs land in the 1e9..1e11 band
     // (A3B active ≈ 3e9 params → 2·3e9·8 ≈ 4.8e10 engine-wide upper reference).
@@ -199,15 +197,15 @@ fn qwen4_moe_decode_step_is_order_correct_and_monotonic() {
     // More decode tokens → strictly more work in both terms.
     let mfu16 = shared_with(&qwen4_model(), 4, 1, KvCodecKind::Fp16);
     let input16 = step_input(&[1i32; 16], &[8192i32; 16], true);
-    let seqs16: Vec<ScheduledSeqMeta> = (0..16).map(|i| seq_meta(1, i == 15)).collect();
-    record_standard_step(&mfu16, &input16, &seqs16, &commit(0, 16));
+    let seqs16: Vec<ScheduledSeqMeta> = (0..16).map(|_| seq_meta(1, true)).collect();
+    record_standard_step(&mfu16, &input16, &seqs16);
     let acc16 = mfu16.snapshot().unwrap();
     assert!(acc16.flops > acc.flops);
     assert!(acc16.read_bytes > acc.read_bytes);
 }
 
 #[test]
-fn mtp_round_charges_verified_tokens_and_state() {
+fn mtp_charges_all_target_rows_even_when_drafts_are_rejected() {
     let mfu = shared_with(&dense_model(), 2, 1, KvCodecKind::Fp16);
     let round = MtpRoundInput {
         num_seqs: 1,
@@ -225,31 +223,26 @@ fn mtp_round_charges_verified_tokens_and_state() {
         rope_pos_deltas: Vec::new(),
         draft_sampling: Vec::new(),
     };
-    let cs = StepCommitStats {
-        mtp_rounds: 1,
-        mtp_verified_tokens: 2,
-        decode_tokens: 1,
-        ..StepCommitStats::default()
-    };
-    record_mtp_round(&mfu, &round, &cs);
+    // No acceptance count is passed to the estimator, even zero acceptance costs K+1 rows.
+    record_mtp_round(&mfu, &round);
 
-    // width=K+1=2; TC = 2×10 + 2×3/2 = 23; verified = max(2, 2×1) = 2; logits = 1; state = 2.
+    // Two verification rows at KV lengths 11 and 12, both requiring the LM head.
     let acc = mfu.snapshot().unwrap();
-    let flops = F_ATTN_PROJ * 2.0 + F_SCORES * 23.0 + F_FFN * 2.0 + F_UNEMBED * 1.0;
+    let flops = F_ATTN_PROJ * 2.0 + F_SCORES * 23.0 + F_FFN * 2.0 + F_UNEMBED * 2.0;
     let read = R_ATTN_W
         + R_ATTN_ACTS * 2.0
         + R_DENSE_W
         + R_DENSE_ACTS * 2.0
         + R_KV_DEC * 23.0
         + R_UNEMBED_W
-        + R_UNEMBED_IN;
-    let write = (W_KV + W_ATTN) * 2.0 + W_DENSE * 2.0 + W_UNEMBED * 1.0;
+        + R_UNEMBED_IN * 2.0;
+    let write = (W_KV + W_ATTN) * 2.0 + W_DENSE * 2.0 + W_UNEMBED * 2.0;
     assert_eq!(acc.flops, flops as u64);
     assert_eq!(acc.read_bytes, read as u64);
     assert_eq!(acc.write_bytes, write as u64);
-    assert_eq!(flops as u64, 200_960);
-    assert_eq!(read as u64, 143_616);
-    assert_eq!(write as u64, 4_328);
+    assert_eq!(flops as u64, 281_344);
+    assert_eq!(read as u64, 143_744);
+    assert_eq!(write as u64, 5_328);
 }
 
 #[test]
@@ -258,9 +251,9 @@ fn empty_and_disabled_states_accumulate_nothing() {
     assert_eq!(MfuShared::default().snapshot(), None);
 
     let mfu = shared_with(&dense_model(), 2, 1, KvCodecKind::Fp16);
-    let input = step_input(&[8], &[8], false);
-    let seqs = vec![seq_meta(8, true)];
-    record_standard_step(&mfu, &input, &seqs, &commit(0, 0));
+    let input = step_input(&[], &[], false);
+    let seqs = vec![];
+    record_standard_step(&mfu, &input, &seqs);
     assert_eq!(mfu.snapshot(), Some(MfuCounters::default()));
 
     let empty_round = MtpRoundInput {
@@ -279,66 +272,27 @@ fn empty_and_disabled_states_accumulate_nothing() {
         rope_pos_deltas: Vec::new(),
         draft_sampling: Vec::new(),
     };
-    record_mtp_round(&mfu, &empty_round, &StepCommitStats::default());
+    record_mtp_round(&mfu, &empty_round);
     assert_eq!(mfu.snapshot(), Some(MfuCounters::default()));
-}
-
-#[test]
-fn mixed_step_interpolates_decode_kv_reads() {
-    let mfu = shared_with(&dense_model(), 2, 1, KvCodecKind::Fp16);
-    // 1 prefill chunk (100 tokens over 100 KV) + 8 decode tokens (KV 50 each).
-    let mut q_lens = vec![100i32];
-    let mut kv_lens = vec![100i32];
-    q_lens.extend(std::iter::repeat_n(1i32, 8));
-    kv_lens.extend(std::iter::repeat_n(50i32, 8));
-    let input = step_input(&q_lens, &kv_lens, false);
-    let mut seqs = vec![seq_meta(100, false)];
-    seqs.extend((0..8).map(|i| seq_meta(1, i == 7)));
-    record_standard_step(&mfu, &input, &seqs, &commit(100, 8));
-
-    // TC = 100×100 + 8×1×50 = 10_400; TC_decode = 10_400×8/108 = 770 (integer share).
-    // logits = 1 producing + 8 decode = 9; T = 108; state units = 9 sequences.
-    let tc_decode = 10_400u64 * 8 / 108;
-    assert_eq!(tc_decode, 770);
-    let acc = mfu.snapshot().unwrap();
-    let flops = F_ATTN_PROJ * 108.0 + F_SCORES * 10_400.0 + F_FFN * 108.0 + F_UNEMBED * 9.0;
-    let read = R_ATTN_W
-        + R_ATTN_ACTS * 108.0
-        + R_DENSE_W
-        + R_DENSE_ACTS * 108.0
-        + R_KV_DEC * tc_decode as f64
-        + R_UNEMBED_W
-        + R_UNEMBED_IN * 9.0;
-    let write = (W_KV + W_ATTN) * 108.0 + W_DENSE * 108.0 + W_UNEMBED * 9.0;
-    assert_eq!(acc.flops, flops as u64);
-    assert_eq!(acc.read_bytes, read as u64);
-    assert_eq!(acc.write_bytes, write as u64);
 }
 
 #[test]
 fn huge_steps_and_accumulation_never_panic_or_wrap() {
     let est = MfuEstimator::new(&dense_model(), &engine_cfg(2, 1, KvCodecKind::Fp16));
-    // Absurd committed-token counts against a small step descriptor (helper path).
-    let input = step_input(&[8], &[8], false);
-    let seqs = vec![seq_meta(8, true)];
     let mfu = MfuShared::default();
-    mfu.set_estimator(est.clone());
-    record_standard_step(&mfu, &input, &seqs, &commit(1usize << 40, 1usize << 40));
-    let acc = mfu.snapshot().unwrap();
-    assert!(acc.flops > 0 && acc.read_bytes > 0);
 
     // Direct saturating path: maximal MfuStep fields cast per-component (every term exceeds
     // u64::MAX and saturates), recorded twice — the cumulative counters must saturate, never
     // wrap around to a small value.
     let huge = MfuStep {
-        prefill_tokens: u64::MAX / 2,
-        decode_tokens: u64::MAX / 2,
+        tokens: u64::MAX,
         token_context_product: u64::MAX,
         decode_context_product: u64::MAX,
         logits_tokens: u64::MAX,
         state_units: u64::MAX,
     };
     let delta = est.step(&huge);
+    mfu.set_estimator(est);
     mfu.record(delta);
     mfu.record(delta);
     let acc = mfu.snapshot().unwrap();
@@ -356,9 +310,9 @@ fn tp_pp_sharding_and_kv_codec_scale_per_gpu_estimates() {
 
     let input = step_input(&[8], &[8], false);
     let seqs = vec![seq_meta(8, true)];
-    record_standard_step(&m1, &input, &seqs, &commit(8, 0));
-    record_standard_step(&m2, &input, &seqs, &commit(8, 0));
-    record_standard_step(&mp, &input, &seqs, &commit(8, 0));
+    record_standard_step(&m1, &input, &seqs);
+    record_standard_step(&m2, &input, &seqs);
+    record_standard_step(&mp, &input, &seqs);
     let a1 = m1.snapshot().unwrap();
     let a2 = m2.snapshot().unwrap();
     let ap = mp.snapshot().unwrap();
@@ -372,8 +326,8 @@ fn tp_pp_sharding_and_kv_codec_scale_per_gpu_estimates() {
     // INT8 KV halves cache bytes vs FP16 on a decode step (reads and writes).
     let din = step_input(&[1], &[4096], true);
     let dseqs = vec![seq_meta(1, true)];
-    record_standard_step(&m2, &din, &dseqs, &commit(0, 1));
-    record_standard_step(&mint8, &din, &dseqs, &commit(0, 1));
+    record_standard_step(&m2, &din, &dseqs);
+    record_standard_step(&mint8, &din, &dseqs);
     let af16 = m2.snapshot().unwrap();
     let ai8 = mint8.snapshot().unwrap();
     assert!(ai8.read_bytes < af16.read_bytes);
@@ -394,4 +348,43 @@ fn qwen4_layer_taxonomy_is_family_aware() {
     assert!(summary.contains("dense=0"), "{}", summary);
     assert!(summary.contains("experts=256"), "{}", summary);
     assert!(summary.contains("top_k=8"), "{}", summary);
+}
+
+#[test]
+fn decode_charges_one_logit_row_per_sequence() {
+    let mfu = shared_with(&dense_model(), 2, 1, KvCodecKind::Fp16);
+    let input = step_input(&[1, 1], &[9, 21], true);
+    record_standard_step(&mfu, &input, &[seq_meta(1, true), seq_meta(1, true)]);
+    let acc = mfu.snapshot().unwrap();
+    assert_eq!(acc.flops, 2 * (24_576 + 49_152 + 64_000) + 30 * 256);
+    assert_eq!(
+        acc.read_bytes,
+        24_576 + 49_152 + 64_000 + 2 * (384 + 1024 + 128) + 30 * 128
+    );
+    assert_eq!(acc.write_bytes, 2 * (128 + 512 + 1024 + 1000));
+}
+
+#[test]
+fn prefill_uses_dispatched_logit_indices_even_for_mixed_chunks() {
+    let mut input = step_input(&[8, 1], &[8, 50], false);
+    let run = |input: &StepInput, finished| {
+        let mfu = shared_with(&dense_model(), 2, 1, KvCodecKind::Fp16);
+        record_standard_step(&mfu, input, &[seq_meta(8, false), seq_meta(1, finished)]);
+        mfu.snapshot().unwrap()
+    };
+    let mixed = run(&input, true);
+    input.logit_token_indices.clear();
+    let intermediate = run(&input, false);
+    assert_eq!(intermediate.read_bytes, 24_576 + 49_152 + 9 * (384 + 1024));
+    assert_eq!(mixed.read_bytes - intermediate.read_bytes, 64_000 + 2 * 128);
+    assert_eq!(mixed.flops - intermediate.flops, 2 * 64_000);
+    assert_eq!(mixed.write_bytes - intermediate.write_bytes, 2 * 1000);
+}
+
+#[test]
+fn gdn_state_matches_fp32_matrix_per_local_value_head() {
+    let est = MfuEstimator::new(&qwen4_model(), &engine_cfg(4, 1, KvCodecKind::Fp16));
+    let bytes = 30.0 * 8.0 * 128.0 * 128.0 * 4.0;
+    assert_eq!(est.r_gdn_state, bytes);
+    assert_eq!(est.w_gdn_state, bytes);
 }

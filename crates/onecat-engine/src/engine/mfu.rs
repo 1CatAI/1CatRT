@@ -16,7 +16,7 @@
 //! product from the step descriptor), `TCD` the decode-only token-context product, and
 //! `L = logits tokens`:
 //!
-//! - **FLOPs** (2 per MAC): attention QKV/out projections (`2·D·(q+2kv)·d·L_kv·T`), attention
+//! - **FLOPs** (2 per MAC): attention QKV/out projections (`2·D·(2q+2kv)·d·L_kv·T`), attention
 //!   scores (`4·q·d·L_kv·TC`, QK+AV), dense SwiGLU FFN (`6·D·DI·L_dense·T`), MoE routed experts
 //!   (`6·D·MI·topk·L_moe·T`), MoE shared expert (`6·D·SI·L_moe·T`), unembed (`2·D·V·L`), and a
 //!   first-order GDN projection term (`2·D·(gk+gv+D)·L_gdn·T`).
@@ -42,7 +42,7 @@
 //! - Instrumented paths: the single-node coordinator (`commit_standard_step` + MTP round commits),
 //!   i.e. TP/DCP single-host serving. The PP / PD-disaggregated `pp_coordinator_loop` publishes
 //!   `None` and is **not yet instrumented**.
-//! - MTP: verification tokens (`mtp_verified_tokens`) are charged as decode-phase GPU tokens and
+//! - MTP: all K+1 target rows per sequence are charged as decode-phase GPU tokens and
 //!   GDN state units; drafter-only work (draft passes, MTP-layer weights) is **excluded**.
 //! - GDN/linear-attention layers use first-order projections + per-state-token recurrent-state
 //!   traffic; conv-state and delta-rule internals are excluded. KV-cache traffic applies to
@@ -51,11 +51,10 @@
 //!   otherwise all non-GDN layers count as KV attention. FFN density uses `layer_types` FFN kinds
 //!   when present (Mistral5 `E`/`-`), else all-MoE when `num_experts > 0` (V1 default), else all
 //!   dense. Router GEMMs and DFlash2 drafter geometry are excluded.
-//! - Mixed prefill+decode steps approximate the decode KV-read product by interpolating `TC` with
-//!   the committed decode-token share (upper bound for pure-prefill steps: 0).
+//! - Standard batches are dispatched separately for prefill, decode and grammar jump-forward.
+//!   Graph padding is excluded. GDN state uses the per-rank FP32 recurrent matrix.
 //! - Decode Context Parallelism (DCP) is not reflected in per-GPU KV-read sharding (conservative).
-//! - Estimates are analytic host-side arithmetic; they add no GPU synchronization and cost O(1)
-//!   per committed step.
+//! - Host arithmetic takes O(batch size) time and O(1) extra space without GPU synchronization.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,7 +62,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use onecat_models::{MtpRoundInput, StepInput};
 use onecat_plan::{EngineConfig, KvCodecKind, LayerKind, ModelConfig, QuantScheme};
 
-use crate::scheduler::{ScheduledSeqMeta, StepCommitStats};
+use crate::scheduler::ScheduledSeqMeta;
 
 /// Cumulative per-GPU analytic counters (Issue #2315), exposed on `/metrics` as
 /// `vllm:estimated_{flops,read_bytes,write_bytes}_per_gpu_total`.
@@ -77,10 +76,8 @@ pub struct MfuCounters {
 /// Per-step analytic inputs gathered at a commit point.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct MfuStep {
-    /// Committed prefill-chunk tokens executed this step.
-    prefill_tokens: u64,
-    /// Decode-phase GPU tokens (committed decode, or MTP verified tokens).
-    decode_tokens: u64,
+    /// Live target rows dispatched, including rejected verification candidates.
+    tokens: u64,
     /// `Σ q_len_i × kv_len_i` over the step's sequences (attention score FLOPs).
     token_context_product: u64,
     /// Decode-only `Σ tokens × kv_len` (KV-cache read traffic).
@@ -254,6 +251,12 @@ impl MfuEstimator {
         let kv_byte = kv_byte_size(config.kv_codec);
 
         let gdn_proj_dim = gdn_key_dim + gdn_value_dim + d;
+        // FP32 recurrent matrix per local value head, matching plan::vram_budget.
+        let state_bytes = (model.linear_num_value_heads / tp) as f64
+            * model.linear_key_head_dim as f64
+            * model.linear_value_head_dim as f64
+            * 4.0
+            * l_gdn;
         Self {
             l_kv,
             l_gdn,
@@ -272,7 +275,7 @@ impl MfuEstimator {
             gdn_value_dim,
             weight_byte,
             kv_byte,
-            f_attn_proj: 2.0 * d * (q + 2.0 * kv) * head_dim * l_kv,
+            f_attn_proj: 2.0 * d * (2.0 * q + 2.0 * kv) * head_dim * l_kv,
             f_attn_scores: 4.0 * q * head_dim * l_kv,
             f_dense_ffn: 6.0 * d * dense_inter * l_dense,
             f_routed: 6.0 * d * moe_inter * top_k * l_moe,
@@ -294,20 +297,20 @@ impl MfuEstimator {
             r_unembed_w: d * vocab * weight_byte,
             r_unembed_in: d * act_byte,
             r_gdn_w: d * gdn_proj_dim * weight_byte * l_gdn,
-            r_gdn_state: (gdn_key_dim + gdn_value_dim) * act_byte * l_gdn,
+            r_gdn_state: state_bytes,
             w_kv: 2.0 * kv * head_dim * kv_byte * l_kv,
             w_attn_outs: ((q + 2.0 * kv) * head_dim + d) * act_byte * l_kv,
             w_dense_outs: (3.0 * dense_inter + d) * act_byte * l_dense,
             w_routed_outs_per_act: (3.0 * moe_inter + d) * act_byte * l_moe,
             w_shared_outs: (3.0 * shared_inter + d) * act_byte * shared_experts * l_moe,
             w_unembed_out: vocab * act_byte,
-            w_gdn_state: (gdn_key_dim + gdn_value_dim) * act_byte * l_gdn,
+            w_gdn_state: state_bytes,
         }
     }
 
     /// Analytic per-step counter delta for one committed GPU step. O(1), host-side only.
     pub(crate) fn step(&self, s: &MfuStep) -> MfuCounters {
-        let t = (s.prefill_tokens + s.decode_tokens) as f64;
+        let t = s.tokens as f64;
         let tc = s.token_context_product as f64;
         let tcd = s.decode_context_product as f64;
         let lg = s.logits_tokens as f64;
@@ -334,7 +337,7 @@ impl MfuEstimator {
             + self.r_shared_w
             + self.r_shared_acts * t
             + self.r_kv_dec * tcd
-            + self.r_unembed_w
+            + if lg > 0.0 { self.r_unembed_w } else { 0.0 }
             + self.r_unembed_in * lg
             + self.r_gdn_w
             + self.r_gdn_state * su;
@@ -433,77 +436,60 @@ fn saturating_add(cell: &AtomicU64, delta: u64) {
 
 /// Records one committed standard step (prefill chunk and/or decode) into `mfu`. No-op while
 /// estimation is disabled.
-pub(crate) fn record_standard_step(
-    mfu: &MfuShared,
-    input: &StepInput,
-    seqs: &[ScheduledSeqMeta],
-    cs: &StepCommitStats,
-) {
+pub(crate) fn record_standard_step(mfu: &MfuShared, input: &StepInput, seqs: &[ScheduledSeqMeta]) {
     let Some(est) = mfu.est.get() else {
         return;
     };
-    let prefill = cs.prefill_tokens as u64;
-    let decode = cs.decode_tokens as u64;
-    let total = prefill.saturating_add(decode);
-    if total == 0 {
+    let tokens = input.num_tokens.max(0) as u64;
+    if tokens == 0 {
         return;
     }
-    let tc_all = token_context_product(input, seqs);
-    let tc_decode = if input.is_pure_decode {
-        tc_all
-    } else {
-        tc_all.saturating_mul(decode) / total
-    };
-    let logits = seqs.iter().filter(|m| m.produces_output).count() as u64 + decode;
+    let (tc_all, tc_decode) = token_context_products(input, seqs);
     mfu.record(est.step(&MfuStep {
-        prefill_tokens: prefill,
-        decode_tokens: decode,
+        tokens,
         token_context_product: tc_all,
         decode_context_product: tc_decode,
-        logits_tokens: logits,
+        logits_tokens: input.logit_token_indices.len() as u64,
         state_units: seqs.len() as u64,
     }));
 }
 
 /// Records one committed MTP draft+verify round into `mfu`. Verification tokens are the decode-phase
 /// GPU work; drafter-only work is excluded (module docs). No-op while estimation is disabled.
-pub(crate) fn record_mtp_round(mfu: &MfuShared, round: &MtpRoundInput, cs: &StepCommitStats) {
+pub(crate) fn record_mtp_round(mfu: &MfuShared, round: &MtpRoundInput) {
     let Some(est) = mfu.est.get() else {
         return;
     };
     let n = (round.num_seqs.max(0)) as usize;
-    if n == 0 && cs.mtp_rounds == 0 {
+    if n == 0 {
         return;
     }
-    let width = (round.mtp_steps.max(1)) as u64 + 1;
+    let width = (round.mtp_steps.max(0)) as u64 + 1;
     let mut tc = 0u64;
     let tri = width.saturating_mul(width + 1) / 2;
     for &base in round.base_kv_lens.iter().take(n) {
         let base = base.max(0) as u64;
         tc = tc.saturating_add(width.saturating_mul(base).saturating_add(tri));
     }
-    let verified = if cs.mtp_verified_tokens > 0 {
-        cs.mtp_verified_tokens as u64
-    } else {
-        width.saturating_mul(n as u64)
-    };
+    // Rejected candidates also ran through the target and LM head.
+    let verified = width.saturating_mul(n as u64);
     mfu.record(est.step(&MfuStep {
-        prefill_tokens: 0,
-        decode_tokens: verified,
+        tokens: verified,
         token_context_product: tc,
         decode_context_product: tc,
-        logits_tokens: n as u64,
+        logits_tokens: verified,
         state_units: verified,
     }));
 }
 
 /// `Σ q_len_i × kv_len_i` from the step descriptor's varlen layout, falling back to per-sequence
 /// `chunk_tokens` when `query_start_loc` is absent.
-fn token_context_product(input: &StepInput, seqs: &[ScheduledSeqMeta]) -> u64 {
+fn token_context_products(input: &StepInput, seqs: &[ScheduledSeqMeta]) -> (u64, u64) {
     let seq_lens = &input.seq_lens;
     let qsl = &input.query_start_loc;
-    let varlen = input.num_seqs >= 0 && qsl.len() == input.num_seqs as usize + 1;
+    let varlen = qsl.len() == seq_lens.len() + 1;
     let mut tc = 0u64;
+    let mut decode = 0u64;
     for i in 0..seq_lens.len().min(seqs.len()) {
         let qlen = if varlen {
             qsl[i + 1].saturating_sub(qsl[i]).max(0) as u64
@@ -511,9 +497,13 @@ fn token_context_product(input: &StepInput, seqs: &[ScheduledSeqMeta]) -> u64 {
             seqs[i].chunk_tokens as u64
         };
         let kvlen = seq_lens[i].max(0) as u64;
-        tc = tc.saturating_add(qlen.saturating_mul(kvlen));
+        let product = qlen.saturating_mul(kvlen);
+        tc = tc.saturating_add(product);
+        if input.is_pure_decode || !seqs[i].jump_forward_tokens.is_empty() {
+            decode = decode.saturating_add(product);
+        }
     }
-    tc
+    (tc, decode)
 }
 
 /// Quantization-aware weight bytes per parameter: `quant_bits_per_weight / 8` (includes scale

@@ -192,7 +192,7 @@ pub(super) fn commit_standard_step<T: TokenizerDecode + ?Sized>(
     };
     metrics.total_prompt_tokens += commit_stats.prefill_tokens as u64;
     metrics.total_completion_tokens += commit_stats.decode_tokens as u64;
-    super::mfu::record_standard_step(mfu, &scheduled.input, &scheduled.seqs, &commit_stats);
+    super::mfu::record_standard_step(mfu, &scheduled.input, &scheduled.seqs);
     if commit_stats.prefill_tokens == 0 && commit_stats.decode_tokens > 0 {
         let wall_us = (step_s.max(0.0) * 1_000_000.0).round() as u64;
         metrics.spec.record_regular_decode_step(

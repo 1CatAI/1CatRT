@@ -673,7 +673,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     commit_stats.mtp_accepted_tokens,
                     round_us,
                 );
-                super::mfu::record_mtp_round(&shared.mfu, &scheduled_mtp.round, &commit_stats);
+                super::mfu::record_mtp_round(&shared.mfu, &scheduled_mtp.round);
                 let had_trim = commit_stats.mtp_verified_tokens > commit_stats.mtp_accepted_tokens;
                 shared.push_spec_round_sample(super::telemetry::SpecRoundSample {
                     wall_us: round_us as f32,
