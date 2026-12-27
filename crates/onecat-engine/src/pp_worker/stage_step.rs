@@ -58,6 +58,7 @@ fn log_pp_prof(
 
 use super::adaptive_verify::{engram_pre_graph_key, resolve_step_graph_and_xfer, verify_graph_key};
 use super::ib_ring::PpIbRecvShared;
+use super::stage_lockstep::prepare_pp_step_maybe_vision_lockstep;
 use super::stage_step_spec::{
     record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
     run_standard_sample, run_verify6_sparse_rejection, seed_penalty_slots_tls,
@@ -80,6 +81,8 @@ pub(super) fn execute_pp_rank_step(
     async_state: &mut StageAsyncState,
     tp_barrier: &Barrier,
     recv_ok: &AtomicBool,
+    lockstep_failed_gen: &AtomicU64,
+    lockstep_gen: &mut u64,
     step_seq: u64,
     async_recv_gen: Option<u64>,
     ib_recv_shared: Option<&PpIbRecvShared>,
@@ -192,7 +195,18 @@ pub(super) fn execute_pp_rank_step(
                 runner.prepare_graph_replay_async_engram(sess, &step.input, bucket, stream)?;
             }
             None => {
-                runner.prepare_step(sess, &step.input, stream)?;
+                prepare_pp_step_maybe_vision_lockstep(
+                    rank,
+                    world_size,
+                    sess,
+                    runner,
+                    &step.input,
+                    tp_barrier,
+                    lockstep_failed_gen,
+                    lockstep_gen,
+                    stream,
+                    pp_send_stream,
+                )?;
                 if (is_prefill_dspark || is_prefill_dspark_ctx)
                     && runner.is_last_stage()
                     && runner.has_dspark()

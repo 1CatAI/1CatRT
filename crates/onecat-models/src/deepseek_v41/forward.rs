@@ -61,6 +61,9 @@ impl DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_image_runs.clear();
+        if let Some(dv) = self.dsv41_vision.as_mut() {
+            dv.clear_prepared();
+        }
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         self.prepare_engram_rows(input, bucket_size, true, stream)?;
         self.step_io.prepare_decode_graph_replay(
@@ -241,28 +244,13 @@ impl DeepseekV41Rank {
                     stream,
                 )?;
                 if let Some(dv) = self.dsv41_vision.as_mut() {
-                    let staged = self.step_io.take_staged_vision_inputs();
-                    if !staged.is_empty() {
-                        let work: Vec<onecat_vision::deepseek_vit::DeepseekV41VisionWork<'_>> =
-                            staged
-                                .iter()
-                                .map(|vi| onecat_vision::deepseek_vit::DeepseekV41VisionWork {
-                                    image: &vi.image,
-                                    content_hash: vi.content_hash,
-                                    step_token_positions: &vi.step_token_positions,
-                                })
-                                .collect();
-                        dv.encode_and_scatter(
-                            sess,
-                            &work,
-                            DeviceMutPtr::from_buf(&self.d_block_in),
-                            num_tokens,
-                            stream,
-                        )?;
-                    }
+                    let _ = dv.scatter_prepared(
+                        DeviceMutPtr::from_buf(&self.d_block_in),
+                        num_tokens,
+                        stream,
+                    )?;
                 } else {
-                    self.step_io.encode_and_scatter_vision(
-                        sess,
+                    self.step_io.scatter_prepared_vision(
                         DeviceMutPtr::from_buf(&self.d_block_in),
                         num_tokens,
                         stream,
@@ -517,7 +505,7 @@ impl DeepseekV41Rank {
 impl ModelRunner for DeepseekV41Rank {
     fn prepare_step(
         &mut self,
-        _sess: &Session,
+        sess: &Session,
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
@@ -542,8 +530,28 @@ impl ModelRunner for DeepseekV41Rank {
             ));
         }
         if self.is_first_stage() {
-            self.step_io
-                .stage_vision_inputs(input.is_pure_decode, &input.vision_inputs);
+            if let Some(dv) = self.dsv41_vision.as_mut() {
+                dv.clear_prepared();
+                if !input.is_pure_decode && !input.vision_inputs.is_empty() {
+                    let work: Vec<onecat_vision::deepseek_vit::DeepseekV41VisionWork<'_>> = input
+                        .vision_inputs
+                        .iter()
+                        .map(|vi| onecat_vision::deepseek_vit::DeepseekV41VisionWork {
+                            image: &vi.image,
+                            content_hash: vi.content_hash,
+                            step_token_positions: &vi.step_token_positions,
+                        })
+                        .collect();
+                    let _ = dv.prepare_prefill(sess, &work, stream)?;
+                }
+            } else {
+                let _ = self.step_io.prepare_vision_prefill(
+                    sess,
+                    input.is_pure_decode,
+                    &input.vision_inputs,
+                    stream,
+                )?;
+            }
         }
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         // Overlap CPU Engram pread with Layer 0 GPU compute during eager prefill (M > 32)!
@@ -585,6 +593,9 @@ impl ModelRunner for DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_image_runs.clear();
+        if let Some(dv) = self.dsv41_vision.as_mut() {
+            dv.clear_prepared();
+        }
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         self.prepare_engram_rows(input, bucket_size, false, stream)?;
         self.step_io.prepare_decode_graph_replay(
