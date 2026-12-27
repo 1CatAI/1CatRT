@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use tracing::error;
 
-use crate::pp_worker::{fail_fast_exit, PpCoordinator, PpStepResult, PpStepWire, widest_draft_count};
+use crate::pp_worker::{
+    PpCoordinator, PpStepResult, PpStepWire, fail_fast_exit, widest_draft_count,
+};
 use crate::scheduler::{ContinuousScheduler, ScheduledWork};
 use crate::tokenizer::OnecatTokenizer;
 
@@ -478,7 +480,11 @@ fn fail_fast_pp(
 ) -> ! {
     exit_guard.mark_exited_and_drain();
     let aborted = scheduler.abort_all_requests();
-    error!(aborted, reason = reason, "PP fail-fast: aborting coordinator and exiting");
+    error!(
+        aborted,
+        reason = reason,
+        "PP fail-fast: aborting coordinator and exiting"
+    );
     pp_coord.shutdown_with_deadline(Duration::from_millis(2500));
     fail_fast_exit(1, reason);
 }
