@@ -19,24 +19,19 @@ fn pp_profile_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("ONECAT_PP_PROFILE")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     })
 }
 
 static PP_PROF_COUNT: AtomicU64 = AtomicU64::new(0);
 
-#[allow(clippy::too_many_arguments)]
 fn log_pp_prof(
     kind: &'static str,
     step: &super::wire::PpStepWire,
-    t0: Option<Instant>,
-    tp: Option<Instant>,
-    tr: Option<Instant>,
-    tf: Option<Instant>,
+    ts: [Option<Instant>; 4],
     every: u64,
 ) {
-    if let (Some(t0), Some(tp), Some(tr), Some(tf)) = (t0, tp, tr, tf) {
+    if let [Some(t0), Some(tp), Some(tr), Some(tf)] = ts {
         let cnt = PP_PROF_COUNT.fetch_add(1, Ordering::Relaxed);
         if every <= 1 || cnt.is_multiple_of(every) {
             let now = Instant::now();
@@ -55,6 +50,8 @@ fn log_pp_prof(
         }
     }
 }
+
+use crate::engine::host_state_slab::HostStateSlab;
 
 use super::adaptive_verify::{engram_pre_graph_key, resolve_step_graph_and_xfer, verify_graph_key};
 use super::ib_ring::PpIbRecvShared;
@@ -78,6 +75,7 @@ pub(super) fn execute_pp_rank_step(
     runner: &mut DeepseekV41Rank,
     graph_cache: &GraphCache,
     sb: &mut StageSamplerBufs,
+    state_slab: &mut Option<HostStateSlab>,
     async_state: &mut StageAsyncState,
     tp_barrier: &Barrier,
     recv_ok: &AtomicBool,
@@ -218,6 +216,19 @@ pub(super) fn execute_pp_rank_step(
                 }
             }
         }
+    }
+
+    if let Some(slab) = state_slab.as_mut() {
+        slab.execute_pp_step_ops(
+            runner,
+            &step.state_l2_demote_ops,
+            &step.state_l2_promote_ops,
+            world_size,
+            tp_barrier,
+            lockstep_failed_gen,
+            lockstep_gen,
+            stream,
+        )?;
     }
 
     if !step.restore_state_copies.is_empty() {
@@ -388,16 +399,9 @@ pub(super) fn execute_pp_rank_step(
             async_state.prep_pending = false;
         }
         log_pp_prof(
-            if is_verify {
-                "verify"
-            } else {
-                "prefill_or_std"
-            },
+            if is_verify { "verify" } else { "prefill_or_std" },
             step,
-            t_step0,
-            t_after_prep,
-            t_after_recv,
-            t_after_fwd,
+            [t_step0, t_after_prep, t_after_recv, t_after_fwd],
             if is_verify { 16 } else { 1 },
         );
         return Ok(StageRankReply::Ready(StageStepReply::Empty));
@@ -462,10 +466,7 @@ pub(super) fn execute_pp_rank_step(
             log_pp_prof(
                 "verify_last",
                 step,
-                t_step0,
-                t_after_prep,
-                t_after_recv,
-                t_after_fwd,
+                [t_step0, t_after_prep, t_after_recv, t_after_fwd],
                 16,
             );
             return Ok(if rank == 0 {
@@ -581,10 +582,7 @@ pub(super) fn execute_pp_rank_step(
         log_pp_prof(
             "verify_last",
             step,
-            t_step0,
-            t_after_prep,
-            t_after_recv,
-            t_after_fwd,
+            [t_step0, t_after_prep, t_after_recv, t_after_fwd],
             16,
         );
         return Ok(if rank == 0 {
@@ -620,10 +618,7 @@ pub(super) fn execute_pp_rank_step(
         log_pp_prof(
             "prefill_ctx",
             step,
-            t_step0,
-            t_after_prep,
-            t_after_recv,
-            t_after_fwd,
+            [t_step0, t_after_prep, t_after_recv, t_after_fwd],
             1,
         );
         return Ok(StageRankReply::Ready(if rank == 0 {
@@ -708,10 +703,7 @@ pub(super) fn execute_pp_rank_step(
         log_pp_prof(
             "prefill_last",
             step,
-            t_step0,
-            t_after_prep,
-            t_after_recv,
-            t_after_fwd,
+            [t_step0, t_after_prep, t_after_recv, t_after_fwd],
             1,
         );
         return Ok(StageRankReply::Ready(if rank == 0 {

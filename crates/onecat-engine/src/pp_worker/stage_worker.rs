@@ -48,6 +48,7 @@ pub(super) struct StageRankInit {
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
     pub(super) num_prefix_slots: usize,
+    pub(super) l2_state_slots: usize,
     pub(super) graph_max_kv_len: i32,
     pub(super) recv_ring_info: Option<RecvRingInfo>,
     pub(super) pd_kv_view: Option<PdStageKvView>,
@@ -523,6 +524,7 @@ impl LocalPpStagePool {
                 .map(|r| r.num_prefix_slots)
                 .min()
                 .unwrap_or(0),
+            l2_state_slots: reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0),
             graph_max_kv_len: reports
                 .iter()
                 .map(|r| r.graph_max_kv_len)
@@ -676,7 +678,7 @@ fn stage_rank_worker_main(sp: StageRankSpawn) {
         &sp.tp_barrier,
         &sp.graph_abort,
     );
-    let (mut runner, graph_cache, mut sampler_bufs, report) = match init_res {
+    let (mut runner, graph_cache, mut sampler_bufs, mut state_slab, report) = match init_res {
         Ok(ok) => ok,
         Err(e) => {
             if let Some(ref shared) = sp.ib_recv_shared {
@@ -723,6 +725,7 @@ fn stage_rank_worker_main(sp: StageRankSpawn) {
                     sp.tp_comm.as_ref(),
                     &graph_cache,
                     &mut sampler_bufs,
+                    &mut state_slab,
                     &mut async_state,
                     &sp.tp_barrier,
                     &sp.recv_ok,
