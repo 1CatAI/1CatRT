@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, OnecatDtype, OnecatGgmlType, OnecatQuantLayout, PinnedRing,
-    Session, stream_sync,
+    Comm, DeviceBuffer, DeviceMutPtr, OnecatDtype, OnecatGgmlType, OnecatQuantLayout, PinnedBuf,
+    PinnedRing, Session, stream_sync,
 };
 use tracing::info;
 
@@ -24,7 +24,9 @@ use crate::loader_io::{
     PayloadChecks, advise_dontneed, advise_sequential, infer_wna16_group_sizes,
     repack_arena_weights, should_evict_page_cache,
 };
-use crate::loader_vision::{drop_for_load, next_read};
+use crate::loader_vision::{
+    EmbedHostDrop, drop_embed_host, drop_for_load, embed_host_enabled, next_read,
+};
 use crate::onecw_writer::OnecwFile;
 
 #[derive(Debug, Clone)]
@@ -92,6 +94,10 @@ pub struct WeightArena {
     pub manifest: OnecwManifest,
     pub tensors: HashMap<String, LoadedTensor>,
     pub timings: LoadTimings,
+    /// `ONECAT_EMBED_HOST`: pinned host copy of `embed_tokens.weight` (UVA gather).
+    pub embed_host: Option<PinnedBuf<u8>>,
+    /// Metadata for the host-resident embedding table, when present.
+    pub embed_meta: Option<LoadedTensor>,
 }
 
 unsafe impl Send for WeightArena {}
@@ -102,6 +108,32 @@ unsafe impl Sync for WeightArena {}
 impl WeightArena {
     pub fn rank_file_path(pack_dir: &Path, rank: usize) -> PathBuf {
         pack_dir.join(format!("rank{rank}.1cw"))
+    }
+
+    /// Loads `embed_tokens.weight` into pinned host memory from rank 0's `.1cw` file
+    /// (the deduped ranks do not carry it). Pinned pages are UVA-addressable, so the
+    /// embedding gather kernel reads the table over PCIe without any H2D copy.
+    fn load_embed_host_pinned(pack_dir: &Path, d: &EmbedHostDrop) -> Result<PinnedBuf<u8>> {
+        use std::os::unix::fs::FileExt as _;
+        let rank0 = Self::rank_file_path(pack_dir, 0);
+        let (header0, _m0) = Self::read_header_and_manifest(&rank0)?;
+        let file = std::fs::File::open(&rank0).with_context(|| {
+            format!("open rank0 pack for host-resident embed: {}", rank0.display())
+        })?;
+        let mut buf = PinnedBuf::<u8>::new(d.nbytes as usize)?;
+        let mut pos = header0.data_offset + d.offset;
+        let mut done = 0usize;
+        while done < d.nbytes as usize {
+            let chunk = (4 << 20).min(d.nbytes as usize - done);
+            file.read_exact_at(&mut buf.as_mut_slice()[done..done + chunk], pos)?;
+            pos += chunk as u64;
+            done += chunk;
+        }
+        info!(
+            embed_gb = format_args!("{:.3}", d.nbytes as f64 / 1e9),
+            "embed_tokens.weight loaded into pinned host memory (UVA)"
+        );
+        Ok(buf)
     }
 
     pub fn read_header_and_manifest(path: &Path) -> Result<(OnecwHeader, OnecwManifest)> {
@@ -162,7 +194,23 @@ impl WeightArena {
             );
         }
         let header_s = t_hdr.elapsed().as_secs_f64();
-        let skips = drop_for_load(&mut manifest, header.data_bytes, rank).skips;
+        let embed_meta_pre = if embed_host_enabled() {
+            manifest
+                .tensors
+                .iter()
+                .find(|t| t.name == "embed_tokens.weight" && t.replicated)
+                .cloned()
+        } else {
+            None
+        };
+        let mut skips = drop_for_load(&mut manifest, header.data_bytes, rank).skips;
+        let embed_drop = embed_meta_pre
+            .as_ref()
+            .and_then(|_| drop_embed_host(&mut manifest, header.data_bytes));
+        if let Some(d) = &embed_drop {
+            skips.extend(d.skips.iter().copied());
+            skips.sort_unstable();
+        }
         let mut checks = PayloadChecks::new(&manifest, &skips, header.data_bytes, &path)?;
 
         let arena_bytes = manifest.arena_bytes as usize;
@@ -255,6 +303,27 @@ impl WeightArena {
             }
         }
         let pread_h2d_s = t_io.elapsed().as_secs_f64();
+        let (embed_host, embed_meta) = if let Some(d) = &embed_drop {
+            let host = Self::load_embed_host_pinned(pack_dir, d)?;
+            let meta = match &embed_meta_pre {
+                Some(tm) => Some(LoadedTensor {
+                    name: tm.name.clone(),
+                    offset: tm.offset,
+                    nbytes: tm.nbytes,
+                    dtype: tm.parse_dtype()?,
+                    ggml_type: tm.parse_ggml_type(),
+                    layout: tm.parse_layout()?,
+                    shape: tm.shape.clone(),
+                    replicated: tm.replicated,
+                    global_scale: tm.global_scale,
+                    quant_group_size: 0,
+                }),
+                None => None,
+            };
+            (Some(host), meta)
+        } else {
+            (None, None)
+        };
 
         // 2. Replicate shared tensors [0..replicated_bytes) from rank 0 over NVLink P2P
         let t_bcast = Instant::now();
@@ -351,6 +420,8 @@ impl WeightArena {
             manifest,
             tensors,
             timings,
+            embed_host,
+            embed_meta,
         })
     }
 
@@ -359,6 +430,11 @@ impl WeightArena {
     }
 
     pub fn get(&self, name: &str) -> Result<(&LoadedTensor, *const c_void)> {
+        if name == "embed_tokens.weight" {
+            if let (Some(meta), Some(host)) = (&self.embed_meta, &self.embed_host) {
+                return Ok((meta, host.as_ptr() as *const c_void));
+            }
+        }
         let meta = self
             .tensors
             .get(name)

@@ -305,7 +305,26 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             has_dspark: has_dspark_meta,
         },
         // With `ONECAT_VISION` off the loader leaves the vision tensors out of the arena.
-        arena_bytes: manifest.arena_bytes.saturating_sub(vision_left_out),
+        // With `ONECAT_EMBED_HOST` on the loader keeps `embed_tokens.weight` in pinned
+        // host memory instead (mirrors `drop_embed_host`; only aligned, replicated tables).
+        arena_bytes: {
+            let mut b = manifest.arena_bytes.saturating_sub(vision_left_out);
+            if matches!(
+                std::env::var("ONECAT_EMBED_HOST").ok().as_deref(),
+                Some("1") | Some("true") | Some("on") | Some("yes")
+            ) {
+                if let Some(t) = manifest
+                    .tensors
+                    .iter()
+                    .find(|t| t.name == "embed_tokens.weight")
+                {
+                    if t.offset % 256 == 0 && (t.offset + t.nbytes) % 256 == 0 {
+                        b = b.saturating_sub(t.nbytes);
+                    }
+                }
+            }
+            b
+        },
         tp_size: manifest.tp_size,
         pp_size: manifest.pp_size,
         pp_stage: manifest.pp_stage,
