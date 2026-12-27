@@ -26,30 +26,6 @@ use super::types::{
 };
 
 impl DeepseekV41Rank {
-    /// Warms up Stage 3's 1-hop (TP4) or 2-hop dual-island (TP8) NVLink P2P-LL top1x handle
-    /// before any CUDA Graph capture so verify graphs and persistent Markov use lock-free top1x.
-    pub fn ensure_lm_head_p2p_ll_ready(&self, comm: Option<&Comm>) -> Result<bool> {
-        if !self.is_last_stage() || !self.lm_head.is_sharded() || !matches!(self.tp_size, 4 | 8) {
-            return Ok(false);
-        }
-        Ok(self.lm_head.ensure_p2p_ll_ready(comm, false)?.is_some())
-    }
-
-    /// Returns the in-graph verify token buffer when final-stage Verify CUDA Graphs already fused
-    /// `local_argmax_fp16 + p2p_ll_top1x` directly into `d_verify_tokens`.
-    #[inline]
-    pub fn verify_tokens_buf(&self) -> Option<&onecat_ops::DeviceBuffer> {
-        if self.is_last_stage()
-            && self.lm_head.is_sharded()
-            && matches!(self.tp_size, 4 | 8)
-            && self.lm_head.p2p_ll_handle().is_some()
-        {
-            Some(&self.lm_head.d_verify_tokens)
-        } else {
-            None
-        }
-    }
-
     /// Same as `prepare_graph_replay` but launches CPU/IB-peer Engram row gathering asynchronously
     /// so PP stages overlap Engram fetch with `step_io` H2D and upstream IB recv; caller MUST
     /// invoke `finish_engram_upload(stream)` right before `graph_cache.launch`.
@@ -745,29 +721,32 @@ impl ModelRunner for DeepseekV41Rank {
     fn evict_gdn_slot_to_host_async(
         &self,
         slot: usize,
-        dst_host_buf: HostMutPtr,
+        dst: HostMutPtr,
         dma_stream: OnecatStream,
-        done_event: &Event,
+        done: &Event,
     ) -> Result<usize> {
-        self.evict_prefix_state_slot_to_host_async(slot, dst_host_buf, dma_stream, done_event)
+        self.evict_prefix_state_slot_to_host_async(slot, dst, dma_stream, done)
     }
-
     fn prefetch_gdn_slot_from_host_async(
         &self,
-        src_host_buf: HostPtr,
+        src: HostPtr,
         slot: usize,
         dma_stream: OnecatStream,
-        done_event: &Event,
+        done: &Event,
     ) -> Result<usize> {
-        self.prefetch_prefix_state_slot_from_host_async(src_host_buf, slot, dma_stream, done_event)
+        self.prefetch_prefix_state_slot_from_host_async(src, slot, dma_stream, done)
     }
-
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
         Some(&self.accel)
     }
-
     fn has_vision_tower(&self) -> bool {
         self.dsv41_vision.is_some() || self.step_io.vision_bridge.is_some()
+    }
+    fn vision_workspace_retained_bytes(&self) -> usize {
+        self.step_io
+            .vision_bridge
+            .as_ref()
+            .map_or(0, crate::blocks::vision_bridge::VisionBridge::workspace_retained_bytes)
     }
 
     fn warmup_comm(
