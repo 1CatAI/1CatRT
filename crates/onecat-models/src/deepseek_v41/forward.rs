@@ -743,10 +743,10 @@ impl ModelRunner for DeepseekV41Rank {
         self.dsv41_vision.is_some() || self.step_io.vision_bridge.is_some()
     }
     fn vision_workspace_retained_bytes(&self) -> usize {
-        self.step_io
-            .vision_bridge
-            .as_ref()
-            .map_or(0, crate::blocks::vision_bridge::VisionBridge::workspace_retained_bytes)
+        self.step_io.vision_bridge.as_ref().map_or(
+            0,
+            crate::blocks::vision_bridge::VisionBridge::workspace_retained_bytes,
+        )
     }
 
     fn warmup_comm(

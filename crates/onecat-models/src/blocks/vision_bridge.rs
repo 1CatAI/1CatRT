@@ -341,7 +341,9 @@ impl VisionBridge {
 
     #[inline]
     pub fn workspace_retained_bytes(&self) -> usize {
-        self.workspace.as_ref().map_or(0, VisionWorkspace::retained_bytes)
+        self.workspace
+            .as_ref()
+            .map_or(0, VisionWorkspace::retained_bytes)
     }
 
     #[inline]

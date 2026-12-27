@@ -18,8 +18,7 @@ use tracing::info;
 fn pp_profile_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("ONECAT_PP_PROFILE")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        std::env::var("ONECAT_PP_PROFILE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     })
 }
 
@@ -399,7 +398,11 @@ pub(super) fn execute_pp_rank_step(
             async_state.prep_pending = false;
         }
         log_pp_prof(
-            if is_verify { "verify" } else { "prefill_or_std" },
+            if is_verify {
+                "verify"
+            } else {
+                "prefill_or_std"
+            },
             step,
             [t_step0, t_after_prep, t_after_recv, t_after_fwd],
             if is_verify { 16 } else { 1 },

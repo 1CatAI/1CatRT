@@ -481,9 +481,27 @@ impl VisionWorkspace {
         let hidden_bytes = num_patches * cfg.hidden_size * 2;
         let mut synced = false;
 
-        ensure_buf_stream(sess, &mut self.d_rgb_u8, num_patches * patch_dim, stream, &mut synced)?;
-        ensure_buf_stream(sess, &mut self.d_cu_seqlens, (num_images + 1) * 4, stream, &mut synced)?;
-        ensure_buf_stream(sess, &mut self.d_grid_hw, num_images * 8, stream, &mut synced)?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_rgb_u8,
+            num_patches * patch_dim,
+            stream,
+            &mut synced,
+        )?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_cu_seqlens,
+            (num_images + 1) * 4,
+            stream,
+            &mut synced,
+        )?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_grid_hw,
+            num_images * 8,
+            stream,
+            &mut synced,
+        )?;
         ensure_buf_stream(
             sess,
             &mut self.d_rope_cos,
@@ -505,14 +523,26 @@ impl VisionWorkspace {
             stream,
             &mut synced,
         )?;
-        ensure_buf_stream(sess, &mut self.d_pos_embed, hidden_bytes, stream, &mut synced)?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_pos_embed,
+            hidden_bytes,
+            stream,
+            &mut synced,
+        )?;
         ensure_buf_stream(sess, &mut self.d_hidden, hidden_bytes, stream, &mut synced)?;
         ensure_buf_stream(sess, &mut self.d_normed, hidden_bytes, stream, &mut synced)?;
         ensure_buf_stream(sess, &mut self.d_qkv, hidden_bytes * 3, stream, &mut synced)?;
         ensure_buf_stream(sess, &mut self.d_q, hidden_bytes, stream, &mut synced)?;
         ensure_buf_stream(sess, &mut self.d_k, hidden_bytes, stream, &mut synced)?;
         ensure_buf_stream(sess, &mut self.d_v, hidden_bytes, stream, &mut synced)?;
-        ensure_buf_stream(sess, &mut self.d_attn_out, hidden_bytes, stream, &mut synced)?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_attn_out,
+            hidden_bytes,
+            stream,
+            &mut synced,
+        )?;
         ensure_buf_stream(
             sess,
             &mut self.d_mlp_mid,
@@ -541,7 +571,13 @@ impl VisionWorkspace {
             stream,
             &mut synced,
         )?;
-        ensure_buf_stream(sess, &mut self.d_vision_positions, num_merged * 4, stream, &mut synced)?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_vision_positions,
+            num_merged * 4,
+            stream,
+            &mut synced,
+        )?;
         Ok(())
     }
 
@@ -567,7 +603,13 @@ impl VisionWorkspace {
         let mid = num_patches * cfg.intermediate_size * 2;
         let mut synced = false;
         ensure_buf_stream(sess, &mut self.d_mlp_aux, mid, Some(stream), &mut synced)?;
-        ensure_buf_stream(sess, &mut self.d_mlp_gate_up, mid * 2, Some(stream), &mut synced)
+        ensure_buf_stream(
+            sess,
+            &mut self.d_mlp_gate_up,
+            mid * 2,
+            Some(stream),
+            &mut synced,
+        )
     }
 
     #[inline]
@@ -616,7 +658,13 @@ impl VisionWorkspace {
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| anyhow::anyhow!("vision embed byte size overflow"))?;
         let mut synced = false;
-        ensure_buf_stream(sess, &mut self.d_vision_embeds, needed, Some(stream), &mut synced)
+        ensure_buf_stream(
+            sess,
+            &mut self.d_vision_embeds,
+            needed,
+            Some(stream),
+            &mut synced,
+        )
     }
 
     /// Uploads host-cached FP16 vision embeddings (`[num_merged * text_hidden]` u16) to GPU.
@@ -631,7 +679,13 @@ impl VisionWorkspace {
             .checked_mul(2)
             .ok_or_else(|| anyhow::anyhow!("vision embed upload byte size overflow"))?;
         let mut synced = false;
-        ensure_buf_stream(sess, &mut self.d_vision_embeds, needed, Some(stream), &mut synced)?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_vision_embeds,
+            needed,
+            Some(stream),
+            &mut synced,
+        )?;
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf(&self.d_vision_embeds),
             embeds_fp16,

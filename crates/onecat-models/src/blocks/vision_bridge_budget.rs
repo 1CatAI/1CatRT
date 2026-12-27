@@ -165,10 +165,16 @@ mod tests {
         // Tight free VRAM (320 MiB) shrinks multi-image sub-batch well below 4,096 while keeping
         // >= 1,280 tokens per pass.
         let tight = dynamic_vit_subbatch_token_limit(&cfg, false, 320 * mib, 0, 4096);
-        assert!((1280..2048).contains(&tight), "unexpected tight cap {tight}");
+        assert!(
+            (1280..2048).contains(&tight),
+            "unexpected tight cap {tight}"
+        );
         // Gated SwiGLU MLP requires ~1.65x more scratch, so the cap shrinks further.
         let gated = dynamic_vit_subbatch_token_limit(&cfg, true, 768 * mib, 0, 4096);
-        assert!(gated < 4096 && gated >= 2048, "unexpected gated cap {gated}");
+        assert!(
+            gated < 4096 && gated >= 2048,
+            "unexpected gated cap {gated}"
+        );
         // Reusable existing scratch counts toward available budget.
         let reused = dynamic_vit_subbatch_token_limit(&cfg, false, 128 * mib, 640 * mib, 4096);
         assert_eq!(reused, 4096);
