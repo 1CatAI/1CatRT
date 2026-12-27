@@ -172,7 +172,7 @@ mod tests {
         // Gated SwiGLU MLP requires ~1.65x more scratch, so the cap shrinks further.
         let gated = dynamic_vit_subbatch_token_limit(&cfg, true, 768 * mib, 0, 4096);
         assert!(
-            gated < 4096 && gated >= 2048,
+            (2048..4096).contains(&gated),
             "unexpected gated cap {gated}"
         );
         // Reusable existing scratch counts toward available budget.

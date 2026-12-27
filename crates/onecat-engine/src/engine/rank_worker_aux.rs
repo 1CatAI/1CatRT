@@ -473,7 +473,10 @@ pub(super) fn run_mtp_prefill_sync(
 
 #[cfg(test)]
 mod tests {
-    use super::{recorded_streams, run_lockstep_cuda_alloc};
+    use super::{
+        FREE_BESIDE_GRAPHS_BYTES, recorded_streams, required_free_for_lazy_graph_capture,
+        run_lockstep_cuda_alloc,
+    };
     use anyhow::bail;
     use std::collections::HashSet;
     use std::sync::atomic::AtomicU64;
