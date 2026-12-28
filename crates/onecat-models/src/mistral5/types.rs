@@ -226,6 +226,11 @@ pub(super) struct Mistral5LatentMoEWeights {
     pub(super) w2_qscales: DevicePtr,
     pub(super) w2_gscales: DevicePtr,
     pub(super) scale_mode: i32,
+    /// LookAtMyQuant trellis: base of fp16 `[8, 4096]` codebooks, rate id, words per 32-col group.
+    pub(super) trellis_codebooks: DevicePtr,
+    pub(super) trellis_rate_id: i32,
+    pub(super) trellis_words_per_sg: i32,
+    pub(super) trellis_w2_bit_offset: i32,
     /// Owned device buffers for prepacked QPN copies and/or computed MXFP4 `gscales_out`.
     pub(super) _owned_bufs: Vec<DeviceBuffer>,
 }
@@ -337,6 +342,7 @@ pub(super) struct Mistral5Scratch {
     pub(super) d_topk_ids: DeviceBuffer,
     pub(super) d_topk_weights: DeviceBuffer,
     pub(super) d_workspace: DeviceBuffer,
+    pub(super) d_trellis_inter: DeviceBuffer,
 }
 
 /// Geometry inputs for allocating either Main Path or Mini-PD Prefill Lane `Mistral5Scratch`.

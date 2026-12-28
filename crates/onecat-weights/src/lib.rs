@@ -35,6 +35,7 @@ pub mod pack_inkling2;
 pub mod pack_mistral5;
 mod pack_mistral5_layers;
 mod pack_mistral5_moe;
+mod pack_mistral5_trellis;
 mod pack_mistral5_vision;
 pub mod pack_muse_glimmer;
 pub mod pack_muse_glimmer_vision;

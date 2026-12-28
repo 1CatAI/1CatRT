@@ -14,6 +14,7 @@ mod mtp_stochastic;
 mod mtp_sync;
 mod prefill_lane;
 mod runner;
+mod trellis_weights;
 pub mod types;
 mod vision;
 mod warmup;

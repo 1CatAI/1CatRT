@@ -198,12 +198,7 @@ fn read_linear_as_fp16(
     Ok((f16, wm.shape.clone()))
 }
 
-const FP8_SCALE_SUFFIXES: &[&str] = &[
-    "qscale_weight",
-    "weight_scale_inv",
-    "weight_scale",
-    "scale",
-];
+const FP8_SCALE_SUFFIXES: &[&str] = &["qscale_weight", "weight_scale_inv", "weight_scale", "scale"];
 
 fn resolve_fp8_scale_key(store: &RawSafetensorsStore, src_prefix: &str) -> Option<String> {
     FP8_SCALE_SUFFIXES
@@ -249,7 +244,10 @@ fn read_fp8_scale_bytes(
         [] => (1, 1),
         other => bail!("unsupported FP8 scale shape {other:?} for '{sk}'"),
     };
-    Ok((bytes_to_f32_raw(sm.dtype, &store.read_tensor(&sk)?)?, vec![sr, sc]))
+    Ok((
+        bytes_to_f32_raw(sm.dtype, &store.read_tensor(&sk)?)?,
+        vec![sr, sc],
+    ))
 }
 
 pub(crate) fn prepare_rep_linear_fp8(
@@ -292,7 +290,10 @@ pub(crate) fn prepare_sharded_linear_fp8(
         .meta(&wk)
         .ok_or_else(|| anyhow::anyhow!("missing '{wk}'"))?;
     if wm.shape.len() != 2 || !wm.shape[axis].is_multiple_of(tp) {
-        bail!("'{wk}' shape {:?} invalid for axis={axis} tp={tp}", wm.shape);
+        bail!(
+            "'{wk}' shape {:?} invalid for axis={axis} tp={tp}",
+            wm.shape
+        );
     }
     let (s_bytes, s_shape) = read_fp8_scale_bytes(store, src_prefix)?;
     let (sr, sc) = (s_shape[0], s_shape[1]);
