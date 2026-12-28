@@ -521,7 +521,7 @@ fn qwen4_extra_post_kv_headroom_accounts_for_1m_dflash2_rope_and_vision_ws() {
 
 #[test]
 fn tiered_mtp_charges_the_effective_draft_codec_and_keeps_dcp_shards_aligned() {
-    use super::super::tiered_kv::{compute_qwen4_tiered_kv_geometry, mtp_kv_codec};
+    use super::super::tiered_kv::{TieredDraft, compute_qwen4_tiered_kv_geometry, mtp_kv_codec};
     use KvCodecKind::{Fp8E4m3, Fp16, Int8PerTokenHead, Tq4Nc};
     use onecat_plan::{HostKvPlan, HostKvTierMode, compact_kv_page_bytes};
 
@@ -548,13 +548,17 @@ fn tiered_mtp_charges_the_effective_draft_codec_and_keeps_dcp_shards_aligned() {
                     1024,
                     1,
                     if resident { draft / dcp } else { 0 },
-                    if resident { 0 } else { draft },
+                    (!resident).then_some(TieredDraft {
+                        page_bytes: draft,
+                        min_hot: 1024,
+                    }),
                 )
             };
             let limit = 30_000 * stride;
-            let (blocks, hot) = geometry(limit, false, 1024).unwrap();
+            let (blocks, hot, draft_hot) = geometry(limit, false, 1024).unwrap();
             assert_eq!(blocks, 30_000 * dcp);
             assert_eq!(hot % dcp, 0);
+            assert_eq!(draft_hot, hot);
             assert_eq!(geometry(limit - 1, false, 1024).unwrap().0, blocks - dcp);
             assert!(geometry(limit, false, blocks).is_none());
             // When RAM binds, keeping the draft on GPU wins. When index VRAM
@@ -576,24 +580,70 @@ fn draft_layout_requires_one_indexed_layer_and_strict_capacity_growth() {
     let min_hot = required(1, true);
     assert_eq!(min_hot, Some(4 * 5 * 129));
     assert_eq!(tier_min_hot_pages(1, true, 4097, 16, 1, 1, 129), Some(259));
-    let resident = Some((10_000, 6_000));
-    let larger = Some((12_000, 5_160));
-    let choose = |gpu, host, min| select_draft_layout(|tier| if tier { host } else { gpu }, min, 2);
+    let resident = Some((10_000, 6_000, 0));
+    let larger = Some((12_000, 5_160, 5_160));
+    let choose = |gpu, host, min: Option<usize>| {
+        select_draft_layout(|m| if m.is_some() { host } else { gpu }, min)
+    };
     for min in [required(0, false), required(1, false), required(2, true)] {
-        assert_eq!(choose(resident, larger, min), (resident, false));
+        assert_eq!(choose(resident, larger, min), resident);
     }
-    // DCP2, exactly enough physical slots per rank vs one page short.
-    assert_eq!(choose(resident, larger, min_hot), (larger, true));
-    assert_eq!(
-        choose(resident, Some((12_000, 5_158)), min_hot),
-        (resident, false)
+    assert_eq!(choose(resident, larger, min_hot), larger);
+    let as_large = Some((10_000, 7_000, 7_000));
+    assert_eq!(choose(resident, as_large, min_hot), resident);
+    assert_eq!(choose(larger, resident, min_hot), larger);
+    assert_eq!(choose(None, larger, min_hot), larger);
+    assert_eq!(choose(resident, None, min_hot), resident);
+    assert_eq!(choose(None, None, min_hot), None);
+}
+
+/// Flash-Next on four V100-32GB for 32 requests: the draft's worst round needs far more pages than
+/// the target has on the GPU. It gets them, for a small part of what as many of the target's cost.
+#[test]
+fn a_tiered_draft_gets_its_own_number_of_hot_pages() {
+    use super::super::tiered_kv::{TieredDraft, compute_qwen4_tiered_kv_geometry};
+    use onecat_plan::{HostKvPlan, HostKvTierMode, compact_kv_page_bytes};
+
+    let page = |codec| compact_kv_page_bytes(16, 1, 256, codec);
+    let (target, draft) = (page(KvCodecKind::Fp16), page(KvCodecKind::Int8PerTokenHead));
+    let (avail, index, dcp) = (2_238usize << 20, 256, 2);
+    let plan = HostKvPlan {
+        mode: HostKvTierMode::UnifiedActiveSparse,
+        active_host_bytes_per_rank: 45 << 30,
+        total_virtual_blocks: 100_000,
+        ..Default::default()
+    };
+    let geometry = |resident, tiered| {
+        let args = (&plan, avail, 1_024, 12, 16, target, dcp, index, 1);
+        let (p, a, n, l, b, t, d, i, m) = args;
+        compute_qwen4_tiered_kv_geometry(p, a, n, l, b, t, d, i, m, resident, tiered).unwrap()
+    };
+    let (blocks, hot, none) = geometry(draft / dcp, None);
+    assert_eq!(none, 0);
+    let min_hot = 32 * 5 * 129;
+    let tiered = |min_hot| {
+        let page_bytes = draft;
+        geometry(
+            0,
+            Some(TieredDraft {
+                page_bytes,
+                min_hot,
+            }),
+        )
+    };
+    let (more, target_hot, draft_hot) = tiered(min_hot);
+    assert!(more > 2 * blocks, "{blocks} to {more} blocks");
+    assert_eq!(draft_hot, min_hot * dcp);
+    assert!(
+        target_hot * 10 > hot * 7,
+        "{hot} to {target_hot} hot blocks"
     );
-    assert_eq!(
-        choose(resident, Some((10_000, 7_000)), min_hot),
-        (resident, false)
-    );
-    assert_eq!(choose(larger, resident, min_hot), (larger, false));
-    assert_eq!(choose(None, larger, min_hot), (larger, true));
-    assert_eq!(choose(resident, None, min_hot), (resident, false));
-    assert_eq!(choose(None, None, min_hot), (None, false));
+    // Everything together still fits.
+    let fixed = (more + 1) * (13 * index + 13 * 8 / dcp + 16);
+    let hot_bytes = |blocks: usize, bytes: usize| (blocks / dcp + 1) * bytes;
+    let used = fixed + hot_bytes(target_hot, 12 * (target + 20)) + hot_bytes(draft_hot, draft + 20);
+    assert!(used + (24 << 20) <= avail, "{used} of {avail} bytes");
+    // A draft that needs no more than the target has the same number.
+    let (_, target_hot, draft_hot) = tiered(100);
+    assert_eq!(target_hot, draft_hot);
 }
