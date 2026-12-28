@@ -1123,7 +1123,14 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     *out_ptr = static_cast<std::remove_pointer_t<decltype(out_ptr)>>(raw);
     return ONECAT_OK;
   };
-  const bool is_nvlink_fast = (all_p2p && native_atomic_mesh) || dual_island_p2p;
+  const bool allow_pcie_p2p = onecat::detail::allow_pcie_p2p_fast_path();
+  if (allow_pcie_p2p && !all_p2p) {
+    std::fprintf(stderr,
+                 "[1cat-comm] ONECAT_ALLOW_PCIE_P2P=1 ignored: verified P2P not "
+                 "available\n");
+  }
+  const bool is_nvlink_fast = onecat::detail::optin_pcie_fast_path(
+      all_p2p, native_atomic_mesh, dual_island_p2p, allow_pcie_p2p);
   const OnecatCommTransport resolved_transport =
       (all_p2p && native_atomic_mesh) ? ONECAT_COMM_TRANSPORT_NVLINK_MESH
       : dual_island_p2p               ? ONECAT_COMM_TRANSPORT_NVLINK_DUAL_ISLAND

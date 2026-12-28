@@ -295,6 +295,16 @@ bool is_nvlink_disabled_by_env() noexcept {
   return disabled;
 }
 
+bool allow_pcie_p2p_fast_path() noexcept {
+  const char* v = std::getenv("ONECAT_ALLOW_PCIE_P2P");
+  return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+bool nvfp4_m8_sk8_enabled() noexcept {
+  const char* v = std::getenv("ONECAT_SM70_NVFP4_M8_SK8");
+  return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
 }  // namespace onecat::detail
 
 extern "C" {

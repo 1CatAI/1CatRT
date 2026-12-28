@@ -6,6 +6,7 @@
 #include "dense_tiled_hmma.cuh"
 #include "nvfp4_qpn2_sota.cuh"
 #include "nvfp4_rows_sm70.cuh"
+#include "runtime/internal.hpp"
 
 namespace {
 
@@ -1139,7 +1140,8 @@ OnecatStatus launch_nvfp4_qpn2_sota(
       return check_kernel_launch(direct_push ? "nvfp4_qpn2_proj_m8_sm70_kernel(dp)"
                                              : "nvfp4_qpn2_proj_m8_sm70_kernel");
     }
-    if ((groups_k16 % 16) == 0 && k >= 2048) {
+    if (onecat::detail::nvfp4_m8_use_sk16(
+            groups_k16, k, onecat::detail::nvfp4_m8_sk8_enabled())) {
       if (k == 5120) launch_m8.template operator()<5120, 32, 16>();
       else if (k == 4352) launch_m8.template operator()<4352, 32, 16>();
       else launch_m8.template operator()<0, 32, 16>();

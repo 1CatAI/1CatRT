@@ -1370,8 +1370,12 @@ static OnecatStatus dispatch_top1x_argmax_impl(OnecatComm comm,
   const int threads =
       (num_rows <= 64) ? 64 : ((num_rows <= 256) ? 256 : 512);
   // Both host-mapped PCIe and direct PCIe P2P lack native 16B P2P atomicity, so
-  // route any non-NVLink transport through the system-fenced 32-bit TX path.
-  const bool fenced_tx = !comm->has_nvlink_p2p;
+  // route any non-NVLink transport through the system-fenced 32-bit TX path even
+  // when ONECAT_ALLOW_PCIE_P2P=1 sets has_nvlink_p2p for the fast collectives.
+  const bool fenced_tx =
+      !comm->has_nvlink_p2p ||
+      comm->transport == ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P ||
+      comm->transport == ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED;
   if (W == 8) {
     if (fenced_tx) {
       onecat::comm::p2p_top1x_argmax_kernel<8, true>

@@ -42,6 +42,14 @@
 - **Sentinel-Race Guard**: `p2p_ll_allreduce_kernel` and `p2p_ll_allgather_fp_kernel` are strictly gated on `comm->has_nvlink_p2p` (never bare `g.all_p2p`). `p2p_top1x_argmax_kernel` selects system-fenced 32-bit release/acquire (`FENCED_TX = true`) for both `PCIE_DIRECT_P2P` and `PCIE_HOST_MAPPED`.
 - **Tier-Scoped Buffer Allocation**: `push_buf`, `ll_ar_buf`, and `sh_ll_buf` are allocated only on NVLink tiers, reclaiming `36–108 MiB/GPU` VRAM on `PCIE_DIRECT_P2P` and `144–288 MiB` pinned host RAM on `PCIE_HOST_MAPPED`.
 
+### Strict Opt-In Environment Flags
+Both flags are opt-in (exact value `1` only; unset, `0`, or any other value leaves the default behavior unchanged) and are read during setup, never in hot kernels.
+
+| Variable | Effect |
+|---|---|
+| `ONECAT_ALLOW_PCIE_P2P` | When verified P2P is available without native atomics (`all_p2p && !native_atomic_mesh`), enables `is_nvlink_fast`, `alloc_push`, `alloc_ll_ar`, and `has_nvlink_p2p` so the fused decode collectives run over PCIe P2P. Ignored with a warning if P2P verification failed. `p2p_top1x_argmax_kernel` still uses `FENCED_TX = true` on PCIe transports because PCIe P2P does not guarantee native atomics. |
+| `ONECAT_SM70_NVFP4_M8_SK8` | Skips the `SK=16` `m8` branch for `(groups_k16 % 16) == 0 && k >= 2048` in `nvfp4_qpn2_sota.cu`, restoring the pre-#2287 `SK=8` kernel selection. |
+
 ---
 
 ## 3. Bit-Exact Determinism Contract

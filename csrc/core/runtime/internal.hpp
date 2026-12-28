@@ -119,6 +119,25 @@ void free_to_host(OnecatStreamImpl& s) noexcept;
 // on NVLink hardware and provides an explicit escape hatch on flaky PCIe/ACS hosts).
 bool is_nvlink_disabled_by_env() noexcept;
 
+// Strict opt-in checks (exact "1" only), read once during comm/kernel setup, never hot path.
+bool allow_pcie_p2p_fast_path() noexcept;
+bool nvfp4_m8_sk8_enabled() noexcept;
+
+// The opt-in enables the NVLink fast path only over verified P2P without native
+// atomics; with the flag off this is the exact #2287 condition.
+inline constexpr bool optin_pcie_fast_path(bool all_p2p, bool native_atomic_mesh,
+                                           bool dual_island_p2p,
+                                           bool allow_pcie_p2p) noexcept {
+  return (all_p2p && native_atomic_mesh) || dual_island_p2p ||
+         (allow_pcie_p2p && all_p2p && !native_atomic_mesh && !dual_island_p2p);
+}
+
+// Selector for the #2287 SK=16 m8 branch; opt-in skips it and falls through to SK=8.
+inline constexpr bool nvfp4_m8_use_sk16(int groups_k16, int k,
+                                        bool allow_sk8) noexcept {
+  return !allow_sk8 && (groups_k16 % 16) == 0 && k >= 2048;
+}
+
 // RAII device switcher so multi-GPU calls on one host thread never leak device
 // state.
 struct ScopedDevice {
