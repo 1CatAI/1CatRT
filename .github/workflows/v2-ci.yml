@@ -88,8 +88,17 @@ jobs:
             -DCMAKE_CUDA_ARCHITECTURES=70
           cmake --build /build/cpp -j"$(nproc)"
 
-      - name: Run GPU-free C++ CTest checks (ABI layout, PCIe P2P opt-in)
-        run: ctest --test-dir /build/cpp -R 'test_abi_layout|test_optin_pcie_env' --output-on-failure
+      - name: Run GPU-free CTest check (ABI layout)
+        run: |
+          ctest --test-dir /build/cpp -R '^test_abi_layout$' -N \
+            | grep -q 'Total Tests: 1'
+          ctest --test-dir /build/cpp -R '^test_abi_layout$' --output-on-failure
+
+      - name: Run GPU-free CTest check (PCIe P2P opt-in)
+        run: |
+          ctest --test-dir /build/cpp -R '^test_optin_pcie_env$' -N \
+            | grep -q 'Total Tests: 1'
+          ctest --test-dir /build/cpp -R '^test_optin_pcie_env$' --output-on-failure
 
       - name: Check C++/CUDA ELF hygiene (0 libtorch, 0 libpython)
         run: bash tools/v2/check_v2_hygiene.sh --check-elf /build/cpp
