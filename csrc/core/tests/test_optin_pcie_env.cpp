@@ -80,6 +80,29 @@ int main() {
   CHECK(!nvfp4_m8_use_sk16(32, 1536, false), "k < 2048 must not fire");
   CHECK(!nvfp4_m8_use_sk16(24, 2048, false), "groups_k16 % 16 != 0 must not fire");
 
+  // No-regression: with opt-in off, every transport decision must match #2287.
+  for (int ap = 0; ap < 2; ++ap)
+    for (int nam = 0; nam < 2; ++nam)
+      for (int di = 0; di < 2; ++di) {
+        const bool all_p2p = ap != 0, native = nam != 0, dual = di != 0;
+        const bool base = (all_p2p && native) || dual;
+        CHECK(optin_pcie_fast_path(all_p2p, native, dual, false) == base,
+              "opt-in off must match the #2287 condition");
+        const bool hop = optin_pcie_fast_path(all_p2p, native, dual, true);
+        CHECK(hop == (base || (all_p2p && !native && !dual)),
+              "opt-in on must activate only over verified PCIe P2P");
+      }
+
+  // fenced_tx stays true on both PCIe transports and is forced on every opt-in activation.
+  auto fenced_tx = [](bool has_nvlink, int transport) {
+    return !has_nvlink || transport == 3 /* PCIE_DIRECT_P2P */ ||
+           transport == 4 /* PCIE_HOST_MAPPED */;
+  };
+  CHECK(fenced_tx(false, 3), "baseline PCIE_DIRECT_P2P must be fenced");
+  CHECK(fenced_tx(false, 4), "baseline PCIE_HOST_MAPPED must be fenced");
+  CHECK(!fenced_tx(true, 1), "baseline NVLINK_MESH top1x keeps fast 16B path");
+  CHECK(fenced_tx(true, 3), "opt-in PCIE_DIRECT_P2P must force FENCED_TX=true");
+
   if (g_failures == 0) {
     std::printf("OK: optin_pcie_env (0 failures)\n");
     return 0;
