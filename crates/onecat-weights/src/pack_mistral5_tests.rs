@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use super::*;
 use crate::auto_pack::{HfPackOptions, pack_hf_safetensors_with_options};
 use crate::format::ONECW_FLAG_REPLICATED_OMITTED;
-use crate::gguf_dequant::f16_to_f32;
 use crate::onecw_writer::OnecwFile;
 
 type StItem = (String, &'static str, Vec<usize>, Vec<u8>);
@@ -528,23 +527,29 @@ fn mistral5_params_json_auto_detect_mxfp4_tp1_tp2_tp4_and_dedup() {
             vec![4 / tpi]
         );
 
-        // Dense FFN FP8 dequantization value check + preserved sharded qscale_weight.
+        // Dense FFN FP8 residency: codes stay FP8 E4M3, scale becomes FP32 `.weight_scale_inv`.
         let w1_t = f0.tensor("layers.1.ffn.ffn.w1.weight").unwrap();
-        assert_eq!(w1_t.dtype, "fp16");
+        assert_eq!(w1_t.dtype, "fp8_e4m3");
+        assert_eq!(w1_t.layout, "fp8_block32");
         assert_eq!(w1_t.shape, vec![128 / tpi, 64]);
         let w1_b = f0
             .read_tensor_bytes("layers.1.ffn.ffn.w1.weight")
             .unwrap()
             .unwrap();
-        assert_eq!(f16_to_f32(u16::from_le_bytes([w1_b[0], w1_b[1]])), 2.0);
-        assert_eq!(
-            shape_of(&f0, "layers.1.ffn.ffn.w1.qscale_weight"),
-            vec![128 / tpi, 2]
-        );
-        assert_eq!(
-            shape_of(&f0, "layers.1.ffn.ffn.w2.qscale_weight"),
-            vec![64, 4 / tpi]
-        );
+        assert_eq!(w1_b[0], 0x38);
+        let s1_t = f0.tensor("layers.1.ffn.ffn.w1.weight_scale_inv").unwrap();
+        assert_eq!(s1_t.dtype, "fp32");
+        assert_eq!(s1_t.layout, "fp8_block32");
+        assert_eq!(s1_t.shape, vec![128 / tpi, 2]);
+        let s1_b = f0
+            .read_tensor_bytes("layers.1.ffn.ffn.w1.weight_scale_inv")
+            .unwrap()
+            .unwrap();
+        assert_eq!(f32::from_le_bytes(s1_b[..4].try_into().unwrap()), 2.0);
+        let s2_t = f0.tensor("layers.1.ffn.ffn.w2.weight_scale_inv").unwrap();
+        assert_eq!(s2_t.dtype, "fp32");
+        assert_eq!(s2_t.layout, "fp8_block32");
+        assert_eq!(s2_t.shape, vec![64, 4 / tpi]);
 
         // DSA + LatentMoE MXFP4 shapes & dtypes.
         assert!(

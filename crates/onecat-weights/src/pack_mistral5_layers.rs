@@ -95,10 +95,20 @@ fn sharded(
     shape: Vec<i64>,
     per_rank: Vec<Vec<u8>>,
 ) -> PreparedShardedEntry {
+    sharded_with_layout(name, dtype, "row_major", shape, per_rank)
+}
+
+fn sharded_with_layout(
+    name: String,
+    dtype: &'static str,
+    layout: &'static str,
+    shape: Vec<i64>,
+    per_rank: Vec<Vec<u8>>,
+) -> PreparedShardedEntry {
     PreparedShardedEntry {
         name,
         dtype,
-        layout: "row_major",
+        layout,
         shape,
         per_rank,
     }
@@ -188,11 +198,143 @@ fn read_linear_as_fp16(
     Ok((f16, wm.shape.clone()))
 }
 
+const FP8_SCALE_SUFFIXES: &[&str] = &[
+    "qscale_weight",
+    "weight_scale_inv",
+    "weight_scale",
+    "scale",
+];
+
+fn resolve_fp8_scale_key(store: &RawSafetensorsStore, src_prefix: &str) -> Option<String> {
+    FP8_SCALE_SUFFIXES
+        .iter()
+        .map(|s| format!("{src_prefix}.{s}"))
+        .find(|k| store.has(k))
+}
+
+/// Official NemoChonk / LookAtMyQuant-FP8 spine uses 1x32 block scales `[N, K/32]`.
+/// Anything else falls back to dequantizing to FP16 rather than writing a wrong layout.
+fn native_fp8_scale_shape(shape: &[usize], rows: usize, cols: usize) -> bool {
+    let kb = cols / 32;
+    matches!(shape, [sr, sc] if *sr == rows && (*sc == kb || *sc == 1))
+}
+
+fn is_native_fp8_linear(store: &RawSafetensorsStore, src_prefix: &str) -> bool {
+    let wk = format!("{src_prefix}.weight");
+    let Some(wm) = store.meta(&wk) else {
+        return false;
+    };
+    if wm.dtype != RawStDtype::Fp8E4m3 || wm.shape.len() != 2 || wm.shape[1] % 32 != 0 {
+        return false;
+    }
+    resolve_fp8_scale_key(store, src_prefix).is_some_and(|sk| {
+        store
+            .meta(&sk)
+            .is_some_and(|sm| native_fp8_scale_shape(&sm.shape, wm.shape[0], wm.shape[1]))
+    })
+}
+
+fn read_fp8_scale_bytes(
+    store: &RawSafetensorsStore,
+    src_prefix: &str,
+) -> Result<(Vec<u8>, Vec<usize>)> {
+    let sk = resolve_fp8_scale_key(store, src_prefix)
+        .ok_or_else(|| anyhow::anyhow!("missing FP8 scale for '{src_prefix}'"))?;
+    let sm = store
+        .meta(&sk)
+        .ok_or_else(|| anyhow::anyhow!("missing '{sk}'"))?;
+    let (sr, sc) = match sm.shape.as_slice() {
+        [sr, sc] => (*sr, *sc),
+        [sr] => (*sr, 1),
+        [] => (1, 1),
+        other => bail!("unsupported FP8 scale shape {other:?} for '{sk}'"),
+    };
+    Ok((bytes_to_f32_raw(sm.dtype, &store.read_tensor(&sk)?)?, vec![sr, sc]))
+}
+
+pub(crate) fn prepare_rep_linear_fp8(
+    store: &RawSafetensorsStore,
+    src_prefix: &str,
+    dst_prefix: &str,
+) -> Result<Vec<PreparedRepEntry>> {
+    let wk = format!("{src_prefix}.weight");
+    let wm = store
+        .meta(&wk)
+        .ok_or_else(|| anyhow::anyhow!("missing '{wk}'"))?;
+    let (scale, s_shape) = read_fp8_scale_bytes(store, src_prefix)?;
+    Ok(vec![
+        PreparedRepEntry {
+            name: format!("{dst_prefix}.weight"),
+            bytes: store.read_tensor(&wk)?,
+            dtype: wm.dtype.onecw_name(),
+            layout: "fp8_block32",
+            shape: wm.shape.iter().map(|&d| d as i64).collect(),
+        },
+        PreparedRepEntry {
+            name: format!("{dst_prefix}.weight_scale_inv"),
+            bytes: scale,
+            dtype: "fp32",
+            layout: "fp8_block32",
+            shape: s_shape.iter().map(|&d| d as i64).collect(),
+        },
+    ])
+}
+
+pub(crate) fn prepare_sharded_linear_fp8(
+    store: &RawSafetensorsStore,
+    src_prefix: &str,
+    dst_prefix: &str,
+    axis: usize,
+    tp: usize,
+) -> Result<Vec<PreparedShardedEntry>> {
+    let wk = format!("{src_prefix}.weight");
+    let wm = store
+        .meta(&wk)
+        .ok_or_else(|| anyhow::anyhow!("missing '{wk}'"))?;
+    if wm.shape.len() != 2 || !wm.shape[axis].is_multiple_of(tp) {
+        bail!("'{wk}' shape {:?} invalid for axis={axis} tp={tp}", wm.shape);
+    }
+    let (s_bytes, s_shape) = read_fp8_scale_bytes(store, src_prefix)?;
+    let (sr, sc) = (s_shape[0], s_shape[1]);
+    let w_raw = store.read_tensor(&wk)?;
+    let (w_ranks, w_shape) = shard_2d(&w_raw, &wm.shape, 1, axis, tp)?;
+    let (s_ranks, s_shape_out) = if axis == 0 {
+        if sr == 1 {
+            (vec![s_bytes.clone(); tp], vec![1i64, sc as i64])
+        } else {
+            shard_2d(&s_bytes, &[sr, sc], 4, 0, tp)?
+        }
+    } else if sc == 1 {
+        (vec![s_bytes.clone(); tp], vec![sr as i64, 1i64])
+    } else {
+        shard_2d(&s_bytes, &[sr, sc], 4, 1, tp)?
+    };
+    Ok(vec![
+        sharded_with_layout(
+            format!("{dst_prefix}.weight"),
+            wm.dtype.onecw_name(),
+            "fp8_block32",
+            w_shape,
+            w_ranks,
+        ),
+        sharded_with_layout(
+            format!("{dst_prefix}.weight_scale_inv"),
+            "fp32",
+            "fp8_block32",
+            s_shape_out,
+            s_ranks,
+        ),
+    ])
+}
+
 pub(crate) fn prepare_rep_linear_fp16(
     store: &RawSafetensorsStore,
     src_prefix: &str,
     dst_prefix: &str,
 ) -> Result<Vec<PreparedRepEntry>> {
+    if is_native_fp8_linear(store, src_prefix) {
+        return prepare_rep_linear_fp8(store, src_prefix, dst_prefix);
+    }
     let (f16, shape) = read_linear_as_fp16(store, src_prefix, packer_threads())?;
     let mut out = vec![PreparedRepEntry {
         name: format!("{dst_prefix}.weight"),
@@ -241,6 +383,9 @@ pub(crate) fn prepare_sharded_linear_fp16(
     tp: usize,
     max_threads: usize,
 ) -> Result<Vec<PreparedShardedEntry>> {
+    if is_native_fp8_linear(store, src_prefix) {
+        return prepare_sharded_linear_fp8(store, src_prefix, dst_prefix, axis, tp);
+    }
     let (f16, sh) = read_linear_as_fp16(store, src_prefix, max_threads)?;
     if sh.len() != 2 || !sh[axis].is_multiple_of(tp) {
         bail!("'{src_prefix}.weight' shape {sh:?} invalid for axis={axis} tp={tp}");
