@@ -54,6 +54,12 @@ __global__ void count_wrong(const uint32_t* p, uint32_t from, uint32_t to, uint3
   }
 }
 
+__global__ void spin(long long cycles) {
+  const long long start = clock64();
+  while (clock64() - start < cycles) {
+  }
+}
+
 uint32_t wrong_words(OnecatSession sess, int dev, const void* base, size_t from, size_t to, uint32_t seed) {
   cudaSetDevice(dev);
   cudaStream_t stream = onecat::detail::unwrap_stream(onecat_session_compute_stream(sess));
@@ -167,8 +173,21 @@ int main() {
   for (int r = 1; r < world; ++r) {
     CHECK(wrong_words(sess[r], r, base[r], kOff, kOff + kLen, seed) == 0, "GPU %d lost pages of a freed rank", r);
   }
+  // A kernel that still waits to read the range finishes first, as with cudaFree.
   for (int r = 1; r < world; ++r) {
+    cudaSetDevice(r);
+    cudaStream_t stream = onecat::detail::unwrap_stream(onecat_session_compute_stream(sess[r]));
+    void* out = nullptr;
+    OK(onecat_vram_alloc(sess[r], 4, &out));
+    uint32_t wrong = 1;
+    cudaMemsetAsync(out, 0, 4, stream);
+    spin<<<1, 1, 0, stream>>>(300000000ll);
+    count_wrong<<<64, 256, 0, stream>>>(static_cast<const uint32_t*>(base[r]), kOff / 4, (kOff + kLen) / 4, seed,
+                                        static_cast<uint32_t*>(out));
     onecat_vram_free(sess[r], base[r]);
+    cudaMemcpyAsync(&wrong, out, 4, cudaMemcpyDeviceToHost, stream);
+    CHECK(cudaStreamSynchronize(stream) == cudaSuccess && wrong == 0, "GPU %d: freed under a running kernel", r);
+    onecat_vram_free(sess[r], out);
   }
   for (int r = 0; r < world; ++r) {
     const size_t now = free_vram(r);

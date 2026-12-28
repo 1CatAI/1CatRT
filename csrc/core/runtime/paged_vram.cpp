@@ -150,13 +150,28 @@ std::pair<size_t, size_t> pieces_inside(const PagedRange& range, size_t lo, size
 namespace onecat::detail {
 
 bool free_paged_vram(void* ptr) {
-  std::lock_guard<std::mutex> lock(g_mu);
-  auto it = g_ranges.find(reinterpret_cast<uintptr_t>(ptr));
-  if (it == g_ranges.end()) {
-    return false;
+  const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
+  int device = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const auto it = g_ranges.find(base);
+    if (it == g_ranges.end()) {
+      return false;
+    }
+    device = it->second.device;
   }
-  destroy(it->first, it->second);
-  g_ranges.erase(it);
+  {
+    // cudaFree waits for the kernels that still use the memory, cuMemUnmap does not
+    // promise it. Not under the lock: such a kernel may wait for a rank that frees too.
+    ScopedDevice sd(device);
+    (void)cudaDeviceSynchronize();
+  }
+  std::lock_guard<std::mutex> lock(g_mu);
+  const auto it = g_ranges.find(base);
+  if (it != g_ranges.end()) {
+    destroy(it->first, it->second);
+    g_ranges.erase(it);
+  }
   return true;
 }
 
