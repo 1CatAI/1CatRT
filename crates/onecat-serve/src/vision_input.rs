@@ -51,8 +51,11 @@ pub use vision_cache::{PictureCache, PreparedPicture};
 /// Safety cap on fetched/decoded single media frame payloads & max concurrent CPU decode tasks.
 /// Note: there is intentionally NO cap on the number of images or frames per prompt.
 const MAX_IMAGE_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
-/// Hard per-request cap on total decoded RGB pixel bytes (256 MiB) preventing decompression-bomb OOM.
-pub const MAX_REQUEST_DECODED_BYTES: usize = 256 * 1024 * 1024;
+/// Hard per-request cap on total decoded RGB pixel bytes (384 MiB) preventing decompression-bomb OOM.
+/// Raised from 256 MiB for very long Claude Code histories that accumulate decoded screenshots across
+/// many turns (one observed request needed 272,786,400 bytes). The cap stays bounded; 384 MiB is
+/// safe on the 251 GiB-host / 16×V100 deployment.
+pub const MAX_REQUEST_DECODED_BYTES: usize = 384 * 1024 * 1024;
 /// Maximum concurrent remote media fetches/decodes per request.
 const MEDIA_FETCH_CONCURRENCY: usize = 4;
 pub const VISION_DECODE_MAX_CONCURRENCY: usize = 8;

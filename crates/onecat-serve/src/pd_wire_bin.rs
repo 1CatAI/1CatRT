@@ -19,8 +19,8 @@ const PD_PREFILL_BIN_VERSION: u8 = 1;
 const PD_PREFILL_BIN_HEADER_LEN: usize = 12;
 
 /// Minimum internal body ceiling for `/v1/internal/pd/prefill` (512 MiB).
-/// Covers the full `MAX_REQUEST_DECODED_BYTES` (256 MiB RGB) + 1M prompt tokens + M-RoPE
-/// positions with generous headroom even when the public `--max-body-mb` is smaller.
+/// Covers `MAX_REQUEST_DECODED_BYTES` (384 MiB RGB) + 1M prompt tokens + M-RoPE positions
+/// with headroom even when the public `--max-body-mb` is smaller.
 pub(crate) const PD_INTERNAL_MIN_MAX_BODY_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
