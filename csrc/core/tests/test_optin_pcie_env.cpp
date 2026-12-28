@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// GPU-free unit test of the strict opt-in env flags for verified PCIe P2P TP2.
+// Build: g++ -std=c++20 -O2 -Icsrc/core/include -Icsrc/core -I/usr/local/cuda/include \
+//   csrc/core/tests/test_optin_pcie_env.cpp csrc/core/runtime/device_session.cpp \
+//   csrc/core/runtime/error.cpp -Wl,--gc-sections \
+//   -L/usr/local/cuda/lib64 -lcudart -lcublasLt -lcublas \
+//   -o /tmp/opencode/test_optin_pcie_env
+#include "runtime/internal.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond, msg)                                                     \
+  do {                                                                      \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+      ++g_failures;                                                          \
+    }                                                                       \
+  } while (0)
+
+void set(const char* name, const char* value) {
+  if (value == nullptr) {
+    unsetenv(name);
+  } else {
+    setenv(name, value, 1);
+  }
+}
+
+void test_strict_flag(const char* name, bool (*getter)()) {
+  set(name, nullptr);
+  CHECK(!getter(), "unset must be off");
+  set(name, "0");
+  CHECK(!getter(), "'0' must be off");
+  set(name, "true");
+  CHECK(!getter(), "'true' must be off");
+  set(name, "1 ");
+  CHECK(!getter(), "'1 ' must be off");
+  set(name, " 1");
+  CHECK(!getter(), "' 1' must be off");
+  set(name, "10");
+  CHECK(!getter(), "'10' must be off");
+  set(name, "1");
+  CHECK(getter(), "'1' must be on");
+  set(name, nullptr);
+  CHECK(!getter(), "unset again must be off");
+}
+
+}  // namespace
+
+int main() {
+  using onecat::detail::allow_pcie_p2p_fast_path;
+  using onecat::detail::nvfp4_m8_sk8_enabled;
+  using onecat::detail::nvfp4_m8_use_sk16;
+  using onecat::detail::optin_pcie_fast_path;
+
+  test_strict_flag("ONECAT_ALLOW_PCIE_P2P", allow_pcie_p2p_fast_path);
+  test_strict_flag("ONECAT_SM70_NVFP4_M8_SK8", nvfp4_m8_sk8_enabled);
+
+  // With the opt-in off, the fast path is byte-for-byte the #2287 condition.
+  CHECK(!optin_pcie_fast_path(true, false, false, false),
+        "PCIe P2P without opt-in must stay off");
+  CHECK(optin_pcie_fast_path(true, true, false, false),
+        "NVLink mesh must stay on");
+  CHECK(optin_pcie_fast_path(false, false, true, false),
+        "NVLink dual island must stay on");
+  CHECK(!optin_pcie_fast_path(false, false, false, true),
+        "opt-in must not bypass unverified P2P");
+  CHECK(optin_pcie_fast_path(true, false, false, true),
+        "verified PCIe P2P opt-in must enable the fast path");
+
+  // pre-#2287 SK=8 selection on (groups_k16 % 16) == 0 && k >= 2048.
+  CHECK(nvfp4_m8_use_sk16(32, 2048, false), "baseline SK=16 branch must fire");
+  CHECK(nvfp4_m8_use_sk16(624, 9984, false), "baseline k=9984 must fire");
+  CHECK(!nvfp4_m8_use_sk16(32, 2048, true), "opt-in must skip SK=16 branch");
+  CHECK(!nvfp4_m8_use_sk16(624, 9984, true), "opt-in k=9984 must skip SK=16");
+  CHECK(!nvfp4_m8_use_sk16(32, 1536, false), "k < 2048 must not fire");
+  CHECK(!nvfp4_m8_use_sk16(24, 2048, false), "groups_k16 % 16 != 0 must not fire");
+
+  if (g_failures == 0) {
+    std::printf("OK: optin_pcie_env (0 failures)\n");
+    return 0;
+  }
+  std::fprintf(stderr, "FAILURES: %d\n", g_failures);
+  return 1;
+}
