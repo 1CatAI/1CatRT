@@ -120,6 +120,9 @@ void free_to_host(OnecatStreamImpl& s) noexcept;
 bool is_nvlink_disabled_by_env() noexcept;
 
 // Strict opt-in checks (exact "1" only), read once during comm/kernel setup, never hot path.
+inline bool optin_env_is_exact_one(const char* v) noexcept {
+  return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
 bool allow_pcie_p2p_fast_path() noexcept;
 bool nvfp4_m8_sk8_enabled() noexcept;
 
