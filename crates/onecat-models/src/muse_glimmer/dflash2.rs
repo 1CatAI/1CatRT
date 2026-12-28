@@ -442,7 +442,7 @@ impl MuseGlimmerRank {
         )
     }
 
-    /// Runs strictly-monotonic greedy target verify LM head + masked argmax (skips `tanh` softcap).
+    /// Match the target sampler's rounded logits when selecting verification tokens.
     pub(super) fn run_verify_greedy_argmax(
         &self,
         sess: &Session,
@@ -451,7 +451,17 @@ impl MuseGlimmerRank {
         out_ids: DeviceMutPtr,
         stream: OnecatStream,
     ) -> Result<()> {
-        if self.lm_head.qpn4_draft().is_some() || self.lm_head.qpn8_target().is_some() {
+        // Although tanh is monotone, rounding its output to FP16 can create a tie.
+        // A pre-cap winner need not win the lower-token-ID tie break after rounding.
+        if self.shared.meta.final_logit_softcapping > 0.0 {
+            self.project_exact_logits(
+                sess,
+                DevicePtr::from_buf(&self.scratch.d_hidden),
+                num_rows,
+                true,
+                stream,
+            )?;
+        } else if self.lm_head.qpn4_draft().is_some() || self.lm_head.qpn8_target().is_some() {
             return self.lm_head.run_qpn8_certify_argmax(
                 sess,
                 comm,
@@ -463,17 +473,18 @@ impl MuseGlimmerRank {
                 self.scratch.d_workspace.len(),
                 stream,
             );
+        } else {
+            self.lm_head.project_and_local_argmax(
+                sess,
+                DevicePtr::from_buf(&self.scratch.d_hidden),
+                num_rows,
+                DeviceMutPtr::from_buf(&self.scratch.d_workspace),
+                self.scratch.d_workspace.len(),
+                8,
+                0,
+                stream,
+            )?;
         }
-        self.lm_head.project_and_local_argmax(
-            sess,
-            DevicePtr::from_buf(&self.scratch.d_hidden),
-            num_rows,
-            DeviceMutPtr::from_buf(&self.scratch.d_workspace),
-            self.scratch.d_workspace.len(),
-            8,
-            0,
-            stream,
-        )?;
         self.lm_head
             .finish_greedy_argmax(comm, num_rows, out_ids, true, true, false, stream)
     }
