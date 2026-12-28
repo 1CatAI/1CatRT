@@ -7,8 +7,11 @@
 //   -o /tmp/opencode/test_optin_pcie_env
 #include "runtime/internal.hpp"
 
+#include <unistd.h>
+
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 namespace {
 
@@ -30,10 +33,38 @@ void set(const char* name, const char* value) {
   }
 }
 
+template <typename Fn>
+std::string capture_stderr(Fn&& fn) {
+  std::fflush(stderr);
+  int fds[2];
+  if (pipe(fds) != 0) {
+    std::perror("pipe");
+    std::exit(2);
+  }
+  const int saved = dup(STDERR_FILENO);
+  dup2(fds[1], STDERR_FILENO);
+  close(fds[1]);
+  fn();
+  std::fflush(stderr);
+  dup2(saved, STDERR_FILENO);
+  close(saved);
+  std::string out;
+  char buf[256];
+  ssize_t n = 0;
+  while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
+    out.append(buf, static_cast<size_t>(n));
+  }
+  close(fds[0]);
+  return out;
+}
+
 void test_strict_flag(const char* name) {
   set(name, nullptr);
   CHECK(!onecat::detail::optin_env_is_exact_one(std::getenv(name)),
         "unset must be off");
+  set(name, "");
+  CHECK(!onecat::detail::optin_env_is_exact_one(std::getenv(name)),
+        "empty value must be off");
   set(name, "0");
   CHECK(!onecat::detail::optin_env_is_exact_one(std::getenv(name)),
         "'0' must be off");
@@ -68,17 +99,34 @@ int main() {
   test_strict_flag("ONECAT_ALLOW_PCIE_P2P");
   test_strict_flag("ONECAT_SM70_NVFP4_M8_SK8");
 
-  // Both opt-ins are read once at setup, never on the hot path.
-  set("ONECAT_ALLOW_PCIE_P2P", "0");
-  CHECK(!allow_pcie_p2p_fast_path(), "'0' must be off");
+  // Both opt-ins are read once at setup, never on the hot path, and log only
+  // on that first read.
   set("ONECAT_ALLOW_PCIE_P2P", "1");
-  CHECK(!allow_pcie_p2p_fast_path(),
-        "comm opt-in must be cached after the first read");
+  bool pcie_on = false;
+  auto pcie_log = capture_stderr([&]() { pcie_on = allow_pcie_p2p_fast_path(); });
+  CHECK(pcie_on, "'1' must be on");
+  CHECK(pcie_log ==
+            "[1cat-comm] ONECAT_ALLOW_PCIE_P2P=1 active: PCIe P2P fast path "
+            "opt-in enabled\n",
+        "PCIe opt-in activation must be logged once");
+  set("ONECAT_ALLOW_PCIE_P2P", "0");
+  auto pcie_cached = capture_stderr([&]() {
+    pcie_on = allow_pcie_p2p_fast_path();
+  });
+  CHECK(pcie_on, "comm opt-in must be cached after the first read");
+  CHECK(pcie_cached.empty(), "cached PCIe opt-in must not log again");
+  set("ONECAT_SM70_NVFP4_M8_SK8", "1 ");
+  bool sk8_on = true;
+  auto sk8_log = capture_stderr([&]() { sk8_on = nvfp4_m8_sk8_enabled(); });
+  CHECK(!sk8_on, "'1 ' must be off");
+  CHECK(sk8_log ==
+            "[1cat-comm] ONECAT_SM70_NVFP4_M8_SK8 ignored: value must be "
+            "exactly 1; default SK=16 selection used\n",
+        "non-exact opt-in value must leave a trace");
   set("ONECAT_SM70_NVFP4_M8_SK8", "1");
-  CHECK(nvfp4_m8_sk8_enabled(), "'1' must be on");
-  set("ONECAT_SM70_NVFP4_M8_SK8", nullptr);
-  CHECK(nvfp4_m8_sk8_enabled(),
-        "SM70 opt-in must be cached after the first read");
+  auto sk8_cached = capture_stderr([&]() { sk8_on = nvfp4_m8_sk8_enabled(); });
+  CHECK(!sk8_on, "SM70 opt-in must be cached after the first read");
+  CHECK(sk8_cached.empty(), "cached SM70 opt-in must not log again");
 
   // With the opt-in off, the fast path is byte-for-byte the #2287 condition.
   CHECK(!optin_pcie_fast_path(true, false, false, false),
@@ -98,6 +146,8 @@ int main() {
   CHECK(!nvfp4_m8_use_sk16(32, 2048, true), "opt-in must skip SK=16 branch");
   CHECK(!nvfp4_m8_use_sk16(624, 9984, true), "opt-in k=9984 must skip SK=16");
   CHECK(!nvfp4_m8_use_sk16(32, 1536, false), "k < 2048 must not fire");
+  CHECK(!nvfp4_m8_use_sk16(32, 2047, false),
+        "k just below the 2048 threshold must not fire");
   CHECK(!nvfp4_m8_use_sk16(24, 2048, false), "groups_k16 % 16 != 0 must not fire");
 
   // No-regression: with opt-in off, every transport decision must match #2287.

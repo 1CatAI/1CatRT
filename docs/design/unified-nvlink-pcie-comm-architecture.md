@@ -50,6 +50,8 @@ Both flags are opt-in (exact value `1` only; unset, `0`, or any other value leav
 | `ONECAT_ALLOW_PCIE_P2P` | When verified P2P is available without native atomics (`all_p2p && !native_atomic_mesh`), enables `is_nvlink_fast`, `alloc_push`, `alloc_ll_ar`, and `has_nvlink_p2p` so the fused decode collectives run over PCIe P2P. Ignored with a warning if P2P verification failed. `p2p_top1x_argmax_kernel` still uses `FENCED_TX = true` on PCIe transports because PCIe P2P does not guarantee native atomics. |
 | `ONECAT_SM70_NVFP4_M8_SK8` | Skips the `SK=16` `m8` branch for `(groups_k16 % 16) == 0 && k >= 2048` in `nvfp4_qpn2_sota.cu`, restoring the pre-#2287 `SK=8` kernel selection. |
 
+On the first read in a process, each variable logs one line to stderr with the `[1cat-comm]` prefix: `=1 active: ...` when the exact value `1` is accepted, or `ignored: value must be exactly 1; ...` for any other value the variable is set to (including empty, `0`, `true`, and values with whitespace). Unset variables stay silent and keep the default path. This lets telemetry attribute a regression or slow path to the opt-in state without logging on the hot path.
+
 ---
 
 ## 3. Bit-Exact Determinism Contract

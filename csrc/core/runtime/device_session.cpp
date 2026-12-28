@@ -295,15 +295,39 @@ bool is_nvlink_disabled_by_env() noexcept {
   return disabled;
 }
 
+namespace {
+
+// First read only (called from function-local static initializers); silent when
+// the variable is unset, traces every set value so telemetry can attribute it.
+bool read_optin_env(const char* name, const char* enabled_detail,
+                    const char* ignored_detail) noexcept {
+  const char* v = std::getenv(name);
+  if (optin_env_is_exact_one(v)) {
+    std::fprintf(stderr, "[1cat-comm] %s=1 active: %s\n", name,
+                 enabled_detail);
+    return true;
+  }
+  if (v != nullptr) {
+    std::fprintf(stderr, "[1cat-comm] %s ignored: value must be exactly 1; %s\n",
+                 name, ignored_detail);
+  }
+  return false;
+}
+
+}  // namespace
+
 bool allow_pcie_p2p_fast_path() noexcept {
-  static const bool enabled =
-      optin_env_is_exact_one(std::getenv("ONECAT_ALLOW_PCIE_P2P"));
+  static const bool enabled = read_optin_env(
+      "ONECAT_ALLOW_PCIE_P2P", "PCIe P2P fast path opt-in enabled",
+      "default path used");
   return enabled;
 }
 
 bool nvfp4_m8_sk8_enabled() noexcept {
   static const bool enabled =
-      optin_env_is_exact_one(std::getenv("ONECAT_SM70_NVFP4_M8_SK8"));
+      read_optin_env("ONECAT_SM70_NVFP4_M8_SK8",
+                     "m8 SK=8 selection enabled",
+                     "default SK=16 selection used");
   return enabled;
 }
 
