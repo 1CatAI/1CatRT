@@ -632,10 +632,13 @@ fn a_tiered_draft_gets_its_own_number_of_hot_pages() {
         )
     };
     let (more, target_hot, draft_hot) = tiered(min_hot);
-    assert!(more > 2 * blocks, "{blocks} to {more} blocks");
+    // Keep room for the 180 x 26,112-token replay, including the generated
+    // tokens, while growing the resident layout by at least 60%.
+    assert!(more * 16 >= 180 * (26_112 + 16));
+    assert!(more * 5 > 8 * blocks, "{blocks} to {more} blocks");
     assert_eq!(draft_hot, min_hot * dcp);
     assert!(
-        target_hot * 10 > hot * 7,
+        target_hot >= hot + (min_hot * (draft + 20) / (12 * (target + 20))) * dcp,
         "{hot} to {target_hot} hot blocks"
     );
     // Everything together still fits.

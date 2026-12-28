@@ -16,7 +16,13 @@ use super::Qwen4MoeRank;
 use super::shared::Qwen4ExecView;
 use super::types::TargetStepPtrs;
 
+#[path = "tiered_kv_batch.rs"]
+mod batch;
+#[cfg(test)]
+use batch::{prefill_read_slots, prefill_sub_queries};
+
 const MAX_IDX_VRAM_FRACTION: f64 = 0.60;
+const TIER_SCRATCH_BYTES: usize = 24 << 20;
 const MIN_HOT_VIRTUAL_BLOCKS: usize = 64;
 
 pub(super) use onecat_plan::resolve_mtp_draft_kv_codec as mtp_kv_codec;
@@ -78,6 +84,27 @@ pub(super) fn compute_qwen4_tiered_kv_geometry(
         .max(1);
 
     let max_fixed_vram = ((avail_kv_bytes as f64) * MAX_IDX_VRAM_FRACTION) as usize;
+    // A separately sized draft used to come entirely out of the target hot pool.
+    // Charge its minimum to the index budget instead. Give the target matching
+    // headroom for reuse across verify groups, up to half of KV VRAM including
+    // scratch. Stop at equal slot counts so small drafts keep the original split.
+    let max_fixed_vram = if let Some(d) = tiered_draft {
+        let slots = d.min_hot.checked_add(1)?; // include the dummy page
+        let draft_bytes = slots.checked_mul(d.page_bytes.checked_add(20)?)?;
+        let target_page = num_kv_layers.checked_mul(page_bytes.checked_add(20)?)?;
+        let target_budget = (avail_kv_bytes - max_fixed_vram)
+            .saturating_add(draft_bytes)
+            .min(avail_kv_bytes / 2)
+            .saturating_sub(TIER_SCRATCH_BYTES);
+        let target_bytes = (target_budget / target_page).min(slots) * target_page;
+        let remaining = avail_kv_bytes
+            .checked_sub(TIER_SCRATCH_BYTES)?
+            .checked_sub(draft_bytes)?
+            .checked_sub(target_bytes)?;
+        max_fixed_vram.min(remaining.checked_sub(fixed_gpu_per_vblock)?)
+    } else {
+        max_fixed_vram
+    };
     let max_indexable = (i32::MAX as usize) / block_size - 2;
     let gpu_bounded_virt = (max_fixed_vram / fixed_gpu_per_vblock).min(max_indexable);
 
@@ -90,7 +117,7 @@ pub(super) fn compute_qwen4_tiered_kv_geometry(
     let hot_vram_avail = avail_kv_bytes.saturating_sub(fixed_vram_used);
     // Reserve ~24 MiB for `TieredKvLaneScratch` (`d_resolved_block_table` + `d_phys_write_slots`)
     // and GPU hot directory headers.
-    let hot_vram_net = hot_vram_avail.saturating_sub(24 * 1024 * 1024);
+    let hot_vram_net = hot_vram_avail.saturating_sub(TIER_SCRATCH_BYTES);
     let hot_blocks = |vram: usize, bytes_per_phys: usize| {
         let blocks = vram / (bytes_per_phys / dcp).max(1);
         (blocks.min(total_virt).saturating_sub(dcp) / dcp) * dcp
@@ -225,41 +252,6 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
     Ok((kv_arena, Some(tier), total, draft_config))
 }
 
-/// All ranks must split the same queries, even when a larger local pool could
-/// serve the entire pass. The shared limit counts virtual blocks, not DCP pages.
-fn prefill_read_slots(local: usize, common_blocks: usize, dcp: usize, writes: usize) -> usize {
-    local.min(common_blocks / dcp).saturating_sub(writes)
-}
-
-/// How many queries of a prompt pass one sparse attention call may take so that every page they read
-/// has one of the `avail_read` hot slots; `None` when the whole pass fits in one call.
-///
-/// A sequence never reads more pages than it has blocks, however many queries read them. Only
-/// `queries * topk` would cut a pass over a short conversation into dozens of calls. `kv_blocks` is the
-/// longest sequence's; its blocks are counted as if one DCP rank held them all.
-fn prefill_sub_queries(
-    avail_read: usize,
-    topk: usize,
-    num_seqs: usize,
-    num_tokens: usize,
-    kv_blocks: usize,
-) -> Option<usize> {
-    let raw_sub = (avail_read / topk.max(1)).max(1);
-    if num_tokens <= raw_sub || num_seqs * kv_blocks <= avail_read {
-        return None;
-    }
-    if kv_blocks <= avail_read {
-        return Some(num_tokens);
-    }
-    Some(if raw_sub >= 64 {
-        ((raw_sub / 64) * 64).min(256)
-    } else if raw_sub >= 16 {
-        (raw_sub / 16) * 16
-    } else {
-        raw_sub
-    })
-}
-
 impl Qwen4ExecView<'_> {
     /// Returns `(kv_slot_mapping, tiered_active)` for layer `li`.
     /// Fast Path (`!overflow_active`) executes ZERO extra kernels and matches native GPU/DCP.
@@ -390,15 +382,12 @@ impl Qwen4ExecView<'_> {
         )
     }
 
-    /// Zero-overflow query-sub-chunked sparse prefill attention for Active Sparse Host KV.
+    /// Bounded sparse attention for prefill, decode and speculative verification.
     ///
-    /// Guarantees `sub_q * topk_num_pages <= partition_hot_capacity - write_pages` on every
-    /// sub-chunk so GPU L1 hot-slot resolution can mathematically NEVER overflow (`kCntOverflow=0`)
-    /// during long-context 4K-chunk prefill (e.g. 500K-1M context on tight VRAM), while keeping
-    /// Q/K/V GEMMs, GDN, QSA Scorer, TopK, O-proj, and MoE at full `M = 4096` Tensor Core speed.
-    /// Returns `Ok(Some(gate_fused))` if handled, or `Ok(None)` when single-shot fits safely.
+    /// Split only attention and page resolution. Projection, scoring, top-k and
+    /// MoE keep the full batch. Each group fits even with disjoint selected pages.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_run_tiered_sparse_prefill_subchunked(
+    pub(super) fn try_run_tiered_sparse_subchunked(
         &self,
         sess: &Session,
         comm: Option<&Comm>,
@@ -409,53 +398,41 @@ impl Qwen4ExecView<'_> {
         softmax_scale: f32,
         ws_ptr: DeviceMutPtr,
         ws_bytes: usize,
-        flags: (bool, bool),
+        pin_active_writes: bool,
+        plan: Option<&batch::ReadPlan>,
         stream: OnecatStream,
     ) -> Result<Option<bool>> {
-        let (num_seqs, num_tokens, max_q_len, max_kv_len, max_blocks_per_seq) = dims;
-        let (pin_active_writes, tiered_active) = flags;
-        if !tiered_active || max_q_len <= 8 || num_seqs <= 0 || num_tokens <= 0 {
+        let Some(plan) = plan else {
             return Ok(None);
-        }
+        };
+        let (num_seqs, _, max_q_len, max_kv_len, max_blocks_per_seq) = dims;
         let sh = self.shared;
         let sc = self.scratch;
         let (Some(tkv), Some(sc_tkv)) = (sh.tiered_kv.as_ref(), self.tiered_scratch) else {
-            return Ok(None);
+            anyhow::bail!("tiered read plan requires a tiered KV arena and scratch");
         };
+        let topk_num = sh.qsa_topk_num_pages as usize;
         let q_starts = sc_tkv.query_start_loc();
-        if q_starts.len() <= (num_seqs as usize) {
-            return Ok(None);
-        }
-        let part_hot = tkv.partition_hot_capacity(sc_tkv.lane_id());
-        let dcp = sh.kv_arena.dcp_size.max(1);
-        let blk_sz = sh.kv_arena.block_size.max(1) as usize;
-        let write_pages =
-            ((num_tokens as usize) / blk_sz + (num_seqs as usize) * 2).div_ceil(dcp) + 16;
-        let avail_read = prefill_read_slots(part_hot, tkv.prefill_block_limit(), dcp, write_pages);
-        let topk_num = sh.qsa_topk_num_pages.max(1) as usize;
-        let kv_blocks = (max_kv_len.max(1) as usize).div_ceil(blk_sz);
-        let Some(safe_sub_q) = prefill_sub_queries(
-            avail_read,
-            topk_num,
-            num_seqs as usize,
-            num_tokens as usize,
-            kv_blocks,
-        ) else {
-            return Ok(None);
-        };
-        let safe_sub_q = safe_sub_q as i32;
-
+        anyhow::ensure!(
+            plan.uniform || q_starts.len() > num_seqs as usize,
+            "missing query offsets for a ragged tiered attention pass"
+        );
         let q_dim_local = (sh.local_q_heads * sh.head_dim) as usize;
         let kv = &sh.kv_arena.layers[li];
         let ks = DeviceMutPtr::from_opt_buf(kv.k_scales.as_ref());
         let vs = DeviceMutPtr::from_opt_buf(kv.v_scales.as_ref());
 
-        for s in 0..(num_seqs as usize) {
-            let s_beg = q_starts[s].max(0);
-            let s_end = q_starts[s + 1].clamp(s_beg, num_tokens);
-            let mut q_off = s_beg;
+        for s in (0..num_seqs as usize).step_by(plan.group) {
+            let count = plan.group.min(num_seqs as usize - s) as i32;
+            // Uniform verify graphs always contain K+1 rows per sequence. Reuse the
+            // prefix of the device offsets and token-to-sequence map for every group.
+            let (mut q_off, s_end) = if plan.uniform {
+                (s as i32 * max_q_len, (s as i32 + count) * max_q_len)
+            } else {
+                (q_starts[s], q_starts[s + 1])
+            };
             while q_off < s_end {
-                let cur_q = (s_end - q_off).min(safe_sub_q);
+                let cur_q = (s_end - q_off).min(plan.queries as i32);
                 let q_off_u = q_off as usize;
                 let sub_bt_src = DevicePtr::from_buf_offset(
                     self.d_block_table,
@@ -464,7 +441,14 @@ impl Qwen4ExecView<'_> {
                 let sub_seq_lens = ptrs.seq_lens.byte_add(s * 4);
                 let sub_topk = DevicePtr::from_buf_offset(&sc.d_topk_pages, q_off_u * topk_num * 4);
                 let sub_pos = ptrs.positions.byte_add(q_off_u * 4);
-                let sub_q_start = sc_tkv.sub_q_start_ptr(cur_q as usize);
+                let (sub_q_start, sub_t2s) = if count == 1 {
+                    (
+                        sc_tkv.sub_q_start_ptr(cur_q as usize),
+                        sc_tkv.sub_zero_t2s_ptr(),
+                    )
+                } else {
+                    (ptrs.q_start, ptrs.tok_to_seq)
+                };
                 let sub_q = DevicePtr::from_buf_offset(&sc.d_qkv, q_off_u * q_dim_local * 2);
                 let sub_out =
                     DeviceMutPtr::from_buf_offset(&sc.d_attn_out, q_off_u * q_dim_local * 2);
@@ -483,7 +467,7 @@ impl Qwen4ExecView<'_> {
                     sub_seq_lens,
                     sub_q_start,
                     sub_pos,
-                    1,
+                    count,
                     cur_q,
                     max_blocks_per_seq,
                     sh.qsa_topk_num_pages,
@@ -509,9 +493,9 @@ impl Qwen4ExecView<'_> {
                             output: sub_out,
                             workspace: ws_ptr,
                             workspace_bytes: ws_bytes,
-                            num_seqs: 1,
+                            num_seqs: count,
                             num_tokens: cur_q,
-                            max_q_len: cur_q,
+                            max_q_len: cur_q.min(max_q_len),
                             max_kv_len,
                             max_blocks_per_seq,
                             topk_num_pages: sh.qsa_topk_num_pages,
@@ -531,13 +515,13 @@ impl Qwen4ExecView<'_> {
                             v_scales: vs.as_ptr(),
                             block_table: attn_bt.as_typed_ptr::<i32>(),
                             topk_pages: sub_topk.as_typed_ptr::<i32>(),
-                            token_to_seq: sc_tkv.sub_zero_t2s_ptr().as_typed_ptr::<i32>(),
+                            token_to_seq: sub_t2s.as_typed_ptr::<i32>(),
                             seq_lens: sub_seq_lens.as_typed_ptr::<i32>(),
                             query_positions: sub_pos.as_typed_ptr::<i32>(),
                             output: sub_out.as_mut_ptr(),
                             workspace: ws_ptr.as_mut_ptr(),
                             workspace_bytes: ws_bytes,
-                            num_seqs: 1,
+                            num_seqs: count,
                             num_tokens: cur_q,
                             topk_num_pages: sh.qsa_topk_num_pages,
                             max_blocks_per_seq,
@@ -557,8 +541,7 @@ impl Qwen4ExecView<'_> {
         Ok(Some(self.dcp.is_some()))
     }
 
-    /// Runs DCP attention with automatic zero-overflow sub-chunking when Active Sparse Host KV
-    /// is active during long-context sparse prefill, or single-shot DCP attention otherwise.
+    /// Single-pass DCP attention when all selected pages fit.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_qsa_dcp_attention(
         &self,
@@ -576,23 +559,6 @@ impl Qwen4ExecView<'_> {
         flags: (bool, bool),
         stream: OnecatStream,
     ) -> Result<bool> {
-        if use_sparse
-            && let Some(gf) = self.try_run_tiered_sparse_prefill_subchunked(
-                sess,
-                comm,
-                li,
-                gate_ptr,
-                ptrs,
-                dims,
-                softmax_scale,
-                ws_ptr,
-                ws_bytes,
-                flags,
-                stream,
-            )?
-        {
-            return Ok(gf);
-        }
         let (num_seqs, num_tokens, max_q_len, max_kv_len, max_blocks_per_seq) = dims;
         let sh = self.shared;
         let sc = self.scratch;

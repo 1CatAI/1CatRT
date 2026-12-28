@@ -318,7 +318,20 @@ impl Qwen4ExecView<'_> {
         let (kv_slot_mapping, tiered_on) =
             self.tiered_prepare_kv_write(li, ptrs.slot_mapping, num_tokens, stream)?;
         let kv_is_unscaled = !sh.kv_arena.kv_codec_kind.has_scales();
-        let use_sparse = attn.indexer.is_some() && max_kv_len > sh.qsa_indexer_budget;
+        let dims = (
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            max_kv_len,
+            max_blocks_per_seq,
+        );
+        let plan = if tiered_on && attn.indexer.is_some() {
+            self.tiered_read_plan(dims)?
+        } else {
+            None
+        };
+        let split = plan.is_some();
+        let use_sparse = attn.indexer.is_some() && (max_kv_len > sh.qsa_indexer_budget || split);
         let can_fuse_qk_pre_idx = !self.has_active_mrope
             && attn.indexer.is_some()
             && max_q_len <= 8
@@ -447,14 +460,7 @@ impl Qwen4ExecView<'_> {
             DevicePtr::null()
         };
         let try_subchunk = || {
-            let dims = (
-                num_seqs,
-                num_tokens,
-                max_q_len,
-                max_kv_len,
-                max_blocks_per_seq,
-            );
-            self.try_run_tiered_sparse_prefill_subchunked(
+            self.try_run_tiered_sparse_subchunked(
                 sess,
                 comm,
                 li,
@@ -464,7 +470,8 @@ impl Qwen4ExecView<'_> {
                 softmax_scale,
                 ws_ptr,
                 ws_bytes,
-                (pin_w, tiered_on),
+                pin_w,
+                plan.as_ref(),
                 stream,
             )
         };
@@ -474,7 +481,8 @@ impl Qwen4ExecView<'_> {
             * (sh.qsa_page_size_idx as usize)
             * 4;
         let mut gate_fused = false;
-        let can_g4_dense = self.allow_global_bss_decode_kernels()
+        let can_g4_dense = !split
+            && self.allow_global_bss_decode_kernels()
             && max_q_len <= 8
             && num_seqs <= 64
             && sh.head_dim == 256
@@ -488,23 +496,24 @@ impl Qwen4ExecView<'_> {
             && (sh.local_q_heads % (sh.local_kv_heads * 4)) == 0
             && sh.qsa_topk_num_pages <= 192;
 
+        let scorer = || OnecatQsaScorerDesc {
+            q_idx: sc.d_idx_q.as_ptr(),
+            k_idx_cache: sh.k_idx_caches[li].as_ptr(),
+            block_table: DevicePtr::from_buf(self.d_block_table).as_typed_ptr::<i32>(),
+            token_to_seq: ptrs.tok_to_seq.as_typed_ptr::<i32>(),
+            seq_lens: ptrs.seq_lens_cb.as_typed_ptr::<i32>(),
+            out_scores: ws_ptr.as_typed_mut_ptr::<f32>(),
+            out_topk_indices: ptr::null_mut(),
+            num_rows: num_tokens,
+            idx_heads: sh.qsa_indexer_heads,
+            idx_dim: sh.qsa_indexer_dim,
+            page_size: sh.qsa_page_size_idx,
+            max_pages: max_blocks_per_seq,
+            topk: 0,
+        };
         if let Some(dcp) = self.dcp {
             if use_sparse {
-                let scorer_desc = OnecatQsaScorerDesc {
-                    q_idx: sc.d_idx_q.as_ptr(),
-                    k_idx_cache: sh.k_idx_caches[li].as_ptr(),
-                    block_table: DevicePtr::from_buf(self.d_block_table).as_typed_ptr::<i32>(),
-                    token_to_seq: ptrs.tok_to_seq.as_typed_ptr::<i32>(),
-                    seq_lens: ptrs.seq_lens_cb.as_typed_ptr::<i32>(),
-                    out_scores: ws_ptr.as_typed_mut_ptr::<f32>(),
-                    out_topk_indices: ptr::null_mut(),
-                    num_rows: num_tokens,
-                    idx_heads: sh.qsa_indexer_heads,
-                    idx_dim: sh.qsa_indexer_dim,
-                    page_size: sh.qsa_page_size_idx,
-                    max_pages: max_blocks_per_seq,
-                    topk: 0,
-                };
+                let scorer_desc = scorer();
                 let gate_budget = if max_q_len <= 8
                     && self.allow_verify_gdn_3in1
                     && sh.qsa_indexer_budget <= sh.qsa_topk_num_pages * sh.kv_arena.block_size
@@ -529,43 +538,27 @@ impl Qwen4ExecView<'_> {
                     stream,
                 )?;
             }
-            gate_fused = self.run_qsa_dcp_attention(
-                sess,
-                comm,
-                dcp,
-                li,
-                use_sparse,
-                gate_ptr,
-                ptrs,
-                (
-                    num_seqs,
-                    num_tokens,
-                    max_q_len,
-                    max_kv_len,
-                    max_blocks_per_seq,
-                ),
-                softmax_scale,
-                ws_ptr,
-                ws_bytes,
-                (pin_w, tiered_on),
-                stream,
-            )?;
-        } else if use_sparse {
-            let scorer_desc = OnecatQsaScorerDesc {
-                q_idx: sc.d_idx_q.as_ptr(),
-                k_idx_cache: sh.k_idx_caches[li].as_ptr(),
-                block_table: DevicePtr::from_buf(self.d_block_table).as_typed_ptr::<i32>(),
-                token_to_seq: ptrs.tok_to_seq.as_typed_ptr::<i32>(),
-                seq_lens: ptrs.seq_lens_cb.as_typed_ptr::<i32>(),
-                out_scores: ws_ptr.as_typed_mut_ptr::<f32>(),
-                out_topk_indices: ptr::null_mut(),
-                num_rows: num_tokens,
-                idx_heads: sh.qsa_indexer_heads,
-                idx_dim: sh.qsa_indexer_dim,
-                page_size: sh.qsa_page_size_idx,
-                max_pages: max_blocks_per_seq,
-                topk: 0,
+            gate_fused = if let Some(gf) = try_subchunk()? {
+                gf
+            } else {
+                self.run_qsa_dcp_attention(
+                    sess,
+                    comm,
+                    dcp,
+                    li,
+                    use_sparse,
+                    gate_ptr,
+                    ptrs,
+                    dims,
+                    softmax_scale,
+                    ws_ptr,
+                    ws_bytes,
+                    (pin_w, tiered_on),
+                    stream,
+                )?
             };
+        } else if use_sparse {
+            let scorer_desc = scorer();
             let mut sparse_desc = OnecatQsaSparseAttnDesc {
                 q: sc.d_qkv.as_ptr(),
                 k_cache: kv.k_cache.as_ptr(),

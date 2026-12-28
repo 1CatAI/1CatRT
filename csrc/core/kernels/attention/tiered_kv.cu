@@ -254,7 +254,7 @@ __global__ __launch_bounds__(256, 1) void tiered_kv_begin_phase_kernel(
 // scan. Never evicts a slot read-pinned in `read_ep` or write-pinned in `write_ep`.
 __device__ __forceinline__ int32_t claim_hot_slot(
     const OnecatTieredKvLayerDesc& d, HotPartition part, uint32_t read_ep,
-    uint32_t write_ep) {
+    uint32_t write_ep, bool second_chance = false) {
   const uint32_t span = static_cast<uint32_t>(max(0, part.end - part.begin));
   if (span == 0U) {
     return -1;
@@ -263,13 +263,27 @@ __device__ __forceinline__ int32_t claim_hot_slot(
   const uint32_t start = d.state_hdr[cursor_idx] % span;
   for (;;) {
     const uint32_t ticket = atomicAdd(&d.state_hdr[kHdrClaimTicket], 1U);
-    if (ticket >= span) {
+    if (ticket >= (second_chance ? span * 2 : span)) {
       return -1;
     }
     const int32_t hs = part.begin + static_cast<int32_t>((start + ticket) % span);
-    const bool r_pinned = (read_ep != 0U) && (d.hot_pin_epoch[hs] == read_ep);
+    if (second_chance) {
+      // Preserve likely hits for later verify groups. Five phases cover one
+      // write and four grouped reads. This is a reuse hint, never a hard pin.
+      // CTAs can overlap the sweeps: each original epoch belongs to exactly
+      // one sweep, and a concurrent fill can only change it to read_ep.
+      constexpr uint32_t kRecentPhases = 5;
+      const uint32_t last = atomicAdd(&d.hot_pin_epoch[hs], 0U);
+      const bool recent = last != 0U && read_ep - last <= kRecentPhases;
+      const bool second_sweep = ticket >= span;
+      if (last == read_ep || recent != second_sweep) {
+        continue;
+      }
+    } else if (read_ep != 0U && d.hot_pin_epoch[hs] == read_ep) {
+      continue;
+    }
     const bool w_pinned = (write_ep != 0U) && (d.hot_write_epoch[hs] == write_ep);
-    if (!r_pinned && !w_pinned) {
+    if (!w_pinned) {
       return hs;
     }
   }
@@ -605,7 +619,7 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_resolve_fill_kernel(
        m += static_cast<int32_t>(gridDim.x)) {
     if (threadIdx.x == 0) {
       s_pb = d.miss_list[m];
-      s_hs = claim_hot_slot(d, part, cur_ep, write_ep);
+      s_hs = claim_hot_slot(d, part, cur_ep, write_ep, true);
       if (s_hs >= 0) {
         const int32_t prev_owner = d.hot_owners[s_hs];
         if (prev_owner >= 0 && prev_owner < d.host_pages) {
@@ -618,7 +632,7 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_resolve_fill_kernel(
         const int32_t vb = (s_pb << dcp_shift) | d.dcp_rank;
         d.hot_owners[s_hs] = s_pb;
         d.hot_tags[s_hs] = d.generations[vb];
-        d.hot_pin_epoch[s_hs] = cur_ep;
+        atomicExch(&d.hot_pin_epoch[s_hs], cur_ep);
         atomicExch(&d.pb_to_slot[s_pb], s_hs);
       } else {
         atomicAdd(&d.state_hdr[kHdrOverflowCount], 1U);
@@ -939,7 +953,7 @@ __device__ __forceinline__ void copy_host_page_to_hot_warp(
 }
 
 // Single-CTA mega-fused sparse read resolve + hot remap for decode
-// (`topk_pages != nullptr && num_seqs <= 8 && num_tokens <= 64`, launched <<<1, 512>>>):
+// (`topk_pages != nullptr && num_seqs <= 8 && num_tokens <= 16`, launched <<<1, 512>>>):
 //   - Collapses begin_phase + mark + fill + remap (4 kernels -> 1 CTA!).
 //   - Zero global atomics on the 99% hot-hit path; hits are remapped in Pass 1.
 //   - Immediate early return when `s_miss_cnt == 0` (~2.2 us/layer!).
@@ -1377,8 +1391,10 @@ OnecatStatus onecat_tiered_kv_resolve_read(
   }
   cudaStream_t st = onecat::detail::unwrap_stream(stream);
   const int32_t pin_writes = ((resolve_desc->is_causal & 2) == 0) ? 1 : 0;
+  // Grouped verification can have many cold pages even with few sequences.
+  // Use parallel fills for those groups instead of a single CTA.
   if (resolve_desc->topk_pages != nullptr && resolve_desc->topk_num_pages > 0 &&
-      resolve_desc->num_seqs <= 8 && resolve_desc->num_tokens <= 64) {
+      resolve_desc->num_seqs <= 8 && resolve_desc->num_tokens <= 16) {
     tiered_kv_resolve_read_fused_kernel<<<1, 512, 0, st>>>(
         *layer, *resolve_desc, pin_writes);
     return check_kernel_launch("onecat_tiered_kv_resolve_read");

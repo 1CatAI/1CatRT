@@ -566,6 +566,16 @@ impl ContinuousScheduler {
             .saturating_sub(self.pending_running_prefill_blocks())
     }
 
+    /// Host snapshots need a GPU checkpoint slot until the restore copy runs.
+    /// If this step has pinned every slot, retry the hit after it commits
+    /// instead of admitting the request as cold. Never stall an idle scheduler.
+    fn wait_for_host_restore(&self, boundary: Option<u64>) -> bool {
+        let (Some(hash), Some(hc)) = (boundary, &self.hybrid_cache) else {
+            return false;
+        };
+        !self.running.is_empty() && !hc.contains(hash) && !hc.can_alloc_checkpoint_slot()
+    }
+
     /// Checks whether enough free/evictable KV blocks exist to admit a prompt, honoring SGLang's
     /// [`super::AdmissionWatermark`] (`--schedule-conservativeness`) to protect active decoders
     /// from KV OOM preemption storms.
@@ -612,8 +622,14 @@ impl ContinuousScheduler {
                 .kv_pool
                 .count_unpinned_prefix_blocks(&m.hashes[..l1_matched]);
             let l2_matched = if self.hybrid_cache.is_some() {
-                self.host_state_boundary(&m)
-                    .map_or(0, |(blocks, _)| blocks - m.l1_blocks)
+                let host = self.host_state_boundary(&m);
+                let boundary = host
+                    .map(|(_, hash)| hash)
+                    .or_else(|| m.hashes[..l1_matched].last().copied());
+                if self.wait_for_host_restore(boundary) {
+                    return false;
+                }
+                host.map_or(0, |(blocks, _)| blocks - m.l1_blocks)
             } else {
                 m.l2_blocks
             };
@@ -634,6 +650,9 @@ impl ContinuousScheduler {
         let resident =
             self.peek_resident_hashes(&req.prompt_tokens, &req.vision_images, req.lora_hash());
         let matched_blocks = self.peek_matched_prefix_blocks(&resident);
+        if self.wait_for_host_restore(resident[..matched_blocks].last().copied()) {
+            return false;
+        }
         let newly_pinned = self
             .kv_pool
             .count_unpinned_prefix_blocks(&resident[..matched_blocks]);

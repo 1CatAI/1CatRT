@@ -522,3 +522,75 @@ fn prefill_lane_never_drops_checkpoints_when_l1_slots_fill_under_l2_offload() {
     let out_c = rxc.try_recv().unwrap();
     assert_eq!(out_c.cached_tokens, 64);
 }
+
+#[test]
+fn a_burst_of_host_hits_waits_for_restore_slots_instead_of_recomputing() {
+    let kv = PagedKvPool::new(1024, 16, true);
+    let mut sched = ContinuousScheduler::new(kv, 64, 32, 4096, 1024, true, 0, 0, vec![999])
+        .with_hybrid_prefix_cache(65, 27)
+        .with_l2_state_cache(96);
+    let prompt = |n: i32| (1000 * n..1000 * n + 80).collect::<Vec<i32>>();
+    let (mut demotes, mut promotes, mut rxs) = (Vec::new(), Vec::new(), Vec::new());
+    for n in 1..=64 {
+        let (req, rx) = make_req(n as u64, prompt(n), 1);
+        rxs.push(rx);
+        sched.enqueue(req);
+        run_to_completion(&mut sched, &TestTok, &mut demotes, &mut promotes);
+    }
+    assert_eq!(sched.l2_state_metrics().used, 37);
+    let lookups = sched.prefix_cache_lookups();
+    let hits = sched.prefix_cache_hits();
+    // All 32 prefixes are warm on the host, but only 27 can be restored at once.
+    for n in 1..=32 {
+        let (req, rx) = make_req(100 + n as u64, prompt(n), 1);
+        rxs.push(rx);
+        sched.enqueue(req);
+    }
+    run_to_completion(&mut sched, &TestTok, &mut demotes, &mut promotes);
+    assert!(!sched.has_work());
+    assert_eq!(sched.prefix_cache_lookups() - lookups, 32);
+    assert_eq!(sched.prefix_cache_hits() - hits, 32);
+    assert_eq!(promotes.len(), 32);
+    for rx in &mut rxs[64..] {
+        assert_eq!(rx.try_recv().unwrap().cached_tokens, 64);
+    }
+}
+
+#[test]
+fn a_pinned_snapshot_only_blocks_requests_that_need_another_slot() {
+    for with_hicache in [false, true] {
+        let kv = PagedKvPool::new(128, 4, true);
+        let mut sched = ContinuousScheduler::new(kv, 8, 4, 32, 128, true, 0, 0, vec![999])
+            .with_hybrid_prefix_cache(9, 1)
+            .with_l2_state_cache(8);
+        if with_hicache {
+            sched.enable_hicache(64 * 4096, 4096);
+        }
+        let prompt = |n: i32| (n..n + 12).collect::<Vec<i32>>();
+        let (mut demotes, mut promotes, mut rxs) = (Vec::new(), Vec::new(), Vec::new());
+        for (id, n) in [(1, 100), (2, 200)] {
+            let (req, rx) = make_req(id, prompt(n), 1);
+            rxs.push(rx);
+            sched.enqueue(req);
+            run_to_completion(&mut sched, &TestTok, &mut demotes, &mut promotes);
+        }
+        // A full pool with an unpinned victim is usable. Pin it by admitting a GPU hit.
+        let (host, rx) = make_req(3, prompt(100), 1);
+        rxs.push(rx);
+        assert!(sched.can_admit_request(&host));
+        let (gpu, rx) = make_req(4, prompt(200), 1);
+        rxs.push(rx);
+        sched.enqueue(gpu);
+        sched.admit_waiting();
+        assert!(!sched.can_admit_request(&host));
+        let (shared, _shared_rx) = make_req(5, prompt(200), 1);
+        let (cold, _cold_rx) = make_req(6, prompt(300), 1);
+        assert!(sched.can_admit_request(&shared));
+        assert!(sched.can_admit_request(&cold));
+        sched.enqueue(host);
+        run_to_completion(&mut sched, &TestTok, &mut demotes, &mut promotes);
+        assert!(!sched.has_work());
+        assert_eq!(promotes.len(), 1);
+        assert_eq!(rxs[2].try_recv().unwrap().cached_tokens, 8);
+    }
+}
