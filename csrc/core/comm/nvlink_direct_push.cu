@@ -1373,9 +1373,8 @@ static OnecatStatus dispatch_top1x_argmax_impl(OnecatComm comm,
   // route any non-NVLink transport through the system-fenced 32-bit TX path even
   // when ONECAT_ALLOW_PCIE_P2P=1 sets has_nvlink_p2p for the fast collectives.
   const bool fenced_tx =
-      !comm->has_nvlink_p2p ||
-      comm->transport == ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P ||
-      comm->transport == ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED;
+      onecat::detail::top1x_requires_fenced_tx(comm->has_nvlink_p2p,
+                                               comm->transport);
   if (W == 8) {
     if (fenced_tx) {
       onecat::comm::p2p_top1x_argmax_kernel<8, true>

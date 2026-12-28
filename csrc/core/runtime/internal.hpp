@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <mutex>
 
+#include "onecat/comm.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
 
@@ -133,6 +134,15 @@ inline constexpr bool optin_pcie_fast_path(bool all_p2p, bool native_atomic_mesh
                                            bool allow_pcie_p2p) noexcept {
   return (all_p2p && native_atomic_mesh) || dual_island_p2p ||
          (allow_pcie_p2p && all_p2p && !native_atomic_mesh && !dual_island_p2p);
+}
+
+// p2p_top1x_argmax_kernel fences TX on both PCIe transports: PCIe P2P lacks
+// native 16B atomicity even when ONECAT_ALLOW_PCIE_P2P=1 sets has_nvlink_p2p.
+inline constexpr bool top1x_requires_fenced_tx(
+    bool has_nvlink_p2p, OnecatCommTransport transport) noexcept {
+  return !has_nvlink_p2p ||
+         transport == ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P ||
+         transport == ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED;
 }
 
 // Selector for the #2287 SK=16 m8 branch; opt-in skips it and falls through to SK=8.

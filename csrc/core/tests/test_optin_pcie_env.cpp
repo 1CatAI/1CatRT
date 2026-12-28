@@ -163,15 +163,33 @@ int main() {
               "opt-in on must activate only over verified PCIe P2P");
       }
 
-  // fenced_tx stays true on both PCIe transports and is forced on every opt-in activation.
-  auto fenced_tx = [](bool has_nvlink, int transport) {
-    return !has_nvlink || transport == 3 /* PCIE_DIRECT_P2P */ ||
-           transport == 4 /* PCIE_HOST_MAPPED */;
+  // Production fenced_tx predicate: forced on both PCIe transports, including
+  // when the opt-in sets has_nvlink_p2p, and off on NVLink mesh.
+  using onecat::detail::top1x_requires_fenced_tx;
+  struct FenceCase {
+    bool has_nvlink_p2p;
+    OnecatCommTransport transport;
+    bool fenced;
+    const char* msg;
   };
-  CHECK(fenced_tx(false, 3), "baseline PCIE_DIRECT_P2P must be fenced");
-  CHECK(fenced_tx(false, 4), "baseline PCIE_HOST_MAPPED must be fenced");
-  CHECK(!fenced_tx(true, 1), "baseline NVLINK_MESH top1x keeps fast 16B path");
-  CHECK(fenced_tx(true, 3), "opt-in PCIE_DIRECT_P2P must force FENCED_TX=true");
+  const FenceCase kFenceCases[] = {
+      {false, ONECAT_COMM_TRANSPORT_NVLINK_MESH, true,
+       "no opt-in NVLINK_MESH without p2p must be fenced"},
+      {false, ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P, true,
+       "no opt-in PCIE_DIRECT_P2P must be fenced"},
+      {false, ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED, true,
+       "no opt-in PCIE_HOST_MAPPED must be fenced"},
+      {true, ONECAT_COMM_TRANSPORT_NVLINK_MESH, false,
+       "opt-in NVLINK_MESH top1x keeps fast 16B path"},
+      {true, ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P, true,
+       "opt-in PCIE_DIRECT_P2P must force FENCED_TX=true"},
+      {true, ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED, true,
+       "opt-in PCIE_HOST_MAPPED must force FENCED_TX=true"},
+  };
+  for (const auto& c : kFenceCases) {
+    CHECK(top1x_requires_fenced_tx(c.has_nvlink_p2p, c.transport) == c.fenced,
+          c.msg);
+  }
 
   if (g_failures == 0) {
     std::printf("OK: optin_pcie_env (0 failures)\n");
