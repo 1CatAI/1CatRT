@@ -278,6 +278,16 @@ pub trait ModelRunner: Send {
         0
     }
 
+    /// Pre-encodes uncached images into the runner's `VisionEmbedCache` while idle.
+    fn warm_vision_cache(
+        &mut self,
+        _sess: &Session,
+        _vision_inputs: &[VisionStepInput],
+        _stream: OnecatStream,
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Number of speculative MTP draft tokens per round (0 when disabled).
     fn mtp_steps(&self) -> usize {
         0
@@ -427,6 +437,20 @@ pub trait ModelRunner: Send {
     /// acceptance commit and can be piggybacked onto the next `WorkerCmd::MtpRound`.
     fn mtp_sync_launched_in_round(&self) -> bool {
         false
+    }
+
+    /// Runs the post-verify sync of a sampled round as soon as this rank knows the verdict, so the
+    /// coordinator's own sync for that round has nothing left to do. A runner without support does
+    /// nothing here and syncs on the coordinator's word.
+    fn launch_mtp_sync_in_round(
+        &mut self,
+        _sess: &Session,
+        _comm: Option<&Comm>,
+        _graph_cache: &GraphCache,
+        _sync: &MtpSyncInput,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// Consumes the sparse draft distribution `q` recorded during the immediately preceding
@@ -662,6 +686,14 @@ pub fn start_rank_sidecar_prefetch(
 ) {
     if rank == 0 && model_cfg.family == ModelFamily::Qwen4Moe {
         qwen4_moe::start_ple_prefetch_for_pack_dir(pack_dir, pinned_later);
+    }
+}
+
+/// Which tensors of the weight arena the model copies while it loads and then gives back.
+pub fn tensors_freed_after_load(model_cfg: &ModelConfig) -> fn(&str) -> bool {
+    match model_cfg.family {
+        ModelFamily::Mistral5 => mistral5::is_fused_at_load,
+        _ => |_| false,
     }
 }
 

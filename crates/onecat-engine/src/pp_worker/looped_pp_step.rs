@@ -33,7 +33,7 @@ use super::stage_step_spec::{
 use super::stage_worker::{
     PinnedI32Buf, StageAsyncState, StageRankInit, StageRankReply, StageSamplerBufs,
 };
-use super::stage_worker_init::stage_rank_init;
+use super::stage_worker_init::{reset_graph_abort, stage_rank_init};
 use super::wire::{PpStepWire, PpWireFrame, StageStepReply};
 
 pub(super) enum PpStageRunner {
@@ -250,6 +250,7 @@ pub(super) fn looped_stage_rank_init(
             chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: config.repack_qpn2_on_load,
             strict_plan: config.strict_plan,
+            releasable: |_| false,
         };
         let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
         let arena = WeightArena::load_rank(
@@ -353,8 +354,7 @@ pub(super) fn looped_stage_rank_init(
     let mut captured_verify_buckets = Vec::new();
     let mut captured_verify_shapes = Vec::new();
     if plan.enable_cudagraph && !is_pd_prefill && config.mtp_steps > 0 {
-        graph_abort.store(false, Ordering::Release);
-        tp_barrier.wait();
+        reset_graph_abort(graph_abort, tp_barrier);
         for &(vb, vk) in &verify_capture_shapes(config.spec_dynamic) {
             if vb > runner.stage_info().max_batch_cap {
                 continue;
