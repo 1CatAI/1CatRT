@@ -6,6 +6,7 @@
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
+#include "../kernels/attention/prefill_d128_plan.hpp"
 
 #include <cuda_fp16.h>
 
@@ -266,6 +267,21 @@ void speed(OnecatSession s, OnecatStream st, const Case& c, size_t ws_bytes, dou
 
 }  // namespace
 
+// Model different stream SM budgets without requiring several GPUs.
+using onecat::paged_attn_detail::dense_splits;
+static_assert(dense_splits(224, 80, 65536, 40) == 1);
+static_assert(dense_splits(224, 80, 131071, 40) == 1);
+static_assert(dense_splits(224, 80, 131072, 5) == 5);
+static_assert(dense_splits(224, 80, 131072, 4) == 1);
+static_assert(dense_splits(224, 64, 131072, 40) == 2);
+static_assert(dense_splits(224, 56, 131072, 40) == 1);
+static_assert(dense_splits(288, 80, 65536, 3) == 3);
+static_assert(dense_splits(512, 80, 65535, 40) == 1);
+static_assert(dense_splits(512, 80, 65536, 2) == 2);
+static_assert(dense_splits(512, 80, 262144, 5) == 5);
+static_assert(dense_splits(256, 96, 196608, 3) == 3);
+static_assert(dense_splits(256, 96, 196608, 0) == 1);
+
 // Without arguments run exact, int8 and fp16. The longkv checks are opt-in.
 int main(int argc, char** argv) {
   const char* only = argc > 1 ? argv[1] : "";
@@ -299,6 +315,10 @@ int main(int argc, char** argv) {
     check_workspace(1792, 131072, 6);
     check_workspace(2304, 65536, 3);
     check_workspace(2304, 131072, 10);
+    check_workspace(1792, 131072, 5);
+    check_workspace(2304, 131072, 5);
+    check_workspace(2048, 196608, 5);
+    exact(s, st, {2049, 65536, 16, 1, 16, I, 3.87f}, 0, true);
   }
   for (auto codec : {F, I, E}) {
     if (!part("exact")) continue;

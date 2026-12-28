@@ -6,7 +6,7 @@
 // All query heads that share a KV head are rows of one tile, so K and V are read once for
 // the group. A warp owns 16 rows over every key, as in paged_attn_prefill_d128_v5.cuh: each K and
 // V fragment feeds two MMAs, and P needs no barrier across the CTA. Queries that do not fill whole
-// waves of 80 SMs are split along the KV axis, all of them or only their last rows, with a causal
+// waves of SMs are split along the KV axis, all of them or only their last rows, with a causal
 // sliding window as well: 55 tokens are 4 tiles, and 4 SMs took 190 us to read 2,048 keys. Unsplit
 // tiles write the FP16 output themselves and need no workspace.
 
@@ -16,6 +16,8 @@
 #include <type_traits>
 
 #include "paged_attn_common.cuh"
+#include "prefill_d128_plan.hpp"
+#include "comm/nvlink_comm_common.cuh"
 
 namespace {
 
@@ -613,7 +615,9 @@ OnecatStatus try_launch(const OnecatPagedAttnDesc* desc, int cur_dev,
   const bool can_split = desc->workspace != nullptr;
   // Costs are in KV tiles. Query tile t of m_tiles reads about reads(t) of them, and a CTA adds a
   // fixed start and end.
-  constexpr int32_t kSms = 80;
+  int32_t sms = 0;
+  const auto status = onecat::comm::query_stream_sm_count(cur_dev, cu_stream, &sms);
+  if (status != ONECAT_OK) return status;
   constexpr double kFixed = 2.5;
   const double q_tiles = static_cast<double>(desc->max_q_len) / kKeys;
   auto reads = [&](double t) {
@@ -622,46 +626,43 @@ OnecatStatus try_launch(const OnecatPagedAttnDesc* desc, int cur_dev,
   };
   // The first n query tiles unsplit, longest first: full waves even out, then a short one follows.
   auto unsplit = [&](int32_t n) {
-    const int32_t rest = n % kSms;
-    const double even = (n - rest) * reads(0.5 * (n + rest)) / kSms;
-    return std::max(reads(n), even + (rest > 0 ? reads(rest) : 0.0)) + kFixed * ((n + kSms - 1) / kSms);
+    const int32_t rest = n % sms;
+    const double even = (n - rest) * reads(0.5 * (n + rest)) / sms;
+    return std::max(reads(n), even + (rest > 0 ? reads(rest) : 0.0)) + kFixed * ((n + sms - 1) / sms);
   };
   // A long query is too big to split in the workspace and leaves its last wave short, so its first
   // rows may run unsplit in full waves and only the rest is split.
   int32_t whole = 0;
   int32_t split_k = 1;
   double best = unsplit(m_tiles);
-  for (int32_t head = 0; can_split && head < m_tiles; head += kSms) {
+  for (int32_t head = 0; can_split && head < m_tiles; head += sms) {
     const int32_t rest = m_tiles - head;
     const int32_t rest_rows = m_rows - (head << 7);
     const int32_t rest_kv = kv_tiles_of(rest_rows);
     const size_t fit = desc->workspace_bytes / (static_cast<size_t>(rest_rows) * row_bytes);
-    // For long INT8 prefixes, split every query tile if the full partials fit.
-    if (head == 0 && kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD && desc->is_causal &&
-        window == 0 && desc->block_size == 16 &&
-        (desc->max_q_len == 1792 || desc->max_q_len == 2304 || desc->max_q_len == 4096) &&
-        gqa == 16 && desc->num_kv_heads == 1 && desc->max_kv_len >= 65536) {
-      // Q2304 has 288 tiles, so ten splits fill complete waves of 80 SMs.
-      const bool long_kv = desc->max_kv_len >= 131072;
-      int32_t splits = long_kv ? 5 : 2;
-      if (desc->max_q_len == 2304) {
-        splits = long_kv ? 10 : 3;
-      } else if (desc->max_q_len == 1792 && long_kv) {
-        splits = 6;
-      }
-      if (fit >= static_cast<size_t>(splits)) {
-        split_k = splits;
-        break;
-      }
-    }
     const int32_t max_sk =
         std::min(std::min(rest_kv, 40),
                  static_cast<int32_t>(std::min<size_t>(fit, 40u)));
     const double first = head > 0 ? unsplit(head) + 2.0 : 0.0;
+    auto split_cost = [&](int32_t sk) {
+      const double waves = (int64_t{rest} * sk + sms - 1) / sms;
+      return first + waves * ((rest_kv + sk - 1) / sk + kFixed) +
+             (0.05 + rest_rows / 32768.0) * sk;
+    };
+    // Prefer a single dense grid for prefix-dominated work only when CTA
+    // setup and the partial reduction still fit below the unsplit cost.
+    if (head == 0 && kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD && desc->is_causal &&
+        window == 0 && desc->block_size == 16 && m_rows % kRows == 0 &&
+        desc->max_q_len <= desc->max_kv_len / 16) {
+      const int32_t dense = onecat::paged_attn_detail::dense_splits(
+          m_tiles, sms, desc->max_kv_len, max_sk);
+      if (dense > 1 && split_cost(dense) < best) {
+        split_k = dense;
+        break;
+      }
+    }
     for (int32_t sk = 2; sk <= max_sk; ++sk) {
-      const double waves = static_cast<double>((rest * sk + kSms - 1) / kSms);
-      const double cost = first + waves * ((rest_kv + sk - 1) / sk + kFixed) +
-                          (0.05 + rest_rows / 32768.0) * sk;
+      const double cost = split_cost(sk);
       if (cost < best) {
         best = cost;
         whole = head;
