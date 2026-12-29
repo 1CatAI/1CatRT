@@ -42,7 +42,7 @@ pub(crate) async fn telemetry(State(state): State<ServeState>) -> Json<Value> {
     ))
 }
 
-// Keep the public snapshot independent of the deployment paths in Studio status.
+// Select individual fields so Studio paths and request data stay out of the snapshot.
 fn snapshot(model: &str, st: &EngineStats, ops: &OpsState) -> Value {
     let (_, status) = health_status(ops);
     json!({
@@ -73,6 +73,21 @@ mod tests {
     use super::*;
     use crate::metrics::ServeMetrics;
     use std::sync::Arc;
+
+    #[test]
+    fn snapshot_distinguishes_a_sleeping_engine_from_an_unavailable_one() {
+        let ops = OpsState::new(Default::default(), Arc::new(ServeMetrics::new()));
+        ops.set_sleeping(true);
+        let stats = EngineStats::default();
+        let body = snapshot("test-model", &stats, &ops);
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["sleeping"], true);
+        ops.set_engine_unavailable(true);
+        assert_eq!(
+            snapshot("test-model", &stats, &ops)["status"],
+            "unavailable"
+        );
+    }
 
     #[test]
     fn snapshot_separates_engine_work_from_http_usage() {
