@@ -27,23 +27,14 @@ using onecat::sm70::check_kernel_launch;
 constexpr int kRates = 5;
 constexpr int kSgBits[kRates] = {64, 72, 80, 88, 96};
 __device__ __constant__ int dSgBits[kRates] = {64, 72, 80, 88, 96};
-
-__device__ __forceinline__ int width_at(int rate_id, int col) {
-  if (rate_id == 0) return 2;
-  if (rate_id == 4) return 3;
-  if (rate_id == 2) return (col & 1) ? 3 : 2;
-  if (rate_id == 3) return ((col & 3) == 0) ? 2 : 3;
-  // rtr2p25: (2,2,2,3)
-  return ((col & 3) == 3) ? 3 : 2;
-}
-
-__device__ __forceinline__ int sg_bit_offset(int rate_id, int col) {
-  int total = 0;
-  for (int j = 0; j < 32; ++j) total += width_at(rate_id, j);
-  int end = 0;
-  for (int j = 0; j <= col; ++j) end += width_at(rate_id, j);
-  return total - end;
-}
+// Precomputed reversed intra-SG bit offsets for all 5 rates (32 columns each).
+__device__ __constant__ int dSgOff[kRates][32] = {
+    {62, 60, 58, 56, 54, 52, 50, 48, 46, 44, 42, 40, 38, 36, 34, 32, 30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0},
+    {70, 68, 66, 63, 61, 59, 57, 54, 52, 50, 48, 45, 43, 41, 39, 36, 34, 32, 30, 27, 25, 23, 21, 18, 16, 14, 12, 9, 7, 5, 3, 0},
+    {78, 75, 73, 70, 68, 65, 63, 60, 58, 55, 53, 50, 48, 45, 43, 40, 38, 35, 33, 30, 28, 25, 23, 20, 18, 15, 13, 10, 8, 5, 3, 0},
+    {86, 83, 80, 77, 75, 72, 69, 66, 64, 61, 58, 55, 53, 50, 47, 44, 42, 39, 36, 33, 31, 28, 25, 22, 20, 17, 14, 11, 9, 6, 3, 0},
+    {93, 90, 87, 84, 81, 78, 75, 72, 69, 66, 63, 60, 57, 54, 51, 48, 45, 42, 39, 36, 33, 30, 27, 24, 21, 18, 15, 12, 9, 6, 3, 0},
+};
 
 __device__ __forceinline__ float clamped_relu2(float xf, float limit) {
   if (isnan(xf)) return xf;
@@ -575,6 +566,7 @@ __global__ __launch_bounds__(128, 4) void trellis_matmul_kernel(
   const float sc = __half2float(scales[static_cast<size_t>(e) * N + n]);
   const uint32_t* e_codes = codes + (static_cast<size_t>(e) * N + n) * words_per_row;
   const int sg_bits = dSgBits[rate_id];
+  const int* offs = dSgOff[rate_id];
   for (int si = 0; si < cnt; ++si) {
     const int slot = __ldg(perm + beg + si);
     const half* x = act + static_cast<size_t>(slot) * K;
@@ -583,16 +575,16 @@ __global__ __launch_bounds__(128, 4) void trellis_matmul_kernel(
       const int base = k_bit_offset + (K / 32 - 1 - sg) * sg_bits;
       const half* xs = x + sg * 32;
       for (int c = 0; c < 32; ++c) {
-        const int bp = base + sg_bit_offset(rate_id, c);
+        const int bp = base + offs[c];
         const int wi = bp >> 5, sh = bp & 31;
         uint64_t bits = e_codes[wi];
         if (sh + 12 > 32 && wi + 1 < words_per_row) {
           bits |= static_cast<uint64_t>(e_codes[wi + 1]) << 32;
         }
-        const float wv = s_lut[(bits >> sh) & 0xFFFu] * sc;
-        acc += wv * __half2float(xs[c]);
+        acc += s_lut[(bits >> sh) & 0xFFFu] * __half2float(xs[c]);
       }
     }
+    acc *= sc;
     if constexpr (IsW1) {
       static_cast<half*>(out)[static_cast<size_t>(slot) * N + n] =
           __float2half_rn(clamped_relu2(__half2float(__float2half_rn(acc)), clamp_limit));
