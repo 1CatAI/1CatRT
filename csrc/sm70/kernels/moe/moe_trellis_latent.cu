@@ -1302,7 +1302,3 @@ extern "C" OnecatStatus onecat_moe_trellis_qpn_prepack(
       static_cast<half*>(desc->dst_w2_scales), E, H, w2_words);
   return check_kernel_launch("trellis_prepack_kernel(w2)");
 }
-
-
-
-
