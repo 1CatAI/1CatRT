@@ -286,6 +286,8 @@ impl MuseGlimmerRank {
             Some((v, scratch_bytes, weight_bytes)) => (Some(v), scratch_bytes, weight_bytes),
             None => (None, 0, 0),
         };
+        // K8V4 is global-only: SWA rings / drafter KV stay on the FP16 aux codec.
+        let aux_codec = plan.kv_codec.aux_swa_codec();
         let mut dflash2 = if let Some(ref dm) = df_meta {
             Some(SharedDFlash2Engine::init_without_kv_with_rope(
                 sess,
@@ -299,7 +301,7 @@ impl MuseGlimmerRank {
                     rope_theta: meta.rope_theta,
                     tp_size: tp,
                     rank,
-                    kv_codec: plan.kv_codec,
+                    kv_codec: aux_codec,
                     block_size: block_size as i32,
                     total_kv_blocks: 0,
                     max_pos,
@@ -429,7 +431,7 @@ impl MuseGlimmerRank {
                 block_size,
                 local_kv_heads as usize,
                 head_dim as usize,
-                plan.kv_codec,
+                aux_codec,
                 usable_state_slots + 1 + num_prefix_state_slots,
                 usable_state_slots as i32,
                 (usable_state_slots + 1) as i32,
@@ -458,7 +460,7 @@ impl MuseGlimmerRank {
                     dm,
                     tp,
                     block_size,
-                    plan.kv_codec,
+                    aux_codec,
                     ring_total,
                     df_tail_blocks,
                     stream,

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "kernels/common/core_common.cuh"
+#include "k8v4_codec.cuh"
 #include "tq4_nc_common.cuh"
 
 #include <algorithm>
@@ -212,11 +213,12 @@ static __device__ __forceinline__ float row_reduce_sum_8(float val) {
 }
 
 template <int kHeadDim, int kDChunk, OnecatKvCodec kCodec, int kThreads = 256,
-          bool kBurst4 = true>
+          bool kBurst4 = true, bool kIsV = false>
 static __device__ __forceinline__ void load_kv_chunk_to_smem(
     __half* __restrict__ s_kv, const void* __restrict__ cache,
     const int64_t* __restrict__ s_slot_head,
-    const uint8_t* __restrict__ s_valid, int32_t d_base, int32_t tid) {
+    const uint8_t* __restrict__ s_valid, int32_t d_base, int32_t tid,
+    const void* __restrict__ scales = nullptr) {
   constexpr int32_t kCols8 = kDChunk / 8;
   constexpr int32_t kTotal8 = 32 * kCols8;  // 256 (D=64) or 512 (D>=128)
 
@@ -411,6 +413,61 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
       store_row(r2, v2, raw2);
       store_row(r3, v3, raw3);
       return;
+    } else if constexpr (kCodec == ONECAT_KV_K8V4) {
+      const bool v0 = (s_valid[r0] != 0u);
+      const bool v1 = (s_valid[r1] != 0u);
+      const bool v2 = (s_valid[r2] != 0u);
+      const bool v3 = (s_valid[r3] != 0u);
+      const uint2 z2 = make_uint2(0u, 0u);
+      auto store_row_k8v4 = [&](int32_t r, bool vld) {
+        __half* d = s_kv + r * 128;
+        uint2 lo = z2, hi = z2;
+        if (vld) {
+          const int64_t shi = s_slot_head[r];
+          if constexpr (kIsV) {
+            const float2 p0 = onecat::k8v4::k8v4_load_v2_f32(
+                cache, scales, shi, col_off, kHeadDim);
+            const float2 p1 = onecat::k8v4::k8v4_load_v2_f32(
+                cache, scales, shi, col_off + 2, kHeadDim);
+            const float2 p2 = onecat::k8v4::k8v4_load_v2_f32(
+                cache, scales, shi, col_off + 4, kHeadDim);
+            const float2 p3 = onecat::k8v4::k8v4_load_v2_f32(
+                cache, scales, shi, col_off + 6, kHeadDim);
+            const half2 h0 = __floats2half2_rn(p0.x, p0.y);
+            const half2 h1 = __floats2half2_rn(p1.x, p1.y);
+            const half2 h2 = __floats2half2_rn(p2.x, p2.y);
+            const half2 h3 = __floats2half2_rn(p3.x, p3.y);
+            lo = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
+                            *reinterpret_cast<const uint32_t*>(&h1));
+            hi = make_uint2(*reinterpret_cast<const uint32_t*>(&h2),
+                            *reinterpret_cast<const uint32_t*>(&h3));
+          } else {
+            const float2 p0 = onecat::k8v4::k8v4_load_k2_f32(
+                cache, scales, shi, col_off, kHeadDim);
+            const float2 p1 = onecat::k8v4::k8v4_load_k2_f32(
+                cache, scales, shi, col_off + 2, kHeadDim);
+            const float2 p2 = onecat::k8v4::k8v4_load_k2_f32(
+                cache, scales, shi, col_off + 4, kHeadDim);
+            const float2 p3 = onecat::k8v4::k8v4_load_k2_f32(
+                cache, scales, shi, col_off + 6, kHeadDim);
+            const half2 h0 = __floats2half2_rn(p0.x, p0.y);
+            const half2 h1 = __floats2half2_rn(p1.x, p1.y);
+            const half2 h2 = __floats2half2_rn(p2.x, p2.y);
+            const half2 h3 = __floats2half2_rn(p3.x, p3.y);
+            lo = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
+                            *reinterpret_cast<const uint32_t*>(&h1));
+            hi = make_uint2(*reinterpret_cast<const uint32_t*>(&h2),
+                            *reinterpret_cast<const uint32_t*>(&h3));
+          }
+        }
+        *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 0) * 4) = lo;
+        *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 1) * 4) = hi;
+      };
+      store_row_k8v4(r0, v0);
+      store_row_k8v4(r1, v1);
+      store_row_k8v4(r2, v2);
+      store_row_k8v4(r3, v3);
+      return;
     } else {
       const bool v0 = (s_valid[r0] != 0u);
       const bool v1 = (s_valid[r1] != 0u);
@@ -504,6 +561,49 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
                             int8x2_to_half2_div128(raw.x, 0x4342u));
           u_hi = make_uint2(int8x2_to_half2_div128(raw.y, 0x4140u),
                             int8x2_to_half2_div128(raw.y, 0x4342u));
+        } else if constexpr (kCodec == ONECAT_KV_K8V4) {
+          const int32_t d0 = d_base + c8 * 8;
+          const int64_t shi = s_slot_head[row];
+          const half2 h01 = __floats2half2_rn(
+              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0,
+                                                    kHeadDim)
+                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0,
+                                                   kHeadDim),
+              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0 + 1,
+                                                   kHeadDim)
+                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0 + 1,
+                                                   kHeadDim));
+          const half2 h23 = __floats2half2_rn(
+              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0 + 2,
+                                                   kHeadDim)
+                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0 + 2,
+                                                   kHeadDim),
+              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0 + 3,
+                                                   kHeadDim)
+                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0 + 3,
+                                                   kHeadDim));
+          const half2 h45 = __floats2half2_rn(
+              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0 + 4,
+                                                   kHeadDim)
+                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0 + 4,
+                                                   kHeadDim),
+              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0 + 5,
+                                                   kHeadDim)
+                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0 + 5,
+                                                   kHeadDim));
+          const half2 h67 = __floats2half2_rn(
+              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0 + 6,
+                                                   kHeadDim)
+                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0 + 6,
+                                                   kHeadDim),
+              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0 + 7,
+                                                   kHeadDim)
+                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0 + 7,
+                                                   kHeadDim));
+          u_lo = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                            *reinterpret_cast<const uint32_t*>(&h23));
+          u_hi = make_uint2(*reinterpret_cast<const uint32_t*>(&h45),
+                            *reinterpret_cast<const uint32_t*>(&h67));
         } else {
           const uint8_t* ptr = static_cast<const uint8_t*>(cache) + elem_off;
           const uint2 raw = __ldcs(reinterpret_cast<const uint2*>(ptr));
