@@ -400,6 +400,10 @@ impl GlmLoopRank {
         let d_kv_copy_dst = sess.alloc_buffer(kv_copy_cap * 4)?;
         let h_kv_copy_src = PinnedBuf::zeroed(kv_copy_cap)?;
         let h_kv_copy_dst = PinnedBuf::zeroed(kv_copy_cap)?;
+        let d_df_copy_src = sess.alloc_buffer(kv_copy_cap * 4)?;
+        let d_df_copy_dst = sess.alloc_buffer(kv_copy_cap * 4)?;
+        let h_df_copy_src = PinnedBuf::zeroed(kv_copy_cap)?;
+        let h_df_copy_dst = PinnedBuf::zeroed(kv_copy_cap)?;
 
         let step_io_cfg = StepStagingConfig {
             max_step_tokens,
@@ -449,6 +453,7 @@ impl GlmLoopRank {
                     max_batch,
                     max_blocks_per_seq_cap,
                     dummy_kv_block: 0,
+                    draft_d2h_slots: usable_state_slots,
                     dummy_gdn_slot: dummy_state_slot,
                     phys_dummy_gdn_slot: dummy_state_slot,
                     df_max_batch,
@@ -690,6 +695,10 @@ impl GlmLoopRank {
             d_kv_copy_dst,
             h_kv_copy_src,
             h_kv_copy_dst,
+            d_df_copy_src,
+            d_df_copy_dst,
+            h_df_copy_src,
+            h_df_copy_dst,
             d_hidden,
             d_normed,
             d_block_out,

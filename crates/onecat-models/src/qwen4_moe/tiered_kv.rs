@@ -277,21 +277,20 @@ fn prefill_read_slots(local: usize, common_blocks: usize, dcp: usize, writes: us
 /// How many queries of a prompt pass one sparse attention call may take so that every page they read
 /// has one of the `avail_read` hot slots; `None` when the whole pass fits in one call.
 ///
-/// A sequence never reads more pages than it has blocks, however many queries read them. Only
-/// `queries * topk` would cut a pass over a short conversation into dozens of calls. `kv_blocks` is the
-/// longest sequence's; its blocks are counted as if one DCP rank held them all.
+/// A sequence never reads more pages than it has, however many queries read them. Only
+/// `queries * topk` would cut a pass over a conversation into dozens of calls. `all_pages` are those
+/// of all sequences on the DCP rank that holds the most, `longest_pages` those of one sequence.
 fn prefill_sub_queries(
     avail_read: usize,
     topk: usize,
-    num_seqs: usize,
     num_tokens: usize,
-    kv_blocks: usize,
+    (all_pages, longest_pages): (usize, usize),
 ) -> Option<usize> {
     let raw_sub = (avail_read / topk.max(1)).max(1);
-    if num_tokens <= raw_sub || num_seqs * kv_blocks <= avail_read {
+    if num_tokens <= raw_sub || all_pages <= avail_read {
         return None;
     }
-    if kv_blocks <= avail_read {
+    if longest_pages <= avail_read {
         return Some(num_tokens);
     }
     Some(if raw_sub >= 64 {
@@ -476,13 +475,11 @@ impl Qwen4ExecView<'_> {
             ((num_tokens as usize) / blk_sz + (num_seqs as usize) * 2).div_ceil(dcp) + 16;
         let avail_read = prefill_read_slots(part_hot, tkv.prefill_block_limit(), dcp, write_pages);
         let topk_num = sh.qsa_topk_num_pages.max(1) as usize;
-        let kv_blocks = (max_kv_len.max(1) as usize).div_ceil(blk_sz);
         let Some(safe_sub_q) = prefill_sub_queries(
             avail_read,
             topk_num,
-            num_seqs as usize,
             num_tokens as usize,
-            kv_blocks,
+            sc_tkv.seq_pages(),
         ) else {
             return Ok(None);
         };

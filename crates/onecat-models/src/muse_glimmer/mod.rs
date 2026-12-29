@@ -29,8 +29,8 @@ use tracing::info;
 
 use crate::LinearWeight;
 use crate::blocks::dflash2::{
-    DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, SharedDFlash2Engine,
-    detect_dflash2_meta,
+    DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, RopeTableKey,
+    SharedDFlash2Engine, SharedDFlash2Rope, detect_dflash2_meta,
 };
 use crate::blocks::{
     ForwardOutcome, LmHeadConfig, LmHeadWeight, PagedKvArena, StepCancelContext, StepDeviceStaging,
@@ -146,9 +146,9 @@ impl MuseGlimmerRank {
                     *global_scale *= mult;
                     true
                 }
-                // `pack_muse_glimmer` folds `output_multiplier` into dense FP16 `lm_head.weight`
-                // so both target logits and DFlash-2 `SpecCandidateSelector` (QPN8 top-K) see
-                // identically scaled logits with zero extra runtime scaling launch.
+                // `pack_muse_glimmer` folds `output_multiplier` into dense FP16 `lm_head.weight`,
+                // so target logits need no scaling launch of their own. The DFlash-2 selector reads
+                // the same head and follows its scale (`follow_head_scale`).
                 LinearWeight::Fp16 { .. } => true,
                 _ => false,
             }
@@ -233,7 +233,7 @@ impl MuseGlimmerRank {
             .max_context
             .max(4096)
             .min(model_cfg.max_position_embeddings.max(4096));
-        let cos_sin_cache = sess.alloc_buffer(max_pos * (head_dim as usize) * 4)?;
+        let cos_sin_cache = Arc::new(sess.alloc_buffer(max_pos * (head_dim as usize) * 4)?);
         ops_attention::rope_init_fp64_cache(
             DeviceMutPtr::from_buf(&cos_sin_cache),
             max_pos as i32,
@@ -283,7 +283,7 @@ impl MuseGlimmerRank {
             None => (None, 0, 0),
         };
         let mut dflash2 = if let Some(ref dm) = df_meta {
-            Some(SharedDFlash2Engine::init_without_kv(
+            Some(SharedDFlash2Engine::init_without_kv_with_rope(
                 sess,
                 &arena,
                 dm,
@@ -303,6 +303,7 @@ impl MuseGlimmerRank {
                     max_batch,
                     max_blocks_per_seq_cap: 1,
                     dummy_kv_block: 0,
+                    draft_d2h_slots: 0,
                     dummy_gdn_slot: 0,
                     phys_dummy_gdn_slot: 0,
                     df_max_batch,
@@ -312,10 +313,26 @@ impl MuseGlimmerRank {
                     draft_head_mode: DFlash2DraftHeadMode::QpnOrCertify,
                 },
                 stream,
+                Some(SharedDFlash2Rope {
+                    buffer: Arc::clone(&cos_sin_cache),
+                    key: RopeTableKey::new(
+                        sess.device_id(),
+                        max_pos,
+                        head_dim,
+                        meta.rope_theta,
+                        1.0,
+                    ),
+                }),
             )?)
         } else {
             None
         };
+        if lm_head_scaled_in_weight
+            && let Some(df) = dflash2.as_mut()
+            && let Some(selector) = df.candidate_selector.as_mut()
+        {
+            selector.follow_head_scale(mult);
+        }
         ops_mem::stream_sync(stream)?;
 
         let live_budget = budget::resolve_live_kv_and_swa_budget(
@@ -564,12 +581,30 @@ impl MuseGlimmerRank {
             0,
             stream,
         )?;
+        self.finish_exact_logits(num_rows, run_local_argmax, stream)
+    }
+
+    /// The part of `project_exact_logits` behind the projection.
+    pub(super) fn finish_exact_logits(
+        &self,
+        num_rows: i32,
+        run_local_argmax: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
         self.lm_head.apply_softcap_mask_and_local_argmax(
             num_rows,
             self.shared.meta.final_logit_softcapping,
             run_local_argmax,
             stream,
         )
+    }
+
+    /// Whether `run_verify_greedy_argmax` leaves in `d_logits` what `project_exact_logits` would
+    /// project for the same rows.
+    pub(super) fn greedy_head_projects_exactly(&self) -> bool {
+        let mult = self.shared.meta.output_multiplier;
+        let unscaled = !self.lm_head_scaled_in_weight && (mult - 1.0).abs() > 1e-6 && mult > 0.0;
+        !unscaled && self.lm_head.qpn4_draft().is_none() && self.lm_head.qpn8_target().is_none()
     }
 
     #[inline]

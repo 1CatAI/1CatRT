@@ -13,6 +13,7 @@ mod dp_commit;
 pub mod dp_coordinator;
 pub mod dp_policy;
 mod dp_step_builder;
+mod dp_tiering;
 mod lane;
 mod loop_guard;
 mod pd_handoff;
@@ -484,6 +485,7 @@ impl ContinuousScheduler {
             HybridCheckpointLevelKind::Chunked => HybridCheckpointLevel::Chunked,
         };
         self.short_prompt_chunking = cfg.short_prompt_chunking;
+        self.policy.set_interactive_pp(cfg.interactive_pp);
         self = self
             .with_radix_eviction_policy(evict)
             .with_hybrid_checkpoint_level(level);
@@ -1282,7 +1284,9 @@ impl ContinuousScheduler {
             } else if mixed && !self.decoders_fit() {
                 self.policy.clear_prefill_turn();
             }
-            let budget = self.policy.prefill_budget(self.prefill_chunk, mixed);
+            let budget =
+                self.policy
+                    .prefill_budget_for_running(self.prefill_chunk, mixed, &self.running);
             if let Some(step) = self.build_prefill_step(budget) {
                 let produces_output = step.seqs.iter().any(|s| s.produces_output);
                 let active_decoders = self.running.iter().filter(|s| !s.is_prefilling()).count();
@@ -1337,6 +1341,8 @@ pub(super) fn pack_block_tables(rows: &[Vec<i32>], max_blocks: usize) -> Vec<i32
     flat
 }
 
+#[cfg(test)]
+mod dp_fairness_tests;
 #[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]

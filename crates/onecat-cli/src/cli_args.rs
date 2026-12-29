@@ -14,6 +14,9 @@ use onecat_plan::{
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
 #[derive(Args, Debug, Clone)]
 pub(crate) struct SchedulerCliArgs {
+    /// Short PP coalescing deadline and bounded prefill bursts for interactive serving.
+    #[arg(long)]
+    pub(crate) interactive_pp: bool,
     /// Waiting-queue scheduling policy: `lpm` (Longest Prefix Match, default) or `fcfs`.
     #[arg(long, default_value = "lpm")]
     pub(crate) schedule_policy: String,
@@ -96,6 +99,7 @@ impl SchedulerCliArgs {
         // `--hicache-gb 0` explicitly disables ALL L2 offload (both KV and prefix state).
         let auto_l2_state_pool = !matches!(hicache_gb, Some(v) if v <= 0.0);
         let cfg = SchedulerPolicyConfig {
+            interactive_pp: self.interactive_pp,
             schedule_policy: SchedulePolicyKind::parse_str(&self.schedule_policy)?,
             radix_eviction_policy: RadixEvictionPolicyKind::parse_str(&self.radix_eviction_policy)?,
             hybrid_checkpoints_level: HybridCheckpointLevelKind::parse_str(
@@ -165,6 +169,38 @@ impl BenchPrefixMode {
         match self {
             Self::Cold => "cold",
             Self::Warm => "warm",
+        }
+    }
+}
+
+/// Optional native GPU AudioTower & external ASR/TTS bridge CLI flags for `onecat serve`.
+#[derive(Args, Debug, Clone)]
+pub(crate) struct AudioCliArgs {
+    /// Optional external ASR bridge URL for `/v1/realtime` audio transcription (OpenAI `/v1/audio/transcriptions`).
+    #[arg(long)]
+    pub(crate) audio_asr_url: Option<String>,
+    /// Optional external TTS bridge URL for `/v1/realtime` audio output (OpenAI `/v1/audio/speech`).
+    #[arg(long)]
+    pub(crate) audio_tts_url: Option<String>,
+    /// Local Whisper encoder/decoder checkpoint directory for native GPU `AudioTower`.
+    #[arg(long)]
+    pub(crate) audio_whisper_dir: Option<PathBuf>,
+    /// Local Ultravox audio-to-LLM projector checkpoint directory for native GPU `AudioTower`.
+    #[arg(long)]
+    pub(crate) audio_projector_dir: Option<PathBuf>,
+    /// CUDA device ordinal for the dedicated GPU `AudioTower` worker (default: last engine device).
+    #[arg(long)]
+    pub(crate) audio_device: Option<i32>,
+}
+
+impl AudioCliArgs {
+    pub(crate) fn into_bridge_config(self) -> onecat_serve::realtime_audio::AudioBridgeConfig {
+        onecat_serve::realtime_audio::AudioBridgeConfig {
+            asr_url: self.audio_asr_url.filter(|s| !s.trim().is_empty()),
+            tts_url: self.audio_tts_url.filter(|s| !s.trim().is_empty()),
+            whisper_dir: self.audio_whisper_dir,
+            projector_dir: self.audio_projector_dir,
+            audio_device_id: self.audio_device,
         }
     }
 }
@@ -557,6 +593,8 @@ pub(crate) enum Commands {
         /// CORS `Access-Control-Allow-Origin` header value (default: `*`; pass `none` to disable).
         #[arg(long)]
         cors_allow_origin: Option<String>,
+        #[command(flatten)]
+        audio: Box<AudioCliArgs>,
         /// Maximum HTTP request body size in MiB (default: 32).
         #[arg(long, default_value_t = 32)]
         max_body_mb: usize,

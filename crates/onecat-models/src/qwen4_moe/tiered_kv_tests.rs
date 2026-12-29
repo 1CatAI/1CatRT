@@ -54,15 +54,15 @@ const TOPK: usize = 129;
 
 #[test]
 fn a_prompt_whose_blocks_all_fit_is_read_in_one_call() {
-    assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 2_048, 650), None);
-    assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 2_048, AVAIL), None);
-    assert_eq!(prefill_sub_queries(AVAIL, TOPK, 4, 2_048, 1_700), None);
+    for pages in [(650, 650), (AVAIL, AVAIL), (4 * 1_700, 1_700)] {
+        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 2_048, pages), None);
+    }
 }
 
 #[test]
 fn prompts_that_fit_alone_but_not_together_are_read_one_by_one() {
     assert_eq!(
-        prefill_sub_queries(AVAIL, TOPK, 4, 2_048, 1_800),
+        prefill_sub_queries(AVAIL, TOPK, 2_048, (4 * 1_800, 1_800)),
         Some(2_048)
     );
 }
@@ -70,19 +70,19 @@ fn prompts_that_fit_alone_but_not_together_are_read_one_by_one() {
 #[test]
 fn a_longer_prompt_is_cut_so_that_its_queries_fit() {
     for (avail, topk) in [(AVAIL, TOPK), (40_000, TOPK), (1_000, TOPK), (6_887, 33)] {
-        let n = prefill_sub_queries(avail, topk, 1, 4_096, avail + 1).unwrap();
+        let n = prefill_sub_queries(avail, topk, 4_096, (avail + 1, avail + 1)).unwrap();
         assert!((1..=256).contains(&n) && n * topk <= avail, "{n} queries");
     }
-    assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 48, 60_000), None);
+    assert_eq!(prefill_sub_queries(AVAIL, TOPK, 48, (60_000, 60_000)), None);
 }
 
 #[test]
 fn dcp_peers_split_the_same_queries_even_at_the_single_call_boundary() {
     // DCP2, one 4096-token pass reserves 145 slots per rank for writes.
     for (lo, hi, width) in [(16_397, 16_687, 64), (24_662, 24_952, 128)] {
-        let split = |local, common, blocks| {
+        let split = |local, common, pages| {
             let read = prefill_read_slots(local, common, 2, 145);
-            prefill_sub_queries(read, TOPK, 1, 4096, blocks)
+            prefill_sub_queries(read, TOPK, 4096, (pages, pages))
         };
         assert_eq!(split(hi, 2 * hi, 32_768), Some(width + 64));
         for local in [lo, hi] {
