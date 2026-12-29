@@ -4,7 +4,6 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv.
 
 #include "onecat/ops_moe.h"
-#include "onecat/runtime.h"
 #include "onecat/types.h"
 
 #include <cuda_fp16.h>

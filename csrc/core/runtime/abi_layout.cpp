@@ -6,7 +6,7 @@
 
 #include "onecat/comm.h"
 #include "onecat/compiled_runner.h"
-#include "onecat/ops.h"
+#include "onecat/ops.h"  // IWYU pragma: keep (umbrella: descriptor types for every op header)
 #include "onecat/runtime.h"
 #include "onecat/types.h"
 

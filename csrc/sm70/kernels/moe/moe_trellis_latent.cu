@@ -10,7 +10,7 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv. Zero cudaMalloc / host sync.
 // lmem == 0B, regs <= 128.
 
-#include "moe_fused_common.cuh"
+#include "kernels/common/core_common.cuh"
 
 #include <algorithm>
 #include <cstdint>
