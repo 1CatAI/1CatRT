@@ -32,13 +32,13 @@ feat(mistral5): support LookAtMyQuant 32GB trellis experts and MTP3 on SM70 TP4
 
 ### Scope and diff
 
-- Base used for inventory: merge-base with `upstream/main` at
-  `c1029c3322998965e2259350ede49896ead275e6`.
-- Head: `feat` (functional Nano/LAMQ delta starts at `b1fbc0e3ea`; doc/metadata
-  follow-ups are on top of it).
-- The local `upstream/main` ref is newer (`f992ae1a1d`), so **rebase onto current
-  `upstream/main` and refresh this evidence before opening the PR**.
-- 17 Nano/LAMQ commits, 24 files, `+3929 / -205`.
+- PR branch: `pr/mistral5-lamq-trellis` on `alihoowayne/1CatRT`, rebased onto
+  `upstream/main` at `52387981e00a6bc56c6c2be0b5b3ed14a910f4b5`.
+- Delta: 17 functional Nano/LAMQ commits plus PR/documentation commits on top;
+  25 files, approximately `+4.1k / -205` (see `git diff --stat upstream/main...HEAD`).
+- Commit hashes in the inventory below are the original `feat` source commits
+  before cherry-pick/rebase; use `git log upstream/main..HEAD` for the current
+  PR branch hashes.
 - Excluded from PR scope (local tooling only):
   `5c814b8d7f` (local sync/tooling restore) and `5d597358a3` (local agent skills).
 
@@ -125,7 +125,11 @@ power limit.
 - Full 30B, 95B, and multi-agent benchmark reruns must be performed on the
   rebased PR head before merge.
 
-## Commit Inventory (Nano/LAMQ delta, 17 commits)
+## Commit Inventory (Nano/LAMQ source delta, 17 functional commits)
+
+> The PR branch has these commits cherry-picked and rebased onto current
+> `upstream/main`; the hashes below identify the original `feat` source commits.
+> Run `git log --oneline upstream/main..HEAD` on the PR branch for current SHAs.
 
 | Commit | Work |
 | --- | --- |
@@ -159,9 +163,9 @@ Those are not duplicated by this PR.
 
 ## Unverified Scope & Follow-up Gaps
 
-- Rebase onto latest `upstream/main`; re-run CTest/Rust tests/hygiene/PTX audit
-  on the final commit with idle GPUs at default 300 W, and update commit SHAs
-  and verification numbers above.
+- Re-run CTest/Rust tests/hygiene/PTX audit on the rebased PR branch with idle
+  GPUs at default 300 W, and update verification numbers above. The recorded
+  69/69 CTest result was captured on the pre-rebase `feat` tree.
 - TP1/TP2/TP8 trellis execution, non-SM70 GPUs, and other sequence/topology
   combinations were not validated in this pass.
 - No quantitative quality comparison between LAMQ 32GB and official MXFP4
