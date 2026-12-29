@@ -652,6 +652,129 @@ __global__ __launch_bounds__(512, 2) void trellis_matmul_kernel(
   }
 }
 
+template <bool IsW1>
+__global__ __launch_bounds__(256, 2) void trellis_matmul_tiled_kernel(
+    const uint32_t* __restrict__ codes, const half* __restrict__ scales,
+    const half* __restrict__ lut, const half* __restrict__ act, void* __restrict__ out,
+    const int32_t* __restrict__ perm, const int32_t* __restrict__ gids,
+    const int32_t* __restrict__ goff, int N, int K, int rate_id, int words_per_row,
+    int k_bit_offset, float clamp_limit, int top_k) {
+  constexpr int BM = 32;
+  constexpr int BN = 32;
+  constexpr int kWStride = 34;
+  constexpr int kAStride = 36;
+  __shared__ half s_lut[4096];
+  __shared__ half s_w[2][BN * kWStride];
+  __shared__ half s_a[2][BM * kAStride];
+  __shared__ int s_slot[BM];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int n_base = static_cast<int>(blockIdx.x) * BN;
+  const int grp = static_cast<int>(blockIdx.y);
+  const half* rate_lut = lut + static_cast<size_t>(rate_id) * 4096;
+  for (int i = tid; i < 4096; i += 256) s_lut[i] = rate_lut[i];
+  __syncthreads();
+  const int beg = __ldg(goff + grp);
+  const int cnt = __ldg(goff + grp + 1) - beg;
+  if (cnt <= 0) return;
+  const int e = __ldg(gids + grp);
+  const int sg_bits = dSgBits[rate_id];
+  const int sg_count = K >> 5;
+  const int wrow = tid >> 3;
+  const int wcol0 = (tid & 7) * 4;
+  const int cslot = tid >> 3;
+  const int cbase = (tid & 7) * 4;
+  const int n_w = n_base + wrow;
+  const uint32_t* e_codes =
+      (n_w < N) ? codes + (static_cast<size_t>(e) * N + n_w) * words_per_row : nullptr;
+  int offv[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) offv[q] = dSgOff[rate_id][wcol0 + q];
+  float scq[4];
+  bool rowok[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const int nr = n_base + cbase + q;
+    rowok[q] = nr < N;
+    scq[q] = rowok[q]
+                 ? __half2float(__ldg(scales + static_cast<size_t>(e) * N + nr))
+                 : 0.0f;
+  }
+  for (int si0 = 0; si0 < cnt; si0 += BM) {
+    const int ns = min(BM, cnt - si0);
+    if (tid < ns) s_slot[tid] = __ldg(perm + beg + si0 + tid);
+    __syncthreads();
+    const bool active = cslot < ns;
+    const int my_slot = active ? s_slot[cslot] : 0;
+    const int arow = active ? (IsW1 ? (my_slot / top_k) : my_slot) : 0;
+    const half* ax_base = act + static_cast<size_t>(arow) * K + cbase;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    int base = k_bit_offset + (sg_count - 1) * sg_bits;
+    for (int sg = 0; sg < sg_count; ++sg) {
+      const int buf = sg & 1;
+      if (n_w < N) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          const int bpv = base + offv[q];
+          const int wi = bpv >> 5, sh = bpv & 31;
+          const uint32_t hi = (wi + 1 < words_per_row) ? e_codes[wi + 1] : 0u;
+          const uint64_t bits = e_codes[wi] | (static_cast<uint64_t>(hi) << 32);
+          s_w[buf][wrow * kWStride + wcol0 + q] =
+              __float2half(__half2float(s_lut[(bits >> sh) & 0xFFFu]));
+        }
+      } else {
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+          s_w[buf][wrow * kWStride + wcol0 + q] = __float2half(0.0f);
+      }
+      if (active) {
+        const uint2 v = *reinterpret_cast<const uint2*>(ax_base + sg * 32);
+        *reinterpret_cast<uint2*>(&s_a[buf][cslot * kAStride + cbase]) = v;
+      } else {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) s_a[buf][cslot * kAStride + cbase + q] = __float2half(0.0f);
+      }
+      __syncthreads();
+      if (active) {
+        const half* ap = &s_a[buf][cslot * kAStride];
+        const half* w0 = &s_w[buf][(cbase + 0) * kWStride];
+        const half* w1 = &s_w[buf][(cbase + 1) * kWStride];
+        const half* w2 = &s_w[buf][(cbase + 2) * kWStride];
+        const half* w3 = &s_w[buf][(cbase + 3) * kWStride];
+#pragma unroll
+        for (int q = 0; q < 32; q += 2) {
+          const float2 af = __half22float2(*reinterpret_cast<const half2*>(ap + q));
+          const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(w0 + q));
+          const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(w1 + q));
+          const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(w2 + q));
+          const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(w3 + q));
+          acc0 += f0.x * af.x + f0.y * af.y;
+          acc1 += f1.x * af.x + f1.y * af.y;
+          acc2 += f2.x * af.x + f2.y * af.y;
+          acc3 += f3.x * af.x + f3.y * af.y;
+        }
+      }
+      base -= sg_bits;
+    }
+    if (active) {
+      const float acc[4] = {acc0, acc1, acc2, acc3};
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        if (rowok[q]) {
+          const int nrow = n_base + cbase + q;
+          const float v = acc[q] * scq[q];
+          if constexpr (IsW1) {
+            static_cast<half*>(out)[static_cast<size_t>(my_slot) * N + nrow] =
+                __float2half_rn(clamped_relu2(__half2float(__float2half_rn(v)), clamp_limit));
+          } else {
+            static_cast<float*>(out)[static_cast<size_t>(my_slot) * N + nrow] = v;
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
 __global__ __launch_bounds__(128, 4) void trellis_route_sum_kernel(
     const float* __restrict__ down, const float* __restrict__ expert_weights,
     void* __restrict__ output, int M, int top_k, int H, bool out_fp32) {
@@ -738,6 +861,7 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
   float* down = reinterpret_cast<float*>(ws);
 
   OnecatStatus st = ONECAT_OK;
+  const bool use_prefill = M >= 128;
   if (phase != 2) {
     // Route plan (CSR grouped by expert).
     if (desc->router_logits_fp32 != nullptr) {
@@ -777,21 +901,40 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
     if (st != ONECAT_OK) return st;
 
     const dim3 grid_w1((I + 15) / 16, ng_max);
+    const dim3 grid_w1_pf((I + 31) / 32, ng_max);
     if (phase == 1) {
+      if (use_prefill) {
+        trellis_matmul_tiled_kernel<true><<<grid_w1_pf, 256, 0, cu>>>(
+            static_cast<const uint32_t*>(desc->w1_qcodes),
+            static_cast<const half*>(desc->w1_qscales),
+            static_cast<const half*>(desc->trellis_codebooks),
+            x_rot, static_cast<half*>(desc->output), perm, gids, goff, I, H,
+            rate, w1_words, 0, desc->clamp_limit, top_k);
+      } else {
+        trellis_matmul_kernel<true><<<grid_w1, 512, 0, cu>>>(
+            static_cast<const uint32_t*>(desc->w1_qcodes),
+            static_cast<const half*>(desc->w1_qscales),
+            static_cast<const half*>(desc->trellis_codebooks),
+            x_rot, static_cast<half*>(desc->output), perm, gids, goff, I, H,
+            rate, w1_words, 0, desc->clamp_limit, top_k);
+      }
+      return check_kernel_launch("trellis_matmul_kernel(w1)");
+    }
+    if (use_prefill) {
+      trellis_matmul_tiled_kernel<true><<<grid_w1_pf, 256, 0, cu>>>(
+          static_cast<const uint32_t*>(desc->w1_qcodes),
+          static_cast<const half*>(desc->w1_qscales),
+          static_cast<const half*>(desc->trellis_codebooks),
+          x_rot, inter, perm, gids, goff, I, H, rate, w1_words, 0,
+          desc->clamp_limit, top_k);
+    } else {
       trellis_matmul_kernel<true><<<grid_w1, 512, 0, cu>>>(
           static_cast<const uint32_t*>(desc->w1_qcodes),
           static_cast<const half*>(desc->w1_qscales),
           static_cast<const half*>(desc->trellis_codebooks),
-          x_rot, static_cast<half*>(desc->output), perm, gids, goff, I, H, rate,
-          w1_words, 0, desc->clamp_limit, top_k);
-      return check_kernel_launch("trellis_matmul_kernel(w1)");
+          x_rot, inter, perm, gids, goff, I, H, rate, w1_words, 0,
+          desc->clamp_limit, top_k);
     }
-    trellis_matmul_kernel<true><<<grid_w1, 512, 0, cu>>>(
-        static_cast<const uint32_t*>(desc->w1_qcodes),
-        static_cast<const half*>(desc->w1_qscales),
-        static_cast<const half*>(desc->trellis_codebooks),
-        x_rot, inter, perm, gids, goff, I, H, rate, w1_words, 0,
-        desc->clamp_limit, top_k);
     st = check_kernel_launch("trellis_matmul_kernel(w1)");
     if (st != ONECAT_OK) return st;
 
@@ -807,12 +950,22 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
   }
 
   const dim3 grid_w2((H + 15) / 16, ng_max);
-  trellis_matmul_kernel<false><<<grid_w2, 512, 0, cu>>>(
-      static_cast<const uint32_t*>(desc->w2_qcodes),
-      static_cast<const half*>(desc->w2_qscales),
-      static_cast<const half*>(desc->trellis_codebooks),
-      inter_rot, down, perm, gids, goff, H, I, rate, w2_words,
-      desc->trellis_w2_bit_offset, 0.0f, top_k);
+  const dim3 grid_w2_pf((H + 31) / 32, ng_max);
+  if (use_prefill) {
+    trellis_matmul_tiled_kernel<false><<<grid_w2_pf, 256, 0, cu>>>(
+        static_cast<const uint32_t*>(desc->w2_qcodes),
+        static_cast<const half*>(desc->w2_qscales),
+        static_cast<const half*>(desc->trellis_codebooks),
+        inter_rot, down, perm, gids, goff, H, I, rate, w2_words,
+        desc->trellis_w2_bit_offset, 0.0f, top_k);
+  } else {
+    trellis_matmul_kernel<false><<<grid_w2, 512, 0, cu>>>(
+        static_cast<const uint32_t*>(desc->w2_qcodes),
+        static_cast<const half*>(desc->w2_qscales),
+        static_cast<const half*>(desc->trellis_codebooks),
+        inter_rot, down, perm, gids, goff, H, I, rate, w2_words,
+        desc->trellis_w2_bit_offset, 0.0f, top_k);
+  }
   st = check_kernel_launch("trellis_matmul_kernel(w2)");
   if (st != ONECAT_OK) return st;
 

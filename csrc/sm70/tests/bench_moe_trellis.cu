@@ -60,7 +60,8 @@ int main() {
   const size_t w1s = (size_t)kE * kI * 2;
   const size_t w2c = (size_t)kE * kH * max_w2_words * 4;
   const size_t w2s = (size_t)kE * kH * 2;
-  const int max_slots = 92 * kTopK;
+  constexpr int kMaxM = 1024;
+  const int max_slots = kMaxM * kTopK;
 
   void *d_w1c, *d_w1s, *d_w2c, *d_w2s, *d_lut, *d_ws, *d_ids, *d_w, *d_x, *d_out;
   cudaMalloc(&d_w1c, w1c);
@@ -71,14 +72,14 @@ int main() {
   cudaMalloc(&d_ws, 256 << 20);
   cudaMalloc(&d_ids, max_slots * 4);
   cudaMalloc(&d_w, max_slots * 4);
-  cudaMalloc(&d_x, 92 * kH * 2);
-  cudaMalloc(&d_out, 92 * kH * 2);
+  cudaMalloc(&d_x, (size_t)kMaxM * kH * 2);
+  cudaMalloc(&d_out, (size_t)kMaxM * kH * 2);
   cudaMemset(d_w1c, 0, w1c);
   cudaMemset(d_w1s, 0, w1s);
   cudaMemset(d_w2c, 0, w2c);
   cudaMemset(d_w2s, 0, w2s);
   cudaMemset(d_lut, 0, 8 * 4096 * 2);
-  cudaMemset(d_x, 0, 92 * kH * 2);
+  cudaMemset(d_x, 0, (size_t)kMaxM * kH * 2);
 
   std::vector<int> ids(max_slots);
   std::vector<float> ws(max_slots, 0.1f);
@@ -88,7 +89,7 @@ int main() {
 
   std::printf("SM70 trellis LatentMoE microbench: H=%d I_loc=%d E=%d top_k=%d (1 rank, 28 MoE layers)\n",
               kH, kI, kE, kTopK);
-  std::printf("rate   sg   decode_ms/layer  decode_ms/tok  prefill_ms/layer  prefill_ms/tok\n");
+  std::printf("rate   sg   decode_ms/layer  prefill92_ms/layer  prefill1024_ms/layer  prefill1024_tok/s\n");
   for (int rate = 0; rate < kRates; ++rate) {
     OnecatMoeMxfp4LatentDesc d{};
     d.hidden_states = d_x;
@@ -116,8 +117,11 @@ int main() {
     const float dec = bench_once(&d, 10);
     d.num_tokens = 92;
     const float pre = bench_once(&d, 2);
-    std::printf("%d      %d   %8.3f       %8.3f       %8.3f         %8.3f\n",
-                rate, kSgBits[rate], dec, dec * 28.0f, pre, pre * 28.0f / 92.0f);
+    d.num_tokens = 1024;
+    const float pre1k = bench_once(&d, 2);
+    const float tok_s = 1024.0f / (pre1k * 28.0f / 1000.0f);
+    std::printf("%d      %d   %8.3f          %8.3f            %8.3f              %8.1f\n",
+                rate, kSgBits[rate], dec, pre, pre1k, tok_s);
   }
   return 0;
 }
