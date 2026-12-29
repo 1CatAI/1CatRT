@@ -31,6 +31,8 @@ sudo nvidia-smi -lgc 1380,1530
 
 ## 二、快速部署（单机 TP1 / TP2 / TP4）
 
+`onecat serve` 和 `onecat router` 的默认监听地址 `0.0.0.0` 需要密钥。运行下文的网络监听示例前，请通过私有环境设置 `ONECAT_API_KEY`，并为监控与路由器配置同一密钥。仅本机免密钥运行时，指定 `--host 127.0.0.1` 并保持 Hardened 关闭。主机名解析结果中含非回环地址时也需密钥。
+
 `onecat serve` 默认自动探测 `--tp`、按显存规划上下文，并启用 Prefix Cache、Tool Calling、多图 Vision 和受支持的自适应投机解码。首次传入 Hugging Face Safetensors 或 GGUF 权重时，引擎会用 Rust 自动流式打包为 `.1cw` 并缓存至 `~/.cache/1cat/packs`（或 `--cache-dir`）。
 
 ### 1. 预检执行计划（不加载权重）

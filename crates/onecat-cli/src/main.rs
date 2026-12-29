@@ -53,12 +53,24 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    if let Commands::Serve {
-        hardened: true,
-        api_key,
-        ..
-    }
-    | Commands::Router {
+    // Validate and reserve the HTTP listener before even probing the GPU plugin.
+    let reserved_port = match &cli.command {
+        Commands::Serve {
+            pp_stage: 0,
+            host,
+            port,
+            api_key,
+            hardened,
+            ..
+        } => Some(onecat_serve::ReservedPort::bind_with_auth(
+            host,
+            *port,
+            api_key.as_deref(),
+            *hardened,
+        )?),
+        _ => None,
+    };
+    if let Commands::Router {
         hardened: true,
         api_key,
         ..
@@ -467,11 +479,6 @@ async fn main() -> Result<()> {
             pd_min_prompt,
             scheduler,
         } => {
-            // Stage 0 serves HTTP. It takes the port before any weight is read, so that a port
-            // in use ends the start at once and not after the load.
-            let reserved_port = (pp_stage == 0)
-                .then(|| onecat_serve::ReservedPort::bind(&host, port))
-                .transpose()?;
             let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
             let hicache_gb = hicache_gb.unwrap_or(0.0);
             let default_chat_template_kwargs = default_chat_template_kwargs

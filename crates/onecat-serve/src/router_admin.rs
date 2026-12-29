@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use crate::ReservedPort;
 use anyhow::Result;
 use axum::Json;
 use axum::extract::State;
@@ -14,7 +15,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::net::TcpListener;
 use tracing::{info, warn};
 
 use crate::json_extract::ApiJson;
@@ -415,6 +415,12 @@ pub async fn serve_router(config: RouterConfig) -> Result<()> {
     if !config.prefill_workers.is_empty() || !config.decode_workers.is_empty() {
         return crate::router_pd::serve_pd_router(config).await;
     }
+    let port = ReservedPort::bind_with_auth(
+        &config.host,
+        config.port,
+        config.api_key.as_deref(),
+        config.hardened,
+    )?;
     let state = PrefixAwareRouter::new(config.clone())?;
     let probe_state = Arc::clone(&state);
     let interval = Duration::from_secs(config.health_interval_secs.max(1));
@@ -428,7 +434,7 @@ pub async fn serve_router(config: RouterConfig) -> Result<()> {
     let digest_handle = spawn_radix_digest_heartbeat(Arc::clone(&state));
 
     let app = build_dp_router(Arc::clone(&state));
-    let listener = TcpListener::bind((config.host.as_str(), config.port)).await?;
+    let listener = port.listen()?;
     let addr = listener.local_addr()?;
     info!(
         %addr,

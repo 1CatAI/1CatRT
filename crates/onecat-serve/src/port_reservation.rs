@@ -25,10 +25,21 @@ pub struct ReservedPort {
 impl ReservedPort {
     /// Binds the first address of `host` that takes `port`. Must be called within a Tokio runtime.
     pub fn bind(host: &str, port: u16) -> Result<Self> {
+        Self::bind_with_auth(host, port, None, false)
+    }
+
+    pub fn bind_with_auth(
+        host: &str,
+        port: u16,
+        key: Option<&str>,
+        hardened: bool,
+    ) -> Result<Self> {
         let mut last = None;
         let addresses = (host, port)
             .to_socket_addrs()
             .with_context(|| format!("cannot resolve the HTTP host {host}"))?;
+        let addresses: Vec<_> = addresses.collect();
+        validate_listener(&addresses, key, hardened)?;
         for address in addresses {
             match bound_socket(address) {
                 Ok(socket) => return Ok(Self { socket }),
@@ -58,6 +69,23 @@ impl ReservedPort {
     }
 }
 
+pub(crate) fn validate_listener(
+    addresses: &[SocketAddr],
+    key: Option<&str>,
+    hardened: bool,
+) -> Result<()> {
+    if key.is_none_or(|k| k.trim().is_empty()) {
+        anyhow::ensure!(!hardened, "Set ONECAT_API_KEY before enabling --hardened.");
+        anyhow::ensure!(
+            addresses
+                .iter()
+                .all(|addr| addr.ip().to_canonical().is_loopback()),
+            "Set ONECAT_API_KEY before listening on a non-loopback address."
+        );
+    }
+    Ok(())
+}
+
 fn bound_socket(address: SocketAddr) -> io::Result<TcpSocket> {
     // Some kernels let a second socket bind a port that is only held; all of them refuse to let
     // it listen. So the port is free only if a socket can listen on it, which is closed at once.
@@ -84,6 +112,39 @@ mod tests {
     use std::net::TcpStream;
 
     use super::*;
+
+    #[test]
+    fn listener_security_matrix() {
+        for (host, local) in [
+            ("127.0.0.1", true),
+            ("127.0.0.2", true),
+            ("::1", true),
+            ("localhost", true),
+            ("::ffff:127.0.0.1", true),
+            ("::ffff:192.168.0.2", false),
+            ("0.0.0.0", false),
+            ("::", false),
+            ("10.1.0.2", false),
+            ("2001:db8::1", false),
+        ] {
+            let addresses: Vec<_> = (host, 8080).to_socket_addrs().unwrap().collect();
+            assert!(!addresses.is_empty());
+            for key in [None, Some(""), Some("  "), Some("test")] {
+                for hardened in [true, false] {
+                    assert_eq!(
+                        validate_listener(&addresses, key, hardened).is_ok(),
+                        key == Some("test") || (local && !hardened),
+                        "{host}, hardened={hardened}"
+                    );
+                }
+            }
+        }
+        let mixed = [
+            "127.0.0.1:8080".parse().unwrap(),
+            "[::]:8080".parse().unwrap(),
+        ];
+        assert!(validate_listener(&mixed, None, false).is_err());
+    }
 
     #[tokio::test]
     async fn a_reserved_port_refuses_connects_and_other_servers_until_it_listens() {

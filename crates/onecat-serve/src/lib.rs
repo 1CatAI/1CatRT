@@ -431,6 +431,11 @@ pub async fn serve_http_with_ops(
     port: ReservedPort,
     ops_cfg: ServeOpsConfig,
 ) -> Result<()> {
+    port_reservation::validate_listener(
+        &[port.local_addr()?],
+        ops_cfg.api_key.as_deref(),
+        ops_cfg.hardened,
+    )?;
     pd_api::attach_pd_client_if_configured(&engine, &ops_cfg)?;
     let state = ServeState::with_ops(engine, served_name.clone(), ops_cfg)?;
     let ops = Arc::clone(&state.ops);

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use crate::ReservedPort;
 use anyhow::{Result, bail};
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -25,7 +26,6 @@ use axum::{Json, Router};
 use futures::future::join_all;
 use futures::stream::{self, StreamExt};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -119,6 +119,12 @@ pub fn build_pd_router(state: Arc<PdDisaggRouter>) -> Router {
 
 /// Launches the commercial disaggregated PD router with dual health/digest heartbeats & drain.
 pub async fn serve_pd_router(config: RouterConfig) -> Result<()> {
+    let port = ReservedPort::bind_with_auth(
+        &config.host,
+        config.port,
+        config.api_key.as_deref(),
+        config.hardened,
+    )?;
     let state = PdDisaggRouter::new(config.clone())?;
     let interval = Duration::from_secs(config.health_interval_secs.max(1));
 
@@ -135,7 +141,7 @@ pub async fn serve_pd_router(config: RouterConfig) -> Result<()> {
     let d_digest = spawn_radix_digest_heartbeat(Arc::clone(&state.decode));
 
     let app = build_pd_router(Arc::clone(&state));
-    let listener = TcpListener::bind((config.host.as_str(), config.port)).await?;
+    let listener = port.listen()?;
     let addr = listener.local_addr()?;
     info!(
         %addr,
