@@ -11,6 +11,7 @@
 // lmem == 0B, regs <= 128.
 
 #include "kernels/common/core_common.cuh"
+#include "moe_fused_common.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -829,6 +830,156 @@ __global__ __launch_bounds__(256, 2) void trellis_matmul_tiled_kernel(
   }
 }
 
+template <bool IsW1>
+__global__ __launch_bounds__(256, 2) void trellis_matmul_hmma_kernel(
+    const uint32_t* __restrict__ codes, const half* __restrict__ scales,
+    const half* __restrict__ lut, const half* __restrict__ act, void* __restrict__ out,
+    const int32_t* __restrict__ perm, const int32_t* __restrict__ gids,
+    const int32_t* __restrict__ goff, int N, int K, int rate_id, int words_per_row,
+    int k_bit_offset, float clamp_limit, int top_k) {
+  constexpr int BM = 32;
+  constexpr int BN = 32;
+  constexpr int kWStride = 36;
+  constexpr int kAStride = 40;
+  __shared__ half s_lut[4096];
+  __shared__ __align__(16) half s_w[2][BN * kWStride];
+  __shared__ __align__(16) half s_a[2][BM * kAStride];
+  __shared__ int s_slot[BM];
+  __shared__ float s_sc[BN];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int n_base = static_cast<int>(blockIdx.x) * BN;
+  const int grp = static_cast<int>(blockIdx.y);
+  const half* rate_lut = lut + static_cast<size_t>(rate_id) * 4096;
+  for (int i = tid; i < 4096; i += 256) s_lut[i] = rate_lut[i];
+  const int beg = __ldg(goff + grp);
+  const int cnt = __ldg(goff + grp + 1) - beg;
+  __syncthreads();
+  if (cnt <= 0) return;
+  const int e = __ldg(gids + grp);
+  const int sg_bits = dSgBits[rate_id];
+  const int sg_count = K >> 5;
+  if (tid < BN) {
+    const int nr = n_base + tid;
+    s_sc[tid] = (nr < N)
+                    ? __half2float(__ldg(scales + static_cast<size_t>(e) * N + nr))
+                    : 0.0f;
+  }
+  const int wrow = tid >> 3;
+  const int wcol0 = (tid & 7) * 4;
+  const int n_w = n_base + wrow;
+  const uint32_t* e_codes =
+      (n_w < N) ? codes + (static_cast<size_t>(e) * N + n_w) * words_per_row
+                : nullptr;
+  int offv[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) offv[q] = dSgOff[rate_id][wcol0 + q];
+  const int cslot = tid >> 3;
+  const int cbase = (tid & 7) * 4;
+  const int r_frag = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int g_frag = (lane >> 2) & 3;
+  const int b0 = lane & 1;
+  const int b1 = (lane >> 1) & 1;
+  const int b4 = (lane >> 4) & 1;
+  const int r0 = b0 + 4 * b4;
+  const int colA = 8 * g_frag + 2 * b1;
+  for (int si0 = 0; si0 < cnt; si0 += BM) {
+    const int ns = min(BM, cnt - si0);
+    if (tid < ns) s_slot[tid] = __ldg(perm + beg + si0 + tid);
+    __syncthreads();
+    const int my_slot = (cslot < ns) ? s_slot[cslot] : 0;
+    const int arow = IsW1 ? (my_slot / top_k) : my_slot;
+    const half* ax = act + static_cast<size_t>(arow) * K + cbase;
+    float c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    auto load_chunk = [&](int sg, int buf) {
+      const int base = k_bit_offset + (sg_count - 1 - sg) * sg_bits;
+      half* wdst = &s_w[buf][wrow * kWStride + wcol0];
+      if (e_codes != nullptr) {
+        const int bp_lo = base + offv[3];
+        const int wi0 = bp_lo >> 5;
+        const uint32_t w0 = (wi0 < words_per_row) ? e_codes[wi0] : 0u;
+        const uint32_t w1 =
+            (wi0 + 1 < words_per_row) ? e_codes[wi0 + 1] : 0u;
+        const uint32_t w2 =
+            (wi0 + 2 < words_per_row) ? e_codes[wi0 + 2] : 0u;
+        const int wbase = wi0 << 5;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          const int d = base + offv[q] - wbase;
+          const uint32_t lo = (d < 32) ? w0 : w1;
+          const uint32_t hi = (d < 32) ? w1 : w2;
+          const uint64_t bits =
+              static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+          wdst[q] = s_lut[(bits >> (d & 31)) & 0xFFFu];
+        }
+      } else {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) wdst[q] = __float2half(0.0f);
+      }
+      uint2* adst =
+          reinterpret_cast<uint2*>(&s_a[buf][cslot * kAStride + cbase]);
+      if (cslot < ns) {
+        *adst = *reinterpret_cast<const uint2*>(ax + sg * 32);
+      } else {
+        *adst = make_uint2(0u, 0u);
+      }
+    };
+    load_chunk(0, 0);
+    __syncthreads();
+    for (int sg = 0; sg < sg_count; ++sg) {
+      const int cur = sg & 1;
+      if (sg + 1 < sg_count) load_chunk(sg + 1, cur ^ 1);
+      if (warp < 4) {
+        const half* aw = &s_a[cur][(warp * 8 + r_frag) * kAStride];
+        const half* bw = &s_w[cur][(8 * g_frag + r_frag) * kWStride];
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+          const uint2 a = *reinterpret_cast<const uint2*>(aw + kk * 4);
+          const uint2 b = *reinterpret_cast<const uint2*>(bw + kk * 4);
+          ONECAT_QPN_MMA_8N8K4(c, a.x, a.y, b.x, b.y);
+        }
+      }
+      if (sg + 1 < sg_count) __syncthreads();
+    }
+    __syncthreads();
+    float* s_out = reinterpret_cast<float*>(s_a);
+    const int rowA = warp * 8 + r0;
+    const int rowB = rowA + 2;
+    if (warp < 4 && rowA < ns) {
+      const int o = rowA * 33;
+      s_out[o + colA] = c[0] * s_sc[colA];
+      s_out[o + colA + 1] = c[1] * s_sc[colA + 1];
+      s_out[o + colA + 4] = c[4] * s_sc[colA + 4];
+      s_out[o + colA + 5] = c[5] * s_sc[colA + 5];
+    }
+    if (warp < 4 && rowB < ns) {
+      const int o = rowB * 33;
+      s_out[o + colA] = c[2] * s_sc[colA];
+      s_out[o + colA + 1] = c[3] * s_sc[colA + 1];
+      s_out[o + colA + 4] = c[6] * s_sc[colA + 4];
+      s_out[o + colA + 5] = c[7] * s_sc[colA + 5];
+    }
+    __syncthreads();
+    const int total = ns * BN;
+    for (int idx = tid; idx < total; idx += 256) {
+      const int row = idx >> 5;
+      const int col = idx & 31;
+      const int n = n_base + col;
+      if (n >= N) continue;
+      float v = s_out[row * 33 + col];
+      if constexpr (IsW1) {
+        v = clamped_relu2(__half2float(__float2half_rn(v)), clamp_limit);
+        static_cast<half*>(out)[static_cast<size_t>(s_slot[row]) * N + n] =
+            __float2half_rn(v);
+      } else {
+        static_cast<float*>(out)[static_cast<size_t>(s_slot[row]) * N + n] = v;
+      }
+    }
+    __syncthreads();
+  }
+}
+
 __global__ __launch_bounds__(128, 4) void trellis_route_sum_kernel(
     const float* __restrict__ down, const float* __restrict__ expert_weights,
     void* __restrict__ output, int M, int top_k, int H, bool out_fp32) {
@@ -961,7 +1112,7 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
     const dim3 grid_w1_pf((I + 31) / 32, ng_max);
     if (phase == 1) {
       if (use_prefill) {
-        trellis_matmul_tiled_kernel<true><<<grid_w1_pf, 256, 0, cu>>>(
+        trellis_matmul_hmma_kernel<true><<<grid_w1_pf, 256, 0, cu>>>(
             static_cast<const uint32_t*>(desc->w1_qcodes),
             static_cast<const half*>(desc->w1_qscales),
             static_cast<const half*>(desc->trellis_codebooks),
@@ -987,7 +1138,7 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
       return st;
     }
     if (use_prefill) {
-      trellis_matmul_tiled_kernel<true><<<grid_w1_pf, 256, 0, cu>>>(
+      trellis_matmul_hmma_kernel<true><<<grid_w1_pf, 256, 0, cu>>>(
           static_cast<const uint32_t*>(desc->w1_qcodes),
           static_cast<const half*>(desc->w1_qscales),
           static_cast<const half*>(desc->trellis_codebooks),
@@ -1024,7 +1175,7 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
   const dim3 grid_w2((H + 15) / 16, ng_max);
   const dim3 grid_w2_pf((H + 31) / 32, ng_max);
   if (use_prefill) {
-    trellis_matmul_tiled_kernel<false><<<grid_w2_pf, 256, 0, cu>>>(
+    trellis_matmul_hmma_kernel<false><<<grid_w2_pf, 256, 0, cu>>>(
         static_cast<const uint32_t*>(desc->w2_qcodes),
         static_cast<const half*>(desc->w2_qscales),
         static_cast<const half*>(desc->trellis_codebooks),
