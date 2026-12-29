@@ -380,24 +380,26 @@ __global__ __launch_bounds__(256, 4) void trellis_rotate_kernel(
   for (int row = blockIdx.x; row < rows; row += gridDim.x) {
     const half* s = src + static_cast<size_t>(row) * K;
     half* d = dst + static_cast<size_t>(row) * K;
-    for (int i = tid; i < K; i += 256) sm[i] = __half2float(s[i]) * __ldg((K == 768) ? (kSigns768 + i) : (kSigns4096 + i));
+    for (int i = tid; i < K; i += static_cast<int>(blockDim.x)) {
+      sm[i] = __half2float(s[i]) * __ldg((K == 768) ? (kSigns768 + i) : (kSigns4096 + i));
+    }
     __syncthreads();
     if (K == 768) {
       for (int stride = 1; stride < 64; stride <<= 1) {
-        for (int flat = tid; flat < 768; flat += 256) {
-          const int col = flat % 12;
-          const int r = flat / 12;
-          const int partner = r ^ stride;
-          if ((r & stride) == 0) {
-            const float u = sm[r * 12 + col];
-            const float v = sm[partner * 12 + col];
-            sm[r * 12 + col] = u + v;
-            sm[partner * 12 + col] = u - v;
-          }
+        for (int j = tid; j < 384; j += static_cast<int>(blockDim.x)) {
+          const int col = j % 12;
+          const int rr = j / 12;
+          const int low = rr & (stride - 1);
+          const int r = ((rr & ~(stride - 1)) << 1) | low;
+          const int partner = r | stride;
+          const float u = sm[r * 12 + col];
+          const float v = sm[partner * 12 + col];
+          sm[r * 12 + col] = u + v;
+          sm[partner * 12 + col] = u - v;
         }
         __syncthreads();
       }
-      for (int flat = tid; flat < 768; flat += 128) {
+      for (int flat = tid; flat < 768; flat += static_cast<int>(blockDim.x)) {
         const int r = flat / 12;
         const int col = flat % 12;
         float acc = 0.0f;
@@ -407,18 +409,20 @@ __global__ __launch_bounds__(256, 4) void trellis_rotate_kernel(
       }
     } else {
       for (int stride = 1; stride < K; stride <<= 1) {
-        for (int i = tid; i < K; i += 128) {
-          const int partner = i ^ stride;
-          if ((i & stride) == 0) {
-            const float u = sm[i];
-            const float v = sm[partner];
-            sm[i] = u + v;
-            sm[partner] = u - v;
-          }
+        for (int j = tid; j < (K >> 1); j += static_cast<int>(blockDim.x)) {
+          const int low = j & (stride - 1);
+          const int i = ((j & ~(stride - 1)) << 1) | low;
+          const int partner = i | stride;
+          const float u = sm[i];
+          const float v = sm[partner];
+          sm[i] = u + v;
+          sm[partner] = u - v;
         }
         __syncthreads();
       }
-      for (int i = tid; i < K; i += 256) d[i] = __float2half_rn(sm[i] * rsqrtf(static_cast<float>(K)));
+      for (int i = tid; i < K; i += static_cast<int>(blockDim.x)) {
+        d[i] = __float2half_rn(sm[i] * rsqrtf(static_cast<float>(K)));
+      }
     }
     __syncthreads();
   }
@@ -444,14 +448,14 @@ __global__ __launch_bounds__(256, 4) void trellis_rotate_gathered_kernel(
     }
     __syncthreads();
     for (int stride = 1; stride < full; stride <<= 1) {
-      for (int i = tid; i < full; i += 256) {
-        const int partner = i ^ stride;
-        if ((i & stride) == 0) {
-          const float u = sm[i];
-          const float v = sm[partner];
-          sm[i] = u + v;
-          sm[partner] = u - v;
-        }
+      for (int j = tid; j < (full >> 1); j += static_cast<int>(blockDim.x)) {
+        const int low = j & (stride - 1);
+        const int i = ((j & ~(stride - 1)) << 1) | low;
+        const int partner = i | stride;
+        const float u = sm[i];
+        const float v = sm[partner];
+        sm[i] = u + v;
+        sm[partner] = u - v;
       }
       __syncthreads();
     }
@@ -476,23 +480,25 @@ __global__ __launch_bounds__(256, 4) void trellis_rotate_chunk_kernel(
        row += static_cast<int>(gridDim.x)) {
     const half* s = src + static_cast<size_t>(row) * K;
     half* d = dst + static_cast<size_t>(row) * K;
-    for (int i = tid; i < K; i += 256) {
+    for (int i = tid; i < K; i += static_cast<int>(blockDim.x)) {
       sm[i] = __half2float(s[i]) * __ldg(kSigns4096 + sign_offset + i);
     }
     __syncthreads();
     for (int stride = 1; stride < K; stride <<= 1) {
-      for (int i = tid; i < K; i += 256) {
-        const int partner = i ^ stride;
-        if ((i & stride) == 0) {
-          const float u = sm[i];
-          const float v = sm[partner];
-          sm[i] = u + v;
-          sm[partner] = u - v;
-        }
+      for (int j = tid; j < (K >> 1); j += static_cast<int>(blockDim.x)) {
+        const int low = j & (stride - 1);
+        const int i = ((j & ~(stride - 1)) << 1) | low;
+        const int partner = i | stride;
+        const float u = sm[i];
+        const float v = sm[partner];
+        sm[i] = u + v;
+        sm[partner] = u - v;
       }
       __syncthreads();
     }
-    for (int i = tid; i < K; i += 256) d[i] = __float2half_rn(sm[i] * inv);
+    for (int i = tid; i < K; i += static_cast<int>(blockDim.x)) {
+      d[i] = __float2half_rn(sm[i] * inv);
+    }
     __syncthreads();
   }
 }
@@ -506,7 +512,7 @@ __global__ __launch_bounds__(256, 4) void trellis_mix_gathered_kernel(
   const float inv = rsqrtf(static_cast<float>(tp_size));
   for (int slot = static_cast<int>(blockIdx.x); slot < S;
        slot += static_cast<int>(gridDim.x)) {
-    for (int c = tid; c < I; c += 256) {
+    for (int c = tid; c < I; c += static_cast<int>(blockDim.x)) {
       float acc = 0.0f;
       for (int b = 0; b < tp_size; ++b) {
         const float z = __half2float(
@@ -602,12 +608,12 @@ __global__ __launch_bounds__(512, 2) void trellis_matmul_kernel(
   const int warp = tid >> 5;
   const int n_base = static_cast<int>(blockIdx.x) * (kWarps * kCols);
   const int grp = static_cast<int>(blockIdx.y);
-  const half* rate_lut = lut + static_cast<size_t>(rate_id) * 4096;
-  for (int i = tid; i < 4096; i += 512) s_lut[i] = __half2float(rate_lut[i]);
-  __syncthreads();
   const int beg = __ldg(goff + grp);
   const int cnt = __ldg(goff + grp + 1) - beg;
   if (cnt <= 0) return;
+  const half* rate_lut = lut + static_cast<size_t>(rate_id) * 4096;
+  for (int i = tid; i < 4096; i += 512) s_lut[i] = __half2float(rate_lut[i]);
+  __syncthreads();
   const int e = __ldg(gids + grp);
   const int sg_bits = dSgBits[rate_id];
   const int sg_count = K >> 5;
@@ -909,12 +915,12 @@ __global__ __launch_bounds__(256, 2) void trellis_matmul_hmma_kernel(
   const int warp = tid >> 5;
   const int n_base = static_cast<int>(blockIdx.x) * BN;
   const int grp = static_cast<int>(blockIdx.y);
-  const half* rate_lut = lut + static_cast<size_t>(rate_id) * 4096;
-  for (int i = tid; i < 4096; i += 256) s_lut[i] = rate_lut[i];
   const int beg = __ldg(goff + grp);
   const int cnt = __ldg(goff + grp + 1) - beg;
-  __syncthreads();
   if (cnt <= 0) return;
+  const half* rate_lut = lut + static_cast<size_t>(rate_id) * 4096;
+  for (int i = tid; i < 4096; i += 256) s_lut[i] = rate_lut[i];
+  __syncthreads();
   const int e = __ldg(gids + grp);
   const int sg_bits = dSgBits[rate_id];
   const int sg_count = K >> 5;
@@ -959,17 +965,13 @@ __global__ __launch_bounds__(256, 2) void trellis_matmul_hmma_kernel(
         const uint32_t w0 = (wi0 < words_per_row) ? e_codes[wi0] : 0u;
         const uint32_t w1 =
             (wi0 + 1 < words_per_row) ? e_codes[wi0 + 1] : 0u;
-        const uint32_t w2 =
-            (wi0 + 2 < words_per_row) ? e_codes[wi0 + 2] : 0u;
+        const uint64_t bits =
+            static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32);
         const int wbase = wi0 << 5;
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
           const int d = base + offv[q] - wbase;
-          const uint32_t lo = (d < 32) ? w0 : w1;
-          const uint32_t hi = (d < 32) ? w1 : w2;
-          const uint64_t bits =
-              static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
-          wdst[q] = s_lut[(bits >> (d & 31)) & 0xFFFu];
+          wdst[q] = s_lut[(bits >> d) & 0xFFFu];
         }
       } else {
 #pragma unroll
