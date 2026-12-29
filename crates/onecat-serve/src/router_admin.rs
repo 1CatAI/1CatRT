@@ -375,18 +375,19 @@ impl PrefixAwareRouter {
     }
 
     pub(crate) async fn probe_once(&self) {
-        let snapshot = self.workers();
-        for w in snapshot {
+        let probe = |url: &str| {
+            let request = self.client.get(url).timeout(Duration::from_secs(3));
+            match self.config().api_key.as_deref() {
+                Some(key) => request.bearer_auth(key),
+                None => request,
+            }
+        };
+        for w in self.workers() {
             if w.is_draining() {
                 continue;
             }
             let ready_url = format!("{}/ready", w.url);
-            let res = self
-                .client
-                .get(&ready_url)
-                .timeout(Duration::from_secs(3))
-                .send()
-                .await;
+            let res = probe(&ready_url).send().await;
             match res {
                 Ok(resp) if resp.status().is_success() => {
                     self.record_probe_for_worker(&w, true, false);
@@ -396,10 +397,7 @@ impl PrefixAwareRouter {
                 }
                 Ok(resp) if resp.status() == StatusCode::NOT_FOUND => {
                     let health_url = format!("{}/health", w.url);
-                    let ok = self
-                        .client
-                        .get(&health_url)
-                        .timeout(Duration::from_secs(3))
+                    let ok = probe(&health_url)
                         .send()
                         .await
                         .map(|r| r.status().is_success())

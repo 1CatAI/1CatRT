@@ -95,15 +95,14 @@ async fn test_bearer_and_x_api_key_auth_and_health_bypass() {
     };
     let (app, ops) = test_app(cfg);
 
-    // /health, /ready, /metrics bypass auth cleanly
-    for path in ["/health", "/ready", "/metrics"] {
+    for path in ["/health", "/ready"] {
         let resp = app
             .clone()
             .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "path={path}");
-        assert!(resp.headers().contains_key(&X_REQUEST_ID));
+        assert!(!resp.headers().contains_key(&X_REQUEST_ID));
     }
 
     // Missing auth -> 401 + metric incremented
@@ -376,6 +375,7 @@ async fn test_sleep_wake_lifecycle_auth_and_503_gating() {
         .oneshot(
             Request::builder()
                 .uri("/ready")
+                .header("x-api-key", "sk-sleep-key")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -672,6 +672,8 @@ async fn cors_preflight_bypasses_auth_and_attaches_headers() {
         .oneshot(
             Request::builder()
                 .method("OPTIONS")
+                .header("origin", "https://client.example")
+                .header("access-control-request-method", "POST")
                 .uri("/v1/chat/completions")
                 .body(Body::empty())
                 .unwrap(),

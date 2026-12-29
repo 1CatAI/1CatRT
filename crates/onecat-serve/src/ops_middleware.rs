@@ -32,7 +32,8 @@ pub use crate::otel::{TRACEPARENT, X_TRACE_ID};
 
 /// Header name for request correlation IDs.
 pub static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
-static X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+#[derive(Clone)]
+pub(crate) struct AnonymousProbe;
 
 /// Default maximum HTTP request payload size (32 MiB).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -47,6 +48,7 @@ pub const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 30;
 #[derive(Debug, Clone)]
 pub struct ServeOpsConfig {
     pub api_key: Option<String>,
+    pub hardened: bool,
     pub max_body_bytes: usize,
     pub max_queue_depth: usize,
     pub request_timeout_secs: u64,
@@ -77,6 +79,7 @@ impl Default for ServeOpsConfig {
     fn default() -> Self {
         Self {
             api_key: None,
+            hardened: false,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
@@ -263,7 +266,7 @@ impl Drop for InflightGuard {
 /// Applies the full production ops middleware stack to an Axum router:
 /// 1. `DefaultBodyLimit` (configurable max payload bytes)
 /// 2. `X-Request-Id` propagation/injection + structured `tracing` request log
-/// 3. Bearer / `x-api-key` auth (bypassing `/health`, `/ready`, `/metrics`)
+/// 3. Bearer / `x-api-key` auth with optional minimal liveness and readiness probes
 /// 4. Drain check (503) + atomic `max_queue_depth` backpressure (429 + `Retry-After: 1`)
 pub fn apply_ops_layers(router: Router, ops: Arc<OpsState>) -> Router {
     let max_body = ops.config.max_body_bytes.max(1024);
@@ -356,7 +359,7 @@ async fn wait_for_os_signal() {
     }
 }
 
-fn is_ops_exempt_path(path: &str) -> bool {
+fn is_admission_exempt_path(path: &str) -> bool {
     matches!(path, "/health" | "/ready" | "/metrics" | "/v1/radix_digest")
 }
 
@@ -395,27 +398,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Validates `Authorization: Bearer <key>` or `x-api-key: <key>` against `expected`.
-pub fn validate_api_key_headers(headers: &axum::http::HeaderMap, expected: &str) -> bool {
-    if let Some(auth_val) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        let trimmed = auth_val.trim();
-        if let Some((scheme, token)) = trimmed.split_once(' ')
-            && scheme.eq_ignore_ascii_case("bearer")
-            && constant_time_eq(token.trim().as_bytes(), expected.as_bytes())
-        {
-            return true;
-        }
-    }
-    if let Some(key_val) = headers.get(&X_API_KEY).and_then(|v| v.to_str().ok())
-        && constant_time_eq(key_val.trim().as_bytes(), expected.as_bytes())
-    {
-        return true;
-    }
-    crate::realtime_types::validate_ws_protocol_api_key(headers, expected)
-}
+pub use crate::access::validate_api_key_headers;
 
 fn extract_or_generate_request_id(headers: &axum::http::HeaderMap) -> String {
     if let Some(raw) = headers.get(&X_REQUEST_ID).and_then(|v| v.to_str().ok()) {
@@ -444,9 +427,7 @@ fn attach_cors_headers(resp: &mut Response, allow_origin: Option<&str>) {
     );
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static(
-            "Authorization, Content-Type, X-API-Key, Anthropic-Version, Anthropic-Beta, X-Request-Id",
-        ),
+        HeaderValue::from_static(crate::access::ALLOWED_HEADERS),
     );
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
@@ -505,6 +486,34 @@ async fn ops_guard_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    use crate::access::{Access, access, minimal, preflight, unauthorized};
+    let cors_origin = ops.config.cors_allow_origin.as_deref();
+    if preflight(&req, cors_origin) {
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        response.headers_mut().insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("600"),
+        );
+        attach_cors_headers(&mut response, cors_origin);
+        return response;
+    }
+    match access(&req, ops.config.api_key.as_deref(), ops.config.hardened) {
+        Access::Denied => {
+            ops.metrics.record_auth_failed();
+            let mut response = unauthorized(ops.config.hardened);
+            attach_cors_headers(&mut response, cors_origin);
+            return response;
+        }
+        Access::Probe => {
+            let ready = req.uri().path() == "/ready";
+            req.extensions_mut().insert(AnonymousProbe);
+            let status = next.run(req).await.status();
+            let mut response = minimal(ready, status == StatusCode::OK);
+            attach_cors_headers(&mut response, cors_origin);
+            return response;
+        }
+        Access::Full => {}
+    }
     let start = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -532,22 +541,7 @@ async fn ops_guard_middleware(
         None
     };
 
-    let cors_origin = ops.config.cors_allow_origin.as_deref();
-
-    // 0. CORS preflight (never requires auth or queue admission)
-    if method == Method::OPTIONS && cors_origin.is_some() {
-        let mut resp = StatusCode::NO_CONTENT.into_response();
-        resp.headers_mut().insert(
-            header::ACCESS_CONTROL_MAX_AGE,
-            HeaderValue::from_static("600"),
-        );
-        attach_cors_headers(&mut resp, cors_origin);
-        attach_trace_headers(&mut resp, &req_id, &trace_ctx);
-        finish_span(active_span, StatusCode::NO_CONTENT.as_u16());
-        return resp;
-    }
-
-    let exempt = is_ops_exempt_path(&path);
+    let exempt = is_admission_exempt_path(&path);
 
     // 1a. Mutating sleep/wake control endpoints require a configured `--api-key` (fail-closed).
     if matches!(path.as_str(), "/v1/sleep" | "/v1/wake")
@@ -562,35 +556,6 @@ async fn ops_guard_middleware(
         attach_cors_headers(&mut resp, cors_origin);
         attach_trace_headers(&mut resp, &req_id, &trace_ctx);
         finish_span(active_span, resp.status().as_u16());
-        return resp;
-    }
-
-    // 1. Auth gate (skips /health, /ready, /metrics, /v1/radix_digest)
-    if !exempt
-        && let Some(ref expected) = ops.config.api_key
-        && !validate_api_key_headers(req.headers(), expected)
-    {
-        ops.metrics.record_auth_failed();
-        let mut resp = openai_error(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "Invalid or missing API key",
-        );
-        resp.headers_mut()
-            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        attach_cors_headers(&mut resp, cors_origin);
-        attach_trace_headers(&mut resp, &req_id, &trace_ctx);
-        let status = resp.status().as_u16();
-        finish_span(active_span, status);
-        info!(
-            request_id = %req_id,
-            trace_id = %trace_ctx.trace_id,
-            %method,
-            %path,
-            status,
-            latency_ms = start.elapsed().as_millis() as u64,
-            "http request rejected (unauthorized)"
-        );
         return resp;
     }
 
@@ -751,6 +716,10 @@ async fn ops_guard_middleware(
     );
     resp
 }
+
+#[cfg(test)]
+#[path = "access_tests.rs"]
+mod access_tests;
 
 #[cfg(test)]
 #[path = "ops_middleware_tests.rs"]

@@ -616,19 +616,3 @@ impl RealtimeMetrics {
         })
     }
 }
-
-/// Validates OpenAI Realtime browser WebSocket subprotocol bearer auth (`openai-insecure-api-key.<key>`).
-pub fn validate_ws_protocol_api_key(headers: &axum::http::HeaderMap, expected: &str) -> bool {
-    headers
-        .get(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|p| {
-            p.split(',').any(|s| {
-                s.trim()
-                    .strip_prefix("openai-insecure-api-key.")
-                    .is_some_and(|k| {
-                        crate::ops_middleware::constant_time_eq(k.as_bytes(), expected.as_bytes())
-                    })
-            })
-        })
-}

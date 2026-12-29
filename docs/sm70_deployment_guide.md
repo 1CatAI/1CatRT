@@ -209,7 +209,8 @@ docker run --gpus all --ipc=host \
 
 ### 生产安全参数
 
-- `--api-key <SECRET>`：启用 `Authorization: Bearer` / `x-api-key` 鉴权（`/health`、`/ready`、`/metrics` 免鉴权）
+- 使用私有环境变量 `ONECAT_API_KEY` 配置密钥，客户端使用 Bearer 或 `x-api-key`。带密钥的实例只允许匿名 GET/HEAD 探测 `/health` 和 `/ready`，分别返回最小存活与就绪状态。主动提供错误凭据返回 401。监控采集器请携带密钥读取完整状态、指标和前缀缓存摘要。
+- `--hardened` 或 `ONECAT_HARDENED=true` 要求连健康探测也带密钥，认证失败返回空 HTTP 401。启用 CORS 的服务仍响应合法预检，应用请求仍需鉴权。对外提供服务时应使用 TLS 和网络访问控制。
 - `--cors-allow-origin none`（或显式域名）：关闭默认 `*` CORS
 - `--max-body-mb 32` / `--max-queue-depth 256` / `--request-timeout-s 3000`：保护服务免受请求队列与内存耗尽
 - 多模态媒体默认禁止本地 `file://` 读取与私网 SSRF（仅在受控目录下按需配置 `--allowed-local-media-path`）

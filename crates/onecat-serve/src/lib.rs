@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Production Axum HTTP/SSE server (OpenAI, Responses, Anthropic, Tokenize, Prometheus, Router).
 
+mod access;
 pub mod anthropic;
 mod anthropic_stream;
 mod anthropic_types;
@@ -478,7 +479,10 @@ pub(crate) fn unix_now() -> u64 {
         .as_secs()
 }
 
-async fn health_handler(State(state): State<ServeState>) -> Response {
+async fn health_handler(
+    State(state): State<ServeState>,
+    anonymous: Option<axum::Extension<ops_middleware::AnonymousProbe>>,
+) -> Response {
     if !state.engine.is_alive() {
         state.ops.set_engine_unavailable(true);
     }
@@ -491,6 +495,9 @@ async fn health_handler(State(state): State<ServeState>) -> Response {
     } else {
         health_status(&state.ops)
     };
+    if anonymous.is_some() {
+        return code.into_response();
+    }
     let st = state.engine.stats();
     let plan = state.engine.plan();
     let plan_summary = format!(
