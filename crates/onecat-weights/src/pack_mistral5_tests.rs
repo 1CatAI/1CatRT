@@ -721,6 +721,50 @@ fn mistral5_nvfp4_repack_skip_mtp_shard_embed_and_normalized_config() {
 }
 
 #[test]
+fn mistral5_trellis_mtp_packer_emits_experts() {
+    let tmp = TmpGuard::new("trellis_mtp");
+    let mdir = tmp.0.join("NemoChonk-TrellisMTP");
+    build_synthetic_mistral5(&mdir, false, false);
+    // Synthetic MTP rtr2 expert blob for expert_latent_dim=32, expert_hidden_dim=128, E=4.
+    let record_bytes = 2368usize;
+    fs::write(mdir.join("experts_mtp.bin"), vec![0u8; record_bytes * 4]).unwrap();
+    fs::write(mdir.join("codebooks.bin"), vec![0u8; 49_792]).unwrap();
+    fs::write(
+        mdir.join("trellis_meta.json"),
+        serde_json::to_vec(&json!({
+            "layers": {},
+            "mtp": {"rate": "rtr2", "record_bytes": record_bytes, "file": "experts_mtp.bin"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out = tmp.0.join("pack");
+    let opts = HfPackOptions {
+        tp_size: 2,
+        dedup_replicated: true,
+        ..HfPackOptions::default()
+    };
+    let summary = pack_hf_safetensors_with_options(&mdir, &out, &opts).unwrap();
+    assert!(summary.has_mtp);
+    let pm = read_json_file(&out.join("pack_meta.json"));
+    assert_eq!(pm["has_mtp"], json!(true));
+    assert_eq!(pm["expert_quant"], json!("trellis"));
+    let f0 = OnecwFile::open(&out.join("rank0.1cw")).unwrap();
+    assert_eq!(
+        shape_of(&f0, "mtp.layers.0.experts.w1.codes"),
+        vec![4, 64, 2]
+    );
+    assert_eq!(
+        shape_of(&f0, "mtp.layers.0.experts.w2.codes"),
+        vec![4, 32, 5]
+    );
+    assert!(f0.tensor("mtp.layers.0.experts.w1.weight_scale").is_some());
+    assert!(f0.tensor("mtp.layers.0.experts.w2.weight_scale").is_some());
+    assert!(f0.tensor("mtp.eh_proj.weight").is_some());
+    assert!(f0.tensor("mtp.layers.0.attention.wq.weight").is_some());
+}
+
+#[test]
 fn mistral5_packer_rejects_external_dflash2_dir_fail_fast() {
     let tmp = TmpGuard::new("reject_dflash2");
     let mdir = tmp.0.join("NemoChonk-Mini");

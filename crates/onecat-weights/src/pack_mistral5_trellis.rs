@@ -73,25 +73,15 @@ fn trellis_dims(model_dir: &Path) -> Result<(usize, usize, usize)> {
     ))
 }
 
-pub(crate) fn emit_mistral5_trellis_experts(
+fn emit_trellis_experts_from(
     writers: &mut [StreamingOnecwWriter],
     model_dir: &Path,
-    meta: &Value,
+    rate_id: usize,
+    record_bytes: usize,
+    path: &Path,
     dst_lp: &str,
-    layer_id: usize,
 ) -> Result<()> {
     let tp = writers.len();
-    let layer_key = layer_id.to_string();
-    let layer = meta["layers"]
-        .get(&layer_key)
-        .ok_or_else(|| anyhow::anyhow!("trellis_meta.json missing layer {layer_id}"))?;
-    let rate_id = RATE_NAMES
-        .iter()
-        .position(|&r| r == layer["rate"].as_str().unwrap_or(""))
-        .ok_or_else(|| anyhow::anyhow!("unsupported trellis rate"))?;
-    let record_bytes = layer["record_bytes"]
-        .as_u64()
-        .ok_or_else(|| anyhow::anyhow!("missing record_bytes"))? as usize;
     let (h, i_full, e_cnt) = trellis_dims(model_dir)?;
     let sg_bits = SG_BITS[rate_id];
     let w1_words = (h * sg_bits / 32) >> 5;
@@ -101,10 +91,9 @@ pub(crate) fn emit_mistral5_trellis_experts(
     let w2_sizes = (h * w2_words * 4, h * 2);
     let expected = w1_sizes.0 + w1_sizes.1 + w2_sizes.0 + w2_sizes.1;
     if expected != record_bytes {
-        bail!("trellis layer {layer_id} record_bytes={record_bytes} != expected {expected}");
+        bail!("trellis {dst_lp} record_bytes={record_bytes} != expected {expected}");
     }
-    let path = model_dir.join(format!("experts_layer_{layer_id:02}.bin"));
-    let blob = fs::read(&path)?;
+    let blob = fs::read(path)?;
     if blob.len() != expected * e_cnt {
         bail!(
             "{} size {} != {}",
@@ -192,6 +181,52 @@ pub(crate) fn emit_mistral5_trellis_experts(
     ];
     write_sharded_entries_parallel(writers, &entries, false)?;
     Ok(())
+}
+
+pub(crate) fn emit_mistral5_trellis_experts(
+    writers: &mut [StreamingOnecwWriter],
+    model_dir: &Path,
+    meta: &Value,
+    dst_lp: &str,
+    layer_id: usize,
+) -> Result<()> {
+    let layer_key = layer_id.to_string();
+    let layer = meta["layers"]
+        .get(&layer_key)
+        .ok_or_else(|| anyhow::anyhow!("trellis_meta.json missing layer {layer_id}"))?;
+    let rate_id = RATE_NAMES
+        .iter()
+        .position(|&r| r == layer["rate"].as_str().unwrap_or(""))
+        .ok_or_else(|| anyhow::anyhow!("unsupported trellis rate"))?;
+    let record_bytes = layer["record_bytes"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("missing record_bytes"))? as usize;
+    let path = model_dir.join(format!("experts_layer_{layer_id:02}.bin"));
+    emit_trellis_experts_from(writers, model_dir, rate_id, record_bytes, &path, dst_lp)
+}
+
+/// Emits the MTP layer's trellis expert record when `trellis_meta.json` has an `mtp` entry.
+pub(crate) fn emit_mistral5_trellis_mtp(
+    writers: &mut [StreamingOnecwWriter],
+    model_dir: &Path,
+    meta: &Value,
+    dst_lp: &str,
+) -> Result<bool> {
+    let Some(entry) = meta.get("mtp") else {
+        return Ok(false);
+    };
+    let rate_id = RATE_NAMES
+        .iter()
+        .position(|&r| r == entry["rate"].as_str().unwrap_or(""))
+        .ok_or_else(|| anyhow::anyhow!("unsupported trellis mtp rate"))?;
+    let record_bytes = entry["record_bytes"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("missing trellis mtp record_bytes"))?
+        as usize;
+    let file = entry["file"].as_str().unwrap_or("experts_mtp.bin");
+    let path = model_dir.join(file);
+    emit_trellis_experts_from(writers, model_dir, rate_id, record_bytes, &path, dst_lp)?;
+    Ok(true)
 }
 
 /// Writes trellis codebooks once (rank 0) and per-layer metadata into the pack.

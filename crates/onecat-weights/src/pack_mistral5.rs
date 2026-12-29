@@ -24,7 +24,8 @@ use crate::pack_mistral5_layers::{
 };
 use crate::pack_mistral5_moe::{detect_params_quant_tag, set_quant_config};
 use crate::pack_mistral5_trellis::{
-    emit_mistral5_trellis_experts, emit_mistral5_trellis_support, trellis_meta,
+    emit_mistral5_trellis_experts, emit_mistral5_trellis_mtp, emit_mistral5_trellis_support,
+    trellis_meta,
 };
 use crate::pack_mistral5_vision::{
     detect_mistral5_vision, emit_mistral5_vision_replicated, emit_mistral5_vision_sharded,
@@ -371,6 +372,12 @@ pub fn pack_mistral5_to_onecw(
                     layer_id,
                 )?;
             }
+        }
+        if pack_embedded_mtp
+            && mtp_layers > 0
+            && emit_mistral5_trellis_mtp(&mut writers, model_dir, tmeta, "mtp.layers.0")?
+        {
+            // MTP trellis experts emitted alongside the shared trellis codebooks.
         }
     }
     if pack_embedded_mtp {
