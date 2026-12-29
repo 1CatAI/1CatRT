@@ -982,6 +982,62 @@ bool run_fused_router_defer(int rate) {
   return ok;
 }
 
+
+bool run_large_route_smoke() {
+  constexpr int E = 512, M = 1024, TK = 10, I = 128, H = 768, rate = 0;
+  const int w1_words = (H * kSgBits[rate] / 32) >> 5;
+  const int w2_words = (I * kSgBits[rate] / 32 + 11 + 31) / 32;
+  const size_t S = (size_t)M * TK;
+  void *d_w1, *d_s1, *d_w2, *d_s2, *d_lut, *d_x, *d_out, *d_ws, *d_ids, *d_ew;
+  cudaMalloc(&d_w1, (size_t)E * I * w1_words * 4);
+  cudaMalloc(&d_s1, (size_t)E * I * 2);
+  cudaMalloc(&d_w2, (size_t)E * H * w2_words * 4);
+  cudaMalloc(&d_s2, (size_t)E * H * 2);
+  cudaMalloc(&d_lut, 8 * 4096 * 2);
+  cudaMalloc(&d_x, (size_t)M * H * 2);
+  cudaMalloc(&d_out, (size_t)M * H * 2);
+  cudaMalloc(&d_ws, 96u << 20);
+  cudaMalloc(&d_ids, S * 4);
+  cudaMalloc(&d_ew, S * 4);
+  cudaMemset(d_w1, 0, (size_t)E * I * w1_words * 4);
+  cudaMemset(d_s1, 0, (size_t)E * I * 2);
+  cudaMemset(d_w2, 0, (size_t)E * H * w2_words * 4);
+  cudaMemset(d_s2, 0, (size_t)E * H * 2);
+  cudaMemset(d_lut, 0, 8 * 4096 * 2);
+  cudaMemset(d_x, 0, (size_t)M * H * 2);
+  cudaMemset(d_ws, 0, 96u << 20);
+  std::vector<int32_t> ids(S);
+  std::vector<float> ew(S, 0.1f);
+  for (int t = 0; t < M; ++t)
+    for (int k = 0; k < TK; ++k) ids[t * TK + k] = (t * 13 + k * 7) % E;
+  cudaMemcpy(d_ids, ids.data(), S * 4, cudaMemcpyHostToDevice);
+  cudaMemcpy(d_ew, ew.data(), S * 4, cudaMemcpyHostToDevice);
+  OnecatMoeMxfp4LatentDesc d{};
+  d.hidden_states = d_x; d.w1_qcodes = d_w1; d.w1_qscales = d_s1;
+  d.w2_qcodes = d_w2; d.w2_qscales = d_s2;
+  d.expert_ids = static_cast<const int32_t*>(d_ids);
+  d.expert_weights = static_cast<const float*>(d_ew);
+  d.output = d_out; d.workspace = d_ws; d.workspace_bytes = 96u << 20;
+  d.num_tokens = M; d.num_experts = E; d.top_k = TK;
+  d.hidden_size = H; d.intermediate_size = I; d.clamp_limit = 16.0f;
+  d.scale_mode = 2; d.trellis_codebooks = d_lut; d.trellis_rate_id = rate;
+  d.trellis_words_per_sg = kSgWords[rate];
+  OnecatStatus st = onecat_moe_mxfp4_qpn_latent_forward(&d, 0);
+  cudaError_t ce = cudaDeviceSynchronize();
+  bool ok = st == ONECAT_OK && ce == cudaSuccess;
+  if (ok) {
+    std::vector<__half> out(M * H);
+    cudaMemcpy(out.data(), d_out, (size_t)M * H * 2, cudaMemcpyDeviceToHost);
+    for (int i = 0; i < M * H && ok; ++i)
+      if (!std::isfinite(__half2float(out[i])) || __half2float(out[i]) != 0.0f) ok = false;
+  }
+  std::printf("[test_moe_trellis] large_route_smoke M=%d E=%d topk=%d status=%d ok=%d\n",
+              M, E, TK, (int)st, ok ? 1 : 0);
+  cudaFree(d_w1); cudaFree(d_s1); cudaFree(d_w2); cudaFree(d_s2); cudaFree(d_lut);
+  cudaFree(d_x); cudaFree(d_out); cudaFree(d_ws); cudaFree(d_ids); cudaFree(d_ew);
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -990,6 +1046,7 @@ int main() {
   for (int r = 0; r < kRates; ++r) fails += !run_tp_rate(r);
   for (int r = 0; r < kRates; ++r) fails += !run_long_prompt_rate(r);
   for (int r = 0; r < kRates; ++r) fails += !run_fused_router_defer(r);
+  fails += !run_large_route_smoke();
   std::printf("[test_moe_trellis] %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
   return fails ? 1 : 0;
 }

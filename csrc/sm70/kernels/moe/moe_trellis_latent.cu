@@ -489,8 +489,6 @@ __global__ __launch_bounds__(256, 4) void trellis_prepack_kernel(
 
 __global__ __launch_bounds__(128, 4) void trellis_count_kernel(
     const int32_t* __restrict__ expert_ids, int32_t* __restrict__ counts, int S, int E) {
-  for (int i = static_cast<int>(threadIdx.x); i < E; i += blockDim.x) counts[i] = 0;
-  __syncthreads();
   for (int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x; i < S;
        i += gridDim.x * blockDim.x) {
     const int e = expert_ids[i];
@@ -725,6 +723,10 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
       st = check_kernel_launch("moe_latent_sigmoid_topk_plan_mid_kernel");
       if (st != ONECAT_OK) return st;
     } else {
+      cudaError_t mz = cudaMemsetAsync(counts, 0, sizeof(int32_t) * E, cu);
+      if (mz != cudaSuccess) {
+        return onecat::detail::check_cuda(mz, "trellis_zero_counts");
+      }
       trellis_count_kernel<<<std::min(64, (S + 127) / 128), 128, 0, cu>>>(
           desc->expert_ids, counts, S, E);
       st = check_kernel_launch("trellis_count_kernel");
