@@ -686,12 +686,13 @@ fn compute_generic_vram_budget(
             prefix_ratio,
         );
         (kv_cache_bytes, 0u64, bpb, slots)
-    } else if model_cfg.family == ModelFamily::HyV4Flash {
-        let bpb = model_cfg.hy4.as_ref().map_or(
-            (model_cfg.num_hidden_layers as u64) * block_size * 1152,
-            |h| h.kv_bytes_per_block(model_cfg.num_hidden_layers, block_size),
-        );
-        (kv_cache_bytes, 0u64, bpb, 0usize)
+    } else if let Some(hy4) = model_cfg.hy4.as_ref() {
+        hy4.kv_layout(
+            model_cfg,
+            config,
+            kv_cache_bytes,
+            (prefill_chunk, mtp_steps, prefix_ratio),
+        )
     } else if model_cfg.family == ModelFamily::Inkling2 && local_full_layers > 8 {
         let global_main = (local_full_layers / 6).max(1);
         let swa_main = local_full_layers.saturating_sub(global_main);

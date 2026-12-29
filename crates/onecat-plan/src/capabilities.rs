@@ -181,11 +181,11 @@ impl ModelFamily {
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: false,
                 supports_pipeline_parallel: false,
-                has_non_gdn_recurrent_prefix_state: false,
+                has_non_gdn_recurrent_prefix_state: true,
                 extra_eos_token_ids: HY4_EXTRA_EOS,
                 uses_deepseek_prompt_format: false,
                 bos_prefix: None,
-                fixed_kv_codec: Some(KvCodecKind::Fp16),
+                fixed_kv_codec: None,
                 supports_l2_hicache: false,
                 supports_l2_state_offload: false,
             },
@@ -362,7 +362,7 @@ impl ModelConfig {
             ModelFamily::DeepseekV41 | ModelFamily::GlmLoop => PrefixStateKind::Recurrent,
             ModelFamily::MuseGlimmer => PrefixStateKind::SlidingWindow,
             ModelFamily::Inkling2 => PrefixStateKind::HybridRecurrentAndSwa,
-            ModelFamily::HyV4Flash => PrefixStateKind::None,
+            ModelFamily::HyV4Flash => PrefixStateKind::SlidingWindow,
         }
     }
 

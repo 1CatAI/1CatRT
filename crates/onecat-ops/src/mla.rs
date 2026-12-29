@@ -659,6 +659,42 @@ pub fn attn_mla_latent_fp16(
 }
 
 #[inline]
+pub fn mla_interleaved_rope_join_i8(
+    desc: &ffi::OnecatInterleavedRopeJoinI8Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_mla_interleaved_rope_join_i8(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_latent_i8(
+    desc: &ffi::OnecatMlaLatentAttnI8Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_latent_i8(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn mla_interleaved_rope_join_fp8_ds(
+    desc: &ffi::OnecatInterleavedRopeJoinFp8DsDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_mla_interleaved_rope_join_fp8_ds(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_latent_fp8_ds(
+    desc: &ffi::OnecatMlaLatentAttnFp8DsDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_latent_fp8_ds(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
 pub fn compressed_indexer_pool_fp16(
     desc: &ffi::OnecatCompressedIndexPoolDesc,
     stream: OnecatStream,

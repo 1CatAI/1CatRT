@@ -10222,6 +10222,100 @@ pub struct OnecatMlaLatentAttnDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatInterleavedRopeJoinI8Desc {
+    pub q_latent_fp16: *const c_void,
+    pub q_pe_fp16: *const c_void,
+    pub kv_c_fp16: *const c_void,
+    pub k_pe_fp16: *const c_void,
+    pub inv_freq_fp32: *const f32,
+    pub positions: *const i32,
+    pub mrope_pos3: *const i32,
+    pub slot_mapping: *const i32,
+    pub q_out_fp16: *mut c_void,
+    pub kv_cache_i8: *mut i8,
+    pub kv_scales_fp32: *mut f32,
+    pub num_tokens: i32,
+    pub num_heads: i32,
+    pub kv_lora_rank: i32,
+    pub rope_dim: i32,
+    pub mrope_s0: i32,
+    pub mrope_s1: i32,
+    pub mrope_s2: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaLatentAttnI8Desc {
+    pub q_fp16: *const c_void,
+    pub kv_cache_i8: *const i8,
+    pub kv_scales_fp32: *const f32,
+    pub extra_kv_fp16: *const c_void,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub topk_indices: *const i32,
+    pub attn_sink_fp32: *const f32,
+    pub out_fp16: *mut c_void,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub num_tokens: i32,
+    pub num_q_heads: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub window_size: i32,
+    pub topk: i32,
+    pub extra_kv_width: i32,
+    pub softmax_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatInterleavedRopeJoinFp8DsDesc {
+    pub q_latent_fp16: *const c_void,
+    pub q_pe_fp16: *const c_void,
+    pub kv_c_fp16: *const c_void,
+    pub k_pe_fp16: *const c_void,
+    pub inv_freq_fp32: *const f32,
+    pub positions: *const i32,
+    pub mrope_pos3: *const i32,
+    pub slot_mapping: *const i32,
+    pub q_out_fp16: *mut c_void,
+    pub kv_cache_fp8_ds: *mut u8,
+    pub num_tokens: i32,
+    pub num_heads: i32,
+    pub kv_lora_rank: i32,
+    pub rope_dim: i32,
+    pub mrope_s0: i32,
+    pub mrope_s1: i32,
+    pub mrope_s2: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaLatentAttnFp8DsDesc {
+    pub q_fp16: *const c_void,
+    pub kv_cache_fp8_ds: *const u8,
+    pub extra_kv_fp16: *const c_void,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub topk_indices: *const i32,
+    pub attn_sink_fp32: *const f32,
+    pub out_fp16: *mut c_void,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub num_tokens: i32,
+    pub num_q_heads: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub window_size: i32,
+    pub topk: i32,
+    pub extra_kv_width: i32,
+    pub softmax_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatCompressedIndexPoolDesc {
     pub k_tok_fp16: *const c_void,
     pub key_val_w_fp32: *const f32,
@@ -10386,6 +10480,22 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_attn_mla_latent_fp16(
         desc: *const OnecatMlaLatentAttnDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_mla_interleaved_rope_join_i8(
+        desc: *const OnecatInterleavedRopeJoinI8Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_latent_i8(
+        desc: *const OnecatMlaLatentAttnI8Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_mla_interleaved_rope_join_fp8_ds(
+        desc: *const OnecatInterleavedRopeJoinFp8DsDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_latent_fp8_ds(
+        desc: *const OnecatMlaLatentAttnFp8DsDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_compressed_indexer_pool_fp16(

@@ -415,14 +415,15 @@ impl SM70ExecutionPlan {
                 config.kv_codec.as_str()
             );
         }
-        if model_cfg.family == ModelFamily::MuseGlimmer
-            && !matches!(
-                config.kv_codec,
-                KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
-            )
-        {
+        if matches!(
+            model_cfg.family,
+            ModelFamily::MuseGlimmer | ModelFamily::HyV4Flash
+        ) && !matches!(
+            config.kv_codec,
+            KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+        ) {
             bail!(
-                "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
+                "{} supports kv_codec fp16, fp8 (fp8_ds_mla / fp8_e4m3), or int8 (int8_per_token_head) (got {})",
                 model_cfg.family.as_str(),
                 config.kv_codec.as_str()
             );
@@ -487,7 +488,7 @@ impl SM70ExecutionPlan {
             },
             ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
             ModelFamily::GlmLoop => "flash_v100_mla_dcp_latent576_sm70",
-            ModelFamily::HyV4Flash => "flash_v100_mla_latent576_sm70",
+            ModelFamily::HyV4Flash => crate::Hy4FlashConfig::attn_kernel_name(kv_codec),
             _ => "flash_v100_paged_sm70",
         };
         let moe_kernel = if model_cfg.num_experts > 0 {
@@ -537,7 +538,11 @@ impl SM70ExecutionPlan {
             attention: map_arch(attn_kernel),
             moe: map_arch(moe_kernel),
             ssm: map_arch(ssm_kernel),
-            kv_codec: kv_codec.as_str().to_string(),
+            kv_codec: if model_cfg.family == ModelFamily::HyV4Flash {
+                crate::Hy4FlashConfig::kv_codec_label(kv_codec).to_string()
+            } else {
+                kv_codec.as_str().to_string()
+            },
             comm: map_arch(comm_kernel),
             sampler: map_arch("sm70_gpu_sampler_topk_topp"),
         };

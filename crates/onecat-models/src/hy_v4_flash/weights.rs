@@ -10,7 +10,7 @@ use onecat_weights::WeightArena;
 
 use super::types::{
     Hy4EngramGpuWeights, Hy4IhcWeights, Hy4IndexerWeights, Hy4LatentMoeWeights, Hy4LayerWeights,
-    Hy4MlaWeights, Hy4MlpWeights,
+    Hy4MlaWeights, Hy4MlpWeights, Hy4SharedExpertWeights,
 };
 
 pub(super) struct ResolvedHy4Weights {
@@ -24,6 +24,7 @@ pub(super) struct ResolvedHy4Weights {
     pub(super) dense_inter_local: i32,
     pub(super) layers: Vec<Hy4LayerWeights>,
     pub(super) engram_lookup_tables: Vec<(usize, DevicePtr)>,
+    pub(super) w8_shared_layers: usize,
 }
 
 fn req_ptr(arena: &WeightArena, name: &str) -> Result<DevicePtr> {
@@ -64,6 +65,8 @@ pub(super) fn resolve_hy4_weights(
     let mut layers = Vec::with_capacity(model_cfg.num_hidden_layers);
     let mut engram_lookup_tables = Vec::new();
     let mut sparse_counter = 0usize;
+    let mut swa_counter = 0usize;
+    let mut w8_shared_layers = 0usize;
     let total_engram_heads =
         hy4.engram_n_head_per_ngram * hy4.engram_max_ngram_size.saturating_sub(1);
     let local_engram_heads = (total_engram_heads / tp) as i32;
@@ -108,6 +111,13 @@ pub(super) fn resolve_hy4_weights(
             )
         } else {
             (None, None)
+        };
+        let swa_slot = if is_swa {
+            let s = swa_counter;
+            swa_counter += 1;
+            Some(s)
+        } else {
+            None
         };
 
         let attn = Hy4MlaWeights {
@@ -176,11 +186,56 @@ pub(super) fn resolve_hy4_weights(
                 group_size,
                 has_zp,
                 zeros_are_fp16,
-                shared_gate_up: req_ptr(
-                    arena,
-                    &format!("{lp}.mlp.shared_expert.gate_up_proj.weight"),
-                )?,
-                shared_down: req_ptr(arena, &format!("{lp}.mlp.shared_expert.down_proj.weight"))?,
+                shared: {
+                    let sh_base = format!("{lp}.mlp.shared_expert");
+                    if let Some((gu_meta, gu_raw)) =
+                        arena.get_opt(&format!("{sh_base}.gate_up_proj.qweight"))
+                    {
+                        let (gu_sc_meta, gu_sc_raw) =
+                            arena.get(&format!("{sh_base}.gate_up_proj.scales"))?;
+                        let (dn_meta, dn_raw) =
+                            arena.get(&format!("{sh_base}.down_proj.qweight"))?;
+                        let (dn_sc_meta, dn_sc_raw) =
+                            arena.get(&format!("{sh_base}.down_proj.scales"))?;
+                        let infer_gs = |qw_m: &onecat_weights::LoadedTensor,
+                                        sc_m: &onecat_weights::LoadedTensor,
+                                        k_fallback: i32|
+                         -> i32 {
+                            if qw_m.quant_group_size > 0 {
+                                return qw_m.quant_group_size;
+                            }
+                            let k = qw_m.shape.get(1).copied().unwrap_or(k_fallback as i64) as i32;
+                            let ng = if qw_m.layout == OnecatQuantLayout::ONECAT_LAYOUT_AWQ_QPN {
+                                sc_m.shape.first().copied().unwrap_or(1).max(1) as i32
+                            } else {
+                                sc_m.shape.get(1).copied().unwrap_or(1).max(1) as i32
+                            };
+                            (k / ng).max(1)
+                        };
+                        let gu_gs = infer_gs(gu_meta, gu_sc_meta, model_cfg.hidden_size as i32);
+                        let dn_gs = infer_gs(
+                            dn_meta,
+                            dn_sc_meta,
+                            (model_cfg.moe_intermediate_size / tp) as i32,
+                        );
+                        w8_shared_layers += 1;
+                        Hy4SharedExpertWeights::W8A16 {
+                            gate_up_qweight: DevicePtr::from_raw(gu_raw),
+                            gate_up_scales: DevicePtr::from_raw(gu_sc_raw),
+                            gate_up_layout: gu_meta.layout,
+                            gate_up_group_size: gu_gs,
+                            down_qweight: DevicePtr::from_raw(dn_raw),
+                            down_scales: DevicePtr::from_raw(dn_sc_raw),
+                            down_layout: dn_meta.layout,
+                            down_group_size: dn_gs,
+                        }
+                    } else {
+                        Hy4SharedExpertWeights::Fp16 {
+                            gate_up: req_ptr(arena, &format!("{sh_base}.gate_up_proj.weight"))?,
+                            down: req_ptr(arena, &format!("{sh_base}.down_proj.weight"))?,
+                        }
+                    }
+                },
                 combine_output_norm: req_ptr(
                     arena,
                     &format!("{lp}.mlp.combine_output_norm.weight"),
@@ -215,6 +270,7 @@ pub(super) fn resolve_hy4_weights(
         layers.push(Hy4LayerWeights {
             is_swa,
             sparse_slot,
+            swa_slot,
             num_local_heads,
             hc_attn,
             hc_mlp,
@@ -237,5 +293,6 @@ pub(super) fn resolve_hy4_weights(
         dense_inter_local,
         layers,
         engram_lookup_tables,
+        w8_shared_layers,
     })
 }

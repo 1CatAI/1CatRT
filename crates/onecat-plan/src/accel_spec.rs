@@ -701,29 +701,7 @@ pub(crate) fn resolve_spec(
             }
         }
         ModelFamily::HyV4Flash => {
-            let max_k = model_cfg
-                .hy4
-                .as_ref()
-                .map_or(0, |h| h.dfly_block_size.saturating_sub(1));
-            if model_cfg.has_dflash2 && max_k > 0 {
-                let dk = k.min(max_k);
-                let mode = spec_mode_label(config, model_cfg, dk);
-                (
-                    AccelDecision::active(
-                        SpecAccelPolicy::DFlash2Parallel,
-                        format!("DFly-{dk} ({mode}) parallel block draft + {n_layers}L verify"),
-                    ),
-                    dk,
-                )
-            } else {
-                (
-                    AccelDecision::fallback(
-                        SpecAccelPolicy::None,
-                        "no DFly draft layers present in checkpoint",
-                    ),
-                    0,
-                )
-            }
+            crate::hy4_config::resolve_hy4_spec(config, model_cfg, k, n_layers)
         }
         ModelFamily::MuseGlimmer => {
             if drafter.has_dflash2 {

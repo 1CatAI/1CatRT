@@ -13,14 +13,15 @@ use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16StridedBatchedExDesc,
-    OnecatInterleavedRopeJoinDesc, OnecatMlaLatentAttnDesc, OnecatRmsNormDesc, OnecatSplit4WayDesc,
-    OnecatStream, Session,
+    OnecatInterleavedRopeJoinDesc, OnecatMlaLatentAttnDesc, OnecatMlaLatentAttnFp8DsDesc,
+    OnecatMlaLatentAttnI8Desc, OnecatRmsNormDesc, OnecatSplit4WayDesc, OnecatStream, Session,
 };
 
 use crate::blocks::require_comm;
 
 use super::HyV4FlashRank;
 use super::mlp_moe::gemm_fp16_simple;
+use super::types::SparseKvStorage;
 
 impl HyV4FlashRank {
     #[allow(clippy::too_many_arguments)]
@@ -206,30 +207,90 @@ impl HyV4FlashRank {
         // 3. Absorbed MLA reading backbone KV of `target_kv_layer` + causal private `d_extra_kv`
         let softmax_scale = 1.0f32 / ((nope + rope) as f32).sqrt();
         let _ = max_kv_len;
-        ops_mla::attn_mla_latent_fp16(
-            &OnecatMlaLatentAttnDesc {
-                q_fp16: self.scratch.d_q_full.as_ptr(),
-                kv_cache_fp16: self.kv_caches[layer.target_kv_layer].as_ptr(),
-                extra_kv_fp16: dfly.d_extra_kv.as_ptr(),
-                block_table: self.step_io.d_block_table.as_ptr().cast::<i32>(),
-                token_to_seq: dfly.d_t2s.as_ptr().cast::<i32>(),
-                positions: dfly.d_kv_lens.as_ptr().cast::<i32>(),
-                topk_indices: ptr::null(),
-                attn_sink_fp32: attn.sink.as_typed_ptr::<f32>(),
-                out_fp16: self.scratch.d_attn_latent.as_mut_ptr(),
-                workspace: self.scratch.d_workspace.as_mut_ptr(),
-                workspace_bytes: self.scratch.d_workspace.len(),
-                num_tokens: bw,
-                num_q_heads: h_loc,
-                max_blocks_per_seq,
-                block_size: self.block_size,
-                window_size: 0,
-                topk: 0,
-                extra_kv_width: w,
-                softmax_scale,
-            },
-            stream,
-        )?;
+        let target_sparse_slot =
+            self.layers[layer.target_kv_layer]
+                .sparse_slot
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "DFly target_kv_layer {} is not a sparse layer",
+                        layer.target_kv_layer
+                    )
+                })?;
+        match &self.sparse_kv {
+            SparseKvStorage::Fp16(caches) => ops_mla::attn_mla_latent_fp16(
+                &OnecatMlaLatentAttnDesc {
+                    q_fp16: self.scratch.d_q_full.as_ptr(),
+                    kv_cache_fp16: caches[target_sparse_slot].as_ptr(),
+                    extra_kv_fp16: dfly.d_extra_kv.as_ptr(),
+                    block_table: self.step_io.d_block_table.as_ptr().cast::<i32>(),
+                    token_to_seq: dfly.d_t2s.as_ptr().cast::<i32>(),
+                    positions: dfly.d_kv_lens.as_ptr().cast::<i32>(),
+                    topk_indices: ptr::null(),
+                    attn_sink_fp32: attn.sink.as_typed_ptr::<f32>(),
+                    out_fp16: self.scratch.d_attn_latent.as_mut_ptr(),
+                    workspace: self.scratch.d_workspace.as_mut_ptr(),
+                    workspace_bytes: self.scratch.d_workspace.len(),
+                    num_tokens: bw,
+                    num_q_heads: h_loc,
+                    max_blocks_per_seq,
+                    block_size: self.block_size,
+                    window_size: 0,
+                    topk: 0,
+                    extra_kv_width: w,
+                    softmax_scale,
+                },
+                stream,
+            )?,
+            SparseKvStorage::Int8 { codes, scales } => ops_mla::attn_mla_latent_i8(
+                &OnecatMlaLatentAttnI8Desc {
+                    q_fp16: self.scratch.d_q_full.as_ptr(),
+                    kv_cache_i8: codes[target_sparse_slot].as_ptr().cast::<i8>(),
+                    kv_scales_fp32: scales[target_sparse_slot].as_ptr().cast::<f32>(),
+                    extra_kv_fp16: dfly.d_extra_kv.as_ptr(),
+                    block_table: self.step_io.d_block_table.as_ptr().cast::<i32>(),
+                    token_to_seq: dfly.d_t2s.as_ptr().cast::<i32>(),
+                    positions: dfly.d_kv_lens.as_ptr().cast::<i32>(),
+                    topk_indices: ptr::null(),
+                    attn_sink_fp32: attn.sink.as_typed_ptr::<f32>(),
+                    out_fp16: self.scratch.d_attn_latent.as_mut_ptr(),
+                    workspace: self.scratch.d_workspace.as_mut_ptr(),
+                    workspace_bytes: self.scratch.d_workspace.len(),
+                    num_tokens: bw,
+                    num_q_heads: h_loc,
+                    max_blocks_per_seq,
+                    block_size: self.block_size,
+                    window_size: 0,
+                    topk: 0,
+                    extra_kv_width: w,
+                    softmax_scale,
+                },
+                stream,
+            )?,
+            SparseKvStorage::Fp8DsMla(caches) => ops_mla::attn_mla_latent_fp8_ds(
+                &OnecatMlaLatentAttnFp8DsDesc {
+                    q_fp16: self.scratch.d_q_full.as_ptr(),
+                    kv_cache_fp8_ds: caches[target_sparse_slot].as_ptr().cast::<u8>(),
+                    extra_kv_fp16: dfly.d_extra_kv.as_ptr(),
+                    block_table: self.step_io.d_block_table.as_ptr().cast::<i32>(),
+                    token_to_seq: dfly.d_t2s.as_ptr().cast::<i32>(),
+                    positions: dfly.d_kv_lens.as_ptr().cast::<i32>(),
+                    topk_indices: ptr::null(),
+                    attn_sink_fp32: attn.sink.as_typed_ptr::<f32>(),
+                    out_fp16: self.scratch.d_attn_latent.as_mut_ptr(),
+                    workspace: self.scratch.d_workspace.as_mut_ptr(),
+                    workspace_bytes: self.scratch.d_workspace.len(),
+                    num_tokens: bw,
+                    num_q_heads: h_loc,
+                    max_blocks_per_seq,
+                    block_size: self.block_size,
+                    window_size: 0,
+                    topk: 0,
+                    extra_kv_width: w,
+                    softmax_scale,
+                },
+                stream,
+            )?,
+        }
 
         // 4. Value projection + linear_gate + o_proj + AllReduce + post_proj_norm + residual add
         ops_linear::gemm_fp16_strided_batched_ex(

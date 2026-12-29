@@ -58,12 +58,12 @@ impl KvCodecKind {
         match s.to_ascii_lowercase().as_str() {
             "fp16" | "f16" => Ok(Self::Fp16),
             "int8" | "int8_per_token_head" | "i8" => Ok(Self::Int8PerTokenHead),
-            "fp8" | "fp8_e4m3" | "e4m3" => Ok(Self::Fp8E4m3),
+            "fp8" | "fp8_e4m3" | "e4m3" | "fp8_ds_mla" => Ok(Self::Fp8E4m3),
             "nvfp4" | "nvfp4_planar" | "fp4" => Ok(Self::Nvfp4Planar),
             "tq4" | "tq4_nc" | "turboquant_4bit_nc" => Ok(Self::Tq4Nc),
             other => {
                 anyhow::bail!(
-                    "unsupported kv_codec '{other}' (expected fp16, int8, fp8, nvfp4, tq4_nc)"
+                    "unsupported kv_codec '{other}' (expected fp16, int8, fp8, fp8_ds_mla, nvfp4, tq4_nc)"
                 )
             }
         }
@@ -207,6 +207,10 @@ mod tests {
             KvCodecKind::Int8PerTokenHead
         );
         assert_eq!(KvCodecKind::parse_str("fp8").unwrap(), KvCodecKind::Fp8E4m3);
+        assert_eq!(
+            KvCodecKind::parse_str("fp8_ds_mla").unwrap(),
+            KvCodecKind::Fp8E4m3
+        );
         assert_eq!(
             KvCodecKind::parse_str("nvfp4").unwrap(),
             KvCodecKind::Nvfp4Planar

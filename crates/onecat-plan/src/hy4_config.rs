@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::KvCodecKind;
 use crate::model_config::{ModelConfig, ModelFamily};
 
 /// Per-layer Engram table prime vocab sizes (1-based `layer_id` in config -> 0-based `layer_idx`).
@@ -72,19 +73,143 @@ impl Hy4FlashConfig {
         self.is_swa_layer.iter().filter(|&&s| s).count()
     }
 
-    /// Unified FP16 MLA KV + sparse compressed-indexer bytes per KV block (16 tokens default).
-    pub fn kv_bytes_per_block(&self, num_layers: usize, block_size: u64) -> u64 {
-        let kv_b = (num_layers as u64) * block_size * (self.kv_head_dim() as u64) * 2;
+    /// Sparse-only MLA KV bytes per token for one sparse layer under `kv_codec`:
+    /// - `Fp16`: `576 * 2 = 1152` B/tok
+    /// - `Fp8E4m3` (`fp8_ds_mla`): `512` B FP8 E4M3FN latent + `4 * 4 = 16` B FP32 scales + `64 * 2 = 128` B FP16 RoPE = `656` B/tok
+    /// - `Int8PerTokenHead`: `576` B INT8 + `4` B FP32 scale = `580` B/tok
+    pub fn sparse_kv_bytes_per_token(&self, kv_codec: KvCodecKind) -> u64 {
+        match kv_codec {
+            KvCodecKind::Fp8E4m3 => {
+                let latent = self.kv_lora_rank as u64;
+                let groups = latent.div_ceil(128);
+                let rope = (self.qk_rope_head_dim as u64) * 2;
+                latent + groups * 4 + rope
+            }
+            KvCodecKind::Int8PerTokenHead => (self.kv_head_dim() as u64) + 4,
+            KvCodecKind::Fp16 | KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => {
+                (self.kv_head_dim() as u64) * 2
+            }
+        }
+    }
+
+    /// Sparse-only MLA KV + FP16 compressed-indexer bytes per KV block (16 tokens default).
+    /// SWA layers live in a bounded per-sequence FP16 modulo ring (`SwaRingManager`) rather than the global paged pool.
+    pub fn kv_bytes_per_block(
+        &self,
+        _num_layers: usize,
+        block_size: u64,
+        kv_codec: KvCodecKind,
+    ) -> u64 {
+        let sparse = self.num_sparse_layers() as u64;
+        let kv_b = sparse * block_size * self.sparse_kv_bytes_per_token(kv_codec);
         let groups = block_size.div_ceil(self.compressed_indexer_ratio.max(1) as u64);
-        let idx_b = (self.num_sparse_layers() as u64)
-            * groups
-            * (self.compressed_indexer_head_dim as u64)
-            * 2;
+        let idx_b = sparse * groups * (self.compressed_indexer_head_dim as u64) * 2;
         kv_b + idx_b
+    }
+
+    /// Number of paired K/V layers in `PagedKvArena` needed to store all `num_swa_layers()` single-tensor MLA SWA layers.
+    pub fn swa_paired_layers(&self) -> usize {
+        self.num_swa_layers().div_ceil(2)
     }
 
     pub fn kv_head_dim(&self) -> usize {
         self.kv_lora_rank + self.qk_rope_head_dim
+    }
+
+    pub fn attn_kernel_name(kv_codec: KvCodecKind) -> &'static str {
+        match kv_codec {
+            KvCodecKind::Fp8E4m3 => "flash_v100_mla_latent576_fp8_ds_mla_sm70",
+            KvCodecKind::Int8PerTokenHead => "flash_v100_mla_latent576_i8_sm70",
+            _ => "flash_v100_mla_latent576_fp16_sm70",
+        }
+    }
+
+    pub fn kv_codec_label(kv_codec: KvCodecKind) -> &'static str {
+        match kv_codec {
+            KvCodecKind::Fp8E4m3 => "fp8_ds_mla",
+            other => other.as_str(),
+        }
+    }
+
+    /// Computes `(eff_kv_bytes, swa_fixed_bytes, kv_block_bytes, prefix_slots)` for Hy4/Hy4.1-Flash.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn kv_layout(
+        &self,
+        model_cfg: &ModelConfig,
+        config: &crate::EngineConfig,
+        kv_cache_bytes: u64,
+        (prefill_chunk, mtp_steps, prefix_ratio): (usize, usize, f32),
+    ) -> (u64, u64, u64, usize) {
+        let block_size = config.block_size;
+        let enable_prefix_cache = config.enable_prefix_cache;
+        let bpb = self
+            .kv_bytes_per_block(
+                model_cfg.num_hidden_layers,
+                block_size as u64,
+                config.kv_codec,
+            )
+            .max(1);
+        let swa_paired = self.swa_paired_layers();
+        let kv_dim = self.kv_head_dim();
+        let swa_window = self.sliding_window.max(512);
+        let max_batch = config.max_concurrency.clamp(1, 64);
+        let chunk_eff = prefill_chunk.max(mtp_steps + 1);
+        let base_layout = crate::Inkling2CacheLayout::resolve(
+            self.num_sparse_layers(),
+            swa_paired,
+            0,
+            0,
+            KvCodecKind::Fp16,
+            block_size,
+            1,
+            kv_dim,
+            swa_window,
+            chunk_eff,
+            max_batch,
+            0,
+        );
+        let free_after_rings =
+            kv_cache_bytes.saturating_sub(base_layout.total_swa_fixed_bytes as u64);
+        let min_kv =
+            crate::vram_budget::target_min_kv_bytes(config, model_cfg, bpb, free_after_rings);
+        let aux_bpb = crate::Inkling2CacheLayout::bytes_per_block_per_visit(
+            block_size,
+            1,
+            kv_dim,
+            KvCodecKind::Fp16,
+        ) as u64;
+        let slot_bytes = (swa_paired as u64)
+            .saturating_mul(base_layout.tail_blocks as u64)
+            .saturating_mul(aux_bpb);
+        let (prefix_slots, _) = crate::state_pool_budget::compute_unified_prefix_state_slots(
+            enable_prefix_cache,
+            slot_bytes,
+            free_after_rings,
+            max_batch,
+            min_kv,
+            prefix_ratio,
+        );
+        let layout = crate::Inkling2CacheLayout::resolve(
+            self.num_sparse_layers(),
+            swa_paired,
+            0,
+            0,
+            KvCodecKind::Fp16,
+            block_size,
+            1,
+            kv_dim,
+            swa_window,
+            chunk_eff,
+            max_batch,
+            prefix_slots,
+        );
+        let swa_fixed = layout.total_swa_fixed_bytes as u64;
+        (
+            kv_cache_bytes.saturating_sub(swa_fixed),
+            swa_fixed,
+            bpb,
+            prefix_slots,
+        )
     }
 }
 
@@ -310,6 +435,41 @@ pub(crate) fn apply_hy4_json_overrides(cfg: &mut ModelConfig, root: &Value, text
     });
 }
 
+pub(crate) fn resolve_hy4_spec(
+    config: &crate::EngineConfig,
+    model_cfg: &crate::ModelConfig,
+    k: usize,
+    n_layers: usize,
+) -> (crate::AccelDecision<crate::SpecAccelPolicy>, usize) {
+    let max_k = model_cfg
+        .hy4
+        .as_ref()
+        .map_or(0, |h| h.dfly_block_size.saturating_sub(1));
+    if model_cfg.has_dflash2 && max_k > 0 {
+        let dk = k.min(max_k);
+        let mode = if config.spec_dynamic && model_cfg.family.supports_dynamic_k() && dk > 1 {
+            format!("dynamic K<={dk}")
+        } else {
+            format!("fixed K={dk}")
+        };
+        (
+            crate::AccelDecision::active(
+                crate::SpecAccelPolicy::DFlash2Parallel,
+                format!("DFly-{dk} ({mode}) parallel block draft + {n_layers}L verify"),
+            ),
+            dk,
+        )
+    } else {
+        (
+            crate::AccelDecision::fallback(
+                crate::SpecAccelPolicy::None,
+                "no DFly draft layers present in checkpoint",
+            ),
+            0,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,7 +532,18 @@ mod tests {
         assert!(hy4.dfly_sample_from_anchor);
         assert!(hy4.dfly_enable_logit_correction);
         assert_eq!(hy4.dfly_logit_correction_rank, 128);
-        // 42 * 16 * 576 * 2 + 12 * 4 * 128 * 2 = 774144 + 12288 = 786432 bytes/block
-        assert_eq!(hy4.kv_bytes_per_block(42, 16), 786_432);
+        // Sparse-only (12L) + indexer (12 * 4 * 128 * 2 = 12288):
+        //   FP16:       12 * 16 * 1152 + 12288 = 233472 bytes/block
+        //   fp8_ds_mla: 12 * 16 * 656  + 12288 = 138240 bytes/block
+        //   INT8:       12 * 16 * 580  + 12288 = 123648 bytes/block
+        assert_eq!(hy4.kv_bytes_per_block(42, 16, KvCodecKind::Fp16), 233_472);
+        assert_eq!(
+            hy4.kv_bytes_per_block(42, 16, KvCodecKind::Fp8E4m3),
+            138_240
+        );
+        assert_eq!(
+            hy4.kv_bytes_per_block(42, 16, KvCodecKind::Int8PerTokenHead),
+            123_648
+        );
     }
 }

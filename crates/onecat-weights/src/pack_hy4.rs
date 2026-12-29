@@ -18,6 +18,7 @@ use crate::pack_hy4_layers::{
     emit_hy4_layer_replicated, emit_rep_f32_all, pack_hy4_dense_mlp_sharded,
     pack_hy4_engram_sharded, pack_hy4_mla_sharded, pack_row_sharded_fp16,
 };
+use crate::pack_hy4_w8_sidecar::Hy4W8SharedSidecar;
 use crate::pack_ops::copy_hf_aux_files;
 use crate::pack_wna16::Wna16Config;
 use crate::pack_wna16::moe::{detect_moe_layer, pack_wna16_moe_layer};
@@ -49,6 +50,7 @@ pub fn pack_hy4_to_onecw(
         .ok_or_else(|| anyhow::anyhow!("config.json is not a HyV4Flash model"))?;
     let src = SafetensorsSource::open(model_path)?;
     let wna16_cfg = crate::pack_wna16::detect_wna16_config(cfg_dir)?;
+    let w8_sidecar = Hy4W8SharedSidecar::open_verified(model_path, &src)?;
     let has_dfly = hy4.dfly_num_layers > 0
         && src
             .meta("model.dfly_layers.0.input_layernorm.weight")
@@ -59,6 +61,7 @@ pub fn pack_hy4_to_onecw(
         layers = model_cfg.num_hidden_layers,
         tp = tp_size,
         wna16 = wna16_cfg.is_some(),
+        w8_shared_sidecar = w8_sidecar.is_some(),
         engram_tables = hy4.engram_layers.len(),
         dfly_layers = if has_dfly { hy4.dfly_num_layers } else { 0 },
         "packing Hy4/Hy4.1-Flash Safetensors to .1cw"
@@ -134,6 +137,7 @@ pub fn pack_hy4_to_onecw(
     let eff_wna16 = wna16_cfg.as_ref().unwrap_or(&default_wna16);
     let total_engram_heads =
         hy4.engram_n_head_per_ngram * hy4.engram_max_ngram_size.saturating_sub(1);
+    let mut w8_shared_layers = 0usize;
 
     for i in 0..model_cfg.num_hidden_layers {
         let is_swa = hy4.is_swa_layer.get(i).copied().unwrap_or(false);
@@ -165,8 +169,16 @@ pub fn pack_hy4_to_onecw(
                 &format!("{src_lp}.mlp"),
                 &format!("{dst_lp}.mlp"),
             )?;
-        } else if let Some(layout) = detect_moe_layer(&src, &src_lp, model_cfg.num_experts) {
+        } else if let Some(mut layout) = detect_moe_layer(&src, &src_lp, model_cfg.num_experts) {
+            let use_w8_shared = w8_sidecar.as_ref().is_some_and(|sc| sc.has_layer(i));
+            if use_w8_shared {
+                layout.shared_prefix = None;
+            }
             pack_wna16_moe_layer(&mut writers, &src, eff_wna16, i, &layout, opts.prepack_qpn2)?;
+            if let Some(sc) = w8_sidecar.as_ref().filter(|_| use_w8_shared) {
+                sc.pack_layer(&mut writers, i, opts.prepack_qpn2)?;
+                w8_shared_layers += 1;
+            }
         } else {
             bail!("Hy4 MoE layer {i} missing routed experts under '{src_lp}.mlp.experts'");
         }
@@ -269,6 +281,8 @@ pub fn pack_hy4_to_onecw(
         "dedup_replicated": opts.dedup_replicated && tp_size > 1,
         "lm_head_sharded": lm_head_sharded,
         "has_dflash2": has_dfly,
+        "w8_shared_sidecar": w8_shared_layers > 0,
+        "w8_shared_sidecar_layers": w8_shared_layers,
         "total_disk_bytes": total_disk_bytes,
         "elapsed_s": (elapsed_s * 1000.0).round() / 1000.0,
     });

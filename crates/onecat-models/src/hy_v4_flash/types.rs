@@ -36,6 +36,32 @@ pub(super) struct Hy4MlaWeights {
     pub(super) indexer: Option<Hy4IndexerWeights>,
 }
 
+pub(super) enum Hy4SharedExpertWeights {
+    Fp16 {
+        gate_up: DevicePtr, // [2 * inter_loc, 3072] FP16
+        down: DevicePtr,    // [3072, inter_loc] FP16
+    },
+    W8A16 {
+        gate_up_qweight: DevicePtr, // [2 * inter_loc, 3072] W8A16 u8b128
+        gate_up_scales: DevicePtr,  // [2 * inter_loc, 3072/g] or [3072/g, 2 * inter_loc] FP16
+        gate_up_layout: OnecatQuantLayout,
+        gate_up_group_size: i32,
+        down_qweight: DevicePtr, // [3072, inter_loc] W8A16 u8b128
+        down_scales: DevicePtr,  // [3072, inter_loc/g] or [inter_loc/g, 3072] FP16
+        down_layout: OnecatQuantLayout,
+        down_group_size: i32,
+    },
+}
+
+pub(super) enum SparseKvStorage {
+    Fp16(Vec<DeviceBuffer>),
+    Int8 {
+        codes: Vec<DeviceBuffer>,
+        scales: Vec<DeviceBuffer>,
+    },
+    Fp8DsMla(Vec<DeviceBuffer>),
+}
+
 pub(super) struct Hy4LatentMoeWeights {
     pub(super) gate: DevicePtr,        // [512, 3072] FP16
     pub(super) router_bias: DevicePtr, // [512] FP32
@@ -52,8 +78,7 @@ pub(super) struct Hy4LatentMoeWeights {
     pub(super) group_size: i32,
     pub(super) has_zp: bool,
     pub(super) zeros_are_fp16: bool,
-    pub(super) shared_gate_up: DevicePtr, // [2 * inter_loc, 3072] FP16
-    pub(super) shared_down: DevicePtr,    // [3072, inter_loc] FP16
+    pub(super) shared: Hy4SharedExpertWeights,
     pub(super) combine_output_norm: DevicePtr, // [3072] FP16
     pub(super) inter_local: i32,
 }
@@ -84,6 +109,7 @@ pub(super) struct Hy4EngramGpuWeights {
 pub(super) struct Hy4LayerWeights {
     pub(super) is_swa: bool,
     pub(super) sparse_slot: Option<usize>,
+    pub(super) swa_slot: Option<usize>,
     pub(super) num_local_heads: i32,
     pub(super) hc_attn: Hy4IhcWeights,
     pub(super) hc_mlp: Hy4IhcWeights,

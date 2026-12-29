@@ -144,6 +144,9 @@ impl HyV4FlashRank {
             self.graph_max_kv_len,
             stream,
         )?;
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.stage_mtp_verify_k1(round, actual_b, k1, dst_stride, stream)?;
+        }
         self.forward_backbone_to_hidden(
             sess,
             comm,
@@ -176,6 +179,9 @@ impl HyV4FlashRank {
         sync: &MtpSyncInput,
         stream: OnecatStream,
     ) -> Result<()> {
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.commit_mtp_sync(&sync.accept_indices);
+        }
         let Some(ref mut dfly) = self.dfly else {
             return Ok(());
         };

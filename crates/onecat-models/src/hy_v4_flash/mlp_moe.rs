@@ -10,12 +10,13 @@ use onecat_ops::linear as ops_linear;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatMoeActivation,
-    OnecatMoeSigmoidTopkDesc, OnecatMoeWna16Desc, OnecatRmsNormDesc, OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatGemmWna16Desc,
+    OnecatMoeActivation, OnecatMoeSigmoidTopkDesc, OnecatMoeWna16Desc, OnecatRmsNormDesc,
+    OnecatStream, Session,
 };
 
 use super::HyV4FlashRank;
-use super::types::Hy4MlpWeights;
+use super::types::{Hy4MlpWeights, Hy4SharedExpertWeights};
 use crate::blocks::require_comm;
 
 impl HyV4FlashRank {
@@ -167,36 +168,106 @@ impl HyV4FlashRank {
                     stream,
                 )?;
 
-                gemm_fp16_simple(
-                    sess,
-                    self.scratch.d_block_in.as_ptr(),
-                    moe.shared_gate_up.as_ptr(),
-                    self.scratch.d_dense_gu.as_mut_ptr(),
-                    num_tokens,
-                    2 * moe.inter_local,
-                    h,
-                    0.0,
-                    stream,
-                )?;
-                ops_norm::silu_and_mul_fp16(
-                    DevicePtr::from_buf(&self.scratch.d_dense_gu),
-                    DeviceMutPtr::from_buf(&self.scratch.d_dense_act),
-                    num_tokens,
-                    moe.inter_local,
-                    0.0,
-                    stream,
-                )?;
-                gemm_fp16_simple(
-                    sess,
-                    self.scratch.d_dense_act.as_ptr(),
-                    moe.shared_down.as_ptr(),
-                    self.scratch.d_block_out.as_mut_ptr(),
-                    num_tokens,
-                    h,
-                    moe.inter_local,
-                    1.0,
-                    stream,
-                )?;
+                match &moe.shared {
+                    Hy4SharedExpertWeights::Fp16 { gate_up, down } => {
+                        gemm_fp16_simple(
+                            sess,
+                            self.scratch.d_block_in.as_ptr(),
+                            gate_up.as_ptr(),
+                            self.scratch.d_dense_gu.as_mut_ptr(),
+                            num_tokens,
+                            2 * moe.inter_local,
+                            h,
+                            0.0,
+                            stream,
+                        )?;
+                        ops_norm::silu_and_mul_fp16(
+                            DevicePtr::from_buf(&self.scratch.d_dense_gu),
+                            DeviceMutPtr::from_buf(&self.scratch.d_dense_act),
+                            num_tokens,
+                            moe.inter_local,
+                            0.0,
+                            stream,
+                        )?;
+                        gemm_fp16_simple(
+                            sess,
+                            self.scratch.d_dense_act.as_ptr(),
+                            down.as_ptr(),
+                            self.scratch.d_block_out.as_mut_ptr(),
+                            num_tokens,
+                            h,
+                            moe.inter_local,
+                            1.0,
+                            stream,
+                        )?;
+                    }
+                    Hy4SharedExpertWeights::W8A16 {
+                        gate_up_qweight,
+                        gate_up_scales,
+                        gate_up_layout,
+                        gate_up_group_size,
+                        down_qweight,
+                        down_scales,
+                        down_layout,
+                        down_group_size,
+                    } => {
+                        ops_linear::gemm_wna16(
+                            sess,
+                            &OnecatGemmWna16Desc {
+                                input: self.scratch.d_block_in.as_ptr(),
+                                qweight: gate_up_qweight.as_ptr(),
+                                scales: gate_up_scales.as_ptr(),
+                                qzeros: ptr::null(),
+                                bias: ptr::null(),
+                                output: self.scratch.d_dense_act.as_mut_ptr(),
+                                workspace: self.scratch.d_workspace.as_mut_ptr(),
+                                workspace_bytes: self.scratch.d_workspace.len(),
+                                m: num_tokens,
+                                n: 2 * moe.inter_local,
+                                k: h,
+                                bits: 8,
+                                group_size: *gate_up_group_size,
+                                has_zero_point: false,
+                                zeros_are_fp16: false,
+                                fuse_silu_mul: true,
+                                layout: *gate_up_layout,
+                            },
+                            stream,
+                        )?;
+                        // `d_block_in` is dead after `gate_up_proj`; reuse it to stage `down_proj`
+                        // before accumulating into `d_block_out` (zero extra VRAM).
+                        ops_linear::gemm_wna16(
+                            sess,
+                            &OnecatGemmWna16Desc {
+                                input: self.scratch.d_dense_act.as_ptr(),
+                                qweight: down_qweight.as_ptr(),
+                                scales: down_scales.as_ptr(),
+                                qzeros: ptr::null(),
+                                bias: ptr::null(),
+                                output: self.scratch.d_block_in.as_mut_ptr(),
+                                workspace: self.scratch.d_workspace.as_mut_ptr(),
+                                workspace_bytes: self.scratch.d_workspace.len(),
+                                m: num_tokens,
+                                n: h,
+                                k: moe.inter_local,
+                                bits: 8,
+                                group_size: *down_group_size,
+                                has_zero_point: false,
+                                zeros_are_fp16: false,
+                                fuse_silu_mul: false,
+                                layout: *down_layout,
+                            },
+                            stream,
+                        )?;
+                        ops_norm::add_fp16(
+                            DevicePtr::from_buf(&self.scratch.d_block_in),
+                            DevicePtr::from_buf(&self.scratch.d_block_out),
+                            DeviceMutPtr::from_buf(&self.scratch.d_block_out),
+                            (num_tokens as i64) * (h as i64),
+                            stream,
+                        )?;
+                    }
+                }
 
                 if self.tp_size > 1 {
                     let c = require_comm(comm, "Hy4 LatentMoE AllReduce")?;

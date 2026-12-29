@@ -15,7 +15,7 @@ Built from pinned upstream BF16 (`tencent/Hy4.1-flash` @ `e08355106a4203e212bc51
 1. **Routed Experts (`41` MoE layers, `512` experts/layer)**: Sequential layer-by-layer W4A16-AWQ `g32` damped GPTQ (`damp=1e-5`, natural order, 16-step diagonal-Hessian clipping search) calibrated over `581,183` tokens (`1,244` mixed calibration sequences). Across all `62,976` quantized expert matrices, only `6` Cholesky escalations occurred (all on layer 40).
 2. **Engram Tables (`4` tables, layers `1, 11, 21, 31`)**: Re-encoded with Tencent's exact FP8 round trip and verified against Gate G1 (`worst_block_normed_rel_err <= 5.63e-15` across `5,156,864` sampled rows per table).
 3. **Unquantized / Preserved Components**: Attention (MLA + compressed indexer), dense layer 0, iHC streams, routers, embeddings, LM head, full `vit.*` vision tower, and all 5 DFly2.1 layers + `mtp_fusion` + `logit_correction` + `confidence_head` remain at source BF16 precision.
-4. **Optional W8 Shared-Expert Sidecar**: `hy4-v100-shared-w8.safetensors` (`616.7 MB`, `w8b-gptq-g32-int8-sym`, `max_dequant_rel_err = 6.46e-05`) is bundled for compatibility with W8 shared-expert runtimes.
+4. **Optional W8 Shared-Expert Sidecar**: `hy4-v100-shared-w8.safetensors` (`616.7 MB`, `w8b-gptq-g32-int8-sym`, `max_dequant_rel_err = 6.46e-05`) is automatically detected, verified against the checkpoint content SHA-256, and packed into symmetric `w8a16` (`u8b128`, `group_size=32`) `.1cw` shared-expert tensors by `onecat pack`, then repacked on GPU to SM70 `AWQ_QPN` at load time and executed through fused `onecat_gemm_wna16` (`fuse_silu_mul=true` on `gate_up_proj`, saving ~136 MB/GPU VRAM and ~2× shared-expert decode bandwidth). Checkpoints without the sidecar seamlessly keep FP16 shared experts.
 5. **Total Checkpoint Size**: `157 GB` on disk (including all 4× 16 GB Engram FP8 tables), verified with `SHA256SUMS`.
 
 ## 2. 1CatRT SM70 Implementation Highlights
@@ -23,7 +23,7 @@ Built from pinned upstream BF16 (`tencent/Hy4.1-flash` @ `e08355106a4203e212bc51
 - **Zero-Spill SM70 CUDA Kernels (`max_lmem = 0B`, `regs <= 128`)**:
   - `onecat_ihc_{init,pre,post}_fp16` & `onecat_channel_gate_add_fp16` (4-stream iHC + DFly2.1 `fuse012`)
   - `onecat_ngram_{fp8_dequant_norm,multihead_gate_add}_fp16` (4× FP8 Engram tables + bit-exact NumPy PCG64 hash multipliers)
-  - `onecat_mla_interleaved_rope_join_fp16` & `onecat_attn_mla_latent_fp16` (absorbed 576-dim latent paged MLA with causal private scratch KV for DFly2.1)
+  - `onecat_mla_interleaved_rope_join_{fp16,i8,fp8_ds}` & `onecat_attn_mla_latent_{fp16,i8,fp8_ds}` (absorbed 576-dim latent paged MLA with selectable sparse KV codecs — `fp16` 1152 B/tok, `fp8_ds_mla` / `fp8` 656 B/tok [512B FP8 E4M3FN in 4×128 groups + 16B 4×FP32 scales + 128B full-FP16 RoPE tail], and `int8` 580 B/tok — bounded per-sequence FP16 SWA ring for the 30 SWA layers, and causal private scratch KV for DFly2.1)
   - `onecat_compressed_indexer_{pool,topk}_fp16` (ratio-4 gated compressed sparse indexer)
   - `onecat_gemm_fp16_strided_batched` (head-batched MLA `w_uk` / `w_uv` absorption)
 - **Fast Load-Time 3D MoE GPU `AWQ_QPN` Repacking**: All `82` 3D MoE tensors (`41` layers × `{w13, w2}`) repack on GPU from `ROW_MAJOR` to SM70 HMMA884 `AWQ_QPN` layout in `~0.8s` at boot.
@@ -67,6 +67,7 @@ export ONECAT_SM70_LIB_DIR="$PWD/build/cpp"
   --devices 0,1,2,3 --tp 4 \
   --host 0.0.0.0 --port 8000 \
   --max-concurrency 8 \
+  --kv-codec fp8_ds_mla \
   --gpu-memory-util 0.96 \
   --mtp-steps 7
 ```

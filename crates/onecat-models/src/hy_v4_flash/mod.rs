@@ -17,7 +17,7 @@ use std::ffi::c_void;
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, GraphCache, OnecatStream, Session};
-use onecat_plan::{Hy4FlashConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{Hy4FlashConfig, KvCodecKind, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 use tracing::info;
 
@@ -25,6 +25,7 @@ use crate::blocks::{
     LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig, UnifiedLmHead,
     resolve_max_batch,
 };
+use crate::inkling2::swa_ring::SwaRingManager;
 use crate::{
     ForwardOutcome, GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, StepCancelContext,
     StepInput,
@@ -32,8 +33,10 @@ use crate::{
 
 use self::dfly_weights::Hy4DflyState;
 use self::engram::Hy4EngramChannel;
-use self::types::{Hy4IhcWeights, Hy4LayerWeights, Hy4Scratch};
+use self::types::{Hy4IhcWeights, Hy4LayerWeights, Hy4Scratch, SparseKvStorage};
 use self::weights::resolve_hy4_weights;
+
+pub(super) const IDX_SCORE_TILE: usize = 256;
 
 pub struct HyV4FlashRank {
     _arena: WeightArena,
@@ -53,6 +56,7 @@ pub struct HyV4FlashRank {
     pub(super) dummy_kv_block: i32,
     pub(super) usable_state_slots: usize,
     pub(super) dummy_state_slot: i32,
+    pub(super) num_prefix_state_slots: usize,
     pub(super) max_idx_groups: i32,
     pub(super) graph_max_kv_len: i32,
 
@@ -61,7 +65,8 @@ pub struct HyV4FlashRank {
     pub(self) hc_head: Hy4IhcWeights,
     pub(self) layers: Vec<Hy4LayerWeights>,
 
-    pub(super) kv_caches: Vec<DeviceBuffer>,
+    pub(self) sparse_kv: SparseKvStorage,
+    pub(super) swa_ring: Option<SwaRingManager>,
     pub(super) idx_caches: Vec<DeviceBuffer>,
     pub(super) idx_tail_rings: Vec<DeviceBuffer>,
     pub(super) idx_tail_pos_rings: Vec<DeviceBuffer>,
@@ -123,20 +128,71 @@ impl HyV4FlashRank {
         let dummy_state_slot = usable_state_slots as i32;
         let total_state_slots = usable_state_slots + 1;
 
-        let kv_bytes_per_block = num_layers * (block_size as usize) * kv_dim * 2
-            + num_sparse * ((block_size / ratio) as usize) * idx_dim * 2;
-        let target_blocks =
-            ((plan.vram.kv_cache_bytes as usize) / kv_bytes_per_block.max(1)).max(64);
+        let num_swa = hy4.num_swa_layers();
+        let swa_paired = hy4.swa_paired_layers();
+        let swa_window = hy4.sliding_window.max(512);
+        let num_prefix_state_slots = if num_swa > 0 && plan.enable_prefix_cache {
+            plan.prefix_state.l1_gpu_slots
+        } else {
+            0
+        };
+        let swa_layout = (num_swa > 0).then(|| {
+            onecat_plan::Inkling2CacheLayout::resolve(
+                num_sparse,
+                swa_paired,
+                0,
+                0,
+                onecat_plan::KvCodecKind::Fp16,
+                block_size as usize,
+                1,
+                kv_dim,
+                swa_window,
+                max_step_tokens,
+                max_batch,
+                num_prefix_state_slots,
+            )
+        });
+
+        let kv_codec = plan.kv_codec;
+        let kv_bytes_per_block =
+            hy4.kv_bytes_per_block(num_layers, block_size as u64, kv_codec) as usize;
+        // `plan.vram.kv_cache_bytes` includes `swa_fixed_bytes`; `plan.vram.num_kv_blocks`
+        // holds the exact post-SWA-ring sparse KV block budget.
+        let target_blocks = plan.vram.num_kv_blocks.max(64);
         let total_kv_blocks = target_blocks + 1;
         let usable_kv_blocks = target_blocks;
         let dummy_kv_block = usable_kv_blocks as i32;
 
-        let mut kv_caches = Vec::with_capacity(num_layers);
-        let layer_kv_bytes = total_kv_blocks * (block_size as usize) * kv_dim * 2;
-        for _ in 0..num_layers {
-            let buf = sess.alloc_zeroed(layer_kv_bytes, stream)?;
-            kv_caches.push(buf);
-        }
+        let sparse_kv = match kv_codec {
+            KvCodecKind::Fp8E4m3 => {
+                let row_bytes = hy4.sparse_kv_bytes_per_token(KvCodecKind::Fp8E4m3) as usize;
+                let layer_bytes = total_kv_blocks * (block_size as usize) * row_bytes;
+                let mut bufs = Vec::with_capacity(num_sparse);
+                for _ in 0..num_sparse {
+                    bufs.push(sess.alloc_zeroed(layer_bytes, stream)?);
+                }
+                SparseKvStorage::Fp8DsMla(bufs)
+            }
+            KvCodecKind::Int8PerTokenHead => {
+                let mut codes = Vec::with_capacity(num_sparse);
+                let mut scales = Vec::with_capacity(num_sparse);
+                let layer_kv_i8_bytes = total_kv_blocks * (block_size as usize) * kv_dim;
+                let layer_kv_scale_bytes = total_kv_blocks * (block_size as usize) * 4;
+                for _ in 0..num_sparse {
+                    codes.push(sess.alloc_zeroed(layer_kv_i8_bytes, stream)?);
+                    scales.push(sess.alloc_zeroed(layer_kv_scale_bytes, stream)?);
+                }
+                SparseKvStorage::Int8 { codes, scales }
+            }
+            _ => {
+                let layer_bytes = total_kv_blocks * (block_size as usize) * kv_dim * 2;
+                let mut bufs = Vec::with_capacity(num_sparse);
+                for _ in 0..num_sparse {
+                    bufs.push(sess.alloc_zeroed(layer_bytes, stream)?);
+                }
+                SparseKvStorage::Fp16(bufs)
+            }
+        };
 
         let mut idx_caches = Vec::with_capacity(num_sparse);
         let mut idx_tail_rings = Vec::with_capacity(num_sparse);
@@ -198,6 +254,29 @@ impl HyV4FlashRank {
         }
 
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(block_size as usize).max(1);
+        let swa_ring = match swa_layout {
+            Some(l) => Some(SwaRingManager::alloc(
+                sess,
+                swa_paired,
+                l.num_active_rings,
+                l.ring_blocks,
+                l.tail_blocks,
+                swa_window,
+                block_size as usize,
+                1,
+                kv_dim,
+                onecat_plan::KvCodecKind::Fp16,
+                usable_state_slots + 1 + num_prefix_state_slots,
+                dummy_state_slot,
+                (usable_state_slots + 1) as i32,
+                num_prefix_state_slots,
+                max_batch,
+                max_step_tokens,
+                max_blocks_per_seq_cap,
+                stream,
+            )?),
+            None => None,
+        };
         let step_io = StepDeviceStaging::alloc(
             sess,
             &StepStagingConfig {
@@ -278,7 +357,9 @@ impl HyV4FlashRank {
                 .alloc_buffer(max_step_tokens * hy4.compressed_indexer_num_heads * idx_dim * 2)?,
             d_idx_hw: sess.alloc_buffer(max_step_tokens * hy4.compressed_indexer_num_heads * 2)?,
             d_idx_ktok: sess.alloc_buffer(max_step_tokens * idx_dim * 2)?,
-            d_idx_scores: sess.alloc_buffer(max_step_tokens * (max_idx_groups as usize) * 4)?,
+            d_idx_scores: sess.alloc_buffer(
+                max_step_tokens.min(IDX_SCORE_TILE) * (max_idx_groups as usize) * 4,
+            )?,
             d_topk_indices: sess.alloc_buffer(
                 max_step_tokens * hy4.compressed_indexer_group_topk * (ratio as usize) * 4,
             )?,
@@ -312,7 +393,9 @@ impl HyV4FlashRank {
             layers = num_layers,
             sparse_layers = num_sparse,
             usable_kv_blocks,
+            kv_codec = %plan.kernels.kv_codec,
             kv_bytes_per_block,
+            w8_shared_layers = resolved.w8_shared_layers,
             engram_tables = engram_channels.len(),
             ws_mb = ws_bytes / (1024 * 1024),
             "initialized HyV4FlashRank"
@@ -336,13 +419,15 @@ impl HyV4FlashRank {
             dummy_kv_block,
             usable_state_slots,
             dummy_state_slot,
+            num_prefix_state_slots,
             max_idx_groups,
             graph_max_kv_len: plan.max_context as i32,
             embed_tokens: resolved.embed_tokens,
             final_norm: resolved.final_norm,
             hc_head: resolved.hc_head,
             layers: resolved.layers,
-            kv_caches,
+            sparse_kv,
+            swa_ring,
             idx_caches,
             idx_tail_rings,
             idx_tail_pos_rings,
@@ -369,6 +454,10 @@ impl ModelRunner for HyV4FlashRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.reset_slots(&input.reset_state_slots);
+            swa.stage_step(input, stream)?;
+        }
         self.step_io.upload_step(input, |s| s, stream)?;
         for (i, ch) in self.engram_channels.iter_mut().enumerate() {
             ch.prepare_step_and_upload(
@@ -399,14 +488,18 @@ impl ModelRunner for HyV4FlashRank {
                 stream,
             )?;
         }
-        self.step_io.prepare_decode_graph_capture(
+        let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.dummy_kv_block,
             self.block_size,
             self.dummy_state_slot,
             self.graph_max_kv_len,
             stream,
-        )
+        )?;
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.stage_graph_capture(bucket_size, dims.max_blocks_per_seq as usize, stream)?;
+        }
+        Ok(dims)
     }
 
     fn prepare_graph_replay(
@@ -436,7 +529,18 @@ impl ModelRunner for HyV4FlashRank {
             self.dummy_state_slot,
             |s| s,
             stream,
-        )
+        )?;
+        if let Some(ref mut swa) = self.swa_ring {
+            self.step_io.unregister_decode_ring();
+            swa.reset_slots(&input.reset_state_slots);
+            swa.stage_graph_replay(
+                input,
+                bucket_size,
+                self.step_io.max_blocks_per_seq_cap,
+                stream,
+            )?;
+        }
+        Ok(())
     }
 
     fn forward_prepared(
@@ -535,6 +639,44 @@ impl ModelRunner for HyV4FlashRank {
     #[inline]
     fn usable_gdn_slots(&self) -> usize {
         self.usable_state_slots
+    }
+
+    #[inline]
+    fn num_gdn_prefix_slots(&self) -> usize {
+        self.num_prefix_state_slots
+    }
+
+    #[inline]
+    fn gdn_prefix_slot_start(&self) -> i32 {
+        (self.usable_state_slots + 1) as i32
+    }
+
+    fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.validate_prefix_restores(copies)?;
+            swa.restore_prefix_tails(copies, None, stream)?;
+        }
+        Ok(())
+    }
+
+    fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.save_prefix_tails(copies, false, stream)?;
+        }
+        Ok(())
+    }
+
+    fn save_state_tails(&mut self, saves: &[(i32, i32, i32)], stream: OnecatStream) -> Result<()> {
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.save_prefix_tails_at(saves, stream)?;
+        }
+        Ok(())
+    }
+
+    fn release_gdn_slots(&mut self, slots: &[i32]) {
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.release_slots(slots);
+        }
     }
 
     fn has_mtp(&self) -> bool {

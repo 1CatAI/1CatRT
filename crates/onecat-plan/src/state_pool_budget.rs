@@ -384,6 +384,29 @@ pub fn estimate_prefix_state_slot_bytes(
             }
         },
         PrefixStateKind::SlidingWindow => {
+            if model_cfg.family == ModelFamily::HyV4Flash {
+                if let Some(hy4) = model_cfg.hy4.as_ref() {
+                    let swa_paired = hy4.swa_paired_layers();
+                    let tail_blocks = crate::Inkling2CacheLayout::compute_tail_blocks(
+                        hy4.sliding_window.max(512),
+                        config.block_size,
+                    );
+                    let bpb = crate::Inkling2CacheLayout::bytes_per_block_per_visit(
+                        config.block_size,
+                        1,
+                        hy4.kv_head_dim(),
+                        KvCodecKind::Fp16,
+                    );
+                    let gpu_slot = (swa_paired * tail_blocks * bpb) as u64;
+                    let host_slot = if gpu_slot > 0 {
+                        gpu_slot.saturating_add(SWA_HOST_META_HEADER_BYTES)
+                    } else {
+                        0
+                    };
+                    return (kind, gpu_slot, host_slot);
+                }
+                return (PrefixStateKind::None, 0, 0);
+            }
             // Muse-Glimmer: 39/52 SWA-2048 main layers + optional DFlash2 SWA draft layers.
             let ring_on =
                 std::env::var("ONECAT_GLIMMER_SWA_RING").map_or(true, |v| v.trim() != "0");
