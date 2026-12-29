@@ -35,11 +35,26 @@ pub(crate) async fn props(State(state): State<ServeState>) -> Json<Value> {
 }
 
 pub(crate) async fn telemetry(State(state): State<ServeState>) -> Json<Value> {
-    Json(snapshot(
-        &state.served_name,
-        &state.engine.stats(),
-        &state.ops,
-    ))
+    let mut body = snapshot(&state.served_name, &state.engine.stats(), &state.ops);
+    if state.ops.config.api_key.is_some() {
+        add_build_info(&mut body, state.engine.fingerprints());
+    }
+    Json(body)
+}
+
+fn add_build_info(body: &mut Value, files: &onecat_engine::fingerprints::Fingerprints) {
+    for (name, value) in [
+        (
+            "engine_build",
+            option_env!("ONECAT_SOURCE_COMMIT").filter(|s| !s.is_empty()),
+        ),
+        ("engine_binary_sha256", files.binary.as_deref()),
+        ("engine_backend_sha256", files.backend.as_deref()),
+    ] {
+        if let Some(value) = value {
+            body[name] = json!(value);
+        }
+    }
 }
 
 // Select individual fields so Studio paths and request data stay out of the snapshot.
@@ -73,6 +88,24 @@ mod tests {
     use super::*;
     use crate::metrics::ServeMetrics;
     use std::sync::Arc;
+
+    #[test]
+    fn unavailable_digests_are_absent() {
+        let mut body = json!({"model":"fixture"});
+        add_build_info(&mut body, &Default::default());
+        assert_eq!(body["model"], "fixture");
+        assert!(body.get("engine_binary_sha256").is_none());
+        assert!(body.get("engine_backend_sha256").is_none());
+        if let Some(commit) = body.get("engine_build") {
+            let commit = commit.as_str().unwrap();
+            assert_eq!(commit.len(), 40);
+            assert!(
+                commit
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            );
+        }
+    }
 
     #[test]
     fn snapshot_distinguishes_a_sleeping_engine_from_an_unavailable_one() {

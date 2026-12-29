@@ -147,6 +147,13 @@ impl ServeState {
         served_name: String,
         ops_cfg: ServeOpsConfig,
     ) -> anyhow::Result<Self> {
+        if ops_cfg
+            .api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+        {
+            engine.fingerprints();
+        }
         let model_cfg = engine.model_config();
         let family_str = model_cfg.family.as_str();
         let arch_hint =
