@@ -52,6 +52,7 @@ mod router_proxy;
 pub mod sampling_defaults;
 mod shutdown_cut;
 pub mod status;
+mod telemetry;
 mod text_scan;
 pub mod thinking_budget;
 mod tool_history;
@@ -342,6 +343,9 @@ pub fn build_router_from_state(state: ServeState) -> Router {
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
         .route("/v1/models", get(models_handler))
+        .route("/props", get(telemetry::props))
+        .route("/version", get(telemetry::version))
+        .route("/v1/telemetry", get(telemetry::telemetry))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/completions", post(completions_handler))
         .route("/v1/embeddings", post(embeddings_handler))
@@ -441,7 +445,7 @@ pub async fn serve_http_with_ops(
         concat!(
             "[1Cat-vLLM ",
             env!("CARGO_PKG_VERSION"),
-            " SERVE] listening on http://{} (model={}, endpoints: /health, /ready, /v1/models, /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/responses, /v1/realtime, /v1/realtime/sessions, /v1/messages, /v1/messages/count_tokens, /v1/1cat/status, /v1/sm70/acceleration, /v1/radix_digest, /v1/sleep, /v1/wake, /v1/sleep_status, /v1/load_lora_adapter, /v1/unload_lora_adapter, /tokenize, /metrics)"
+            " SERVE] listening on http://{} (model={}, endpoints: /health, /ready, /v1/models, /props, /version, /v1/telemetry, /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/responses, /v1/realtime, /v1/realtime/sessions, /v1/messages, /v1/messages/count_tokens, /v1/1cat/status, /v1/sm70/acceleration, /v1/radix_digest, /v1/sleep, /v1/wake, /v1/sleep_status, /v1/load_lora_adapter, /v1/unload_lora_adapter, /tokenize, /metrics)"
         ),
         addr, served_name
     );

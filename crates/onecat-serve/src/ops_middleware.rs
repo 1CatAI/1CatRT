@@ -595,10 +595,14 @@ async fn ops_guard_middleware(
     }
 
     // 2. Graceful drain, sleep gate & atomic queue backpressure (skips exempt paths)
-    // Authenticated Studio probes must observe the queue without occupying a slot.
+    // Authenticated read-only probes must observe the queue without occupying a slot.
     let status_probe = matches!(
         path.as_str(),
         "/v1/1cat/status"
+            | "/v1/models"
+            | "/props"
+            | "/version"
+            | "/v1/telemetry"
             | "/v1/sm70/acceleration"
             | "/v1/internal/pd/handshake"
             | "/v1/internal/pd/send"

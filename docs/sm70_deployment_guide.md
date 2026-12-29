@@ -191,6 +191,10 @@ docker run --gpus all --ipc=host \
 - **OpenAI 兼容 API**：`POST /v1/chat/completions`、`POST /v1/completions`、`POST /v1/responses`、`POST /v1/embeddings`、`GET /v1/models`、`POST /tokenize`
 - **Anthropic Messages API**：`POST /v1/messages`（流式/非流式、`thinking`、`tool_use`）
 - **运维与 1Cat Studio 遥测**：`GET /health`、`GET /ready`、`GET /metrics`（Prometheus）、`GET /v1/1cat/status`
+- **只读探测** `GET /props` 提供 llama.cpp 风格的模型别名、上下文上限和配置并发数等部分字段。配置并发数不保证每路都能用满上下文。`GET /version` 返回服务版本。
+- **1CatRT 扩展** `GET /v1/telemetry` 返回队列、KV、前缀命中和最近一次吞吐量的 JSON 快照。`prompt_tokens_total` 仅计实际预填充，`decode_tokens_total` 不含预填充发出的首个 token。对应的 HTTP 统计 `http_prompt_tokens_total` 和 `http_completion_tokens_total` 包含缓存命中的输入和首个输出 token。
+
+上述三个探测端点和 `GET /v1/models` 遵循服务的 API 密钥和优雅停机规则，不占用推理槽。
 
 ### 排查流式停顿和投机宽度
 

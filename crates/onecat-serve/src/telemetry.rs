@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+
+use axum::Json;
+use axum::extract::State;
+use onecat_engine::EngineStats;
+use serde_json::{Value, json};
+
+use crate::ServeState;
+use crate::ops_middleware::{OpsState, health_status};
+
+const ENGINE: &str = "1CatRT";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub(crate) async fn version() -> Json<Value> {
+    Json(json!({ "version": VERSION }))
+}
+
+pub(crate) async fn props(State(state): State<ServeState>) -> Json<Value> {
+    let plan = state.engine.plan();
+    Json(json!({
+        "engine": ENGINE,
+        "engine_version": VERSION,
+        "build_info": VERSION,
+        "model_alias": state.served_name,
+        "default_generation_settings": { "n_ctx": plan.max_context },
+        "total_slots": plan.max_concurrency,
+        "modalities": { "vision": state.engine.has_vision_tower() },
+        "quant": plan.quant_scheme.as_str(),
+        "kv": plan.kv_codec.as_str(),
+        "prefill": plan.prefill_chunk,
+        "prefix_cache": plan.enable_prefix_cache,
+        "spec": plan.accel.spec.active,
+    }))
+}
+
+pub(crate) async fn telemetry(State(state): State<ServeState>) -> Json<Value> {
+    Json(snapshot(
+        &state.served_name,
+        &state.engine.stats(),
+        &state.ops,
+    ))
+}
+
+// Keep the public snapshot independent of the deployment paths in Studio status.
+fn snapshot(model: &str, st: &EngineStats, ops: &OpsState) -> Value {
+    let (_, status) = health_status(ops);
+    json!({
+        "engine": ENGINE,
+        "engine_version": VERSION,
+        "model": model,
+        "status": status,
+        "sleeping": ops.is_sleeping(),
+        "inflight": ops.inflight(),
+        "running_reqs": st.running_reqs,
+        "waiting_reqs": st.waiting_reqs,
+        "prompt_tokens_total": st.total_prompt_tokens,
+        "decode_tokens_total": st.total_completion_tokens,
+        "http_prompt_tokens_total": ops.metrics.served_prompt_tokens(),
+        "http_completion_tokens_total": ops.metrics.served_completion_tokens(),
+        "last_prefill_tps": st.last_prefill_tps,
+        "last_decode_tps": st.last_decode_tps,
+        "kv_blocks_free": st.kv_blocks_free,
+        "kv_blocks_total": st.kv_blocks_total,
+        "kv_util": st.kv_util,
+        "prefix_cache_hit_tokens": st.prefix_cache_hit_tokens,
+        "prefix_cache_total_prompt_tokens": st.prefix_cache_total_prompt_tokens,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::ServeMetrics;
+    use std::sync::Arc;
+
+    #[test]
+    fn snapshot_separates_engine_work_from_http_usage() {
+        let ops = OpsState::new(Default::default(), Arc::new(ServeMetrics::new()));
+        ops.metrics.record_tokens(128, 8);
+        let stats = EngineStats {
+            total_prompt_tokens: 32,
+            total_completion_tokens: 7,
+            prefix_cache_hit_tokens: 96,
+            prefix_cache_total_prompt_tokens: 128,
+            ..Default::default()
+        };
+        let body = snapshot("test-model", &stats, &ops);
+        assert_eq!(body["prompt_tokens_total"], 32);
+        assert_eq!(body["decode_tokens_total"], 7);
+        assert_eq!(body["http_prompt_tokens_total"], 128);
+        assert_eq!(body["http_completion_tokens_total"], 8);
+        assert_eq!(body["prefix_cache_hit_tokens"], 96);
+    }
+}
