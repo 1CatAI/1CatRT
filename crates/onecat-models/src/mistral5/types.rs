@@ -263,6 +263,15 @@ pub(super) struct Mistral5MtpWeights {
     pub(super) moe: Mistral5LatentMoEWeights,
 }
 
+impl Mistral5Weights {
+    pub(super) fn has_trellis_experts(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| matches!(&b.ffn, Mistral5FfnWeights::LatentMoE(m) if m.scale_mode == 2))
+            || self.mtp.as_ref().is_some_and(|m| m.moe.scale_mode == 2)
+    }
+}
+
 /// Complete rank-local GPU weight set for Mistral 5.
 pub(super) struct Mistral5Weights {
     pub(super) _arena: WeightArena,
@@ -372,6 +381,7 @@ pub(super) struct Mistral5ScratchCfg {
     pub(super) moe_latent_local: usize,
     pub(super) moe_inter_local: usize,
     pub(super) ffn_inter_local: usize,
+    pub(super) trellis_experts: bool,
 }
 
 impl Mistral5ScratchCfg {
@@ -416,6 +426,7 @@ impl Mistral5ScratchCfg {
             ffn_inter_local: (cfg.intermediate_size / tp)
                 .max(cfg.shared_expert_intermediate_size / tp)
                 .max(1),
+            trellis_experts: false,
         }
     }
 }
@@ -594,6 +605,7 @@ pub(super) struct Mistral5Shared {
     pub(super) graph_max_kv_len: i32,
     pub(super) max_blocks_per_seq_cap: usize,
     pub(super) idx_score_stride: usize,
+    pub(super) trellis_experts: bool,
 }
 
 impl Mistral5Shared {
@@ -623,6 +635,7 @@ impl Mistral5Shared {
             moe_latent_local: self.moe_latent_local.max(1) as usize,
             moe_inter_local: self.moe_inter_local.max(1) as usize,
             ffn_inter_local: self.dense_inter_local.max(self.shared_inter_local).max(1) as usize,
+            trellis_experts: self.trellis_experts,
         }
     }
 }

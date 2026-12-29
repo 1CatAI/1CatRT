@@ -331,6 +331,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_skinny_decode.cu")
   target_link_libraries(bench_moe_skinny_decode PRIVATE 1cat_sm70 CUDA::cudart pthread)
 endif()
 
+# Benchmark (not a CTest): LookAtMyQuant trellis LatentMoE per-layer decode/prefill timing.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_trellis.cu")
+  add_executable(bench_moe_trellis tests/bench_moe_trellis.cu)
+  target_include_directories(bench_moe_trellis PRIVATE
+    "${ONECAT_CORE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}" "${ONECAT_CORE_DIR}")
+  target_compile_options(bench_moe_trellis PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_moe_trellis PROPERTIES
+    CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_moe_trellis PRIVATE 1cat_sm70 CUDA::cudart pthread)
+endif()
+
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
 get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 find_program(ONECAT_BIN

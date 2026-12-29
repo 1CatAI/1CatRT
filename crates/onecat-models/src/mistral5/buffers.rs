@@ -400,7 +400,7 @@ pub(super) fn alloc_mistral5_scratch(
         (c.num_experts, c.top_k, c.moe_latent_dim, c.moe_latent_local);
     let (moe_inter, ffn_inter) = (c.moe_inter_local, c.ffn_inter_local);
     let ws_bytes = ((mt * k_tok * (moe_inter + lat) * 2) + 8 * MIB).clamp(64 * MIB, 192 * MIB);
-    let trellis_bytes = (2 * mt * k_tok * moe_inter * (1 + tp)) + 256;
+    let trellis = usize::from(c.trellis_experts) * (2 * mt * k_tok * moe_inter * (1 + tp) + 256);
     let b = |n: usize| sess.alloc_buffer(n);
     let z = |n: usize| sess.alloc_zeroed(n, stream);
     let opt = |on: bool, n: usize| b(if on { n } else { 0 });
@@ -443,7 +443,7 @@ pub(super) fn alloc_mistral5_scratch(
         d_topk_ids: b(mt * k_tok * 4)?,
         d_topk_weights: b(mt * k_tok * 4)?,
         d_workspace: b(ws_bytes)?,
-        d_trellis_inter: b(trellis_bytes)?,
+        d_trellis_inter: b(trellis)?,
     })
 }
 
@@ -570,7 +570,7 @@ pub(super) fn alloc_mistral5_runtime(
         }
     }
 
-    let sc_cfg = Mistral5ScratchCfg::from_model_cfg(
+    let mut sc_cfg = Mistral5ScratchCfg::from_model_cfg(
         model_cfg,
         [
             tp_size,
@@ -583,6 +583,7 @@ pub(super) fn alloc_mistral5_runtime(
         ],
         lkv,
     );
+    sc_cfg.trellis_experts = weights.has_trellis_experts();
     let scratch = alloc_mistral5_scratch(sess, &sc_cfg, stream)?;
 
     let lane_extra_gdn = if plan.prefill_lane.enabled {
