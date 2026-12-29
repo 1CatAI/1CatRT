@@ -544,52 +544,81 @@ __global__ __launch_bounds__(128, 4) void trellis_scatter_kernel(
 }
 
 template <bool IsW1>
-__global__ __launch_bounds__(128, 4) void trellis_matmul_kernel(
+__global__ __launch_bounds__(512, 2) void trellis_matmul_kernel(
     const uint32_t* __restrict__ codes, const half* __restrict__ scales,
     const half* __restrict__ lut, const half* __restrict__ act, void* __restrict__ out,
     const int32_t* __restrict__ perm, const int32_t* __restrict__ gids,
     const int32_t* __restrict__ goff, int N, int K, int rate_id, int words_per_row,
     int k_bit_offset, float clamp_limit) {
+  constexpr int kWarps = 16;
+  constexpr int kSlotChunk = 4;
   __shared__ float s_lut[4096];
   const int tid = static_cast<int>(threadIdx.x);
-  const half* rate_lut = lut + static_cast<size_t>(rate_id) * 4096;
-  for (int i = tid; i < 4096; i += 128) s_lut[i] = __half2float(rate_lut[i]);
-  __syncthreads();
-
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int n = static_cast<int>(blockIdx.x) * kWarps + warp;
   const int grp = static_cast<int>(blockIdx.y);
+  const half* rate_lut = lut + static_cast<size_t>(rate_id) * 4096;
+  for (int i = tid; i < 4096; i += 512) s_lut[i] = __half2float(rate_lut[i]);
+  __syncthreads();
+  if (n >= N) return;
   const int beg = __ldg(goff + grp);
   const int cnt = __ldg(goff + grp + 1) - beg;
   if (cnt <= 0) return;
   const int e = __ldg(gids + grp);
-  const int n = static_cast<int>(blockIdx.x) * blockDim.x + tid;
-  if (n >= N) return;
-  const float sc = __half2float(scales[static_cast<size_t>(e) * N + n]);
+  const float sc = __half2float(__ldg(scales + static_cast<size_t>(e) * N + n));
   const uint32_t* e_codes = codes + (static_cast<size_t>(e) * N + n) * words_per_row;
   const int sg_bits = dSgBits[rate_id];
-  const int* offs = dSgOff[rate_id];
-  for (int si = 0; si < cnt; ++si) {
-    const int slot = __ldg(perm + beg + si);
-    const half* x = act + static_cast<size_t>(slot) * K;
-    float acc = 0.0f;
-    for (int sg = 0; sg < K / 32; ++sg) {
-      const int base = k_bit_offset + (K / 32 - 1 - sg) * sg_bits;
-      const half* xs = x + sg * 32;
-      for (int c = 0; c < 32; ++c) {
-        const int bp = base + offs[c];
-        const int wi = bp >> 5, sh = bp & 31;
-        uint64_t bits = e_codes[wi];
-        if (sh + 12 > 32 && wi + 1 < words_per_row) {
-          bits |= static_cast<uint64_t>(e_codes[wi + 1]) << 32;
+  const int sg_count = K >> 5;
+  const int off = dSgOff[rate_id][lane];
+  for (int si0 = 0; si0 < cnt; si0 += kSlotChunk) {
+    const int ns = min(kSlotChunk, cnt - si0);
+    int slot[kSlotChunk];
+    const half* xp[kSlotChunk];
+    float acc[kSlotChunk];
+#pragma unroll
+    for (int j = 0; j < kSlotChunk; ++j) {
+      if (j < ns) {
+        slot[j] = __ldg(perm + beg + si0 + j);
+        xp[j] = act + static_cast<size_t>(slot[j]) * K;
+      }
+      acc[j] = 0.0f;
+    }
+    for (int sg = 0; sg < sg_count; ++sg) {
+      const int base = k_bit_offset + (sg_count - 1 - sg) * sg_bits;
+      const int bp = base + off;
+      const int wi = bp >> 5, sh = bp & 31;
+      uint64_t bits = e_codes[wi];
+      if (sh + 12 > 32 && wi + 1 < words_per_row) {
+        bits |= static_cast<uint64_t>(e_codes[wi + 1]) << 32;
+      }
+      const float wv = s_lut[(bits >> sh) & 0xFFFu];
+#pragma unroll
+      for (int j = 0; j < kSlotChunk; ++j) {
+        if (j < ns) {
+          acc[j] += wv * __half2float(xp[j][sg * 32 + lane]);
         }
-        acc += s_lut[(bits >> sh) & 0xFFFu] * __half2float(xs[c]);
       }
     }
-    acc *= sc;
-    if constexpr (IsW1) {
-      static_cast<half*>(out)[static_cast<size_t>(slot) * N + n] =
-          __float2half_rn(clamped_relu2(__half2float(__float2half_rn(acc)), clamp_limit));
-    } else {
-      static_cast<float*>(out)[static_cast<size_t>(slot) * N + n] = acc;
+#pragma unroll
+    for (int j = 0; j < kSlotChunk; ++j) {
+      if (j < ns) {
+        float v = acc[j];
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 16);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 8);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 4);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 2);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 1);
+        if (lane == 0) {
+          v *= sc;
+          if constexpr (IsW1) {
+            static_cast<half*>(out)[static_cast<size_t>(slot[j]) * N + n] =
+                __float2half_rn(clamped_relu2(__half2float(__float2half_rn(v)), clamp_limit));
+          } else {
+            static_cast<float*>(out)[static_cast<size_t>(slot[j]) * N + n] = v;
+          }
+        }
+      }
     }
   }
 }
@@ -718,9 +747,9 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
     st = check_kernel_launch("trellis_rotate_kernel(w1)");
     if (st != ONECAT_OK) return st;
 
-    const dim3 grid_w1((I + 127) / 128, ng_max);
+    const dim3 grid_w1((I + 15) / 16, ng_max);
     if (phase == 1) {
-      trellis_matmul_kernel<true><<<grid_w1, 128, 0, cu>>>(
+      trellis_matmul_kernel<true><<<grid_w1, 512, 0, cu>>>(
           static_cast<const uint32_t*>(desc->w1_qcodes),
           static_cast<const half*>(desc->w1_qscales),
           static_cast<const half*>(desc->trellis_codebooks),
@@ -728,7 +757,7 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
           w1_words, 0, desc->clamp_limit);
       return check_kernel_launch("trellis_matmul_kernel(w1)");
     }
-    trellis_matmul_kernel<true><<<grid_w1, 128, 0, cu>>>(
+    trellis_matmul_kernel<true><<<grid_w1, 512, 0, cu>>>(
         static_cast<const uint32_t*>(desc->w1_qcodes),
         static_cast<const half*>(desc->w1_qscales),
         static_cast<const half*>(desc->trellis_codebooks),
@@ -748,8 +777,8 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
     if (st != ONECAT_OK) return st;
   }
 
-  const dim3 grid_w2((H + 127) / 128, ng_max);
-  trellis_matmul_kernel<false><<<grid_w2, 128, 0, cu>>>(
+  const dim3 grid_w2((H + 15) / 16, ng_max);
+  trellis_matmul_kernel<false><<<grid_w2, 512, 0, cu>>>(
       static_cast<const uint32_t*>(desc->w2_qcodes),
       static_cast<const half*>(desc->w2_qscales),
       static_cast<const half*>(desc->trellis_codebooks),
