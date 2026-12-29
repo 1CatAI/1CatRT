@@ -124,8 +124,8 @@ impl Qwen4MtpShared {
         self.tiered_kv.as_ref().filter(|t| t.is_overflow_active())
     }
 
-    // The next draft step immediately reuses the lane's write slots. Join
-    // before reuse, including the KV-only prefill path with no attention.
+    // Reads can evict writes and KV-only prefill immediately reuses the slots.
+    // Stream order guarantees visibility without a write-behind fork and join.
     pub(super) fn flush_tiered_writes(
         &self,
         scratch: Option<&crate::blocks::TieredKvLaneScratch>,
@@ -133,10 +133,8 @@ impl Qwen4MtpShared {
         tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
-        if let (Some(tier), Some(lane)) = (self.active_tier(), scratch)
-            && lane.flush_layer_writes(tier, &self.kv_arena, 0, slots, tokens, stream)?
-        {
-            lane.join_write_behind(tier, stream)?;
+        if let (Some(tier), Some(lane)) = (self.active_tier(), scratch) {
+            lane.flush_layer_inline(tier, &self.kv_arena, 0, slots, tokens, stream)?;
         }
         Ok(())
     }

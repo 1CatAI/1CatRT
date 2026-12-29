@@ -551,6 +551,7 @@ fn tiered_mtp_charges_the_effective_draft_codec_and_keeps_dcp_shards_aligned() {
                     (!resident).then_some(TieredDraft {
                         page_bytes: draft,
                         min_hot: 1024,
+                        target_floor: 1024,
                     }),
                 )
             };
@@ -581,20 +582,19 @@ fn draft_layout_requires_one_indexed_layer_and_strict_capacity_growth() {
     assert_eq!(min_hot, Some(4 * 5 * 129));
     assert_eq!(tier_min_hot_pages(1, true, 4097, 16, 1, 1, 129), Some(259));
     let resident = Some((10_000, 6_000, 0));
-    let larger = Some((12_000, 5_160, 5_160));
-    let choose = |gpu, host, min: Option<usize>| {
-        select_draft_layout(|m| if m.is_some() { host } else { gpu }, min)
-    };
+    let larger = Some((12_000, 6_000, 6_000));
     for min in [required(0, false), required(1, false), required(2, true)] {
-        assert_eq!(choose(resident, larger, min), resident);
+        assert_eq!(min, None);
     }
-    assert_eq!(choose(resident, larger, min_hot), larger);
+    assert_eq!(select_draft_layout(resident, larger), larger);
+    let fewer_hot = Some((12_000, 5_999, 20_640));
+    assert_eq!(select_draft_layout(resident, fewer_hot), resident);
     let as_large = Some((10_000, 7_000, 7_000));
-    assert_eq!(choose(resident, as_large, min_hot), resident);
-    assert_eq!(choose(larger, resident, min_hot), larger);
-    assert_eq!(choose(None, larger, min_hot), larger);
-    assert_eq!(choose(resident, None, min_hot), resident);
-    assert_eq!(choose(None, None, min_hot), None);
+    assert_eq!(select_draft_layout(resident, as_large), resident);
+    assert_eq!(select_draft_layout(larger, resident), larger);
+    assert_eq!(select_draft_layout(None, larger), larger);
+    assert_eq!(select_draft_layout(resident, None), resident);
+    assert_eq!(select_draft_layout(None, None), None);
 }
 
 /// Flash-Next on four V100-32GB for 32 requests: the draft's worst round needs far more pages than
@@ -616,9 +616,9 @@ fn a_tiered_draft_gets_its_own_number_of_hot_pages() {
     let geometry = |resident, tiered| {
         let args = (&plan, avail, 1_024, 12, 16, target, dcp, index, 1);
         let (p, a, n, l, b, t, d, i, m) = args;
-        compute_qwen4_tiered_kv_geometry(p, a, n, l, b, t, d, i, m, resident, tiered).unwrap()
+        compute_qwen4_tiered_kv_geometry(p, a, n, l, b, t, d, i, m, resident, tiered)
     };
-    let (blocks, hot, none) = geometry(draft / dcp, None);
+    let (blocks, hot, none) = geometry(draft / dcp, None).unwrap();
     assert_eq!(none, 0);
     let min_hot = 32 * 5 * 129;
     let tiered = |min_hot| {
@@ -628,22 +628,24 @@ fn a_tiered_draft_gets_its_own_number_of_hot_pages() {
             Some(TieredDraft {
                 page_bytes,
                 min_hot,
+                target_floor: hot / dcp,
             }),
         )
     };
-    let (more, target_hot, draft_hot) = tiered(min_hot);
-    assert!(more > 2 * blocks, "{blocks} to {more} blocks");
+    let (more, target_hot, draft_hot) = tiered(min_hot).unwrap();
+    assert!(more * 10 > 19 * blocks, "{blocks} to {more} blocks");
     assert_eq!(draft_hot, min_hot * dcp);
-    assert!(
-        target_hot * 10 > hot * 7,
-        "{hot} to {target_hot} hot blocks"
-    );
+    assert_eq!(target_hot, hot);
     // Everything together still fits.
     let fixed = (more + 1) * (13 * index + 13 * 8 / dcp + 16);
     let hot_bytes = |blocks: usize, bytes: usize| (blocks / dcp + 1) * bytes;
     let used = fixed + hot_bytes(target_hot, 12 * (target + 20)) + hot_bytes(draft_hot, draft + 20);
     assert!(used + (24 << 20) <= avail, "{used} of {avail} bytes");
+    assert!(used + (24 << 20) + dcp * (13 * index + 13 * 8 / dcp + 16) > avail);
+    assert_eq!(tiered(avail / draft), None);
+    assert_eq!(tiered(usize::MAX), None);
     // A draft that needs no more than the target has the same number.
-    let (_, target_hot, draft_hot) = tiered(100);
+    let (_, target_hot, draft_hot) = tiered(100).unwrap();
+    assert!(target_hot >= hot);
     assert_eq!(target_hot, draft_hot);
 }
