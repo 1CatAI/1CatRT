@@ -418,55 +418,95 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
       const bool v1 = (s_valid[r1] != 0u);
       const bool v2 = (s_valid[r2] != 0u);
       const bool v3 = (s_valid[r3] != 0u);
+      const int64_t sh0 = s_slot_head[r0];
+      const int64_t sh1 = s_slot_head[r1];
+      const int64_t sh2 = s_slot_head[r2];
+      const int64_t sh3 = s_slot_head[r3];
       const uint2 z2 = make_uint2(0u, 0u);
-      auto store_row_k8v4 = [&](int32_t r, bool vld) {
-        __half* d = s_kv + r * 128;
-        uint2 lo = z2, hi = z2;
-        if (vld) {
-          const int64_t shi = s_slot_head[r];
-          if constexpr (kIsV) {
-            const float2 p0 = onecat::k8v4::k8v4_load_v2_f32(
-                cache, scales, shi, col_off, kHeadDim);
-            const float2 p1 = onecat::k8v4::k8v4_load_v2_f32(
-                cache, scales, shi, col_off + 2, kHeadDim);
-            const float2 p2 = onecat::k8v4::k8v4_load_v2_f32(
-                cache, scales, shi, col_off + 4, kHeadDim);
-            const float2 p3 = onecat::k8v4::k8v4_load_v2_f32(
-                cache, scales, shi, col_off + 6, kHeadDim);
-            const half2 h0 = __floats2half2_rn(p0.x, p0.y);
-            const half2 h1 = __floats2half2_rn(p1.x, p1.y);
-            const half2 h2 = __floats2half2_rn(p2.x, p2.y);
-            const half2 h3 = __floats2half2_rn(p3.x, p3.y);
-            lo = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
-                            *reinterpret_cast<const uint32_t*>(&h1));
-            hi = make_uint2(*reinterpret_cast<const uint32_t*>(&h2),
-                            *reinterpret_cast<const uint32_t*>(&h3));
-          } else {
-            const float2 p0 = onecat::k8v4::k8v4_load_k2_f32(
-                cache, scales, shi, col_off, kHeadDim);
-            const float2 p1 = onecat::k8v4::k8v4_load_k2_f32(
-                cache, scales, shi, col_off + 2, kHeadDim);
-            const float2 p2 = onecat::k8v4::k8v4_load_k2_f32(
-                cache, scales, shi, col_off + 4, kHeadDim);
-            const float2 p3 = onecat::k8v4::k8v4_load_k2_f32(
-                cache, scales, shi, col_off + 6, kHeadDim);
-            const half2 h0 = __floats2half2_rn(p0.x, p0.y);
-            const half2 h1 = __floats2half2_rn(p1.x, p1.y);
-            const half2 h2 = __floats2half2_rn(p2.x, p2.y);
-            const half2 h3 = __floats2half2_rn(p3.x, p3.y);
-            lo = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
-                            *reinterpret_cast<const uint32_t*>(&h1));
-            hi = make_uint2(*reinterpret_cast<const uint32_t*>(&h2),
-                            *reinterpret_cast<const uint32_t*>(&h3));
+      if constexpr (kIsV) {
+        constexpr int32_t kVGroups = kHeadDim >> 4;
+        const int32_t vg = col_off >> 4;
+        const uint8_t* base_v = static_cast<const uint8_t*>(cache);
+        const uint8_t* base_vs = static_cast<const uint8_t*>(scales);
+        const uint32_t raw0 =
+            v0 ? __ldcs(reinterpret_cast<const uint32_t*>(
+                     base_v + ((sh0 * kHeadDim + col_off) >> 1)))
+               : 0u;
+        const uint32_t raw1 =
+            v1 ? __ldcs(reinterpret_cast<const uint32_t*>(
+                     base_v + ((sh1 * kHeadDim + col_off) >> 1)))
+               : 0u;
+        const uint32_t raw2 =
+            v2 ? __ldcs(reinterpret_cast<const uint32_t*>(
+                     base_v + ((sh2 * kHeadDim + col_off) >> 1)))
+               : 0u;
+        const uint32_t raw3 =
+            v3 ? __ldcs(reinterpret_cast<const uint32_t*>(
+                     base_v + ((sh3 * kHeadDim + col_off) >> 1)))
+               : 0u;
+        const uint8_t sc0 = v0 ? __ldg(base_vs + sh0 * kVGroups + vg) : 0u;
+        const uint8_t sc1 = v1 ? __ldg(base_vs + sh1 * kVGroups + vg) : 0u;
+        const uint8_t sc2 = v2 ? __ldg(base_vs + sh2 * kVGroups + vg) : 0u;
+        const uint8_t sc3 = v3 ? __ldg(base_vs + sh3 * kVGroups + vg) : 0u;
+        auto store_v = [&](int32_t r, bool vld, uint32_t raw, uint8_t sb) {
+          __half* d = s_kv + r * 128;
+          uint2 lo = z2, hi = z2;
+          if (vld) {
+            const __half sh = onecat::k8v4::k8v4_fp8_e4m3fn_to_half(sb);
+            onecat::k8v4::k8v4_decode_e2m1x8_h2(raw, __half2half2(sh), lo, hi);
           }
-        }
-        *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 0) * 4) = lo;
-        *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 1) * 4) = hi;
-      };
-      store_row_k8v4(r0, v0);
-      store_row_k8v4(r1, v1);
-      store_row_k8v4(r2, v2);
-      store_row_k8v4(r3, v3);
+          *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 0) * 4) = lo;
+          *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 1) * 4) = hi;
+        };
+        store_v(r0, v0, raw0, sc0);
+        store_v(r1, v1, raw1, sc1);
+        store_v(r2, v2, raw2, sc2);
+        store_v(r3, v3, raw3, sc3);
+      } else {
+        constexpr int32_t kKGroups = kHeadDim >> 6;
+        const int32_t kg = col_off >> 6;
+        const int8_t* base_k = static_cast<const int8_t*>(cache);
+        const __half* base_ks = static_cast<const __half*>(scales);
+        const uint2 raw0 =
+            v0 ? __ldcs(reinterpret_cast<const uint2*>(
+                     base_k + sh0 * kHeadDim + col_off))
+               : z2;
+        const uint2 raw1 =
+            v1 ? __ldcs(reinterpret_cast<const uint2*>(
+                     base_k + sh1 * kHeadDim + col_off))
+               : z2;
+        const uint2 raw2 =
+            v2 ? __ldcs(reinterpret_cast<const uint2*>(
+                     base_k + sh2 * kHeadDim + col_off))
+               : z2;
+        const uint2 raw3 =
+            v3 ? __ldcs(reinterpret_cast<const uint2*>(
+                     base_k + sh3 * kHeadDim + col_off))
+               : z2;
+        const __half sc0 = v0 ? __ldg(base_ks + sh0 * kKGroups + kg)
+                              : __ushort_as_half(0u);
+        const __half sc1 = v1 ? __ldg(base_ks + sh1 * kKGroups + kg)
+                              : __ushort_as_half(0u);
+        const __half sc2 = v2 ? __ldg(base_ks + sh2 * kKGroups + kg)
+                              : __ushort_as_half(0u);
+        const __half sc3 = v3 ? __ldg(base_ks + sh3 * kKGroups + kg)
+                              : __ushort_as_half(0u);
+        auto store_k = [&](int32_t r, bool vld, uint2 raw, __half sc) {
+          __half* d = s_kv + r * 128;
+          uint2 lo = z2, hi = z2;
+          if (vld) {
+            const __half2 sc2v = __half2half2(sc);
+            onecat::k8v4::k8v4_decode_i8x4_h2(raw.x, sc2v, lo.x, lo.y);
+            onecat::k8v4::k8v4_decode_i8x4_h2(raw.y, sc2v, hi.x, hi.y);
+          }
+          *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 0) * 4) = lo;
+          *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 1) * 4) = hi;
+        };
+        store_k(r0, v0, raw0, sc0);
+        store_k(r1, v1, raw1, sc1);
+        store_k(r2, v2, raw2, sc2);
+        store_k(r3, v3, raw3, sc3);
+      }
       return;
     } else {
       const bool v0 = (s_valid[r0] != 0u);

@@ -1158,7 +1158,7 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
                     kCodec != ONECAT_KV_K8V4) {
         return onecat::paged_attn_detail::launch_paged_gqa_decode_2cta(
             desc, gate, gate_applied, cu_stream);
-      } else if constexpr (kHeadDim != 256 && kCodec != ONECAT_KV_K8V4) {
+      } else if constexpr (kHeadDim != 256) {
         return onecat::paged_attn_detail::launch_paged_gqa_decode(
             desc, gate, gate_applied, cu_stream);
       }

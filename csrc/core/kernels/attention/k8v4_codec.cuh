@@ -38,6 +38,51 @@ __device__ __forceinline__ uint8_t k8v4_fp32_to_fp8_e4m3fn(float x) {
   return static_cast<uint8_t>(sign | mag);
 }
 
+// OCP FP8 E4M3FN -> FP16 via exact shift/scale (NaN -> 0).
+__device__ __forceinline__ __half k8v4_fp8_e4m3fn_to_half(uint8_t b) {
+  if ((b & 0x7Fu) == 0x7Fu) {
+    return __ushort_as_half(0u);
+  }
+  const uint16_t hb = static_cast<uint16_t>(
+      ((static_cast<uint32_t>(b) & 0x80u) << 8) |
+      ((static_cast<uint32_t>(b) & 0x7Fu) << 7));
+  return __hmul(__ushort_as_half(hb), __ushort_as_half(0x5C00u));
+}
+
+// Fast half2 decode of 4 signed int8 K values sharing one FP16 group-64 scale.
+__device__ __forceinline__ void k8v4_decode_i8x4_h2(uint32_t word, __half2 sc2,
+                                                    uint32_t& out01,
+                                                    uint32_t& out23) {
+  const uint32_t u = word ^ 0x80808080u;
+  const uint32_t b01 = __byte_perm(u, 0x64006400u, 0x5150u);
+  const uint32_t b23 = __byte_perm(u, 0x64006400u, 0x5352u);
+  const __half2 bias =
+      __halves2half2(__ushort_as_half(0x6480u), __ushort_as_half(0x6480u));
+  const __half2 h01 =
+      __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&b01), bias), sc2);
+  const __half2 h23 =
+      __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&b23), bias), sc2);
+  out01 = *reinterpret_cast<const uint32_t*>(&h01);
+  out23 = *reinterpret_cast<const uint32_t*>(&h23);
+}
+
+// Fast half2 decode of 8 packed E2M1 V nibbles (1 uint32_t) sharing one FP8 E4M3FN group-16 scale.
+__device__ __forceinline__ void k8v4_decode_e2m1x8_h2(uint32_t raw, __half2 sc2,
+                                                      uint2& out_lo,
+                                                      uint2& out_hi) {
+  const __half2 k2p14 =
+      __halves2half2(__ushort_as_half(0x7400u), __ushort_as_half(0x7400u));
+  auto pair_h2 = [&](uint32_t b) -> uint32_t {
+    const uint32_t bits = ((b & 7u) << 9) | ((b & 8u) << 12) |
+                          ((b & 0x70u) << 21) | ((b & 0x80u) << 24);
+    const __half2 h = __hmul2(
+        __hmul2(*reinterpret_cast<const __half2*>(&bits), k2p14), sc2);
+    return *reinterpret_cast<const uint32_t*>(&h);
+  };
+  out_lo = make_uint2(pair_h2(raw), pair_h2(raw >> 8));
+  out_hi = make_uint2(pair_h2(raw >> 16), pair_h2(raw >> 24));
+}
+
 // OCP FP8 E4M3FN -> FP32 via exact FP16 shift/scale (as in core_common).
 __device__ __forceinline__ float k8v4_fp8_e4m3fn_to_f32(uint8_t b) {
   if ((b & 0x7Fu) == 0x7Fu) {
