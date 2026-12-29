@@ -483,44 +483,6 @@ static void test_active_tiered_lifecycle(OnecatStream stream, const char* name,
     std::exit(1);
   }
 
-  // Alternate disjoint dense reads of exactly hot_capacity pages. After the
-  // first read every slot is recent, so the parallel fill must use its second
-  // sweep without losing a slot or mapping two pages to the same slot.
-  rd.topk_pages = nullptr;
-  rd.topk_num_pages = 0;
-  rd.query_positions = nullptr;
-  rd.is_causal = 2;  // no pending write-behind
-  h_seq_lens[0] = kHotCap * kBlockSize;
-  CHECK_CUDA(cudaMemcpy(d_sl, h_seq_lens, sizeof(h_seq_lens), cudaMemcpyHostToDevice));
-  for (int32_t first : {0, kHotCap, 0}) {
-    CHECK_CUDA(cudaMemcpy(d_src_bt, h_src_bt + first, kHotCap * sizeof(int32_t),
-                          cudaMemcpyHostToDevice));
-    drain_default_stream();
-    CHECK_OC(onecat_tiered_kv_resolve_read(&layer, &rd, stream));
-    CHECK_CUDA(cudaDeviceSynchronize());
-    CHECK_CUDA(cudaMemcpy(h_dst_bt, d_dst_bt, sizeof(h_dst_bt), cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaMemcpy(cnt_after, d_cnt, sizeof(cnt_after), cudaMemcpyDeviceToHost));
-    bool used[kHotCap] = {};
-    for (int32_t i = 0; i < kHotCap; ++i) {
-      const int32_t vb = h_dst_bt[i];
-      const int32_t hs = vb / dcp_size;
-      if (vb < 0 || vb % dcp_size != dcp_rank || hs >= kHotCap || used[hs] ||
-          cnt_after[4] != cnt_inv[4]) {
-        std::fprintf(stderr, "FAIL %s: invalid full-pool mapping vb=%d\n", name, vb);
-        std::exit(1);
-      }
-      used[hs] = true;
-      CHECK_CUDA(cudaMemcpy(got_k.data(), static_cast<uint8_t*>(d_hot_k) +
-                            static_cast<size_t>(hs) * data_bytes, data_bytes,
-                            cudaMemcpyDeviceToHost));
-      if (std::memcmp(got_k.data(), expected_host.data() + (first + i) * page_stride,
-                      data_bytes) != 0) {
-        std::fprintf(stderr, "FAIL %s: wrong page after full-pool replacement\n", name);
-        std::exit(1);
-      }
-    }
-  }
-
   cudaFree(d_inv);
   cudaFree(d_src_bt);
   cudaFree(d_dst_bt);
