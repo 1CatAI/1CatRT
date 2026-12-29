@@ -46,8 +46,8 @@ constexpr int32_t kD = 128;
 constexpr int32_t kHq = 16;
 constexpr int32_t kHkv = 1;
 constexpr int32_t kBlockSize = 16;
-constexpr int32_t kPrefill = 64;
-constexpr int32_t kNumBlocks = 5;  // prefill: 4 blocks + decode block 4
+constexpr int32_t kPrefill = 256;
+constexpr int32_t kNumBlocks = 17;  // prefill: 16 blocks + decode block 16
 constexpr float kEps = 1e-6f;
 const double kScale = 1.0 / std::sqrt(static_cast<double>(kD));
 constexpr double kCosMin = 0.99;
@@ -320,32 +320,44 @@ void test_roundtrip(OnecatSession sess, OnecatStream stream) {
   CHECK_OC(onecat_qk_norm_rope_kv_write(&wd, stream));
   sync();
 
-  const int32_t bt_pre[] = {0, 1, 2, 3};
+  constexpr int32_t kPreBlocks = kPrefill / kBlockSize;
+  std::vector<int32_t> bt_pre(kPreBlocks);
+  for (int32_t i = 0; i < kPreBlocks; ++i) bt_pre[i] = i;
   const int32_t seq_pre[] = {kPrefill};
   const int32_t qsl_pre[] = {0, kPrefill};
-  void* d_bt = alloc_i32(4);
+  void* d_bt = alloc_i32(kPreBlocks);
   void* d_seq = alloc_i32(1);
   void* d_qsl = alloc_i32(2);
-  h2d(d_bt, bt_pre, sizeof(bt_pre));
+  h2d(d_bt, bt_pre.data(), bt_pre.size() * sizeof(int32_t));
   h2d(d_seq, seq_pre, sizeof(seq_pre));
   h2d(d_qsl, qsl_pre, sizeof(qsl_pre));
+  constexpr size_t kWsBytes = 8u * 1024u * 1024u;
+  void* d_ws = nullptr;
+  CHECK_CUDA(cudaMalloc(&d_ws, kWsBytes));
   OnecatPagedAttnDesc ad = make_attn_desc(
       d_q, d_k_cache, d_v_cache, d_k_scales, d_v_scales,
       static_cast<const int32_t*>(d_bt), static_cast<const int32_t*>(d_seq),
-      static_cast<const int32_t*>(d_qsl), d_out, kPrefill, kPrefill, 4);
+      static_cast<const int32_t*>(d_qsl), d_out, kPrefill, kPrefill, kPreBlocks);
   std::vector<int32_t> queries_pre;
   for (int32_t i = 0; i < kPrefill; ++i) queries_pre.push_back(i);
   std::vector<__half> h_out(static_cast<size_t>(kPrefill) * kHq * kD);
   CHECK_OC(onecat_paged_attention_gated_fp16(sess, &ad, nullptr, stream));
   sync();
   d2h(h_out.data(), d_out, h_out.size() * sizeof(__half));
-  check_attention("prefill ungated", qn, kn, va, h_gate, queries_pre, false,
-                  h_out);
+  check_attention("prefill ungated unsplit", qn, kn, va, h_gate, queries_pre,
+                  false, h_out);
+  ad.workspace = d_ws;
+  ad.workspace_bytes = kWsBytes;
+  CHECK_OC(onecat_paged_attention_gated_fp16(sess, &ad, nullptr, stream));
+  sync();
+  d2h(h_out.data(), d_out, h_out.size() * sizeof(__half));
+  check_attention("prefill ungated split_kv", qn, kn, va, h_gate, queries_pre,
+                  false, h_out);
   CHECK_OC(onecat_paged_attention_gated_fp16(sess, &ad, d_gate, stream));
   sync();
   d2h(h_out.data(), d_out, h_out.size() * sizeof(__half));
-  check_attention("prefill gated", qn, kn, va, h_gate, queries_pre, true,
-                  h_out);
+  check_attention("prefill gated split_kv", qn, kn, va, h_gate, queries_pre,
+                  true, h_out);
 
   // ---- Decode: 1 token at pos=64, slot 64 (block 4, crosses boundary) ----
   void* d_q2 = alloc_half(static_cast<size_t>(kHq) * kD);
@@ -373,19 +385,20 @@ void test_roundtrip(OnecatSession sess, OnecatStream stream) {
   CHECK_OC(onecat_qk_norm_rope_kv_write(&wd2, stream));
   sync();
 
-  const int32_t bt_dec[] = {0, 1, 2, 3, 4};
+  std::vector<int32_t> bt_dec(kNumBlocks);
+  for (int32_t i = 0; i < kNumBlocks; ++i) bt_dec[i] = i;
   const int32_t seq_dec[] = {kPrefill + 1};
   const int32_t qsl_dec[] = {0, 1};
-  void* d_bt2 = alloc_i32(5);
+  void* d_bt2 = alloc_i32(kNumBlocks);
   void* d_seq2 = alloc_i32(1);
   void* d_qsl2 = alloc_i32(2);
-  h2d(d_bt2, bt_dec, sizeof(bt_dec));
+  h2d(d_bt2, bt_dec.data(), bt_dec.size() * sizeof(int32_t));
   h2d(d_seq2, seq_dec, sizeof(seq_dec));
   h2d(d_qsl2, qsl_dec, sizeof(qsl_dec));
   OnecatPagedAttnDesc ad2 = make_attn_desc(
       d_q2, d_k_cache, d_v_cache, d_k_scales, d_v_scales,
       static_cast<const int32_t*>(d_bt2), static_cast<const int32_t*>(d_seq2),
-      static_cast<const int32_t*>(d_qsl2), d_out2, 1, kPrefill + 1, 5);
+      static_cast<const int32_t*>(d_qsl2), d_out2, 1, kPrefill + 1, kNumBlocks);
   std::vector<__half> h_out2(static_cast<size_t>(kHq) * kD);
   CHECK_OC(onecat_paged_attention_gated_fp16(sess, &ad2, nullptr, stream));
   sync();
@@ -400,7 +413,7 @@ void test_roundtrip(OnecatSession sess, OnecatStream stream) {
 
   for (void* p : {d_q, d_k, d_v, d_gate, d_out, d_q2, d_k2, d_v2, d_gate2,
                   d_out2, d_pos, d_slots, d_pos2, d_slots2, d_bt, d_seq,
-                  d_qsl, d_bt2, d_seq2, d_qsl2, d_k_cache, d_v_cache,
+                  d_qsl, d_bt2, d_seq2, d_qsl2, d_ws, d_k_cache, d_v_cache,
                   d_k_scales, d_v_scales, d_ones}) {
     cudaFree(p);
   }

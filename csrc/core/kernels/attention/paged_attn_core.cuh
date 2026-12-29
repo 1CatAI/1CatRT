@@ -604,46 +604,27 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
         } else if constexpr (kCodec == ONECAT_KV_K8V4) {
           const int32_t d0 = d_base + c8 * 8;
           const int64_t shi = s_slot_head[row];
-          const half2 h01 = __floats2half2_rn(
-              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0,
-                                                    kHeadDim)
-                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0,
-                                                   kHeadDim),
-              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0 + 1,
-                                                   kHeadDim)
-                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0 + 1,
-                                                   kHeadDim));
-          const half2 h23 = __floats2half2_rn(
-              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0 + 2,
-                                                   kHeadDim)
-                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0 + 2,
-                                                   kHeadDim),
-              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0 + 3,
-                                                   kHeadDim)
-                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0 + 3,
-                                                   kHeadDim));
-          const half2 h45 = __floats2half2_rn(
-              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0 + 4,
-                                                   kHeadDim)
-                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0 + 4,
-                                                   kHeadDim),
-              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0 + 5,
-                                                   kHeadDim)
-                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0 + 5,
-                                                   kHeadDim));
-          const half2 h67 = __floats2half2_rn(
-              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0 + 6,
-                                                   kHeadDim)
-                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0 + 6,
-                                                   kHeadDim),
-              kIsV ? onecat::k8v4::k8v4_load_v_f32(cache, scales, shi, d0 + 7,
-                                                   kHeadDim)
-                   : onecat::k8v4::k8v4_load_k_f32(cache, scales, shi, d0 + 7,
-                                                   kHeadDim));
-          u_lo = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
-                            *reinterpret_cast<const uint32_t*>(&h23));
-          u_hi = make_uint2(*reinterpret_cast<const uint32_t*>(&h45),
-                            *reinterpret_cast<const uint32_t*>(&h67));
+          if constexpr (kIsV) {
+            constexpr int32_t kVGroups = (kHeadDim + 15) >> 4;
+            const uint8_t* base_v = static_cast<const uint8_t*>(cache);
+            const uint8_t* base_vs = static_cast<const uint8_t*>(scales);
+            const uint32_t raw = __ldcs(reinterpret_cast<const uint32_t*>(
+                base_v + shi * (kHeadDim >> 1) + (d0 >> 1)));
+            const __half2 sc2 = __half2half2(
+                onecat::k8v4::k8v4_fp8_e4m3fn_to_half(
+                    __ldg(base_vs + shi * kVGroups + (d0 >> 4))));
+            onecat::k8v4::k8v4_decode_e2m1x8_h2(raw, sc2, u_lo, u_hi);
+          } else {
+            constexpr int32_t kKGroups = (kHeadDim + 63) >> 6;
+            const int8_t* base_k = static_cast<const int8_t*>(cache);
+            const __half* base_ks = static_cast<const __half*>(scales);
+            const uint2 raw = __ldcs(reinterpret_cast<const uint2*>(
+                base_k + shi * kHeadDim + d0));
+            const __half2 sc2 = __half2half2(
+                __ldg(base_ks + shi * kKGroups + (d0 >> 6)));
+            onecat::k8v4::k8v4_decode_i8x4_h2(raw.x, sc2, u_lo.x, u_lo.y);
+            onecat::k8v4::k8v4_decode_i8x4_h2(raw.y, sc2, u_hi.x, u_hi.y);
+          }
         } else {
           const uint8_t* ptr = static_cast<const uint8_t*>(cache) + elem_off;
           const uint2 raw = __ldcs(reinterpret_cast<const uint2*>(ptr));

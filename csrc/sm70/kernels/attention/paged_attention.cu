@@ -1251,7 +1251,7 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
     return onecat::paged_attn_detail::launch_paged_prefill(desc, cur_dev,
                                                            cu_stream);
   }
-  if constexpr (kHeadDim == 128 && kCodec != ONECAT_KV_K8V4) {
+  if constexpr (kHeadDim == 128) {
     int cur_dev = 0;
     cudaGetDevice(&cur_dev);
     bool handled = false;
