@@ -46,7 +46,7 @@ __device__ __forceinline__ float clamped_relu2(float xf, float limit) {
 }
 
 // Paley order 12 (S + I), used for K=768 = 64 x 12.
-__constant__ float kPaley12[144] = {
+__device__ const float kPaley12[144] = {
     1,1,1,1,1,1,1,1,1,1,1,1,
     -1,1,1,-1,1,1,1,-1,-1,-1,1,-1,
     -1,-1,1,1,-1,1,1,1,-1,-1,-1,1,
@@ -60,7 +60,7 @@ __constant__ float kPaley12[144] = {
     -1,-1,1,1,1,-1,-1,-1,1,-1,1,1,
     -1,1,-1,1,1,1,-1,-1,-1,1,-1,1};
 
-__constant__ float kSigns768[768] = {
+__device__ const float kSigns768[768] = {
   1.0f,1.0f,-1.0f,1.0f,1.0f,1.0f,-1.0f,-1.0f,1.0f,-1.0f,-1.0f,-1.0f,-1.0f,1.0f,-1.0f,-1.0f,
   -1.0f,-1.0f,1.0f,1.0f,-1.0f,1.0f,-1.0f,1.0f,-1.0f,1.0f,1.0f,1.0f,1.0f,-1.0f,1.0f,1.0f,
   -1.0f,-1.0f,-1.0f,1.0f,1.0f,-1.0f,1.0f,-1.0f,-1.0f,-1.0f,1.0f,-1.0f,1.0f,-1.0f,1.0f,-1.0f,
@@ -111,7 +111,7 @@ __constant__ float kSigns768[768] = {
   -1.0f,1.0f,-1.0f,1.0f,1.0f,1.0f,-1.0f,1.0f,1.0f,-1.0f,1.0f,-1.0f,1.0f,-1.0f,-1.0f,1.0f
 
 };
-__constant__ float kSigns4096[4096] = {
+__device__ const float kSigns4096[4096] = {
   1.0f,1.0f,-1.0f,1.0f,1.0f,1.0f,-1.0f,-1.0f,1.0f,-1.0f,-1.0f,-1.0f,-1.0f,1.0f,-1.0f,-1.0f,
   -1.0f,-1.0f,1.0f,1.0f,-1.0f,1.0f,-1.0f,1.0f,-1.0f,1.0f,1.0f,1.0f,1.0f,-1.0f,1.0f,1.0f,
   -1.0f,-1.0f,-1.0f,1.0f,1.0f,-1.0f,1.0f,-1.0f,-1.0f,-1.0f,1.0f,-1.0f,1.0f,-1.0f,1.0f,-1.0f,
@@ -372,28 +372,18 @@ __constant__ float kSigns4096[4096] = {
 };
 
 // Forward Hadamard rotation dst[row,:] = H_K * src[row,:] with K=768 or 4096.
-__global__ __launch_bounds__(128, 4) void trellis_expand_act_kernel(
-    const half* __restrict__ src, half* __restrict__ dst, int S, int top_k, int K) {
-  for (int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-       idx < S * K; idx += gridDim.x * blockDim.x) {
-    const int slot = idx / K;
-    const int col = idx % K;
-    dst[idx] = src[(slot / top_k) * K + col];
-  }
-}
-
-__global__ __launch_bounds__(128, 4) void trellis_rotate_kernel(
+__global__ __launch_bounds__(256, 4) void trellis_rotate_kernel(
     const half* __restrict__ src, half* __restrict__ dst, int rows, int K) {
   __shared__ float sm[4096];
   const int tid = static_cast<int>(threadIdx.x);
   for (int row = blockIdx.x; row < rows; row += gridDim.x) {
     const half* s = src + static_cast<size_t>(row) * K;
     half* d = dst + static_cast<size_t>(row) * K;
-    for (int i = tid; i < K; i += 128) sm[i] = __half2float(s[i]) * ((K == 768) ? kSigns768[i] : kSigns4096[i]);
+    for (int i = tid; i < K; i += 256) sm[i] = __half2float(s[i]) * __ldg((K == 768) ? (kSigns768 + i) : (kSigns4096 + i));
     __syncthreads();
     if (K == 768) {
       for (int stride = 1; stride < 64; stride <<= 1) {
-        for (int flat = tid; flat < 768; flat += 128) {
+        for (int flat = tid; flat < 768; flat += 256) {
           const int col = flat % 12;
           const int r = flat / 12;
           const int partner = r ^ stride;
@@ -411,7 +401,7 @@ __global__ __launch_bounds__(128, 4) void trellis_rotate_kernel(
         const int col = flat % 12;
         float acc = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 12; ++j) acc += kPaley12[col * 12 + j] * sm[r * 12 + j];
+        for (int j = 0; j < 12; ++j) acc += __ldg(kPaley12 + col * 12 + j) * sm[r * 12 + j];
         d[r * 12 + col] = __float2half_rn(acc * 0.036177218f);  // 1/sqrt(768)
       }
     } else {
@@ -427,7 +417,7 @@ __global__ __launch_bounds__(128, 4) void trellis_rotate_kernel(
         }
         __syncthreads();
       }
-      for (int i = tid; i < K; i += 128) d[i] = __float2half_rn(sm[i] * rsqrtf(static_cast<float>(K)));
+      for (int i = tid; i < K; i += 256) d[i] = __float2half_rn(sm[i] * rsqrtf(static_cast<float>(K)));
     }
     __syncthreads();
   }
@@ -436,7 +426,7 @@ __global__ __launch_bounds__(128, 4) void trellis_rotate_kernel(
 // Full-width Hadamard rotation assembled from rank-major all-gather blocks:
 // blocks[(b * S + slot) * I_loc + c] holds rank b's contiguous I_loc slice of
 // the full intermediate row. Emits this rank's rotated slice to dst.
-__global__ __launch_bounds__(128, 4) void trellis_rotate_gathered_kernel(
+__global__ __launch_bounds__(256, 4) void trellis_rotate_gathered_kernel(
     const half* __restrict__ blocks, half* __restrict__ dst, int S, int I_loc,
     int tp_size, int rank) {
   __shared__ float sm[4096];
@@ -445,15 +435,15 @@ __global__ __launch_bounds__(128, 4) void trellis_rotate_gathered_kernel(
   const float inv = rsqrtf(static_cast<float>(full));
   for (int slot = static_cast<int>(blockIdx.x); slot < S;
        slot += static_cast<int>(gridDim.x)) {
-    for (int i = tid; i < full; i += 128) {
+    for (int i = tid; i < full; i += 256) {
       const int b = i / I_loc;
       const int c = i - b * I_loc;
       const size_t src = (static_cast<size_t>(b) * S + slot) * I_loc + c;
-      sm[i] = __half2float(blocks[src]) * kSigns4096[i];
+      sm[i] = __half2float(blocks[src]) * __ldg(kSigns4096 + i);
     }
     __syncthreads();
     for (int stride = 1; stride < full; stride <<= 1) {
-      for (int i = tid; i < full; i += 128) {
+      for (int i = tid; i < full; i += 256) {
         const int partner = i ^ stride;
         if ((i & stride) == 0) {
           const float u = sm[i];
@@ -465,7 +455,7 @@ __global__ __launch_bounds__(128, 4) void trellis_rotate_gathered_kernel(
       __syncthreads();
     }
     const int base = rank * I_loc;
-    for (int c = tid; c < I_loc; c += 128) {
+    for (int c = tid; c < I_loc; c += 256) {
       dst[static_cast<size_t>(slot) * I_loc + c] =
           __float2half_rn(sm[base + c] * inv);
     }
@@ -547,7 +537,7 @@ __global__ __launch_bounds__(512, 2) void trellis_matmul_kernel(
     const half* __restrict__ lut, const half* __restrict__ act, void* __restrict__ out,
     const int32_t* __restrict__ perm, const int32_t* __restrict__ gids,
     const int32_t* __restrict__ goff, int N, int K, int rate_id, int words_per_row,
-    int k_bit_offset, float clamp_limit) {
+    int k_bit_offset, float clamp_limit, int top_k) {
   constexpr int kWarps = 16;
   constexpr int kSlotChunk = 4;
   __shared__ float s_lut[4096];
@@ -569,6 +559,41 @@ __global__ __launch_bounds__(512, 2) void trellis_matmul_kernel(
   const int sg_bits = dSgBits[rate_id];
   const int sg_count = K >> 5;
   const int off = dSgOff[rate_id][lane];
+  if (cnt == 1) {
+    const int slot = __ldg(perm + beg);
+    const int row = IsW1 ? (slot / top_k) : slot;
+    const half* xp = act + static_cast<size_t>(row) * K;
+    int bp = k_bit_offset + (sg_count - 1) * sg_bits + off;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int sg = 0; sg < sg_count; sg += 2) {
+      const int wi0 = bp >> 5, sh0 = bp & 31;
+      uint32_t hi0 = (wi0 + 1 < words_per_row) ? e_codes[wi0 + 1] : 0u;
+      uint64_t bits0 = e_codes[wi0] | (static_cast<uint64_t>(hi0) << 32);
+      acc0 += s_lut[(bits0 >> sh0) & 0xFFFu] * __half2float(xp[sg * 32 + lane]);
+      bp -= sg_bits;
+      const int wi1 = bp >> 5, sh1 = bp & 31;
+      uint32_t hi1 = (wi1 + 1 < words_per_row) ? e_codes[wi1 + 1] : 0u;
+      uint64_t bits1 = e_codes[wi1] | (static_cast<uint64_t>(hi1) << 32);
+      acc1 += s_lut[(bits1 >> sh1) & 0xFFFu] * __half2float(xp[(sg + 1) * 32 + lane]);
+      bp -= sg_bits;
+    }
+    float v = acc0 + acc1;
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 16);
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 8);
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 4);
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 2);
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 1);
+    if (lane == 0) {
+      v *= sc;
+      if constexpr (IsW1) {
+        static_cast<half*>(out)[static_cast<size_t>(slot) * N + n] =
+            __float2half_rn(clamped_relu2(__half2float(__float2half_rn(v)), clamp_limit));
+      } else {
+        static_cast<float*>(out)[static_cast<size_t>(slot) * N + n] = v;
+      }
+    }
+    return;
+  }
   for (int si0 = 0; si0 < cnt; si0 += kSlotChunk) {
     const int ns = min(kSlotChunk, cnt - si0);
     int slot[kSlotChunk];
@@ -578,25 +603,31 @@ __global__ __launch_bounds__(512, 2) void trellis_matmul_kernel(
     for (int j = 0; j < kSlotChunk; ++j) {
       if (j < ns) {
         slot[j] = __ldg(perm + beg + si0 + j);
-        xp[j] = act + static_cast<size_t>(slot[j]) * K;
+        const int row = IsW1 ? (slot[j] / top_k) : slot[j];
+        xp[j] = act + static_cast<size_t>(row) * K;
       }
       acc[j] = 0.0f;
     }
-    for (int sg = 0; sg < sg_count; ++sg) {
-      const int base = k_bit_offset + (sg_count - 1 - sg) * sg_bits;
-      const int bp = base + off;
-      const int wi = bp >> 5, sh = bp & 31;
-      uint64_t bits = e_codes[wi];
-      if (sh + 12 > 32 && wi + 1 < words_per_row) {
-        bits |= static_cast<uint64_t>(e_codes[wi + 1]) << 32;
-      }
-      const float wv = s_lut[(bits >> sh) & 0xFFFu];
+    int bp = k_bit_offset + (sg_count - 1) * sg_bits + off;
+    for (int sg = 0; sg < sg_count; sg += 2) {
+      const int wi0 = bp >> 5, sh0 = bp & 31;
+      uint32_t hi0 = (wi0 + 1 < words_per_row) ? e_codes[wi0 + 1] : 0u;
+      uint64_t bits0 = e_codes[wi0] | (static_cast<uint64_t>(hi0) << 32);
+      const float w0 = s_lut[(bits0 >> sh0) & 0xFFFu];
 #pragma unroll
       for (int j = 0; j < kSlotChunk; ++j) {
-        if (j < ns) {
-          acc[j] += wv * __half2float(xp[j][sg * 32 + lane]);
-        }
+        if (j < ns) acc[j] += w0 * __half2float(xp[j][sg * 32 + lane]);
       }
+      bp -= sg_bits;
+      const int wi1 = bp >> 5, sh1 = bp & 31;
+      uint32_t hi1 = (wi1 + 1 < words_per_row) ? e_codes[wi1 + 1] : 0u;
+      uint64_t bits1 = e_codes[wi1] | (static_cast<uint64_t>(hi1) << 32);
+      const float w1 = s_lut[(bits1 >> sh1) & 0xFFFu];
+#pragma unroll
+      for (int j = 0; j < kSlotChunk; ++j) {
+        if (j < ns) acc[j] += w1 * __half2float(xp[j][(sg + 1) * 32 + lane]);
+      }
+      bp -= sg_bits;
     }
 #pragma unroll
     for (int j = 0; j < kSlotChunk; ++j) {
@@ -650,9 +681,8 @@ size_t trellis_workspace_bytes(int M, int E, int top_k, int H, int I) {
   b += align256(sizeof(int32_t) * ng);             // goff
   b += align256(sizeof(int32_t) * ng);             // gids
   b += align256(sizeof(int32_t) * S);              // perm
-  b += align256(sizeof(half) * S * H);             // x_rot
-  b += align256(sizeof(half) * S * I);             // inter
-  b += align256(sizeof(half) * S * I);             // inter_rot
+  b += align256(sizeof(half) * M * H);             // x_rot (per token)
+  b += align256(sizeof(half) * S * I);             // inter / inter_rot (in place)
   b += align256(sizeof(float) * S * H);            // down
   return b;
 }
@@ -702,9 +732,9 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
   int32_t* goff = reinterpret_cast<int32_t*>(ws); ws += align256(sizeof(int32_t) * (ng_max + 1));
   int32_t* gids = reinterpret_cast<int32_t*>(ws); ws += align256(sizeof(int32_t) * (ng_max + 1));
   int32_t* perm = reinterpret_cast<int32_t*>(ws); ws += align256(sizeof(int32_t) * S);
-  half* x_rot = reinterpret_cast<half*>(ws); ws += align256(sizeof(half) * S * H);
+  half* x_rot = reinterpret_cast<half*>(ws); ws += align256(sizeof(half) * M * H);
   half* inter = reinterpret_cast<half*>(ws); ws += align256(sizeof(half) * S * I);
-  half* inter_rot = reinterpret_cast<half*>(ws); ws += align256(sizeof(half) * S * I);
+  half* inter_rot = inter;
   float* down = reinterpret_cast<float*>(ws);
 
   OnecatStatus st = ONECAT_OK;
@@ -740,12 +770,9 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
       if (st != ONECAT_OK) return st;
     }
 
-    // Expand per-token activations to per-slot, then apply forward Hadamard rotation.
-    trellis_expand_act_kernel<<<std::min(256, (S * H + 127) / 128), 128, 0, cu>>>(
-        static_cast<const half*>(desc->hidden_states), x_rot, S, top_k, H);
-    st = check_kernel_launch("trellis_expand_act_kernel");
-    if (st != ONECAT_OK) return st;
-    trellis_rotate_kernel<<<std::min(1024, S), 128, 0, cu>>>(x_rot, x_rot, S, H);
+    // Apply the forward Hadamard rotation once per token (slots share it).
+    trellis_rotate_kernel<<<std::min(1024, M), 256, 0, cu>>>(
+        static_cast<const half*>(desc->hidden_states), x_rot, M, H);
     st = check_kernel_launch("trellis_rotate_kernel(w1)");
     if (st != ONECAT_OK) return st;
 
@@ -756,7 +783,7 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
           static_cast<const half*>(desc->w1_qscales),
           static_cast<const half*>(desc->trellis_codebooks),
           x_rot, static_cast<half*>(desc->output), perm, gids, goff, I, H, rate,
-          w1_words, 0, desc->clamp_limit);
+          w1_words, 0, desc->clamp_limit, top_k);
       return check_kernel_launch("trellis_matmul_kernel(w1)");
     }
     trellis_matmul_kernel<true><<<grid_w1, 512, 0, cu>>>(
@@ -764,15 +791,15 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
         static_cast<const half*>(desc->w1_qscales),
         static_cast<const half*>(desc->trellis_codebooks),
         x_rot, inter, perm, gids, goff, I, H, rate, w1_words, 0,
-        desc->clamp_limit);
+        desc->clamp_limit, top_k);
     st = check_kernel_launch("trellis_matmul_kernel(w1)");
     if (st != ONECAT_OK) return st;
 
-    trellis_rotate_kernel<<<std::min(1024, S), 128, 0, cu>>>(inter, inter_rot, S, I);
+    trellis_rotate_kernel<<<std::min(1024, S), 256, 0, cu>>>(inter, inter, S, I);
     st = check_kernel_launch("trellis_rotate_kernel(w2)");
     if (st != ONECAT_OK) return st;
   } else {
-    trellis_rotate_gathered_kernel<<<std::min(1024, S), 128, 0, cu>>>(
+    trellis_rotate_gathered_kernel<<<std::min(1024, S), 256, 0, cu>>>(
         static_cast<const half*>(desc->trellis_inter_gathered), inter_rot, S, I,
         tp_size, desc->trellis_tp_rank);
     st = check_kernel_launch("trellis_rotate_gathered_kernel");
@@ -785,7 +812,7 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
       static_cast<const half*>(desc->w2_qscales),
       static_cast<const half*>(desc->trellis_codebooks),
       inter_rot, down, perm, gids, goff, H, I, rate, w2_words,
-      desc->trellis_w2_bit_offset, 0.0f);
+      desc->trellis_w2_bit_offset, 0.0f, top_k);
   st = check_kernel_launch("trellis_matmul_kernel(w2)");
   if (st != ONECAT_OK) return st;
 

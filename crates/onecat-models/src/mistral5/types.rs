@@ -385,6 +385,31 @@ pub(super) struct Mistral5ScratchCfg {
 }
 
 impl Mistral5ScratchCfg {
+    pub(super) fn workspace_bytes(&self) -> usize {
+        const MIB: usize = 1024 * 1024;
+        let (mt, k_tok, e, lat, i) = (
+            self.max_tokens,
+            self.top_k,
+            self.num_experts,
+            self.moe_latent_dim,
+            self.moe_inter_local,
+        );
+        let generic = ((mt * k_tok * (i + lat) * 2) + 8 * MIB).clamp(64 * MIB, 192 * MIB);
+        if !self.trellis_experts {
+            return generic;
+        }
+        let s = mt * k_tok;
+        let ng = s.min(e) + 1;
+        let align = |x: usize| (x + 255) & !255;
+        let need = align(4 * e) * 2
+            + align(4 * ng) * 2
+            + align(4 * s)
+            + align(2 * mt * lat)
+            + align(2 * s * i)
+            + align(4 * s * lat);
+        need.max(64 * MIB)
+    }
+
     pub(super) fn from_model_cfg(
         cfg: &ModelConfig,
         dims: [usize; 7],

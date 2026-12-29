@@ -399,7 +399,7 @@ pub(super) fn alloc_mistral5_scratch(
     let (n_exp, k_tok, lat, lat_loc) =
         (c.num_experts, c.top_k, c.moe_latent_dim, c.moe_latent_local);
     let (moe_inter, ffn_inter) = (c.moe_inter_local, c.ffn_inter_local);
-    let ws_bytes = ((mt * k_tok * (moe_inter + lat) * 2) + 8 * MIB).clamp(64 * MIB, 192 * MIB);
+    let ws_bytes = c.workspace_bytes();
     let trellis = usize::from(c.trellis_experts) * (2 * mt * k_tok * moe_inter * (1 + tp) + 256);
     let b = |n: usize| sess.alloc_buffer(n);
     let z = |n: usize| sess.alloc_zeroed(n, stream);
