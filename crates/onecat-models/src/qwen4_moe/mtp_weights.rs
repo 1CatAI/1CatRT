@@ -69,11 +69,16 @@ pub(super) fn tier_min_hot_pages(
     steps: usize,
     topk: usize,
 ) -> Option<usize> {
-    if layers != 1 || !indexed {
+    if layers != 1 || !indexed || block == 0 {
         return None;
     }
-    let writes = max_tokens.div_ceil(block) + 2 * batch;
-    Some(writes.max(batch * (steps + 1) * topk))
+    let writes = max_tokens
+        .div_ceil(block)
+        .checked_add(batch.checked_mul(2)?)?;
+    let reads = batch
+        .checked_mul(steps.checked_add(1)?)?
+        .checked_mul(topk)?;
+    Some(writes.max(reads))
 }
 
 /// Input projection scheme for standalone MTP.
@@ -314,7 +319,7 @@ pub(super) fn init_mtp_state(
     block_size: i32,
     kv_codec: KvCodecKind,
     total_kv_blocks: usize,
-    tier: Option<TieredKvConfig>,
+    tier: Option<(TieredKvConfig, &TieredKvShared)>,
     qsa_index: &QsaIndexLayout,
     qsa_ring_slot_bytes: usize,
     total_gdn_slots: usize,
@@ -531,7 +536,7 @@ pub(super) fn init_mtp_state(
     let kv_arena = PagedKvArena::alloc_dcp(
         sess,
         num_layers,
-        tier.map_or(total_kv_blocks, |cfg| cfg.l1_hot_virtual_blocks + 1),
+        tier.map_or(total_kv_blocks, |(cfg, _)| cfg.l1_hot_virtual_blocks + 1),
         block_size as usize,
         local_kv_heads as usize,
         head_dim as usize,
@@ -545,7 +550,18 @@ pub(super) fn init_mtp_state(
         bail!("tiered MTP requires a single QSA draft layer");
     }
     let tiered_kv = tier
-        .map(|cfg| TieredKvShared::alloc(sess, &kv_arena, cfg, rank, stream))
+        .map(|(cfg, target)| {
+            // Fast-path IDs are bounded by the smallest target across ranks.
+            // This rank's physical target capacity excludes its dummy page.
+            TieredKvShared::alloc_with_identity(
+                sess,
+                &kv_arena,
+                cfg,
+                target.hot_capacity(),
+                rank,
+                stream,
+            )
+        })
         .transpose()?;
     let mut k_idx_caches = Vec::new();
     let mut qsa_raw_k_rings = Vec::new();

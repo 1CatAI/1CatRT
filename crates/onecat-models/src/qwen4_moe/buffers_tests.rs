@@ -581,6 +581,15 @@ fn draft_layout_requires_one_indexed_layer_and_strict_capacity_growth() {
     let min_hot = required(1, true);
     assert_eq!(min_hot, Some(4 * 5 * 129));
     assert_eq!(tier_min_hot_pages(1, true, 4097, 16, 1, 1, 129), Some(259));
+    assert_eq!(tier_min_hot_pages(1, true, 4096, 0, 32, 4, 129), None);
+    assert_eq!(
+        tier_min_hot_pages(1, true, 4096, 16, usize::MAX, 4, 129),
+        None
+    );
+    assert_eq!(
+        tier_min_hot_pages(1, true, 4096, 16, 32, usize::MAX, 129),
+        None
+    );
     let resident = Some((10_000, 6_000, 0));
     let larger = Some((12_000, 6_000, 6_000));
     for min in [required(0, false), required(1, false), required(2, true)] {

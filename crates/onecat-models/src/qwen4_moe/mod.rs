@@ -632,7 +632,7 @@ impl Qwen4MoeRank {
                 block_size,
                 tiered_kv::mtp_kv_codec(plan.kv_codec, plan.dcp_size, tiered_kv.is_some()),
                 total_virtual_blocks + 1,
-                caches.mtp_tier_config,
+                caches.mtp_tier_config.zip(tiered_kv.as_ref()),
                 &qsa_index,
                 caches.qsa_ring_slot_bytes,
                 gdn_pool.total_slots,

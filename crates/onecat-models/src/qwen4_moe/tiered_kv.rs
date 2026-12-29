@@ -256,7 +256,6 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
     let config = TieredKvConfig {
         total_virtual_blocks: total,
         l1_hot_virtual_blocks: hot,
-        identity_virtual_blocks: hot,
         max_step_tokens,
         max_miss_capacity: (max_batch * 256).max(max_step_tokens).max(1024),
     };

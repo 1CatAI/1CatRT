@@ -64,8 +64,6 @@ impl TieredKvTelemetry {
 pub struct TieredKvConfig {
     pub total_virtual_blocks: usize,
     pub l1_hot_virtual_blocks: usize,
-    /// Only this prefix can have been written before the shared overflow transition.
-    pub identity_virtual_blocks: usize,
     pub max_step_tokens: usize,
     pub max_miss_capacity: usize,
 }
@@ -168,11 +166,25 @@ impl Drop for NumaInterleaveGuard {
 impl TieredKvShared {
     /// Allocates per-layer pinned compact Host RAM (`[K | V | ks | vs]`) and GPU O(1)-epoch
     /// directory structures for `kv_arena`, seeding identity mappings for L1 hot pages
-    /// `[0..identity_pages)`. Extra hot slots start empty.
+    /// `[0..hot_capacity)`.
     pub fn alloc(
         sess: &Session,
         kv_arena: &PagedKvArena,
         cfg: TieredKvConfig,
+        rank: usize,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let pages = kv_arena.phys_dummy_block as usize;
+        Self::alloc_with_identity(sess, kv_arena, cfg, pages, rank, stream)
+    }
+
+    /// A second arena may have extra slots beyond the common fast path. Keep
+    /// them empty at startup and after a drain, and never seed them to RAM.
+    pub(crate) fn alloc_with_identity(
+        sess: &Session,
+        kv_arena: &PagedKvArena,
+        cfg: TieredKvConfig,
+        identity_pages: usize,
         rank: usize,
         stream: OnecatStream,
     ) -> Result<Self> {
@@ -200,11 +212,6 @@ impl TieredKvShared {
         }
 
         let hot_capacity = kv_arena.phys_dummy_block as usize;
-        // DCP rank r owns virtual blocks r, r + dcp_size, ...
-        let identity_pages = cfg
-            .identity_virtual_blocks
-            .saturating_sub(dcp_rank)
-            .div_ceil(dcp_size);
         if identity_pages == 0 || identity_pages > hot_capacity {
             bail!("invalid identity page count {identity_pages} for {hot_capacity} hot slots");
         }
