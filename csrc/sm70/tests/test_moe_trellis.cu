@@ -23,7 +23,7 @@ constexpr int kSgBits[kRates] = {64, 72, 80, 88, 96};
 constexpr int kSgWords[kRates] = {2, 3, 3, 3, 3};
 constexpr int kH = 768;
 constexpr int kI = 128;
-constexpr int kE = 4;
+constexpr int kE = 64;
 constexpr int kTopK = 2;
 constexpr int kM = 2;
 
@@ -460,7 +460,7 @@ bool run_rate(int rate) {
   for (int i = 0; i < kE * kH; ++i) s2[i] = __float2half(0.4f + 0.01f * (i % 13));
   std::vector<__half> x(kM * kH);
   for (int i = 0; i < kM * kH; ++i) x[i] = __float2half(std::sin(0.1f * i));
-  std::vector<int32_t> eids = {0, 1, 0, 1};
+  std::vector<int32_t> eids = {0, 33, 63, 1};
   std::vector<float> ew = {0.7f, 0.3f, 0.6f, 0.4f};
   std::vector<__half> out(kM * kH);
 
@@ -606,7 +606,7 @@ bool run_tp_rate(int rate) {
   for (int i = 0; i < kE * kH; ++i) s2[i] = __float2half(0.4f + 0.01f * (i % 13));
   std::vector<__half> x(kM * kH);
   for (int i = 0; i < kM * kH; ++i) x[i] = __float2half(std::sin(0.1f * i));
-  std::vector<int32_t> eids = {0, 1, 0, 1};
+  std::vector<int32_t> eids = {0, 33, 63, 1};
   std::vector<float> ew = {0.7f, 0.3f, 0.6f, 0.4f};
 
   std::vector<std::vector<uint32_t>> w1r(kTp), w2r(kTp);

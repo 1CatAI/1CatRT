@@ -523,21 +523,21 @@ __global__ __launch_bounds__(32, 1) void trellis_scan_kernel(
       const int nc = __shfl_up_sync(0xFFFFFFFFu, c_inc, off);
       if (lane >= off) { a_inc += na; c_inc += nc; }
     }
+    const int chunk_ng = __shfl_sync(0xFFFFFFFFu, a_inc, 31);
+    const int chunk_acc = __shfl_sync(0xFFFFFFFFu, c_inc, 31);
     const int ng_base = ng + (a_inc - act);
     const int acc_base = acc + (c_inc - c);
-    ng += a_inc;
-    acc += c_inc;
     if (act && ng_base < ngroups_max) {
       gids[ng_base] = e;
       goff[ng_base] = acc_base;
       cursors[e] = acc_base;
     }
-    if (lane == 31) goff[ng] = acc;
+    ng += chunk_ng;
+    acc += chunk_acc;
+    if (lane == 31 && ng <= ngroups_max) goff[ng] = acc;
   }
-  const int ng_total = __shfl_sync(0xFFFFFFFFu, ng, 31);
-  const int acc_total = __shfl_sync(0xFFFFFFFFu, acc, 31);
-  for (int g = ng_total + lane; g <= ngroups_max; g += 32) {
-    goff[g] = acc_total;
+  for (int g = ng + lane; g <= ngroups_max; g += 32) {
+    goff[g] = acc;
     if (g < ngroups_max) gids[g] = 0;
   }
 }
