@@ -928,9 +928,17 @@ void onecat_moe_latent_fused_router(
     const float* logits, const float* biases, int32_t* out_ids, float* out_weights,
     int32_t* perm, int32_t* gids, int32_t* goff, int M, int E, int top_k,
     int ngroups_max, float routed_scale, cudaStream_t cu) {
-  onecat::sm70::moe_detail::moe_latent_sigmoid_topk_plan_mid_kernel<<<1, 512, 0, cu>>>(
-      logits, biases, out_ids, out_weights, perm, gids, goff, M, E, top_k,
-      ngroups_max, routed_scale);
+  const int S = M * top_k;
+  if (M > 0 && M <= 6 && S <= 64 && E <= 512 && top_k <= 16) {
+    onecat::sm70::moe_detail::moe_latent_sigmoid_topk_plan_kernel
+        <<<1, static_cast<unsigned>(M * 32), 0, cu>>>(
+            logits, biases, out_ids, out_weights, perm, gids, goff, M, E, top_k,
+            ngroups_max, routed_scale);
+  } else {
+    onecat::sm70::moe_detail::moe_latent_sigmoid_topk_plan_mid_kernel<<<1, 512, 0, cu>>>(
+        logits, biases, out_ids, out_weights, perm, gids, goff, M, E, top_k,
+        ngroups_max, routed_scale);
+  }
 }
 
 extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
