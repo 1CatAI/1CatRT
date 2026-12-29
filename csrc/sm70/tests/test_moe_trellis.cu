@@ -1142,12 +1142,182 @@ bool run_tiled_rate(int rate) {
   return max_abs < 0.005 && max_rel < 0.05;
 }
 
+bool run_tp_large_rate(int rate) {
+  constexpr int kTp = 4, kILoc = 1024, kIFull = kILoc * kTp;
+  constexpr int H = 768, E = 4, M = 1, TK = 1;
+  const int S = M * TK;
+  const int w1_words = (H * kSgBits[rate] / 32) >> 5;
+  const int row_bits = kIFull * kSgBits[rate] / 32;
+  const int row_words = (row_bits + 31) / 32;
+  const int w2_bits_loc = kILoc * kSgBits[rate] / 32;
+  std::vector<float> lut(4096);
+  for (int i = 0; i < 4096; ++i) lut[i] = 0.25f * std::sin(0.013f * i);
+  std::vector<__half> h_lut(lut.begin(), lut.end());
+  for (int i = 0; i < 4096; ++i) lut[i] = __half2float(h_lut[i]);
+  auto w1g = build_codes(rate, E * kIFull, H, 311 + rate);
+  auto w2g = build_codes(rate, E * H, kIFull, 322 + rate);
+  std::vector<__half> s1(E * kIFull), s2(E * H);
+  for (int i = 0; i < E * kIFull; ++i) s1[i] = __float2half(0.5f + 0.01f * (i % 17));
+  for (int i = 0; i < E * H; ++i) s2[i] = __float2half(0.4f + 0.01f * (i % 13));
+  std::vector<__half> x(M * H);
+  for (int i = 0; i < M * H; ++i) x[i] = __float2half(std::sin(0.1f * i));
+  std::vector<int32_t> eids = {2};
+  std::vector<float> ew = {1.0f};
+
+  std::vector<std::vector<uint32_t>> w1r(kTp), w2r(kTp);
+  std::vector<std::vector<__half>> s1r(kTp), s2r(kTp);
+  for (int r = 0; r < kTp; ++r) {
+    for (int e = 0; e < E; ++e) {
+      for (int n = 0; n < kILoc; ++n) {
+        const int src = e * kIFull + r * kILoc + n;
+        w1r[r].insert(w1r[r].end(), w1g.begin() + src * w1_words,
+                      w1g.begin() + (src + 1) * w1_words);
+        s1r[r].push_back(s1[src]);
+      }
+      for (int n = 0; n < H; ++n) {
+        const int src = e * H + n;
+        auto win = extract_bits_host(w2g.data() + (size_t)src * row_words,
+                                     (kTp - r - 1) * w2_bits_loc,
+                                     w2_bits_loc + 11, row_bits);
+        w2r[r].insert(w2r[r].end(), win.begin(), win.end());
+        s2r[r].push_back(s2[src]);
+      }
+    }
+  }
+
+  const size_t ws_bytes = 16u * 1024u * 1024u;
+  void *d_x = nullptr, *d_lut = nullptr, *d_eids = nullptr, *d_ew = nullptr;
+  void *d_gath = nullptr;
+  cudaMalloc(&d_x, M * H * 2);
+  cudaMalloc(&d_lut, 8 * 4096 * 2);
+  cudaMalloc(&d_eids, eids.size() * 4);
+  cudaMalloc(&d_ew, ew.size() * 4);
+  std::vector<__half> all_lut(8 * 4096);
+  std::memcpy(all_lut.data() + rate * 4096, h_lut.data(), 4096 * 2);
+  cudaMemcpy(d_lut, all_lut.data(), all_lut.size() * 2, cudaMemcpyHostToDevice);
+  cudaMemcpy(d_x, x.data(), M * H * 2, cudaMemcpyHostToDevice);
+  cudaMemcpy(d_eids, eids.data(), eids.size() * 4, cudaMemcpyHostToDevice);
+  cudaMemcpy(d_ew, ew.data(), ew.size() * 4, cudaMemcpyHostToDevice);
+
+  std::vector<void*> d_w1c(kTp), d_w1s(kTp), d_w2c(kTp), d_w2s(kTp);
+  std::vector<void*> d_iloc(kTp), d_out(kTp), d_ws(kTp);
+  for (int r = 0; r < kTp; ++r) {
+    cudaMalloc(&d_w1c[r], w1r[r].size() * 4);
+    cudaMalloc(&d_w1s[r], s1r[r].size() * 2);
+    cudaMalloc(&d_w2c[r], w2r[r].size() * 4);
+    cudaMalloc(&d_w2s[r], s2r[r].size() * 2);
+    cudaMalloc(&d_iloc[r], (size_t)S * kILoc * 2);
+    cudaMalloc(&d_out[r], M * H * 2);
+    cudaMalloc(&d_ws[r], ws_bytes);
+    cudaMemcpy(d_w1c[r], w1r[r].data(), w1r[r].size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w1s[r], s1r[r].data(), s1r[r].size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w2c[r], w2r[r].data(), w2r[r].size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_w2s[r], s2r[r].data(), s2r[r].size() * 2, cudaMemcpyHostToDevice);
+  }
+  auto make_desc = [&](int r, int phase, void* out, void* gathered) {
+    OnecatMoeMxfp4LatentDesc d{};
+    d.hidden_states = d_x;
+    d.w1_qcodes = d_w1c[r]; d.w1_qscales = d_w1s[r];
+    d.w2_qcodes = d_w2c[r]; d.w2_qscales = d_w2s[r];
+    d.expert_ids = static_cast<const int32_t*>(d_eids);
+    d.expert_weights = static_cast<const float*>(d_ew);
+    d.output = out; d.workspace = d_ws[r]; d.workspace_bytes = ws_bytes;
+    d.num_tokens = M; d.num_experts = E; d.top_k = TK;
+    d.hidden_size = H; d.intermediate_size = kILoc;
+    d.clamp_limit = 16.0f; d.scale_mode = 2;
+    d.trellis_codebooks = d_lut; d.trellis_rate_id = rate;
+    d.trellis_words_per_sg = kSgWords[rate];
+    d.trellis_inter_gathered = gathered;
+    d.trellis_phase = phase; d.trellis_tp_rank = r; d.trellis_tp_size = kTp;
+    return d;
+  };
+
+  std::vector<std::vector<__half>> iloc_h(kTp, std::vector<__half>((size_t)S * kILoc));
+  for (int r = 0; r < kTp; ++r) {
+    auto d = make_desc(r, 1, d_iloc[r], nullptr);
+    OnecatStatus st = onecat_moe_mxfp4_qpn_latent_forward(&d, 0);
+    if (st != ONECAT_OK) {
+      std::fprintf(stderr, "[FAIL] tp4_i1024 phase1 rate=%d r=%d status=%d err=%s\n",
+                   rate, r, (int)st, onecat_last_error());
+      return false;
+    }
+    cudaDeviceSynchronize();
+    cudaMemcpy(iloc_h[r].data(), d_iloc[r], (size_t)S * kILoc * 2, cudaMemcpyDeviceToHost);
+  }
+  std::vector<__half> gathered_h((size_t)kTp * S * kILoc);
+  for (int r = 0; r < kTp; ++r)
+    std::memcpy(gathered_h.data() + (size_t)r * S * kILoc, iloc_h[r].data(),
+                (size_t)S * kILoc * 2);
+  cudaMalloc(&d_gath, gathered_h.size() * 2);
+  cudaMemcpy(d_gath, gathered_h.data(), gathered_h.size() * 2, cudaMemcpyHostToDevice);
+
+  std::vector<std::vector<__half>> out_h(kTp, std::vector<__half>(M * H));
+  for (int r = 0; r < kTp; ++r) {
+    auto d = make_desc(r, 2, d_out[r], d_gath);
+    OnecatStatus st = onecat_moe_mxfp4_qpn_latent_forward(&d, 0);
+    if (st != ONECAT_OK) {
+      std::fprintf(stderr, "[FAIL] tp4_i1024 phase2 rate=%d r=%d status=%d err=%s\n",
+                   rate, r, (int)st, onecat_last_error());
+      return false;
+    }
+    cudaDeviceSynchronize();
+    cudaMemcpy(out_h[r].data(), d_out[r], M * H * 2, cudaMemcpyDeviceToHost);
+  }
+
+  std::vector<double> ref(M * H, 0.0);
+  for (int tok = 0; tok < M; ++tok) {
+    float xv[H];
+    for (int k = 0; k < H; ++k) xv[k] = __half2float(x[tok * H + k]);
+    hadamard12(xv);
+    for (int k = 0; k < H; ++k) xv[k] = __half2float(static_cast<__half>(xv[k]));
+    for (int k = 0; k < TK; ++k) {
+      const int e = eids[tok * TK + k];
+      const float w = ew[tok * TK + k];
+      std::vector<float> inter(kIFull);
+      for (int n = 0; n < kIFull; ++n) {
+        const float sc = __half2float(s1[e * kIFull + n]);
+        float acc = 0.0f;
+        for (int j = 0; j < H; ++j)
+          acc += dequant_weight(w1g, w1_words, e * kIFull + n, rate, j, H, lut) * sc * xv[j];
+        inter[n] = clamped_relu2(static_cast<float>(static_cast<__half>(acc)), 16.0f);
+      }
+      hadamard_pow2(inter.data(), kIFull);
+      for (int n = 0; n < kIFull; ++n)
+        inter[n] = __half2float(static_cast<__half>(inter[n]));
+      for (int n = 0; n < H; ++n) {
+        const float sc = __half2float(s2[e * H + n]);
+        float acc = 0.0f;
+        for (int j = 0; j < kIFull; ++j)
+          acc += dequant_weight(w2g, row_words, e * H + n, rate, j, kIFull, lut) * sc * inter[j];
+        ref[tok * H + n] += w * acc;
+      }
+    }
+  }
+  double max_abs = 0.0, max_rel = 0.0;
+  for (int i = 0; i < M * H; ++i) {
+    double sum = 0.0;
+    for (int r = 0; r < kTp; ++r) sum += __half2float(out_h[r][i]);
+    const double err = std::fabs(sum - ref[i]);
+    max_abs = std::max(max_abs, err);
+    max_rel = std::max(max_rel, err / std::max(0.05, std::fabs(ref[i])));
+  }
+  std::printf("[test_moe_trellis] tp4_i1024 rate=%d max_abs=%.6g max_rel=%.6g\n", rate,
+              max_abs, max_rel);
+  for (int r = 0; r < kTp; ++r) {
+    cudaFree(d_w1c[r]); cudaFree(d_w1s[r]); cudaFree(d_w2c[r]); cudaFree(d_w2s[r]);
+    cudaFree(d_iloc[r]); cudaFree(d_out[r]); cudaFree(d_ws[r]);
+  }
+  cudaFree(d_gath); cudaFree(d_x); cudaFree(d_lut); cudaFree(d_eids); cudaFree(d_ew);
+  return max_abs < 0.005 && max_rel < 0.05;
+}
+
 }  // namespace
 
 int main() {
   int fails = 0;
   for (int r = 0; r < kRates; ++r) fails += !run_rate(r);
   for (int r = 0; r < kRates; ++r) fails += !run_tp_rate(r);
+  fails += !run_tp_large_rate(2);
   for (int r = 0; r < kRates; ++r) fails += !run_long_prompt_rate(r);
   for (int r = 0; r < kRates; ++r) fails += !run_fused_router_defer(r);
   fails += !run_large_route_smoke();

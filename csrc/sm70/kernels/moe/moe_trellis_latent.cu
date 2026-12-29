@@ -463,6 +463,60 @@ __global__ __launch_bounds__(256, 4) void trellis_rotate_gathered_kernel(
   }
 }
 
+// Local slice of the decomposed TP rotation: multiply signs for the rank's
+// contiguous K-wide slice, apply normalized H_K, and store FP16 in place.
+__global__ __launch_bounds__(256, 4) void trellis_rotate_chunk_kernel(
+    const half* __restrict__ src, half* __restrict__ dst, int rows, int K,
+    int sign_offset) {
+  extern __shared__ float sm[];
+  const int tid = static_cast<int>(threadIdx.x);
+  const float inv = rsqrtf(static_cast<float>(K));
+  for (int row = static_cast<int>(blockIdx.x); row < rows;
+       row += static_cast<int>(gridDim.x)) {
+    const half* s = src + static_cast<size_t>(row) * K;
+    half* d = dst + static_cast<size_t>(row) * K;
+    for (int i = tid; i < K; i += 256) {
+      sm[i] = __half2float(s[i]) * __ldg(kSigns4096 + sign_offset + i);
+    }
+    __syncthreads();
+    for (int stride = 1; stride < K; stride <<= 1) {
+      for (int i = tid; i < K; i += 256) {
+        const int partner = i ^ stride;
+        if ((i & stride) == 0) {
+          const float u = sm[i];
+          const float v = sm[partner];
+          sm[i] = u + v;
+          sm[partner] = u - v;
+        }
+      }
+      __syncthreads();
+    }
+    for (int i = tid; i < K; i += 256) d[i] = __float2half_rn(sm[i] * inv);
+    __syncthreads();
+  }
+}
+
+// Cross-rank H_tp mix of already locally rotated blocks: output rank's slice of
+// H_tp x [blocks_0 .. blocks_{tp-1}] with the remaining 1/sqrt(tp) factor.
+__global__ __launch_bounds__(256, 4) void trellis_mix_gathered_kernel(
+    const half* __restrict__ blocks, half* __restrict__ dst, int S, int I,
+    int tp_size, int rank) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const float inv = rsqrtf(static_cast<float>(tp_size));
+  for (int slot = static_cast<int>(blockIdx.x); slot < S;
+       slot += static_cast<int>(gridDim.x)) {
+    for (int c = tid; c < I; c += 256) {
+      float acc = 0.0f;
+      for (int b = 0; b < tp_size; ++b) {
+        const float z = __half2float(
+            blocks[(static_cast<size_t>(b) * S + slot) * I + c]);
+        acc += (__popc(b & rank) & 1) ? -z : z;
+      }
+      dst[static_cast<size_t>(slot) * I + c] = __float2half_rn(acc * inv);
+    }
+  }
+}
+
 // Word-major prepack: raw [E, N, words_per_row] -> dst [E, words_per_row, N].
 __global__ __launch_bounds__(256, 4) void trellis_prepack_kernel(
     const uint32_t* __restrict__ raw_codes, const half* __restrict__ raw_scales,
@@ -838,6 +892,9 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
         "trellis phase 2 requires [tp][S][I] gathered blocks, tp*I power of two <= 4096");
     return ONECAT_ERR_INVALID_ARG;
   }
+  const bool use_chunk_rot =
+      tp_size > 1 && full_I <= 4096 && (tp_size & (tp_size - 1)) == 0 &&
+      (I & (I - 1)) == 0;
   const int w1_words = (H * kSgBits[rate] / 32) >> 5;
   const int w2_words = (I * kSgBits[rate] / 32 + 11 + 31) / 32;
   const size_t need = trellis_workspace_bytes(M, E, top_k, H, I);
@@ -918,7 +975,16 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
             x_rot, static_cast<half*>(desc->output), perm, gids, goff, I, H,
             rate, w1_words, 0, desc->clamp_limit, top_k);
       }
-      return check_kernel_launch("trellis_matmul_kernel(w1)");
+      st = check_kernel_launch("trellis_matmul_kernel(w1)");
+      if (st != ONECAT_OK) return st;
+      if (use_chunk_rot) {
+        half* local = static_cast<half*>(desc->output);
+        trellis_rotate_chunk_kernel<<<std::min(1024, S), 256,
+                                      sizeof(float) * I, cu>>>(
+            local, local, S, I, desc->trellis_tp_rank * I);
+        st = check_kernel_launch("trellis_rotate_chunk_kernel");
+      }
+      return st;
     }
     if (use_prefill) {
       trellis_matmul_tiled_kernel<true><<<grid_w1_pf, 256, 0, cu>>>(
@@ -940,6 +1006,12 @@ OnecatStatus trellis_forward_impl(const OnecatMoeMxfp4LatentDesc* desc,
 
     trellis_rotate_kernel<<<std::min(1024, S), 256, 0, cu>>>(inter, inter, S, I);
     st = check_kernel_launch("trellis_rotate_kernel(w2)");
+    if (st != ONECAT_OK) return st;
+  } else if (use_chunk_rot) {
+    trellis_mix_gathered_kernel<<<std::min(1024, S), 256, 0, cu>>>(
+        static_cast<const half*>(desc->trellis_inter_gathered), inter_rot, S, I,
+        tp_size, desc->trellis_tp_rank);
+    st = check_kernel_launch("trellis_mix_gathered_kernel");
     if (st != ONECAT_OK) return st;
   } else {
     trellis_rotate_gathered_kernel<<<std::min(1024, S), 256, 0, cu>>>(
