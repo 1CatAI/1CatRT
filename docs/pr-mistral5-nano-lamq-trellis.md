@@ -11,6 +11,11 @@ feat(mistral5): support LookAtMyQuant 32GB trellis experts and MTP3 on SM70 TP4
 - Add native SM70 support for the quantized checkpoint
   `shinmegamiboson/Mistral-5-Nano-LookAtMyQuant-32GB`
   (LookAtMyQuant 2..3-bit row-trellis routed experts with FP8 E4M3 block32 spine).
+- 1CatRT-ready converted artifact (public, uploaded 2026-12-29, latest commit
+  `403be76eb159`):
+  https://www.modelscope.cn/models/AlihooWayne/Mistral-5-Nano-LookAtMyQuant-32GB-fp8spine-mtp
+  — FP8 E4M3 block32/FP16 spine, `codebooks.bin`, `trellis_meta.json`, and the
+  `mtp_rtr2` bundle (`mtp_dense.safetensors`, `experts_mtp.bin`).
 - Preserve the existing official MXFP4/NVFP4 Mistral 5 path as the default when
   LAMQ metadata is absent. This PR does not retrain or modify model weights.
 - Include MTP support for LookAtMyQuant's bundled `mtp_rtr2` trellis experts and
@@ -29,7 +34,8 @@ feat(mistral5): support LookAtMyQuant 32GB trellis experts and MTP3 on SM70 TP4
 
 - Base used for inventory: merge-base with `upstream/main` at
   `c1029c3322998965e2259350ede49896ead275e6`.
-- Head: `feat` at `b1fbc0e3eae0b0183f6cf6db4adc99ee2ae0a71b`.
+- Head: `feat` (functional Nano/LAMQ delta starts at `b1fbc0e3ea`; doc/metadata
+  follow-ups are on top of it).
 - The local `upstream/main` ref is newer (`f992ae1a1d`), so **rebase onto current
   `upstream/main` and refresh this evidence before opening the PR**.
 - 17 Nano/LAMQ commits, 24 files, `+3929 / -205`.
@@ -160,7 +166,9 @@ Those are not duplicated by this PR.
   combinations were not validated in this pass.
 - No quantitative quality comparison between LAMQ 32GB and official MXFP4
   checkpoint was produced; only greedy consistency and local benchmarks exist.
-- LAMQ checkpoint weights and their upstream license/provenance are external to
-  1CatRT and must be handled separately; no weights are vendored in this PR.
+- Converted model artifact is published externally at
+  https://www.modelscope.cn/models/AlihooWayne/Mistral-5-Nano-LookAtMyQuant-32GB-fp8spine-mtp
+  (public, ModelScope commit `403be76eb159`); weights are not vendored in this
+  PR. Preserve the original `LICENSE.md`, attribution, and derivative notices.
 - Human review, `git commit -s` sign-off, MITNC-1.0 licensing checkbox, and
   duplicate-PR search remain for the submitter.
