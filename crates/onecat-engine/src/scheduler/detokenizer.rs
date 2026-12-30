@@ -8,7 +8,9 @@ use tokenizers::Tokenizer;
 
 use tokio::sync::mpsc;
 
-use crate::request::{FinishReason, RequestTelemetry, TokenLogprobInfo, TokenOutput};
+use crate::request::{
+    FinishReason, ReasoningStopGuard, RequestTelemetry, TokenLogprobInfo, TokenOutput,
+};
 use crate::tokenizer::TokenizerDecode;
 
 /// Per-sequence incremental detokenizer state & SSE channel sender.
@@ -34,6 +36,10 @@ pub(crate) struct SeqDetokState {
     pub(super) prompt_len: usize,
     pub(super) cached_tokens: usize,
     pub(super) stop_strings: Vec<String>,
+    pub(super) reasoning_stop_guard: Option<ReasoningStopGuard>,
+    pub(super) in_reasoning: bool,
+    pub(super) stop_content_start: usize,
+    pub(super) guard_scan_start: usize,
     pub(super) tx: mpsc::UnboundedSender<TokenOutput>,
     pub(super) queued_at: Instant,
     pub(super) scheduled_at: Instant,
@@ -67,6 +73,10 @@ impl SeqDetokState {
             prompt_len,
             cached_tokens,
             stop_strings,
+            reasoning_stop_guard: None,
+            in_reasoning: false,
+            stop_content_start: 0,
+            guard_scan_start: 0,
             tx,
             queued_at: now,
             scheduled_at: now,
@@ -80,6 +90,59 @@ impl SeqDetokState {
     pub(super) fn with_queued_at(mut self, queued_at: Instant) -> Self {
         self.queued_at = queued_at;
         self
+    }
+
+    pub(super) fn with_reasoning_stop_guard(mut self, guard: Option<ReasoningStopGuard>) -> Self {
+        self.reasoning_stop_guard = guard;
+        self
+    }
+
+    /// Tracks the reasoning/content boundary on `decoded_text` so `stop_strings` are only
+    /// evaluated in the content channel. Scans only the new tail plus a tag-length overlap.
+    fn stop_search_start(&mut self) -> usize {
+        if let Some(guard) = self.reasoning_stop_guard {
+            let max_tag_len = guard
+                .ends
+                .iter()
+                .map(|s| s.len())
+                .chain(std::iter::once(guard.start.len()))
+                .max()
+                .unwrap_or(0);
+            let mut scan_from = self
+                .guard_scan_start
+                .saturating_sub(max_tag_len.saturating_sub(1));
+            while scan_from > 0 && !self.decoded_text.is_char_boundary(scan_from) {
+                scan_from -= 1;
+            }
+            let mut tail = &self.decoded_text[scan_from..];
+            loop {
+                if self.in_reasoning {
+                    let earliest = guard
+                        .ends
+                        .iter()
+                        .filter_map(|&tag| tail.find(tag).map(|pos| (pos, tag.len())))
+                        .min_by_key(|(pos, _)| *pos);
+                    let Some((pos, len)) = earliest else { break };
+                    self.in_reasoning = false;
+                    self.stop_content_start = scan_from + pos + len;
+                    scan_from += pos + len;
+                    tail = &tail[pos + len..];
+                } else {
+                    let Some(pos) = tail.find(guard.start) else {
+                        break;
+                    };
+                    self.in_reasoning = true;
+                    scan_from += pos + guard.start.len();
+                    tail = &tail[pos + guard.start.len()..];
+                }
+            }
+            self.guard_scan_start = self.decoded_text.len();
+        }
+        if self.in_reasoning {
+            self.decoded_text.len()
+        } else {
+            self.emitted_len.max(self.stop_content_start)
+        }
     }
 
     #[inline]
@@ -360,10 +423,11 @@ pub(super) fn emit_deferred_token<T: TokenizerDecode + ?Sized>(
             if !complete_prefix.is_empty() {
                 detok.raw_decoded_len += complete_prefix.len();
                 detok.decoded_text.push_str(&complete_prefix);
+                let stop_search_start = detok.stop_search_start();
                 if !detok.stop_strings.is_empty()
                     && let Some((match_pos, stop)) = find_earliest_stop(
                         &detok.decoded_text,
-                        detok.emitted_len,
+                        stop_search_start,
                         &detok.stop_strings,
                     )
                 {
@@ -469,9 +533,13 @@ pub(super) fn emit_deferred_token<T: TokenizerDecode + ?Sized>(
         // Evaluate stop strings on every non-EOS token (including the final max_tokens step so
         // an exact stop sequence overrides FinishReason::Length -> FinishReason::Stop, and after
         // structural tag injection so e.g. "\n</think>" matches).
+        let stop_search_start = detok.stop_search_start();
         if !detok.stop_strings.is_empty()
-            && let Some((match_pos, stop)) =
-                find_earliest_stop(&detok.decoded_text, detok.emitted_len, &detok.stop_strings)
+            && let Some((match_pos, stop)) = find_earliest_stop(
+                &detok.decoded_text,
+                stop_search_start,
+                &detok.stop_strings,
+            )
         {
             detok.decoded_text.truncate(match_pos);
             finish_reason = Some(FinishReason::Stop);
@@ -481,12 +549,16 @@ pub(super) fn emit_deferred_token<T: TokenizerDecode + ?Sized>(
         let safe_len = if finish_reason.is_some() || detok.stop_strings.is_empty() {
             detok.decoded_text.len()
         } else {
-            let holdback = max_partial_stop_overlap(&detok.decoded_text, &detok.stop_strings);
+            let search_start = detok.stop_search_start();
+            let holdback = max_partial_stop_overlap(
+                &detok.decoded_text[detok.stop_content_start..],
+                &detok.stop_strings,
+            );
             detok
                 .decoded_text
                 .len()
                 .saturating_sub(holdback)
-                .max(detok.emitted_len)
+                .max(search_start)
         };
         if safe_len > detok.emitted_len {
             let out = detok.decoded_text[detok.emitted_len..safe_len].to_string();

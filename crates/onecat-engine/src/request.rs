@@ -80,6 +80,15 @@ pub trait TokenMaskProvider: Send + Sync {
     }
 }
 
+/// Guards `stop_strings` so they are only evaluated in the content channel (after reasoning
+/// closes). While the raw decoded text is between `start` and one of `ends`, no stop string
+/// terminates the sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReasoningStopGuard {
+    pub start: &'static str,
+    pub ends: &'static [&'static str],
+}
+
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
     pub temperature: f32,
@@ -88,6 +97,7 @@ pub struct SamplingParams {
     pub max_tokens: usize,
     pub stop_token_ids: Vec<i32>,
     pub stop_strings: Vec<String>,
+    pub reasoning_stop_guard: Option<ReasoningStopGuard>,
     pub ignore_eos: bool,
     pub seed: u64,
     pub repetition_penalty: f32,
@@ -112,6 +122,7 @@ impl Default for SamplingParams {
             max_tokens: 256,
             stop_token_ids: Vec::new(),
             stop_strings: Vec::new(),
+            reasoning_stop_guard: None,
             ignore_eos: false,
             seed: 42,
             repetition_penalty: 1.0,

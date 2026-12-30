@@ -394,6 +394,9 @@ pub async fn anthropic_messages_handler(
             frequency_penalty: req.frequency_penalty,
             max_tokens,
             stop_strings: req.stop_sequences.unwrap_or_default(),
+            reasoning_stop_guard: parse_reasoning
+                .then_some(state.parser_family.reasoning_stop_guard())
+                .flatten(),
             session_id: hash_session_key(anthropic_session),
             ..Default::default()
         },

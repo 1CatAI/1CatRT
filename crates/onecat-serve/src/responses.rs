@@ -534,6 +534,9 @@ pub async fn responses_handler(
             frequency_penalty: req.frequency_penalty,
             max_tokens,
             stop_strings: req.stop.map_or_else(Vec::new, StopParam::into_vec),
+            reasoning_stop_guard: parse_reasoning
+                .then_some(state.parser_family.reasoning_stop_guard())
+                .flatten(),
             seed: req.seed,
             session_id: hash_session_key(req.user.as_deref()),
             ..Default::default()

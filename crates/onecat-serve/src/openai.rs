@@ -169,6 +169,9 @@ pub async fn chat_completions_handler(
             top_k: req.top_k,
             max_tokens,
             stop_strings: req.stop.map_or_else(Vec::new, StopParam::into_vec),
+            reasoning_stop_guard: parse_reasoning
+                .then_some(state.parser_family.reasoning_stop_guard())
+                .flatten(),
             seed: req.seed,
             repetition_penalty: req.repetition_penalty,
             presence_penalty: req.presence_penalty,
@@ -570,6 +573,7 @@ pub async fn completions_handler(
             top_k: req.top_k,
             max_tokens: prompt_entries[0].1,
             stop_strings: req.stop.map_or_else(Vec::new, StopParam::into_vec),
+            reasoning_stop_guard: None,
             seed: req.seed,
             repetition_penalty: req.repetition_penalty,
             presence_penalty: req.presence_penalty,

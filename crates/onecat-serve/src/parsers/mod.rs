@@ -31,6 +31,7 @@ mod xml_param_boundary_tests;
 use std::sync::Arc;
 
 use onecat_engine::FinishReason;
+use onecat_engine::request::ReasoningStopGuard;
 
 use crate::chat_template::mistral_chat::is_mistral_ident;
 use crate::chat_templates_deepseek::is_deepseek_v41_ident;
@@ -141,6 +142,17 @@ impl ParserFamily {
             Self::Gemma4 => ReasoningStyle::Gemma4,
             Self::Mistral5 => ReasoningStyle::MistralThink,
             Self::MuseGlimmer => ReasoningStyle::MuseGlimmer,
+        }
+    }
+
+    /// Reasoning boundaries for `stop_strings` evaluation; `None` keeps raw-text stop semantics.
+    pub fn reasoning_stop_guard(self) -> Option<ReasoningStopGuard> {
+        match self {
+            Self::MuseGlimmer => Some(ReasoningStopGuard {
+                start: "to=self<|message|>",
+                ends: &["<|eom|>", "<|eot|>"],
+            }),
+            _ => None,
         }
     }
 

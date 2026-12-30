@@ -94,6 +94,7 @@ pub(super) async fn handle_vision_locate(
             top_k: None,
             max_tokens: LOCATE_MAX_TOKENS,
             stop_strings: vec!["\n".to_string()],
+            reasoning_stop_guard: None,
             seed: None,
             repetition_penalty: None,
             presence_penalty: None,

@@ -416,6 +416,7 @@ impl DpLockstepScheduler {
                 req.sampling.stop_strings.clone(),
                 req.tx.clone(),
             )
+            .with_reasoning_stop_guard(req.sampling.reasoning_stop_guard)
             .with_queued_at(enqueued_at)
         });
         self.active.insert(

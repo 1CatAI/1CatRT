@@ -277,6 +277,7 @@ fn omitted_seed_varies_across_requests_while_explicit_seed_stays_deterministic()
         top_k: None,
         max_tokens: 64,
         stop_strings: Vec::new(),
+        reasoning_stop_guard: None,
         seed,
         repetition_penalty: None,
         presence_penalty: None,
@@ -438,4 +439,39 @@ fn mistral5_family_fallback_defaults_and_greedy_override() {
     assert_eq!(greedy.temperature, 0.0);
     assert_eq!(greedy.top_p, 1.0);
     assert_eq!(greedy.min_p, 0.0);
+}
+
+#[test]
+fn muse_stop_guard_wiring_keeps_content_channel_separate() {
+    use crate::parsers::{OutputStreamParser, ParsedEvent};
+
+    let guard = ParserFamily::MuseGlimmer.reasoning_stop_guard().unwrap();
+    assert_eq!(guard.start, "to=self<|message|>");
+    assert_eq!(ParserFamily::Generic.reasoning_stop_guard(), None);
+    let params = build_sampling_params(SamplingInput {
+        stop_strings: vec!["#".to_string()],
+        reasoning_stop_guard: Some(guard),
+        ..Default::default()
+    });
+    assert_eq!(params.reasoning_stop_guard, Some(guard));
+
+    let mut parser = OutputStreamParser::new(ParserFamily::MuseGlimmer, false, true, false);
+    let raw = "<|start|>assistant to=self<|message|>Reasoning # step<|eom|><|start|>assistant to=user<|message|>Answer done";
+    let events = parser.push(raw);
+    let reasoning: String = events
+        .iter()
+        .filter_map(|e| match e {
+            ParsedEvent::Reasoning(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    let content: String = events
+        .iter()
+        .filter_map(|e| match e {
+            ParsedEvent::Content(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasoning, "Reasoning # step");
+    assert_eq!(content, "Answer done");
 }
