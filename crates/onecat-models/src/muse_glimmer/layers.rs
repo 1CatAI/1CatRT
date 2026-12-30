@@ -229,7 +229,7 @@ pub(super) fn forward_backbone(
         )?;
         lora.apply(sess, Target::OProj, &sc.d_attn_out, &sc.d_hidden, stream)?;
         let want_mlp_k16 = in_k16_range && supports_k16_activation(&l.mlp_gate_up_proj);
-        let mut mlp_in_k16_valid = ar_sandwich_norm(
+        let mlp_in_k16_valid = ar_sandwich_norm(
             comm,
             sh.tp_size,
             sc,
@@ -245,23 +245,6 @@ pub(super) fn forward_backbone(
             split_rows,
             stream,
         )?;
-        if i == 0
-            && let Some(eg) = engram_graft
-            && eg.is_active()
-        {
-            eg.apply_layer1_graft(sess, &sc.d_residual, num_tokens, stream)?;
-            rms_norm_inplace_or_copy(
-                DevicePtr::from_buf(&sc.d_residual),
-                sh.layers[1].input_layernorm.as_ptr(),
-                DeviceMutPtr::from_buf(&sc.d_hidden),
-                num_tokens,
-                h,
-                pre_eps,
-                true,
-                stream,
-            )?;
-            mlp_in_k16_valid = false;
-        }
 
         // 2e. SwiGLU MLP (`gate_proj`, `up_proj`) with fused SiLU-mul + optional K16 twin -> `down_proj`.
         let mid_k16_valid = project_swiglu_mlp(
@@ -323,6 +306,24 @@ pub(super) fn forward_backbone(
             split_rows,
             stream,
         )?;
+        if i == 0
+            && i + 1 < num_layers
+            && let Some(eg) = engram_graft
+            && eg.is_active()
+        {
+            eg.apply_layer1_graft(sess, &sc.d_residual, num_tokens, stream)?;
+            rms_norm_inplace_or_copy(
+                DevicePtr::from_buf(&sc.d_residual),
+                sh.layers[1].input_layernorm.as_ptr(),
+                DeviceMutPtr::from_buf(&sc.d_hidden),
+                num_tokens,
+                h,
+                pre_eps,
+                true,
+                stream,
+            )?;
+            hidden_k16_valid = false;
+        }
 
         // 2g. Tap post-layer residual stream for DFlash-2 when layer `i` is in `target_layer_ids`.
         if let (Some(df_sh), Some(taps)) = (df_shared, df_aux_taps) {
