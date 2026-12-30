@@ -123,9 +123,6 @@ int main() {
                  num_structs);
     return 1;
   }
-                 num_structs);
-    return 1;
-  }
   const char* kRequiredStructs[] = {
       "OnecatDeviceInfo",
       "OnecatBackendInfo",

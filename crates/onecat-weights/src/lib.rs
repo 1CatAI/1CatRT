@@ -33,6 +33,7 @@ pub mod pack_glm_loop;
 mod pack_glm_loop_layers;
 pub mod pack_inkling2;
 pub mod pack_mistral5;
+mod pack_mistral5_gdp;
 mod pack_mistral5_layers;
 mod pack_mistral5_moe;
 mod pack_mistral5_trellis;

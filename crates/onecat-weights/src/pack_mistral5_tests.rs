@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::auto_pack::{HfPackOptions, pack_hf_safetensors_with_options};
+use crate::f16_to_f32;
 use crate::format::ONECW_FLAG_REPLICATED_OMITTED;
 use crate::onecw_writer::OnecwFile;
 
@@ -359,33 +360,6 @@ fn build_synthetic_mistral5(dir: &Path, nvfp4: bool, normalized_cfg_only: bool) 
     push_gdp_layer(&mut items, "layers.4");
     push_dsa_and_moe_layer(&mut items, "mtp_layers.0", nvfp4);
     write_indexed_st(dir, &items);
-}
-
-#[test]
-fn shard_gdp_householder_rows_heads_major_and_interleaved() {
-    // 4 heads, householder=3, head_dim=2, 1 byte/row -> 24 sequential row ids 0..24.
-    let buf: Vec<u8> = (0u8..24).collect();
-    // heads_major=true: [H=4, R=3, D=2] -> rank 0 gets 0..12, rank 1 gets 12..24.
-    assert_eq!(
-        shard_gdp_householder_rows(&buf, 4, 3, 2, 1, 0, 2, true).unwrap(),
-        (0u8..12).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        shard_gdp_householder_rows(&buf, 4, 3, 2, 1, 1, 2, true).unwrap(),
-        (12u8..24).collect::<Vec<_>>()
-    );
-    // heads_major=false: [R=3, H=4, D=2] -> rank 1 gathers offsets [4..8) in each of 3 blocks.
-    assert_eq!(
-        shard_gdp_householder_rows(&buf, 4, 3, 2, 1, 1, 2, false).unwrap(),
-        vec![4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23]
-    );
-    assert_eq!(
-        shard_gdp_householder_rows(&buf, 4, 3, 2, 1, 3, 4, false).unwrap(),
-        vec![6, 7, 14, 15, 22, 23]
-    );
-    assert!(shard_gdp_householder_rows(&buf, 4, 3, 2, 1, 0, 3, true).is_err());
-    assert!(shard_gdp_householder_rows(&buf[..20], 4, 3, 2, 1, 0, 2, true).is_err());
-    assert!(shard_gdp_householder_rows(&buf, 4, 3, 2, 1, 2, 2, true).is_err());
 }
 
 #[test]

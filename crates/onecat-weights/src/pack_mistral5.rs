@@ -17,7 +17,7 @@ use crate::pack_dsv41_layers::{
     PreparedRepEntry, emit_rep_bytes, emit_rep_fp16, emit_rep_fp32, finalize_and_verify,
     write_sharded_entries_parallel,
 };
-pub use crate::pack_mistral5_layers::shard_gdp_householder_rows;
+pub use crate::pack_mistral5_gdp::shard_gdp_householder_rows;
 use crate::pack_mistral5_layers::{
     emit_mistral5_sharded_layer, prepare_mistral5_rep_layer, prepare_rep_linear_fp16,
     prepare_sharded_linear_fp16,
