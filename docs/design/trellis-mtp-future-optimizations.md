@@ -45,4 +45,4 @@
 ## 约束与门禁
 
 - 运行时保持 **Rust 2024 + AOT 预编译 CUDA 内核**，零 Python/PyTorch/vLLM/Triton 运行时，零 `getenv`，`lmem = 0B`。
-- 每步独立原子提交；`test_moe_trellis`（5 速率 + TP4 + TP4 `I=1024`）、`test_abi_layout`、Rust workspace（1,525 passed）、完整 CTest 69/69、`audit-ptx --strict`、source hygiene、真实 `onecat bench`/pelican、30B main/feat 对比通过。运行完整 CTest 前需停止占用显存的推理服务并恢复默认 300 W 功耗上限，否则显存不足或降功耗会导致批量 OOM/性能阈值失败。
+- 每步独立原子提交；`test_moe_trellis`（5 速率 + TP4 + TP4 `I=1024`）、`test_abi_layout`、Rust workspace（1,629 passed / 0 failed）、完整 CTest（93 项：92 passed / 1 skipped）、`audit-ptx --strict`（`max_lmem=0B`）、source hygiene、真实 `onecat bench`/pelican、30B main/feat 对比通过。运行完整 CTest 前需停止占用显存的推理服务并恢复默认 300 W 功耗上限，否则显存不足或降功耗会导致批量 OOM/性能阈值失败。
