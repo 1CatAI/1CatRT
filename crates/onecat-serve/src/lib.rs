@@ -148,13 +148,6 @@ impl ServeState {
         served_name: String,
         ops_cfg: ServeOpsConfig,
     ) -> anyhow::Result<Self> {
-        if ops_cfg
-            .api_key
-            .as_deref()
-            .is_some_and(|k| !k.trim().is_empty())
-        {
-            engine.fingerprints();
-        }
         let model_cfg = engine.model_config();
         let family_str = model_cfg.family.as_str();
         let arch_hint =
@@ -230,6 +223,9 @@ impl ServeState {
         let ops = Arc::new(
             OpsState::new(ops_cfg, Arc::clone(&metrics)).with_engine_alive_probe(alive_probe),
         );
+        if telemetry::build_info_enabled(&ops) {
+            engine.fingerprints();
+        }
         ops.set_sleeping(engine.is_sleeping());
         info!(
             model = %served_name,

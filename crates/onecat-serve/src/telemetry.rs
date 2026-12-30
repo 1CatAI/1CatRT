@@ -34,9 +34,17 @@ pub(crate) async fn props(State(state): State<ServeState>) -> Json<Value> {
     }))
 }
 
+// Use the same normalized key for startup hashing and request-time disclosure.
+pub(crate) fn build_info_enabled(ops: &OpsState) -> bool {
+    ops.config
+        .api_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty())
+}
+
 pub(crate) async fn telemetry(State(state): State<ServeState>) -> Json<Value> {
     let mut body = snapshot(&state.served_name, &state.engine.stats(), &state.ops);
-    if state.ops.config.api_key.is_some() {
+    if build_info_enabled(&state.ops) {
         add_build_info(&mut body, state.engine.fingerprints());
     }
     Json(body)
@@ -88,6 +96,23 @@ mod tests {
     use super::*;
     use crate::metrics::ServeMetrics;
     use std::sync::Arc;
+
+    #[test]
+    fn build_info_requires_a_nonblank_key() {
+        for (key, enabled) in [
+            (None, false),
+            (Some(""), false),
+            (Some(" \t "), false),
+            (Some("fixture"), true),
+        ] {
+            let config = crate::ServeOpsConfig {
+                api_key: key.map(str::to_owned),
+                ..Default::default()
+            };
+            let ops = OpsState::new(config, Arc::new(ServeMetrics::new()));
+            assert_eq!(build_info_enabled(&ops), enabled);
+        }
+    }
 
     #[test]
     fn unavailable_digests_are_absent() {
