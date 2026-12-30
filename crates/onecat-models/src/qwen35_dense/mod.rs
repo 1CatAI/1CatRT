@@ -19,6 +19,8 @@ mod mtp_round;
 mod ops_helpers;
 mod prefill_lane;
 mod runner;
+mod two_part;
+mod two_part_attn;
 mod types;
 mod weights;
 
@@ -40,7 +42,7 @@ use crate::blocks::dflash2::{
 };
 use crate::blocks::{
     GdnPoolConfig, HybridGdnPool, LmHeadConfig, LmHeadWeight, PagedKvArena, StepDeviceStaging,
-    StepStagingConfig, UnifiedLmHead, VisionBridge, resolve_max_batch,
+    StepStagingConfig, TwoPartMetaBuf, UnifiedLmHead, VisionBridge, resolve_max_batch,
 };
 
 use self::buffers::{MtpAllocParams, init_mtp_runner_state};
@@ -58,6 +60,7 @@ pub struct Qwen35DenseRank {
 
     // Main-path private runtime staging, LM head, and vision bridge
     pub(super) step_io: StepDeviceStaging,
+    pub(super) two_part_meta: TwoPartMetaBuf,
     pub(super) lm_head: UnifiedLmHead,
     pub(super) vision: VisionBridge,
 
@@ -227,10 +230,8 @@ impl Qwen35DenseRank {
         //    BEFORE querying live GPU VRAM for KV + GDN pools.
         let max_batch = resolve_max_batch(plan);
         let min_target_kv_blocks = (plan.max_context / (block_size as usize)).clamp(64, 2048);
-        let init_mtp_mb = if mtp_enabled && !dflash2_enabled {
+        let init_mtp_mb = if spec_enabled {
             max_batch.clamp(1, 32)
-        } else if spec_enabled {
-            max_batch.clamp(1, 16)
         } else {
             0
         };
@@ -261,7 +262,9 @@ impl Qwen35DenseRank {
                 replay_eligible,
                 lane_extra_gdn_slots,
             );
-        if mtp_enabled && !dflash2_enabled && max_batch > mtp_max_batch {
+        // Lift MTP-4 and DFlash2 speculative batch caps cleanly to C=32 where VRAM allows
+        // (existing KV-budget loop below steps down automatically on 16 GB GPUs).
+        if spec_enabled && max_batch > mtp_max_batch {
             mtp_max_batch = max_batch.min(32);
             usable_gdn_slots = compute_qwen35_logical_gdn_slots(
                 max_batch,
@@ -365,6 +368,7 @@ impl Qwen35DenseRank {
                 max_batch,
                 max_blocks_per_seq_cap,
                 dummy_kv_block: 0,
+                draft_d2h_slots: 0,
                 dummy_gdn_slot: 0,
                 phys_dummy_gdn_slot: 0,
                 df_max_batch: mtp_max_batch,
@@ -624,12 +628,15 @@ impl Qwen35DenseRank {
             mtp_shared,
         });
 
+        let two_part_meta = TwoPartMetaBuf::alloc(sess, max_batch, stream)?;
+
         Ok(Self {
             lora: Default::default(),
             shared,
             scratch,
             accel,
             step_io,
+            two_part_meta,
             lm_head,
             vision,
             capture_spec_k: dflash2

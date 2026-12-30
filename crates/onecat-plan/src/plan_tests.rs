@@ -93,23 +93,7 @@ fn qwen4_moe_cfg() -> ModelConfig {
 }
 
 fn deepseek_v41_cfg() -> ModelConfig {
-    ModelConfig::from_json_value(&json!({
-        "architectures": ["DeepseekV41ForCausalLM"],
-        "model_type": "deepseek_v41",
-        "quantization_config": {"quant_method": "mxfp4", "scale_fmt": "ue8m0"},
-        "vocab_size": 129280,
-        "hidden_size": 5120,
-        "intermediate_size": 12288,
-        "num_hidden_layers": 40,
-        "num_attention_heads": 64,
-        "num_key_value_heads": 64,
-        "head_dim": 192,
-        "n_routed_experts": 384,
-        "num_experts_per_tok": 8,
-        "moe_intermediate_size": 1536,
-        "shared_expert_intermediate_size": 1536
-    }))
-    .unwrap()
+    crate::fixtures::deepseek_config().unwrap()
 }
 
 fn inkling2_cfg() -> ModelConfig {
@@ -254,6 +238,15 @@ fn parses_all_five_model_families_and_generation_config_eos() {
     }))
     .unwrap();
     assert_eq!(ct_fp8.quant_scheme, QuantScheme::Fp8Block);
+    let mixed = ModelConfig::from_json_value(&json!({
+        "architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5", "num_hidden_layers": 4,
+        "quantization_config": { "quant_method": "compressed-tensors", "format": "mixed-precision", "config_groups": {
+            "group_0": { "format": "float-quantized", "weights": { "num_bits": 8, "type": "float" } },
+            "group_1": { "format": "nvfp4-pack-quantized", "weights": { "num_bits": 4, "type": "float" } }
+        } }
+    })).unwrap();
+    assert_eq!(mixed.quant_scheme, QuantScheme::Nvfp4);
+    assert!((mixed.quant_bits_per_weight - 5.8).abs() < 1e-4);
 
     // Invalid layer_types length and unknown variant rejected.
     assert!(

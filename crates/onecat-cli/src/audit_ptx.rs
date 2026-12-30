@@ -22,14 +22,28 @@ use serde_json::{Value, json};
 const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "nvfp4_qpn",
     "nvfp4_rows",
+    "fp16_stack",
     "fp8_qpn",
+    "fp8_rows",
+    "int8_qpn8_rows_sm75",
+    "moe_fp4_qpn2_tc_sm75",
     "flash_v100",
     "flash_prefill_fa2_v9",
+    "flash_prefill_fa2_gen_sm75",
+    "flash_prefill_fa2_d512_sm75",
+    "flash_prefill_fa2_fp16_d128_sm75",
+    "flash_prefill_fa2_fp16_d256_sm75",
     "fa2_prefill_d128",
+    "gqa_decode_tc_d128_sm75",
     "varlen_flash_sdpa",
+    "vision_varlen_sdpa_tc_sm75",
     "skinny_moe",
     "v41",
     "gdn_chunk",
+    // The Turing INT8 indexer scorer (`mla_indexer_int8_sm75.cu`) holds the dequantised key
+    // fragments of a 128-key tile (64 registers) next to the 32 accumulators and the Q fragments
+    // of 32 heads.
+    "mla_index_score_mode",
     "mla_index_score_int8_h4",
 ];
 
@@ -54,12 +68,18 @@ pub(crate) struct AuditPtxArgs {
     pub(crate) json_out: Option<PathBuf>,
 }
 
+/// Hardware opt-in per-CTA shared memory ceiling on SM75 Turing (64 KiB).
+pub(crate) const SM75_MAX_SHARED_BYTES: u64 = onecat_plan::ArchBackend::Sm75.max_shared_bytes();
+
+/// Hardware opt-in per-CTA shared memory ceiling on SM80 A100 (164 KiB).
+pub(crate) const SM80_MAX_SHARED_BYTES: u64 = onecat_plan::ArchBackend::Sm80.max_shared_bytes();
+
 /// Hardware opt-in per-CTA shared memory ceiling on SM86 (99 KiB).
-pub(crate) const SM86_MAX_SHARED_BYTES: u64 = 99 * 1024;
+pub(crate) const SM86_MAX_SHARED_BYTES: u64 = onecat_plan::ArchBackend::Sm86.max_shared_bytes();
 
 fn infer_sm_from_artifact_name(artifact: &Path) -> Option<&'static str> {
     let name = artifact.file_name()?.to_string_lossy().to_ascii_lowercase();
-    for sm in ["70", "80", "86", "89", "90"] {
+    for sm in ["70", "75", "80", "86", "89", "90"] {
         if name.contains(&format!("sm{sm}")) || name.contains(&format!("sm_{sm}")) {
             return Some(sm);
         }
@@ -89,12 +109,15 @@ pub(crate) fn resolve_expected_sm(
             }
         }
         "sm70" | "70" => Ok("70".to_string()),
+        "sm75" | "75" => Ok("75".to_string()),
         "sm80" | "80" => Ok("80".to_string()),
         "sm86" | "86" => Ok("86".to_string()),
         "sm89" | "89" => Ok("89".to_string()),
         "sm90" | "90" => Ok("90".to_string()),
         other => {
-            bail!("unsupported --arch '{other}' (expected auto, sm70, sm80, sm86, sm89, sm90)")
+            bail!(
+                "unsupported --arch '{other}' (expected auto, sm70, sm75, sm80, sm86, sm89, sm90)"
+            )
         }
     }
 }
@@ -315,20 +338,24 @@ pub(crate) fn validate_strict_gates_for_sm(
         eprintln!("[sm{expected_sm}_ptx_audit] FAIL: zero CUDA kernels found in artifact!");
         bail!("zero CUDA kernels found in artifact");
     }
-    if expected_sm == "86" {
-        let smem_over: Vec<&KernelAuditRow> = rows
-            .iter()
-            .filter(|r| r.shared_bytes > SM86_MAX_SHARED_BYTES)
-            .collect();
+    let smem_limit: Option<(u64, &str)> = match expected_sm {
+        "75" => Some((SM75_MAX_SHARED_BYTES, "SM75 64 KiB")),
+        "80" => Some((SM80_MAX_SHARED_BYTES, "SM80 164 KiB")),
+        "86" => Some((SM86_MAX_SHARED_BYTES, "SM86 99 KiB")),
+        _ => None,
+    };
+    if let Some((limit, label)) = smem_limit {
+        let smem_over: Vec<&KernelAuditRow> =
+            rows.iter().filter(|r| r.shared_bytes > limit).collect();
         if !smem_over.is_empty() {
             for r in &smem_over {
                 eprintln!(
-                    "[sm86_ptx_audit] FAIL: {} shared={}B > {}B (SM86 99 KiB ceiling)",
-                    r.name, r.shared_bytes, SM86_MAX_SHARED_BYTES
+                    "[sm{expected_sm}_ptx_audit] FAIL: {} shared={}B > {}B ({label} ceiling)",
+                    r.name, r.shared_bytes, limit
                 );
             }
             bail!(
-                "{} kernel(s) exceeded SM86 99 KiB shared memory ceiling",
+                "{} kernel(s) exceeded {label} shared memory ceiling",
                 smem_over.len()
             );
         }
@@ -577,5 +604,47 @@ Resource usage:
         let expected = resolve_expected_sm("auto", sm70_path, &sms).unwrap();
         assert_eq!(expected, "70");
         assert!(validate_strict_gates_for_sm(&expected, &sms, &sms, &ok_rows).is_err());
+    }
+
+    #[test]
+    fn enforces_sm75_cubin_and_64kib_smem_ceiling() {
+        let sms = vec!["75".to_string()];
+        let ok_rows = parse_resource_usage(
+            " Function _Z12sm75_gemm_kv:\n  REG:96 STACK:0 SHARED:65536 LOCAL:0\n",
+            128,
+            0,
+        );
+        assert!(validate_strict_gates_for_sm("75", &sms, &sms, &ok_rows).is_ok());
+
+        let over_smem = parse_resource_usage(
+            " Function _Z14sm75_96k_kernv:\n  REG:96 STACK:0 SHARED:98304 LOCAL:0\n",
+            128,
+            0,
+        );
+        assert!(validate_strict_gates_for_sm("75", &sms, &sms, &over_smem).is_err());
+        let sm75_path = Path::new("/build/sm75/lib1cat_sm75.so");
+        assert_eq!(resolve_expected_sm("auto", sm75_path, &sms).unwrap(), "75");
+        assert_eq!(resolve_expected_sm("sm75", sm75_path, &sms).unwrap(), "75");
+    }
+
+    #[test]
+    fn enforces_sm80_cubin_and_164kib_smem_ceiling() {
+        let sms = vec!["80".to_string()];
+        let ok_rows = parse_resource_usage(
+            " Function _Z14sm80_160k_kernv:\n  REG:112 STACK:0 SHARED:163840 LOCAL:0\n",
+            128,
+            0,
+        );
+        assert!(validate_strict_gates_for_sm("80", &sms, &sms, &ok_rows).is_ok());
+
+        let over_smem = parse_resource_usage(
+            " Function _Z14sm80_200k_kernv:\n  REG:96 STACK:0 SHARED:204800 LOCAL:0\n",
+            128,
+            0,
+        );
+        assert!(validate_strict_gates_for_sm("80", &sms, &sms, &over_smem).is_err());
+        let sm80_path = Path::new("/build/sm80/lib1cat_sm80.so");
+        assert_eq!(resolve_expected_sm("auto", sm80_path, &sms).unwrap(), "80");
+        assert_eq!(resolve_expected_sm("sm80", sm80_path, &sms).unwrap(), "80");
     }
 }

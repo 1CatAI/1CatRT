@@ -1450,6 +1450,66 @@ bool run_paged_attn_gqa_verify_case(
   return true;
 }
 
+// Grouped decode behind a sliding window. The first key of the window moves with
+// every step, so most 32-key tiles start off a block boundary and have to be
+// resolved key by key. Row counts 8, 16, 32 and 48 reach every row tile of the
+// head_dim 256 path; head_dim 128 and 64 cover the sister grouped kernel.
+bool test_paged_gqa_decode_window(OnecatSession sess, OnecatStream st) {
+  std::printf("[RUN ] test_paged_gqa_decode_window\n");
+  struct Case {
+    const char* label;
+    int32_t q_heads, kv_heads, head_dim, block_size;
+    std::vector<int32_t> q_lens, kv_lens;
+    std::vector<int32_t> windows;
+    bool workspace, gate;
+  };
+  const std::vector<int32_t> ten_q(10, 1), ten_kv(10, 2048);
+  const Case cases[] = {
+      // Window start on a block boundary (200), one key after and before it
+      // (199, 201), mid block (185), window longer than the KV (900).
+      {"8r bs16", 8, 1, 256, 16, {1}, {600}, {200, 199, 201, 185, 900}, true,
+       false},
+      {"8r bs16 x10 ws", 8, 1, 256, 16, ten_q, ten_kv, {1500}, true, false},
+      {"8r bs16 x10", 8, 1, 256, 16, ten_q, ten_kv, {1500}, false, true},
+      {"8r q2 x3", 8, 2, 256, 16, {2, 2, 2}, {600, 517, 40}, {199}, false,
+       false},
+      // Blocks below 16 keys: every tile is resolved key by key.
+      {"8r bs8", 8, 1, 256, 8, {1}, {600}, {0, 199}, false, false},
+      // Block 64: start 0, 32, 40 and 63 keys into a block.
+      {"8r bs64", 8, 1, 256, 64, {1}, {600}, {216, 184, 176, 153}, false,
+       false},
+      {"16r", 8, 1, 256, 16, {2}, {600}, {199}, true, false},
+      {"32r", 8, 1, 256, 16, {4}, {600}, {199}, true, true},
+      {"48r", 8, 1, 256, 16, {6}, {600}, {199}, false, false},
+      {"d128 8r", 8, 1, 128, 16, {1}, {600}, {199}, false, false},
+      {"d128 32r", 8, 1, 128, 16, {4}, {600}, {199}, true, false},
+      {"d64 8r", 8, 1, 64, 16, {1}, {600}, {199}, false, false},
+  };
+  const struct {
+    OnecatKvCodec codec;
+    const char* name;
+  } codecs[] = {{ONECAT_KV_FP16, "FP16"},
+                {ONECAT_KV_INT8_PER_TOKEN_HEAD, "INT8"},
+                {ONECAT_KV_FP8_E4M3, "FP8"}};
+  bool ok = true;
+  int count = 0;
+  for (const Case& c : cases) {
+    for (const int32_t window : c.windows) {
+      for (const auto& codec : codecs) {
+        char label[96];
+        std::snprintf(label, sizeof(label), "win %s D%d %s sw=%d", c.label,
+                      c.head_dim, codec.name, window);
+        ok &= run_paged_attn_gqa_verify_case(
+            sess, st, label, c.q_heads, c.kv_heads, c.head_dim, c.block_size,
+            c.q_lens, c.kv_lens, window, codec.codec, c.workspace, c.gate);
+        ++count;
+      }
+    }
+  }
+  if (ok) std::printf("[PASS] test_paged_gqa_decode_window: %d cases\n", count);
+  return ok;
+}
+
 bool test_paged_attention_all(OnecatSession sess, OnecatStream st) {
   std::printf(
       "[RUN ] test_paged_attention (HMMA884 Prefill + Split-K Decode, "
@@ -2648,6 +2708,29 @@ bool run_gdn_verify_3in1_case(OnecatSession sess, OnecatStream st,
                    "gdn_verify_3in1 out_k16 bitwise exact vs output");
       }
     }
+
+    // A sequence without a state gets zeros, the others what they had.
+    std::vector<int32_t> h_lost = h_slots;
+    h_lost[0] = -1;
+    CHECK_TRUE(d_slots.upload(h_lost, st), "upload a slot that doesn't exist");
+    std::vector<__half> lost_out_h, lost_k16_h, lost_cs_h;
+    std::vector<float> lost_ss_f;
+    if (!run_3in1_pass(d_o_f32.ptr, true, lost_out_h, lost_k16_h, lost_cs_h,
+                       lost_ss_f)) {
+      return false;
+    }
+    CHECK_TRUE(d_slots.upload(h_slots, st), "upload the slots again");
+    const size_t lost = static_cast<size_t>(h_qs_r2[1]) * total_v;
+    for (size_t i = 0; i < ver_out_h.size(); ++i) {
+      const unsigned short want =
+          i < lost ? 0u : __half_as_ushort(ver_out_h[i]);
+      const size_t tok = i / total_v, col = i % total_v;
+      const size_t k16 =
+          (col / 16 * static_cast<size_t>(ntok_r2) + tok) * 16 + col % 16;
+      CHECK_TRUE(__half_as_ushort(lost_out_h[i]) == want &&
+                     __half_as_ushort(lost_k16_h[k16]) == want,
+                 "gdn_verify_3in1 one sequence without a state");
+    }
   }
 
   if (compare_null_f16_degrades) {
@@ -2684,7 +2767,7 @@ bool run_gdn_verify_3in1_case(OnecatSession sess, OnecatStream st,
 
 bool test_gdn_verify_3in1_f32_scratch(OnecatSession sess, OnecatStream st) {
   std::printf(
-      "[RUN ] test_gdn_verify_3in1_f32_scratch (R0=0..5, VStrips=1/2/4, "
+      "[RUN ] test_gdn_verify_3in1_f32_scratch (R0=0..5, 1 to 48 sequences, "
       "1e-4 pre-RMSNorm parity)\n");
 
   // 0. Host validation: misaligned or output-aliasing `o_f32_scratch` rejected.
@@ -2757,6 +2840,23 @@ bool test_gdn_verify_3in1_f32_scratch(OnecatSession sess, OnecatStream st) {
                                 {5, 4, 6, 3, 5, 1, 2, 4}, 0.4f, 0.15f, 1e-6f,
                                 true, false, 9601u)) {
     return false;
+  }
+
+  // All 128 rows of a head in one block (121 to 240 heads and more than 320),
+  // and two blocks a head in between.
+  for (const int32_t seqs : {20, 34, 48}) {
+    std::vector<int32_t> r0(seqs), tc(seqs);
+    for (int32_t i = 0; i < seqs; ++i) {
+      r0[i] = i % 6;
+      tc[i] = 1 + (i * 5 + 2) % 6;
+    }
+    char lbl[48];
+    std::snprintf(lbl, sizeof(lbl), "seq=%d R0=0..5 Tc=1..6", seqs);
+    if (!run_gdn_verify_3in1_case(sess, st, lbl, r0, tc, 0.4f, 0.15f,
+                                  seqs == 34 ? -1e-6f : 1e-6f, true, false,
+                                  9800u + static_cast<uint32_t>(seqs))) {
+      return false;
+    }
   }
 
   // 4. Extreme small pre-RMSNorm scales (1e-4 regime): standard eps + FP16
@@ -7317,6 +7417,8 @@ int main(int argc, char** argv) {
       (argc > 1 && std::strcmp(argv[1], "--dcp-sparse-only") == 0);
   const bool scatter_only =
       (argc > 1 && std::strcmp(argv[1], "--scatter-only") == 0);
+  const bool gqa_window_only =
+      (argc > 1 && std::strcmp(argv[1], "--gqa-window-only") == 0);
   int32_t dev_count = 0;
   if (onecat_device_count(&dev_count) != ONECAT_OK || dev_count <= 0) {
     std::printf("[SKIP] No CUDA GPU detected; skipping test_attn_ssm_spec.\n");
@@ -7338,11 +7440,14 @@ int main(int argc, char** argv) {
     ok &= test_dcp_token_sparse_mqa_d256(sess, st);
   } else if (scatter_only) {
     ok &= test_spec_scatter_draft_tokens_stepmajor(sess, st);
+  } else if (gqa_window_only) {
+    ok &= test_paged_gqa_decode_window(sess, st);
   } else {
     ok &= test_rope_init_fp64_cache(sess, st);
     ok &= test_qk_norm_rope_kv_write(sess, st);
     ok &= test_qk_norm_mrope_kv_write(sess, st);
     ok &= test_paged_attention_all(sess, st);
+    ok &= test_paged_gqa_decode_window(sess, st);
     ok &= test_qsa_index_score(sess, st);
     ok &= test_gdn_split_and_forward(sess, st);
     ok &= test_gdn_spec_verify(sess, st);

@@ -34,9 +34,11 @@ pub struct VramBudget {
     pub kv_capacity_tokens: usize,
 }
 
-/// Conservative post-KV physical VRAM reserve for lazy `VisionWorkspace` scratch (`384 MiB`)
-/// when a checkpoint packs multimodal `VisionTower` weights. Text-only packs reserve `0 B`.
-pub const VISION_WORKSPACE_HEADROOM_BYTES: usize = 384 * 1024 * 1024;
+/// Conservative post-KV physical VRAM reserve for lazy `VisionWorkspace` scratch (`768 MiB`)
+/// when a checkpoint packs multimodal `VisionTower` weights. Sized to cover a full
+/// `MAX_VIT_SUBBATCH_MERGED_TOKENS` (4,096 merged tokens / 16,384 patches, ~653 MiB on Qwen4-VL)
+/// plus concurrent scatter embeds and allocator headroom. Text-only packs reserve `0 B`.
+pub const VISION_WORKSPACE_HEADROOM_BYTES: usize = 768 * 1024 * 1024;
 
 /// Physical VRAM bytes required for a DFlash2 FP32 RoPE cos/sin table allocated after KV arena
 /// sizing (`(max_context.max(4096) + 16) * df_head_dim * 4`, e.g. `512 MiB` at 1M context).
@@ -115,6 +117,22 @@ impl VramBudget {
         }
     }
 
+    /// The budget with `freed` bytes of the loaded weights handed back (shared or dead pages of
+    /// the arena): they go to the KV pool. The weights estimate stays the whole arena, which is
+    /// what the families compare it with (an arena larger than its estimate shrinks their pool).
+    pub fn with_freed_weights(&self, freed: u64, block_size: usize) -> Self {
+        let bytes = self.kv_cache_bytes.saturating_add(freed);
+        let blocks = bytes
+            .checked_div(self.kv_block_bytes)
+            .unwrap_or(self.num_kv_blocks as u64) as usize;
+        Self {
+            kv_cache_bytes: blocks as u64 * self.kv_block_bytes,
+            num_kv_blocks: blocks,
+            kv_capacity_tokens: blocks.saturating_sub(1).saturating_mul(block_size),
+            ..self.clone()
+        }
+    }
+
     /// Scratch or a sidecar must never turn an exhausted budget into a minimum-sized allocation.
     pub fn require_blocks(blocks: usize, minimum: usize) -> Result<usize> {
         if blocks < minimum {
@@ -150,7 +168,7 @@ impl VramBudget {
             ModelFamily::Qwen35Dense | ModelFamily::Inkling2 | ModelFamily::MuseGlimmer => {
                 conservative
             }
-            ModelFamily::DeepseekV41 => {
+            ModelFamily::DeepseekV41 | ModelFamily::GlmLoop => {
                 let arena_cap = 2_250_000usize.saturating_mul(block_size);
                 let phys_blocks = (self.usable_vram_bytes / self.kv_block_bytes.max(1)) as usize;
                 let phys_cap = phys_blocks
@@ -349,8 +367,13 @@ impl SM70ExecutionPlan {
             )
         });
         let ver = env!("CARGO_PKG_VERSION");
+        let arch = if self.sm_version.is_empty() {
+            "SM70".to_string()
+        } else {
+            self.sm_version.replace('_', "").to_ascii_uppercase()
+        };
         format!(
-            "=== 1Cat-vLLM {ver} SM70 Execution Plan ===\n\
+            "=== 1Cat-vLLM {ver} {arch} Execution Plan ===\n\
              [1] Model      : {} ({}, quant={})\n\
              [2] Hardware   : {}x {} ({}, min_sm_clk={} MHz, nvlink_mesh={})\n\
              [3] Parallel   : TP={} PP={}{dcp_str} devices={:?}\n\
@@ -421,6 +444,27 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn freed_weights_go_to_the_kv_pool_in_whole_blocks() {
+        let before = VramBudget {
+            total_vram_bytes: 32 * GIB,
+            usable_vram_bytes: 28 * GIB,
+            estimated_weights_bytes: 15 * GIB,
+            activation_workspace_bytes: 2 * GIB,
+            gdn_state_bytes: 0,
+            kv_cache_bytes: 100 * 3_000_000,
+            kv_block_bytes: 3_000_000,
+            num_kv_blocks: 100,
+            kv_capacity_tokens: 99 * 16,
+        };
+        let after = before.with_freed_weights(GIB, 16);
+        let grown = after.kv_cache_bytes - before.kv_cache_bytes;
+        assert!(grown <= GIB && GIB - grown < before.kv_block_bytes);
+        assert_eq!(after.num_kv_blocks, 100 + (GIB / 3_000_000) as usize);
+        assert_eq!(after.kv_capacity_tokens, (after.num_kv_blocks - 1) * 16);
+        assert_eq!(after.estimated_weights_bytes, 15 * GIB);
+    }
 
     fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
         let all_bits = (1u32 << n) - 1;
@@ -646,7 +690,11 @@ mod tests {
         );
         let h_1m = super::post_kv_aux_headroom_bytes(1_048_576, Some(128), true);
         let h_256k = super::post_kv_aux_headroom_bytes(262_144, Some(128), true);
-        assert_eq!(h_1m, (1_048_576 + 16) * 128 * 4 + 384 * mib);
+        assert_eq!(
+            h_1m,
+            (1_048_576 + 16) * 128 * 4 + super::VISION_WORKSPACE_HEADROOM_BYTES
+        );
+        assert_eq!(super::VISION_WORKSPACE_HEADROOM_BYTES, 768 * mib);
         assert!(h_1m > h_256k + 380 * mib);
     }
 }

@@ -70,6 +70,9 @@ inline constexpr size_t kMlaTopkMctaMetaElems =
 
 void set_last_error(const char* fmt, ...);
 
+// Frees memory of onecat_vram_alloc_paged; false when `ptr` is not such memory.
+bool free_paged_vram(void* ptr);
+
 OnecatStatus check_cuda(cudaError_t err, const char* file, int line = 0);
 OnecatStatus check_cublas(cublasStatus_t st, const char* file, int line = 0);
 
@@ -156,6 +159,12 @@ struct ScopedDevice {
 
 // Unregisters and unmaps memory of onecat_pinned_alloc_prefault; *ours is false for any other pointer.
 cudaError_t release_prefaulted(void* ptr, bool* ours);
+
+// Reports a pinned-host CUDA allocation/registration failure, appending an
+// actionable RLIMIT_MEMLOCK diagnostic when the effective memlock limit is below
+// the requested byte count (system unit vs systemd --user unit vs Docker).
+OnecatStatus check_cuda_pinned_alloc(cudaError_t err, const char* op,
+                                     size_t requested_bytes);
 
 }  // namespace onecat::detail
 

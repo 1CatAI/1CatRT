@@ -4,6 +4,7 @@
 // Grouped NVFP4, DeepSeek-V4.1 MXFP4 & Mistral 5 Latent Clamped-ReLU^2 MoE).
 // STRICT HYGIENE: Zero Torch / Python / getenv. Zero SM70 deps. lmem == 0B.
 
+#include "onecat/comm.h"
 #include "onecat/ops_gemm.h"
 #include "onecat/ops_moe.h"
 
@@ -867,6 +868,23 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_overlap_fp32(
   return onecat_moe_mxfp4_qpn_forward_fp32(sess, desc, stream);
 }
 
+extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_overlap_ar_fp32(
+    OnecatSession sess, OnecatComm comm, const OnecatMoeMxfp4ForwardDesc* desc,
+    OnecatStream stream) {
+  if (desc != nullptr && desc->shared_done_event != nullptr) {
+    OnecatStatus ev_st = onecat_stream_wait_event(stream, desc->shared_done_event);
+    if (ev_st != ONECAT_OK) return ev_st;
+  }
+  OnecatStatus st = onecat_moe_mxfp4_qpn_forward_fp32(sess, desc, stream);
+  if (st != ONECAT_OK || comm == nullptr || desc == nullptr || desc->num_tokens <= 0) {
+    return st;
+  }
+  return onecat_comm_all_reduce(
+      comm, desc->output_fp32, desc->output_fp32,
+      static_cast<size_t>(desc->num_tokens) * static_cast<size_t>(desc->hidden_size),
+      ONECAT_DTYPE_FP32, stream);
+}
+
 extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32(
     OnecatSession sess, const OnecatMoeMxfp4ForwardDesc* desc,
     const int32_t* pre_perm, const int32_t* pre_gids, const int32_t* pre_goff,
@@ -1115,4 +1133,64 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
     cudaFree(inter_buf);
   }
   return st;
+}
+
+extern "C" OnecatStatus onecat_moe_mxfp4_qpngu_repack(
+    const OnecatMoeMxfp4QpnGuRepackDesc* desc, OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_mxfp4_qpngu_repack: unsupported on SM86 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_fp8_qpn8gu_repack(
+    const OnecatMoeFp8Qpn8GuRepackDesc* desc, OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_fp8_qpn8gu_repack: unsupported on SM86 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_router_sigmoid_topk_plan_fp16(
+    const OnecatMoeRouterCoopPlanDesc* desc, OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_router_sigmoid_topk_plan_fp16: unsupported on SM86 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_mxfp4_qpngu_forward_f32(
+    OnecatSession sess, const OnecatMoeMxfp4QpnGuForwardDesc* desc,
+    OnecatStream stream) {
+  (void)sess;
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_mxfp4_qpngu_forward_f32: unsupported on SM86 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_fp8_qpn8gu_shared_atom_f32(
+    OnecatSession sess, const OnecatMoeFp8Qpn8GuSharedDesc* desc,
+    OnecatStream stream) {
+  (void)sess;
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_fp8_qpn8gu_shared_atom_f32: unsupported on SM86 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_f32_to_f16_zero(
+    float* moe_out_f32, void* out_f16, int32_t numel, OnecatStream stream) {
+  (void)moe_out_f32;
+  (void)out_f16;
+  (void)numel;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_f32_to_f16_zero: unsupported on SM86 backend");
+  return ONECAT_ERR_UNSUPPORTED;
 }

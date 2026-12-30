@@ -7,6 +7,7 @@
 pub mod auto_pack;
 pub mod cache;
 pub mod format;
+mod fp8_block128;
 pub mod gguf;
 pub mod gguf_dequant;
 mod gguf_dequant_iq;
@@ -18,6 +19,7 @@ mod hf_fp8;
 mod hf_linear;
 pub mod loader;
 mod loader_io;
+mod loader_pages;
 pub mod loader_vision;
 pub mod lora;
 pub mod onecw_writer;
@@ -27,6 +29,8 @@ mod pack_dsv41_dspark;
 mod pack_dsv41_layers;
 pub mod pack_engram;
 pub mod pack_gemma4;
+pub mod pack_glm_loop;
+mod pack_glm_loop_layers;
 pub mod pack_inkling2;
 pub mod pack_mistral5;
 mod pack_mistral5_layers;
@@ -120,10 +124,13 @@ pub use preflight::{
 pub use qsa_probe::probe_source_qsa_indexer;
 pub use rebalance_pp::{
     RebalanceRankSummary, RebalanceStageRequest, RebalanceSummary, rebalance_onecw_pp4,
-    tensor_layer_idx,
+    resolve_rebalance_keep_non_layer_from, tensor_layer_idx,
 };
 pub use safetensors::{
     SafetensorsSource, bf16_to_fp16_slice, bf16_to_fp16_vec, f32_to_fp16_slice, f32_to_fp16_vec,
 };
 pub use source::{SourceDtype, SourceFormat, SourceTensorMeta, WeightSource};
 pub use st_reader::{RawSafetensorsStore, RawStDtype, RawStMeta};
+
+#[cfg(test)]
+mod auto_pack_nvfp4_lm_head_tests;

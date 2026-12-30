@@ -44,6 +44,17 @@ pub enum LmHeadWeight {
 }
 
 impl LmHeadWeight {
+    /// Wraps a resolved `LinearWeight` in `LmHeadWeight`, preserving the `RawFp16` fast path
+    /// (HMMA884, QPN8/QPN4, bounded W8A8, hot NVFP4) for FP16 heads while dispatching quantized
+    /// (`GgufNative`, `Bf16`, `Fp8`, `Nvfp4`, `Wna16`) heads through `LinearWeight::forward`.
+    #[inline]
+    pub fn from_linear(w: LinearWeight) -> Self {
+        match w {
+            LinearWeight::Fp16 { weight, .. } => Self::RawFp16(weight),
+            other => Self::Linear(other),
+        }
+    }
+
     #[inline]
     pub fn as_fp16_ptr(&self) -> Option<DevicePtr> {
         match *self {
@@ -117,6 +128,7 @@ pub struct UnifiedLmHead {
     hot_nvfp4_initialized: bool,
     pub(super) qpn8_target: Option<PackedQpnWeight>,
     pub(super) qpn4_draft: Option<PackedQpnWeight>,
+    pub(super) qpn4_initialized: bool,
     pub(super) hot_qpn_draft: Option<HotQpnDraftHead>,
 }
 
@@ -191,6 +203,7 @@ impl UnifiedLmHead {
             hot_nvfp4_initialized: false,
             qpn8_target: None,
             qpn4_draft: None,
+            qpn4_initialized: false,
             hot_qpn_draft: None,
         })
     }
@@ -200,18 +213,15 @@ impl UnifiedLmHead {
         self.unpadded_vocab_size = unpadded.clamp(0, self.vocab_size);
         self
     }
-
     #[inline]
     pub fn with_final_logit_softcapping(mut self, cap: Option<f32>) -> Self {
         self.final_logit_softcapping = cap.filter(|&c| c > 0.0 && c.is_finite());
         self
     }
-
     #[inline]
     pub fn is_active(&self) -> bool {
         self.weight.is_active()
     }
-
     #[inline]
     pub fn logits_ptr(&self) -> *const c_void {
         if self.is_active() && (self.sharded || self.rank == 0) {
@@ -220,29 +230,22 @@ impl UnifiedLmHead {
             ptr::null()
         }
     }
-
     #[inline]
     pub fn is_sharded(&self) -> bool {
         self.sharded
     }
-
-    /// Returns `true` when this rank owns a disjoint vocabulary slice (vocab-sharded on TP>1,
-    /// or 100% of the vocabulary on TP=1 where `vocab_local == vocab_size, vocab_offset == 0`).
     #[inline]
     pub fn vocab_owned(&self) -> bool {
         self.sharded || self.tp_size == 1
     }
-
     #[inline]
     pub(super) fn mark_local_argmax_ready(&self) {
         self.local_argmax_ready.store(true, Ordering::Relaxed);
     }
-
     #[inline]
     fn has_local_argmax(&self) -> bool {
         self.sharded || (self.vocab_owned() && self.local_argmax_ready.load(Ordering::Relaxed))
     }
-
     #[inline]
     pub fn can_capture_argmax(&self, comm: Option<&Comm>) -> bool {
         self.vocab_owned()
@@ -637,6 +640,33 @@ impl UnifiedLmHead {
                     return Ok(());
                 }
                 let comm_ref = require_comm(comm, "sharded greedy argmax")?;
+                // Single-RTT P2P top1x works on NVLink full-mesh/dual-island, direct PCIe P2P
+                // (TP2/TP4/TP8), and host-mapped PCIe (TP2/TP4), avoiding 2x AllGather.
+                let tr = comm_ref.transport();
+                let can_p2p_top1x = comm_ref.is_local_p2p()
+                    && (1..=512).contains(&num_rows)
+                    && match tr {
+                        onecat_ops::OnecatCommTransport::ONECAT_COMM_TRANSPORT_NVLINK_MESH
+                        | onecat_ops::OnecatCommTransport::ONECAT_COMM_TRANSPORT_NVLINK_DUAL_ISLAND
+                        | onecat_ops::OnecatCommTransport::ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P => {
+                            matches!(self.tp_size, 2 | 4 | 8)
+                        }
+                        onecat_ops::OnecatCommTransport::ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED => {
+                            matches!(self.tp_size, 2 | 4)
+                        }
+                        _ => false,
+                    };
+                if can_p2p_top1x {
+                    ops_comm::top1x_argmax_split(
+                        comm_ref,
+                        DevicePtr::from_buf(&self.d_local_max_vals),
+                        DevicePtr::from_buf(&self.d_local_max_ids),
+                        out_token_ids,
+                        num_rows,
+                        stream,
+                    )?;
+                    return Ok(());
+                }
                 ops_comm::all_gather(
                     comm_ref,
                     DevicePtr::from_buf(&self.d_local_max_vals),

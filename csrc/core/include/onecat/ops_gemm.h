@@ -67,6 +67,42 @@ OnecatStatus onecat_gemm_nvfp4(OnecatSession sess,
                                const OnecatGemmNvfp4Desc* desc,
                                OnecatStream stream);
 
+// Workspace-cached NVFP4 prefill GEMM for two-part compute/comm overlap:
+//   cache_mode == 0: standard `onecat_gemm_nvfp4` (*out_kept_bytes = 0)
+//   cache_mode == 1: dequantize full FP16 weight into `desc->workspace` and keep
+//                    it there for Part B (*out_kept_bytes = aligned weight bytes,
+//                    or 0 if workspace is too small / direct kernel ran)
+//   cache_mode == 2: skip dequantization and multiply directly against the FP16
+//                    weight already resident in `desc->workspace`
+OnecatStatus onecat_gemm_nvfp4_cached(OnecatSession sess,
+                                      const OnecatGemmNvfp4Desc* desc,
+                                      int32_t cache_mode,
+                                      size_t* out_kept_bytes,
+                                      OnecatStream stream);
+
+// Head-batched GEMM: out[t, h, :n] = x[t, h, :k] @ w[h] for every token t and
+// head h, with w[h] a row-major [k, n] matrix (FP32 accumulation). In the sm_70
+// and sm_75 libraries a few rows (2 to 8 on Volta, 2 to 16 on Turing) of a
+// product in the range of the tensor-core kernel
+// (csrc/core/kernels/gemm/fp16_head_batched.cuh), with 16-byte aligned x
+// and w, run on that kernel, which reads every weight once for all rows;
+// every other call, and every call in the sm_80 and sm_86 libraries, runs on
+// cuBLAS. Both accumulate in FP32 and round once to FP16; they differ in the
+// order of the sum over k.
+typedef struct OnecatGemmFp16HeadBatchedDesc {
+  const void* x;  // [M, H, K] FP16
+  const void* w;  // [H, K, N] FP16
+  void* out;      // [M, H, N] FP16
+  int32_t m;
+  int32_t heads;
+  int32_t k;
+  int32_t n;
+} OnecatGemmFp16HeadBatchedDesc;
+
+OnecatStatus onecat_gemm_fp16_head_batched(
+    OnecatSession sess, const OnecatGemmFp16HeadBatchedDesc* desc,
+    OnecatStream stream);
+
 // Offline/load-time NVFP4 layout repacker (Raw [N, K/2] + [N, K/16] -> SM70
 // QPN2). Signature preserved for direct onecat-weights loader call site.
 OnecatStatus onecat_repack_nvfp4_to_qpn2(OnecatSession sess,
@@ -280,6 +316,25 @@ OnecatStatus onecat_gemm_fp16_m8_packed(const OnecatGemmFp16M8PackedDesc* desc,
 
 OnecatStatus onecat_gemm_fp16_m8_packed_split(
     const OnecatGemmFp16M8PackedDesc* desc, OnecatStream stream);
+
+// Up to five FP16 weights that read the same input, in one launch:
+// outputs[i] = a @ weights[i]^T, for the 17 to 256 rows of a pass that checks
+// drafts. The order of the sums over K depends on m, so a prompt pass must not
+// take it. ONECAT_ERR_UNSUPPORTED for a shape or a backend it is not made for.
+typedef struct OnecatGemmFp16StackDesc {
+  const void* a;           // [m, k]
+  const void* weights[5];  // [weight_rows[i], k] each, row-major
+  void* outputs[5];        // [m, weight_rows[i]] each
+  int32_t weight_rows[5];
+  int32_t num_weights;
+  int32_t m;
+  int32_t k;      // a multiple of 64
+  int32_t shape;  // -1: the fastest one; tests: tiles of tokens * 10000 +
+                  // pairs of 8 weight rows * 100 + warps a pair
+} OnecatGemmFp16StackDesc;
+
+OnecatStatus onecat_gemm_fp16_stack(const OnecatGemmFp16StackDesc* desc,
+                                    OnecatStream stream);
 
 // ---- Wave-3 GEMM: Fused NVFP4 QKVZ+BA / Split-4 / M=1 Argmax, QPN8/QPN4 ----
 typedef struct OnecatNvfp4QkvzBaDesc {
@@ -624,6 +679,45 @@ typedef struct OnecatLoraBgmvDesc {
 
 OnecatStatus onecat_lora_bgmv_add_fp16(const OnecatLoraBgmvDesc* desc,
                                        OnecatStream stream);
+
+typedef struct OnecatGemmFp16StridedBatchedDesc {
+  const void* a;        // Batch of [M, K] FP16 (row stride lda, batch stride stride_a)
+  const void* b;        // Batch of [N, K] FP16 (row-major B, C = A @ B^T, stride ldb/stride_b)
+  void* c;              // Batch of [M, N] FP16 (row stride ldc, batch stride stride_c)
+  int64_t stride_a;     // Element stride between batches in A
+  int64_t stride_b;     // Element stride between batches in B
+  int64_t stride_c;     // Element stride between batches in C
+  int32_t m;
+  int32_t n;
+  int32_t k;
+  int32_t lda;          // Row stride of A in elements (<= 0 defaults to k)
+  int32_t ldb;          // Row stride of B in elements (<= 0 defaults to k)
+  int32_t ldc;          // Row stride of C in elements (<= 0 defaults to n)
+  int32_t batch_count;
+  float alpha;
+  float beta;
+} OnecatGemmFp16StridedBatchedDesc;
+
+OnecatStatus onecat_gemm_fp16_strided_batched(
+    OnecatSession sess, const OnecatGemmFp16StridedBatchedDesc* desc,
+    OnecatStream stream);
+
+
+typedef struct OnecatGemmFp8Qpn8StridedDpDesc {
+  const void* qpn8_codes;         // [N, K] per-channel FP8 QPN8
+  const float* w_scales;          // [N] FP32 per-channel scales
+  const void* input_fp16;         // [M, lda] FP16 (read starting at col_off)
+  void* local_out_fp16;           // [M, N] FP16 local escaped partial output
+  int32_t m;
+  int32_t n;
+  int32_t k;
+  int32_t lda;                    // Row stride of input_fp16 in elements (<= 0 defaults to k)
+  int32_t col_off;                // Starting K offset within each input row
+} OnecatGemmFp8Qpn8StridedDpDesc;
+
+OnecatStatus onecat_gemm_fp8_qpn8_strided_dp(
+    OnecatComm comm, const OnecatGemmFp8Qpn8StridedDpDesc* desc,
+    OnecatStream stream);
 
 #ifdef __cplusplus
 }
