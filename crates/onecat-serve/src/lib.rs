@@ -18,6 +18,7 @@ pub mod grammar;
 mod grammar_tok;
 mod json_extract;
 pub mod lora_api;
+mod media_order;
 mod media_parse;
 pub mod media_policy;
 pub mod metrics;
@@ -55,6 +56,7 @@ pub mod status;
 mod text_scan;
 pub mod thinking_budget;
 mod tool_history;
+mod tool_reference;
 pub mod vision_input;
 
 use std::sync::{Arc, OnceLock};
