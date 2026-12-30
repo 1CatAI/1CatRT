@@ -7,6 +7,7 @@
 mod adaptive_spec;
 mod batch;
 mod commit;
+mod decode_interruption;
 mod decode_snapshot;
 mod detokenizer;
 mod dp_commit;
@@ -475,6 +476,8 @@ impl ContinuousScheduler {
             .set_schedule_policy(SchedulePolicy::from(cfg.schedule_policy));
         self.policy
             .set_conservativeness(cfg.schedule_conservativeness);
+        self.policy
+            .set_mixed_load_quanta(cfg.decode_yield_rounds, cfg.prefill_burst_chunks);
         let evict = match cfg.radix_eviction_policy {
             RadixEvictionPolicyKind::StateCost => RadixEvictionPolicy::StateCost,
             RadixEvictionPolicyKind::Lru => RadixEvictionPolicy::Lru,
@@ -1284,7 +1287,9 @@ impl ContinuousScheduler {
             } else if mixed && !self.decoders_fit() {
                 self.policy.clear_prefill_turn();
             }
-            let budget = self.policy.prefill_budget(self.prefill_chunk, mixed);
+            let budget =
+                self.policy
+                    .prefill_budget_for_running(self.prefill_chunk, mixed, &self.running);
             if let Some(step) = self.build_prefill_step(budget) {
                 let produces_output = step.seqs.iter().any(|s| s.produces_output);
                 let active_decoders = self.running.iter().filter(|s| !s.is_prefilling()).count();
