@@ -106,7 +106,7 @@ fn pp_plan(pd_role: PdRole) -> SM70ExecutionPlan {
         sm_clock_mhz: 1530,
         mem_clock_mhz: 877,
         total_vram_bytes: 32 * gib,
-        free_vram_bytes: 31 * gib,
+        free_vram_bytes: Some(31 * gib),
         nvlink_peers_mask: 0,
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-32GB".to_string(),
@@ -301,6 +301,7 @@ fn pipeline_zero_state_slots_disables_prefix_reuse() {
         KV_BLOCKS,
         ACTIVE_STATE_SLOTS,
         0,
+        0,
         &[EOS],
     );
     let cached = assert_repeat_matches_cold(sched, "pipeline, 0 slots");
@@ -316,6 +317,7 @@ fn pd_decode_local_prefill_does_not_reuse_prefix_without_state() {
         &mut plan,
         KV_BLOCKS,
         ACTIVE_STATE_SLOTS,
+        0,
         0,
         &[EOS],
     );
