@@ -441,6 +441,8 @@ pub(super) struct EngramGraftSlotState {
     id2b: Arc<Vec<Option<Vec<u8>>>>,
     bos_id: i32,
     bridges: Vec<CausalUtf8Bridge>,
+    slot_base: Vec<usize>,
+    slot_tokens: Vec<Vec<i32>>,
     verify_snaps: Vec<CausalUtf8Bridge>,
     verify_toks: Vec<Vec<i32>>,
     verify_slots: Vec<i32>,
@@ -459,6 +461,8 @@ impl EngramGraftSlotState {
             bridges: (0..num_slots)
                 .map(|_| CausalUtf8Bridge::new(BRIDGE_MAX_BYTES))
                 .collect(),
+            slot_base: vec![0; num_slots],
+            slot_tokens: vec![Vec::new(); num_slots],
             verify_snaps: (0..num_slots)
                 .map(|_| CausalUtf8Bridge::new(BRIDGE_MAX_BYTES))
                 .collect(),
@@ -469,9 +473,50 @@ impl EngramGraftSlotState {
     pub(super) fn reset_slots(&mut self, slots: &[i32]) {
         for &slot in slots {
             if (0..self.bridges.len() as i32).contains(&slot) {
-                self.bridges[slot as usize].reset();
-                self.verify_toks[slot as usize].clear();
+                let s = slot as usize;
+                self.bridges[s].reset();
+                self.slot_base[s] = 0;
+                self.slot_tokens[s].clear();
+                self.verify_toks[s].clear();
             }
+        }
+    }
+    pub(super) fn copy_states(&mut self, copies: &[(i32, i32)]) {
+        let len = self.bridges.len() as i32;
+        for &(src, dst) in copies {
+            if (0..len).contains(&src) && (0..len).contains(&dst) && src != dst {
+                let (s, d) = (src as usize, dst as usize);
+                self.bridges[d] = self.bridges[s].clone();
+                self.slot_base[d] = self.slot_base[s];
+                self.slot_tokens[d] = self.slot_tokens[s].clone();
+            }
+        }
+    }
+    pub(super) fn save_state_tails(&mut self, saves: &[(i32, i32, i32)]) {
+        const TAIL_TOK_WINDOW: usize = 384;
+        let len = self.bridges.len() as i32;
+        for &(src, dst, tokens) in saves {
+            if !(0..len).contains(&src) || !(0..len).contains(&dst) {
+                continue;
+            }
+            let (s, d) = (src as usize, dst as usize);
+            let t = tokens.max(0) as usize;
+            let base = self.slot_base[s];
+            let rel = t.saturating_sub(base).min(self.slot_tokens[s].len());
+            let tail_start = rel.saturating_sub(TAIL_TOK_WINDOW);
+            let tail = self.slot_tokens[s][tail_start..rel].to_vec();
+            let mut bridge = CausalUtf8Bridge::new(BRIDGE_MAX_BYTES);
+            for &tok in &tail {
+                if tok != self.bos_id
+                    && (0..self.id2b.len() as i32).contains(&tok)
+                    && let Some(bytes) = &self.id2b[tok as usize]
+                {
+                    let _ = bridge.step(bytes);
+                }
+            }
+            self.bridges[d] = bridge;
+            self.slot_base[d] = base + tail_start;
+            self.slot_tokens[d] = tail;
         }
     }
     fn zero_row(out_e: &mut [u16], out_valid: &mut [u8], row: usize) {
@@ -530,7 +575,9 @@ impl EngramGraftSlotState {
                 continue;
             }
             for tok_idx in first..end {
-                if let Some(win) = self.advance_token(slot as usize, input.token_ids[tok_idx]) {
+                let tok = input.token_ids[tok_idx];
+                self.slot_tokens[slot as usize].push(tok);
+                if let Some(win) = self.advance_token(slot as usize, tok) {
                     windows.push((tok_idx, win));
                 } else {
                     Self::zero_row(out_e, out_valid, tok_idx);
@@ -607,12 +654,18 @@ impl EngramGraftSlotState {
                 .saturating_add(1)
                 .min(self.verify_toks[slot].len());
             for &tok in &self.verify_toks[slot][..n] {
+                self.slot_tokens[slot].push(tok);
                 if tok != self.bos_id
                     && (0..self.id2b.len() as i32).contains(&tok)
                     && let Some(bytes) = &self.id2b[tok as usize]
                 {
                     let _ = self.bridges[slot].step(bytes);
                 }
+            }
+            if self.slot_tokens[slot].len() > 8192 {
+                let drop = self.slot_tokens[slot].len() - 4096;
+                self.slot_tokens[slot].drain(..drop);
+                self.slot_base[slot] += drop;
             }
         }
         self.verify_slots.clear();

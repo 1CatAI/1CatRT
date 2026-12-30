@@ -468,7 +468,7 @@ impl MuseGlimmerRank {
                 &model_cfg.sources.model_dir,
                 arena.pack_dir(),
                 model_cfg.bos_token_id.unwrap_or(-1),
-                usable_state_slots + num_prefix_state_slots,
+                usable_state_slots + 1 + num_prefix_state_slots,
                 max_step_tokens,
                 stream,
             )?),

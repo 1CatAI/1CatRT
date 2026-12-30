@@ -177,6 +177,14 @@ impl MuseGlimmerEngramGraft {
         self.slots.reset_slots(slots);
     }
 
+    pub(super) fn copy_states(&mut self, copies: &[(i32, i32)]) {
+        self.slots.copy_states(copies);
+    }
+
+    pub(super) fn save_state_tails(&mut self, saves: &[(i32, i32, i32)]) {
+        self.slots.save_state_tails(saves);
+    }
+
     pub(super) fn clear_staging(&mut self, num_tokens: usize, stream: OnecatStream) -> Result<()> {
         if num_tokens == 0 {
             return Ok(());

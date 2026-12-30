@@ -289,12 +289,18 @@ impl ModelRunner for MuseGlimmerRank {
                 }
             }
         }
+        if let Some(ref mut eg) = self.engram_graft {
+            eg.copy_states(copies);
+        }
         Ok(())
     }
 
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
         if let Some(ref mut swa) = self.swa_ring {
             swa.save_prefix_tails(copies, false, stream)?;
+        }
+        if let Some(ref mut eg) = self.engram_graft {
+            eg.copy_states(copies);
         }
         Ok(())
     }
@@ -312,12 +318,18 @@ impl ModelRunner for MuseGlimmerRank {
             }
             swa.save_prefix_tails_at(saves, stream)?;
         }
+        if let Some(ref mut eg) = self.engram_graft {
+            eg.save_state_tails(saves);
+        }
         Ok(())
     }
 
     fn release_gdn_slots(&mut self, slots: &[i32]) {
         if let Some(ref mut swa) = self.swa_ring {
             swa.release_slots(slots);
+        }
+        if let Some(ref mut eg) = self.engram_graft {
+            eg.reset_slots(slots);
         }
     }
 
