@@ -85,7 +85,7 @@ VOLUME ["/models", "/var/cache/onecat"]
 EXPOSE 18000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:18000/health >/dev/null || exit 1
+  CMD printf 'Authorization: Bearer %s\n' "$ONECAT_API_KEY" | curl -fsS -H @- http://127.0.0.1:18000/health >/dev/null || exit 1
 
 # Run as non-root by default (pass `--user 0:0` if mounting root-owned host cache volumes).
 USER onecat:onecat

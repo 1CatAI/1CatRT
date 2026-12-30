@@ -672,6 +672,8 @@ async fn cors_preflight_bypasses_auth_and_attaches_headers() {
         .oneshot(
             Request::builder()
                 .method("OPTIONS")
+                .header("origin", "https://client.example")
+                .header("access-control-request-method", "POST")
                 .uri("/v1/chat/completions")
                 .body(Body::empty())
                 .unwrap(),

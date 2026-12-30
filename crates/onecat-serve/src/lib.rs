@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Production Axum HTTP/SSE server (OpenAI, Responses, Anthropic, Tokenize, Prometheus, Router).
 
+mod access;
 pub mod anthropic;
 mod anthropic_stream;
 mod anthropic_types;
@@ -462,6 +463,14 @@ pub async fn serve_http_with_ops(
     port: ReservedPort,
     ops_cfg: ServeOpsConfig,
 ) -> Result<()> {
+    anyhow::ensure!(
+        !ops_cfg.hardened
+            || ops_cfg
+                .api_key
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty()),
+        "Set ONECAT_API_KEY before enabling --hardened."
+    );
     pd_api::attach_pd_client_if_configured(&engine, &ops_cfg)?;
     let state = ServeState::with_ops(engine, served_name.clone(), ops_cfg)?;
     let ops = Arc::clone(&state.ops);

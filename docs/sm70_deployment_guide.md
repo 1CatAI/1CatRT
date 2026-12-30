@@ -31,6 +31,8 @@ sudo nvidia-smi -lgc 1380,1530
 
 ## 二、快速部署（单机 TP1 / TP2 / TP4）
 
+默认监听地址仍为 `0.0.0.0`。请通过防火墙限制访问，或指定 `--host 127.0.0.1` 仅供本机使用。
+
 `onecat serve` 默认自动探测 `--tp`、按显存规划上下文，并启用 Prefix Cache、Tool Calling、多图 Vision 和受支持的自适应投机解码。首次传入 Hugging Face Safetensors 或 GGUF 权重时，引擎会用 Rust 自动流式打包为 `.1cw` 并缓存至 `~/.cache/1cat/packs`（或 `--cache-dir`）。
 
 ### 1. 预检执行计划（不加载权重）
@@ -213,7 +215,8 @@ docker run --gpus all --ipc=host \
 
 ### 生产安全参数
 
-- `--api-key <SECRET>`：启用 `Authorization: Bearer` / `x-api-key` 鉴权（`/health`、`/ready`、`/metrics` 免鉴权）
+- 通过 `ONECAT_API_KEY` 或 `--api-key` 配置密钥。默认保留 `/health`、`/ready`、`/metrics` 与 `/v1/radix_digest` 的匿名访问及完整响应。启用 `--hardened` 后，请给探针、监控与路由器配置相同的密钥。Docker 健康检查从 `ONECAT_API_KEY` 读取密钥。
+- `--hardened` 或 `ONECAT_HARDENED=true` 要求连健康探测也带密钥，认证失败返回空 HTTP 401。启用 CORS 的服务仍响应合法预检，应用请求仍需鉴权。对外提供服务时应使用 TLS 和网络访问控制。
 - `--cors-allow-origin none`（或显式域名）：关闭默认 `*` CORS
 - `--max-body-mb 32` / `--max-queue-depth 256` / `--request-timeout-s 3000`：保护服务免受请求队列与内存耗尽
 - 多模态媒体默认禁止本地 `file://` 读取与私网 SSRF（仅在受控目录下按需配置 `--allowed-local-media-path`）

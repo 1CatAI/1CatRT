@@ -30,7 +30,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::openai_types::openai_error;
-use crate::ops_middleware::{DEFAULT_DRAIN_TIMEOUT_SECS, X_REQUEST_ID, validate_api_key_headers};
+use crate::ops_middleware::{DEFAULT_DRAIN_TIMEOUT_SECS, X_REQUEST_ID};
 use crate::pd_api::{X_ONECAT_PD_DECODE, X_ONECAT_PD_PREFILL};
 use crate::responses::X_ONECAT_RESPONSE_ID;
 use crate::router::{
@@ -190,7 +190,10 @@ async fn pd_router_auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let path = req.uri().path().to_string();
+    let config = &state.config;
+    if !crate::access::authorized(&req, config.api_key.as_deref(), config.hardened) {
+        return crate::access::unauthorized(config.hardened);
+    }
     let req_id = req
         .headers()
         .get(&X_REQUEST_ID)
@@ -201,27 +204,6 @@ async fn pd_router_auth_middleware(
         .unwrap_or_else(|| format!("pdr-{}", Uuid::new_v4().simple()));
     if let Ok(hv) = HeaderValue::from_str(&req_id) {
         req.headers_mut().insert(X_REQUEST_ID.clone(), hv);
-    }
-
-    let exempt = matches!(
-        path.as_str(),
-        "/health" | "/ready" | "/metrics" | "/v1/radix_digest"
-    );
-    if !exempt
-        && let Some(ref expected) = state.config.api_key
-        && !validate_api_key_headers(req.headers(), expected)
-    {
-        let mut resp = openai_error(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "Invalid or missing API key",
-        );
-        resp.headers_mut()
-            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        if let Ok(hv) = HeaderValue::from_str(&req_id) {
-            resp.headers_mut().insert(X_REQUEST_ID.clone(), hv);
-        }
-        return resp;
     }
 
     let mut resp = next.run(req).await;

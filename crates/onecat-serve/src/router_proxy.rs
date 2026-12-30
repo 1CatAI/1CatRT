@@ -21,7 +21,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::openai_types::openai_error;
-use crate::ops_middleware::{X_REQUEST_ID, validate_api_key_headers};
+use crate::ops_middleware::X_REQUEST_ID;
 use crate::responses::X_ONECAT_RESPONSE_ID;
 use crate::router::{
     PrefixAwareRouter, RADIX_DIGEST_HEARTBEAT_MS, RadixDigestResponse, WorkerInflightGuard,
@@ -261,6 +261,10 @@ async fn router_auth_and_req_id_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    let config = state.config();
+    if !crate::access::authorized(&req, config.api_key.as_deref(), config.hardened) {
+        return crate::access::unauthorized(config.hardened);
+    }
     let path = req.uri().path().to_string();
     let req_id = req
         .headers()
@@ -274,10 +278,6 @@ async fn router_auth_and_req_id_middleware(
         req.headers_mut().insert(X_REQUEST_ID.clone(), hv);
     }
 
-    let exempt = matches!(
-        path.as_str(),
-        "/health" | "/ready" | "/metrics" | "/v1/radix_digest"
-    );
     if path == "/v1/router/workers"
         && matches!(*req.method(), Method::POST | Method::DELETE)
         && state.config().api_key.is_none()
@@ -292,23 +292,6 @@ async fn router_auth_and_req_id_middleware(
         }
         return resp;
     }
-    if !exempt
-        && let Some(ref expected) = state.config().api_key
-        && !validate_api_key_headers(req.headers(), expected)
-    {
-        let mut resp = openai_error(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "Invalid or missing API key",
-        );
-        resp.headers_mut()
-            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        if let Ok(hv) = HeaderValue::from_str(&req_id) {
-            resp.headers_mut().insert(X_REQUEST_ID.clone(), hv);
-        }
-        return resp;
-    }
-
     let mut resp = next.run(req).await;
     if let Ok(hv) = HeaderValue::from_str(&req_id) {
         resp.headers_mut().insert(X_REQUEST_ID.clone(), hv);

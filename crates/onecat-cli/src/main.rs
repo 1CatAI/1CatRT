@@ -53,6 +53,22 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if let Commands::Serve {
+        hardened: true,
+        api_key,
+        ..
+    }
+    | Commands::Router {
+        hardened: true,
+        api_key,
+        ..
+    } = &cli.command
+    {
+        anyhow::ensure!(
+            api_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
+            "Set ONECAT_API_KEY before enabling --hardened."
+        );
+    }
     if matches!(
         &cli.command,
         Commands::Serve { pp: 1, .. } | Commands::Bench { pp: 1, .. }
@@ -442,6 +458,7 @@ async fn main() -> Result<()> {
             no_cudagraph,
             no_repack_qpn2,
             no_strict,
+            hardened,
             api_key,
             otel_endpoint,
             default_max_tokens,
@@ -457,8 +474,6 @@ async fn main() -> Result<()> {
             pd_min_prompt,
             scheduler,
         } => {
-            // Stage 0 serves HTTP. It takes the port before any weight is read, so that a port
-            // in use ends the start at once and not after the load.
             let reserved_port = (pp_stage == 0)
                 .then(|| onecat_serve::ReservedPort::bind(&host, port))
                 .transpose()?;
@@ -597,6 +612,7 @@ async fn main() -> Result<()> {
                 );
             }
             let ops_cfg = onecat_serve::ServeOpsConfig {
+                hardened,
                 api_key: api_key.filter(|s| !s.trim().is_empty()),
                 max_body_bytes: max_body_mb.max(1).saturating_mul(1024 * 1024),
                 max_queue_depth: max_queue_depth.max(1),
@@ -622,6 +638,7 @@ async fn main() -> Result<()> {
             decode,
             host,
             port,
+            hardened,
             api_key,
             tokenizer,
             health_interval_secs,
@@ -630,6 +647,7 @@ async fn main() -> Result<()> {
             request_timeout_s,
         } => {
             let router_cfg = onecat_serve::RouterConfig {
+                hardened,
                 workers,
                 prefill_workers: prefill,
                 decode_workers: decode,
