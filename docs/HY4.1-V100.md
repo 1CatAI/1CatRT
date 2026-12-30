@@ -1,6 +1,6 @@
-# Hy4.1-flash on 4× Tesla V100-SXM2-32GB (1CatRT SM70)
+# Hy4.1-flash on 4× / 8× Tesla V100-SXM2-32GB (1CatRT SM70)
 
-End-to-end V100 quantization, serving, and verification recipe for **`tencent/Hy4.1-flash`** (`155.5B` total parameters excluding Engram tables, `~12B` active per token) on **`1CatRT`** (pure Rust 2024 + SM70 CUDA, zero Python / zero `libtorch`).
+End-to-end V100 quantization, serving, and verification recipe for **`tencent/Hy4.1-flash`** (`155.5B` total parameters excluding Engram tables, `~12B` active per token) on **`1CatRT v2.1.0+`** (pure Rust 2024 + SM70 CUDA, zero Python / zero `libtorch`).
 
 ## Architecture Overview (`Hy4.1-flash` vs `Hy4-flash`)
 
@@ -15,7 +15,7 @@ Built from pinned upstream BF16 (`tencent/Hy4.1-flash` @ `e08355106a4203e212bc51
 1. **Routed Experts (`41` MoE layers, `512` experts/layer)**: Sequential layer-by-layer W4A16-AWQ `g32` damped GPTQ (`damp=1e-5`, natural order, 16-step diagonal-Hessian clipping search) calibrated over `581,183` tokens (`1,244` mixed calibration sequences). Across all `62,976` quantized expert matrices, only `6` Cholesky escalations occurred (all on layer 40).
 2. **Engram Tables (`4` tables, layers `1, 11, 21, 31`)**: Re-encoded with Tencent's exact FP8 round trip and verified against Gate G1 (`worst_block_normed_rel_err <= 5.63e-15` across `5,156,864` sampled rows per table).
 3. **Unquantized / Preserved Components**: Attention (MLA + compressed indexer), dense layer 0, iHC streams, routers, embeddings, LM head, full `vit.*` vision tower, and all 5 DFly2.1 layers + `mtp_fusion` + `logit_correction` + `confidence_head` remain at source BF16 precision.
-4. **Optional W8 Shared-Expert Sidecar**: `hy4-v100-shared-w8.safetensors` (`616.7 MB`, `w8b-gptq-g32-int8-sym`, `max_dequant_rel_err = 6.46e-05`) is automatically detected, verified against the checkpoint content SHA-256, and packed into symmetric `w8a16` (`u8b128`, `group_size=32`) `.1cw` shared-expert tensors by `onecat pack`, then repacked on GPU to SM70 `AWQ_QPN` at load time and executed through fused `onecat_gemm_wna16` (`fuse_silu_mul=true` on `gate_up_proj`, saving ~136 MB/GPU VRAM and ~2× shared-expert decode bandwidth). Checkpoints without the sidecar seamlessly keep FP16 shared experts.
+4. **Optional W8 Shared-Expert Sidecar**: `hy4-v100-shared-w8.safetensors` (`616.7 MB`, `w8b-gptq-g32-int8-sym`, `max_dequant_rel_err <= 7e-05`, Gate G2 OK) is automatically detected, verified against the checkpoint content SHA-256, and packed into symmetric `w8a16` (`u8b128`, `group_size=32`) `.1cw` shared-expert tensors by `onecat pack`, then repacked on GPU to SM70 `AWQ_QPN` at load time and executed through fused `onecat_gemm_wna16` (`fuse_silu_mul=true` on `gate_up_proj`, saving ~136 MB/GPU VRAM and ~2× shared-expert decode bandwidth). Checkpoints without the sidecar seamlessly keep FP16 shared experts.
 5. **Total Checkpoint Size**: `157 GB` on disk (including all 4× 16 GB Engram FP8 tables), verified with `SHA256SUMS`.
 
 ## 2. 1CatRT SM70 Implementation Highlights
@@ -26,49 +26,66 @@ Built from pinned upstream BF16 (`tencent/Hy4.1-flash` @ `e08355106a4203e212bc51
   - `onecat_mla_interleaved_rope_join_{fp16,i8,fp8_ds}` & `onecat_attn_mla_latent_{fp16,i8,fp8_ds}` (absorbed 576-dim latent paged MLA with selectable sparse KV codecs — `fp16` 1152 B/tok, `fp8_ds_mla` / `fp8` 656 B/tok [512B FP8 E4M3FN in 4×128 groups + 16B 4×FP32 scales + 128B full-FP16 RoPE tail], and `int8` 580 B/tok — bounded per-sequence FP16 SWA ring for the 30 SWA layers, and causal private scratch KV for DFly2.1)
   - `onecat_compressed_indexer_{pool,topk}_fp16` (ratio-4 gated compressed sparse indexer)
   - `onecat_gemm_fp16_strided_batched` (head-batched MLA `w_uk` / `w_uv` absorption)
-- **Fast Load-Time 3D MoE GPU `AWQ_QPN` Repacking**: All `82` 3D MoE tensors (`41` layers × `{w13, w2}`) repack on GPU from `ROW_MAJOR` to SM70 HMMA884 `AWQ_QPN` layout in `~0.8s` at boot.
-- **Native `:opensource` Reasoning, XML Tool Parser & Lark Grammar**: Full sync + 1-byte streaming parity for `<think:opensource>` and `<tool_calls:opensource>`, plus grammar-constrained `tool_choice` (`auto`, `required`, named function) and JSON schema output.
+- **All-Fixed-First, Size-KV-Last VRAM Allocation**: Allocates fixed buffers (RoPE, Engram, SWA rings, indexer tails, LM head, scratch, DFly2.1) before querying live free VRAM for the sparse MLA KV pool — unlocking up to **`265,312` resident `fp8_ds_mla` KV tokens on 4× V100 (TP4)** and **`1,457,264` (`1.46M`, > full 1M native context) on 8× V100 (TP8)**.
+- **Fast Load-Time 3D MoE GPU `AWQ_QPN` Repacking**: All `164` WNA16 tensors (`82` 3D MoE + `82` W8 shared-expert tensors when the sidecar is present) repack on GPU from `ROW_MAJOR` to SM70 HMMA884 `AWQ_QPN` in `~0.9s–1.4s` at boot.
 
-## 3. Quick Start (4× Tesla V100-SXM2-32GB)
+## 3. Build, Pack & Serve
 
 ### Build `1CatRT` (SM70)
 
 ```bash
-cmake -S csrc -B build/cpp -DONECAT_ARCH=sm70
+cmake -S csrc/sm70 -B build/cpp -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70
 cmake --build build/cpp -j
 cargo build --manifest-path crates/Cargo.toml --release --locked --bin onecat
 ```
 
-### Pack Checkpoint to `.1cw` (TP=4)
+### Pack Checkpoint to `.1cw` (`--tp 4` or `--tp 8`)
 
-Engram FP8 tables are hard-linked (zero extra disk copy):
+Engram FP8 tables are hard-linked (zero extra disk copy; `~108 GB` per pack):
 
 ```bash
 export LD_LIBRARY_PATH="$PWD/build/cpp:/usr/local/cuda-12.8/lib64"
 export ONECAT_SM70_LIB_DIR="$PWD/build/cpp"
 
+# 4x V100 (TP4)
 ./crates/target/release/onecat pack \
   --model ./Hy4.1-flash-W4A16-AWQ \
-  --out ./Hy4.1-flash-W4A16-AWQ-tp4 \
-  --tp 4
+  --out ./Hy4.1-flash-W4A16-AWQ-tp4 --tp 4
+
+# 8x V100 (TP8, full 1M-context resident KV)
+./crates/target/release/onecat pack \
+  --model ./Hy4.1-flash-W4A16-AWQ \
+  --out ./Hy4.1-flash-W4A16-AWQ-tp8 --tp 8
 ```
 
-### Serve with DFly2.1 (`k=7`) + CUDA Graphs
+### Serve with DFly2.1 (`k=7`) + `fp8_ds_mla` KV + CUDA Graphs
 
 ```bash
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
-export CUDA_VISIBLE_DEVICES=0,1,2,3
 export LD_LIBRARY_PATH="$PWD/build/cpp:/usr/local/cuda-12.8/lib64"
 export ONECAT_SM70_LIB_DIR="$PWD/build/cpp"
 
-./crates/target/release/onecat serve \
+# 4x V100 (TP4, up to 265K resident fp8_ds_mla KV tokens at util 0.96)
+CUDA_VISIBLE_DEVICES=0,1,2,3 ./crates/target/release/onecat serve \
   --model ./Hy4.1-flash-W4A16-AWQ-tp4 \
-  --served-model-name hy4.1-flash \
+  --served-name hy4.1-flash \
   --devices 0,1,2,3 --tp 4 \
   --host 0.0.0.0 --port 8000 \
-  --max-concurrency 8 \
+  --max-concurrency 4 \
   --kv-codec fp8_ds_mla \
   --gpu-memory-util 0.96 \
+  --mtp-steps 7
+
+# 8x V100 (TP8, full 1,048,576 native context with 1.22M–1.46M resident fp8_ds_mla KV tokens)
+./crates/target/release/onecat serve \
+  --model ./Hy4.1-flash-W4A16-AWQ-tp8 \
+  --served-name hy4.1-flash \
+  --devices 0,1,2,3,4,5,6,7 --tp 8 \
+  --host 0.0.0.0 --port 8000 \
+  --max-context 1048576 \
+  --max-concurrency 8 \
+  --kv-codec fp8_ds_mla \
+  --gpu-memory-util 0.92 \
   --mtp-steps 7
 ```
 
@@ -76,46 +93,49 @@ export ONECAT_SM70_LIB_DIR="$PWD/build/cpp"
 
 ## 4. Verification & Benchmarks
 
-Measured on **4× Tesla V100-SXM2-32GB** (NVLink full mesh, unthrottled `1530 MHz` SM / `1026 MHz` HBM2, `0` uncorrected ECC errors), `TP=4`, `fp16` MLA KV (`54,544` resident KV tokens at `--gpu-memory-util 0.96`, `~36s` cold boot including `0.8s` GPU `AWQ_QPN` repack and `0.4s` CUDA Graph capture).
+Measured on **4× and 8× Tesla V100-SXM2-32GB** (NVLink quad / DGX-1 dual-island NVLink, unthrottled `1530 MHz` SM / `1026 MHz` HBM2, `0` uncorrected ECC errors) with `1CatRT v2.1.0+`, W8 shared-expert sidecar, `fp8_ds_mla` MLA KV (FP16 KV for REF16 L1 parity), and DFly2.1 `k=7`.
 
 ### L1 Exactness & Capability vs True BF16 (`tencent/Hy4.1-flash`)
 
 | Check | Result |
 | --- | --- |
 | Offline FP32 KL (40 REF16 cases / 2,560 decode positions) | `0.04606` nats mean (`p95 = 0.12648`), **`95.70%`** top-1 agreement |
-| Served `1CatRT` `AWQ_QPN` KL (40 REF16 cases / 2,560 positions) | **`0.03480`** nats mean (`p95 = 0.11987`), **`95.82%`** top-1 agreement |
+| Served `1CatRT` `AWQ_QPN` KL (40 REF16 cases / 2,560 positions, FP16 KV) | **`0.03480`** nats mean (`p95 = 0.11987`), **`95.82%`** top-1 agreement |
+| Served `1CatRT` `fp8_ds_mla` + W8 shared sidecar KL (640 pos) | **`0.02668`** nats mean |
 | Engram Gate G1 round trip (all 4 tables, 5.16M rows/table) | `worst_block_normed_rel_err <= 5.63e-15` (PASS) |
 | Reasoning `:opensource` (`high` / `no_think`, sync & SSE stream) | PASS (`0` tag leaks, 100% stream parity) |
 | Tool calling (`auto`, `required`, named function) | PASS (all 3 modes valid structured `tool_calls`) |
-| Prefix-cache determinism (3,161-tok prompt, 3,152 cached, Engram active) | PASS (bit-identical cold vs warm output) |
+| Prefix-cache determinism (3,161-tok prompt, Engram active) | PASS (bit-identical cold vs warm output) |
 | GPQA Diamond 198q (`high`, 16k cap / `no_think`, DFly2.1 `k=7`) | **`165/198` (`83.33%`)** / **`104/198` (`52.53%`)**, `0` errors |
 | Capability & confabulation (GSM8K / factual / coherence / judged confab) | `5/5` / `5/5` / `0/10` failures / `0/8` judged confab, `0` degen |
 
-### L2 Throughput (`onecat bench`, `1,024`-tok prompt, `--gpu-memory-util 0.96`)
+### L2 Throughput — TP4 (4× V100) vs TP8 (8× V100) (`onecat bench`, `fp8_ds_mla`, DFly2.1 `k=7`, `--gpu-memory-util 0.96`)
+
+Measured on `Hy4.1-Flash-Uncensored v5` (identical architecture, weight layout, and W8 shared-expert sidecar to `Hy4.1-flash-W4A16-AWQ`):
+
+| Concurrency | Prompt Len | TP4 TTFT (ms) | TP4 Prefill (tok/s) | TP4 Decode (tok/s) | TP8 TTFT (ms) | TP8 Prefill (tok/s) | TP8 Decode (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C1 | `1,024` | `544.3` | `1,881.5` | `168.8` (`33.5 ms/rd`, AL `5.67`) | **`438.3`** | **`2,336.4`** | `166.6` (`30.1 ms/rd`, AL `5.08`) |
+| C1 | `4,096` | `2,656.0` | `1,542.2` | `200.8` (`38.4 ms/rd`, AL `7.73`) | **`1,995.9`** | **`2,052.2`** | **`222.4`** (`34.6 ms/rd`, AL `7.73`) |
+| C1 | `8,192` | `5,605.9` | `1,461.3` | `191.2` (`41.6 ms/rd`, AL `7.97`) | **`4,188.1`** | **`1,956.0`** | **`210.4`** (`37.8 ms/rd`, AL `7.97`) |
+| C1 | `16,384` | `11,890.6` | `1,377.9` | `160.3` (`48.1 ms/rd`, AL `7.73`) | **`8,992.4`** | **`1,822.0`** | **`175.9`** (`43.8 ms/rd`, AL `7.73`) |
+| C1 | `32,768` | `26,154.0` | `1,252.9` | `125.4` (`61.5 ms/rd`, AL `7.73`) | **`20,238.5`** | **`1,619.1`** | **`137.2`** (`56.2 ms/rd`, AL `7.73`) |
+| C4 | `4×1,024` | `1,840.4` | `2,225.6` | `420.1` (`466.7` steady, `53.4 ms/rd`) | **`1,321.9`** | **`3,098.5`** | **`470.6`** (**`557.3`** steady, `41.3 ms/rd`) |
+| C4 | `4×4,096` | `11,742.0` | `1,395.3` | `92.2` (`500.8` steady, `63.4 ms/rd`) | **`8,558.0`** | **`1,914.5`** | **`164.0`** (**`637.7`** steady, `49.9 ms/rd`) |
+| C8 | `8×1,024` | `4,739.1` | `1,728.6` | `256.5` (`507.9` steady, `90.3 ms/rd`) | **`2,600.8`** | **`3,149.8`** | **`595.8`** (**`683.1`** steady, `74.8 ms/rd`) |
+
+- **Resident KV Capacity (`fp8_ds_mla`, `--gpu-memory-util 0.96`)**: TP4 **`265,312` tokens** (`max_conc=4`, warm boot `27.4s`), TP8 **`1,457,264` tokens** (`max_conc=4`, warm boot `31.0s`) / **`1,382,624` tokens** (`max_conc=8`).
+
+### L2 Baseline Reference — `Hy4.1-flash-W4A16-AWQ` TP4 FP16 KV (`1,024`-tok prompt, `--gpu-memory-util 0.96`)
 
 | Mode | Concurrency | Decode tok/s | Steady Decode tok/s | Avg Accept Len (`k=7`) | Steady Draft Accept |
 | --- | --- | --- | --- | --- | --- |
 | Plain (`--mtp-steps 0`) | C1 | `60.2` | `60.2` | — | — |
 | Plain (`--mtp-steps 0`) | C4 | `170.2` | `170.3` | — | — |
 | Plain (`--mtp-steps 0`) | C8 | `157.1` | `239.1` | — | — |
-| Plain (`--mtp-steps 0`) | C16 | `152.7` | `279.8` | — | — |
-| DFly2.1 Track A (`--no-spec-dynamic`) | C1 | `171.0` | `171.4` | `5.67` | `66.98%` |
 | DFly2.1 Track B (dynamic) | C1 | **`182.3`** | **`182.5`** | **`6.07`** | **`72.45%`** |
-| DFly2.1 Track A (`--no-spec-dynamic`) | C2 | **`232.8`** | **`233.8`** | **`6.30`** | **`75.19%`** |
-| DFly2.1 Track B (dynamic) | C2 | `210.0` | `217.0` | `5.73` | `68.47%` |
 | DFly2.1 Track B (dynamic) | C4 | **`391.5`** | **`441.8`** | **`5.79`** | **`67.95%`** |
-| DFly2.1 Track A (`--no-spec-dynamic`) | C4 | `297.4` | `392.4` | `5.00` | `59.56%` |
 | DFly2.1 Track B (dynamic) | C8 | `260.1` | **`517.7`** | **`5.67`** | **`66.68%`** |
-| DFly2.1 Track A (`--no-spec-dynamic`) | C8 | `267.4` | `490.5` | `5.38` | `62.55%` |
-
-### Prefill Throughput (Plain C1, cold prompt)
-
-| Prompt Length | TTFT (ms) | Prefill tok/s | Decode tok/s |
-| --- | --- | --- | --- |
-| `1,024` | `541.8` | `1,889.9` | `60.2` |
-| `4,096` | `2,627.8` | `1,558.7` | `58.4` |
-| `16,384` | `11,722.0` | `1,397.7` | `57.4` |
-| `32,768` | `25,775.1` | `1,271.3` | `56.6` |
 
 ## License
 

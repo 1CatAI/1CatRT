@@ -878,7 +878,11 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     return ONECAT_OK;
   }
 
+  // Direct-out TP=8 RS-AG writes Phase-2 outputs straight into peers recv_buf;
+  // require out-of-place buffers (send_buf != recv_buf) so peers cannot overwrite
+  // each other's src_v while Phase 1 is still reading across chunks.
   if (g.all_p2p && comm->has_nvlink_p2p && W == 8 && ptrs_vec16 &&
+      send_buf != recv_buf &&
       ((dtype == ONECAT_DTYPE_FP16 && (count & 63u) == 0u && count >= 1048576u) ||
        (dtype == ONECAT_DTYPE_FP32 && (count & 31u) == 0u && count >= 524288u))) {
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;

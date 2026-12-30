@@ -10073,7 +10073,6 @@ impl Default for OnecatCommPushRmsNormF32Desc {
     }
 }
 
-
 // ---- Strided-Batched FP16 GEMM, iHC, Multi-Head N-Gram, Absorbed Latent MLA & Compressed Indexer ----
 
 #[repr(C)]
@@ -10368,7 +10367,6 @@ pub struct OnecatCompressedIndexTopkDesc {
     pub mrope_s1: i32,
     pub mrope_s2: i32,
 }
-
 
 crate::onecat_ffi_dispatch! {
     pub fn onecat_attn_mla_dcp_latent576_ll_fused(

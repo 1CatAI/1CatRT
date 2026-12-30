@@ -21,6 +21,10 @@ use onecat_plan::{Hy4FlashConfig, KvCodecKind, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 use tracing::info;
 
+use crate::blocks::kv_budget::{
+    DEFAULT_DEFERRED_RUNTIME_BYTES, PostKvDeferredReserve, default_graph_headroom_bytes,
+    query_live_kv_budget,
+};
 use crate::blocks::{
     LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig, UnifiedLmHead,
     resolve_max_batch,
@@ -153,62 +157,9 @@ impl HyV4FlashRank {
             )
         });
 
-        let kv_codec = plan.kv_codec;
-        let kv_bytes_per_block =
-            hy4.kv_bytes_per_block(num_layers, block_size as u64, kv_codec) as usize;
-        // `plan.vram.kv_cache_bytes` includes `swa_fixed_bytes`; `plan.vram.num_kv_blocks`
-        // holds the exact post-SWA-ring sparse KV block budget.
-        let target_blocks = plan.vram.num_kv_blocks.max(64);
-        let total_kv_blocks = target_blocks + 1;
-        let usable_kv_blocks = target_blocks;
-        let dummy_kv_block = usable_kv_blocks as i32;
-
-        let sparse_kv = match kv_codec {
-            KvCodecKind::Fp8E4m3 => {
-                let row_bytes = hy4.sparse_kv_bytes_per_token(KvCodecKind::Fp8E4m3) as usize;
-                let layer_bytes = total_kv_blocks * (block_size as usize) * row_bytes;
-                let mut bufs = Vec::with_capacity(num_sparse);
-                for _ in 0..num_sparse {
-                    bufs.push(sess.alloc_zeroed(layer_bytes, stream)?);
-                }
-                SparseKvStorage::Fp8DsMla(bufs)
-            }
-            KvCodecKind::Int8PerTokenHead => {
-                let mut codes = Vec::with_capacity(num_sparse);
-                let mut scales = Vec::with_capacity(num_sparse);
-                let layer_kv_i8_bytes = total_kv_blocks * (block_size as usize) * kv_dim;
-                let layer_kv_scale_bytes = total_kv_blocks * (block_size as usize) * 4;
-                for _ in 0..num_sparse {
-                    codes.push(sess.alloc_zeroed(layer_kv_i8_bytes, stream)?);
-                    scales.push(sess.alloc_zeroed(layer_kv_scale_bytes, stream)?);
-                }
-                SparseKvStorage::Int8 { codes, scales }
-            }
-            _ => {
-                let layer_bytes = total_kv_blocks * (block_size as usize) * kv_dim * 2;
-                let mut bufs = Vec::with_capacity(num_sparse);
-                for _ in 0..num_sparse {
-                    bufs.push(sess.alloc_zeroed(layer_bytes, stream)?);
-                }
-                SparseKvStorage::Fp16(bufs)
-            }
-        };
-
-        let mut idx_caches = Vec::with_capacity(num_sparse);
-        let mut idx_tail_rings = Vec::with_capacity(num_sparse);
-        let mut idx_tail_pos_rings = Vec::with_capacity(num_sparse);
-        let idx_cache_bytes = total_kv_blocks * ((block_size / ratio) as usize) * idx_dim * 2;
-        let tail_ring_bytes = total_state_slots * (ratio as usize) * idx_dim * 4;
-        let tail_pos_bytes = total_state_slots * 3 * 4;
-        for _ in 0..num_sparse {
-            let ic = sess.alloc_zeroed(idx_cache_bytes, stream)?;
-            idx_caches.push(ic);
-            let tr = sess.alloc_zeroed(tail_ring_bytes, stream)?;
-            idx_tail_rings.push(tr);
-            let tp_ring = sess.alloc_zeroed(tail_pos_bytes, stream)?;
-            idx_tail_pos_rings.push(tp_ring);
-        }
-
+        // All-Fixed-First, Size-KV-Last (#2239): allocate all fixed buffers (RoPE, Engram,
+        // SWA rings, indexer tail rings, LM head, scratch/workspace, DFly2.1) before querying
+        // live free VRAM to size the paged sparse MLA KV pool.
         let inv_sparse = compute_inv_freq(hy4.qk_rope_head_dim, hy4.sparse_rope_theta);
         let inv_swa = compute_inv_freq(hy4.qk_rope_head_dim, hy4.swa_rope_theta);
         let d_inv_freq_sparse = sess.alloc_buffer(inv_sparse.len() * 4)?;
@@ -277,22 +228,15 @@ impl HyV4FlashRank {
             )?),
             None => None,
         };
-        let step_io = StepDeviceStaging::alloc(
-            sess,
-            &StepStagingConfig {
-                max_step_tokens,
-                max_batch,
-                max_pad_tokens: (max_batch * (plan.mtp_steps + 1)).max(32),
-                max_blocks_per_seq_cap,
-                dummy_kv_block,
-                dummy_state_slot,
-                has_slot_mapping: true,
-                has_state_slots: true,
-                has_token_to_seq: true,
-                has_mrope_positions: true,
-            },
-            stream,
-        )?;
+
+        let mut idx_tail_rings = Vec::with_capacity(num_sparse);
+        let mut idx_tail_pos_rings = Vec::with_capacity(num_sparse);
+        let tail_ring_bytes = total_state_slots * (ratio as usize) * idx_dim * 4;
+        let tail_pos_bytes = total_state_slots * 3 * 4;
+        for _ in 0..num_sparse {
+            idx_tail_rings.push(sess.alloc_zeroed(tail_ring_bytes, stream)?);
+            idx_tail_pos_rings.push(sess.alloc_zeroed(tail_pos_bytes, stream)?);
+        }
 
         let lm_head = UnifiedLmHead::new(
             sess,
@@ -385,6 +329,85 @@ impl HyV4FlashRank {
             &hy4,
             plan,
             lm_head.vocab_local as usize,
+            stream,
+        )?;
+        ops_mem::stream_sync(stream)?;
+
+        let kv_codec = plan.kv_codec;
+        let kv_bytes_per_block =
+            hy4.kv_bytes_per_block(num_layers, block_size as u64, kv_codec) as usize;
+        let step_io_reserve = max_batch * max_blocks_per_seq_cap * 4 + 32 * 1024 * 1024;
+        let live_budget = query_live_kv_budget(
+            sess,
+            plan,
+            PostKvDeferredReserve {
+                vision_workspace_bytes: 0,
+                graph_headroom_bytes: default_graph_headroom_bytes(
+                    plan.enable_cudagraph,
+                    plan.mtp_steps,
+                ),
+                prefill_lane_bytes: 0,
+                deferred_runtime_bytes: DEFAULT_DEFERRED_RUNTIME_BYTES,
+                post_kv_fixed_bytes: step_io_reserve,
+            },
+            plan.vram.num_kv_blocks.saturating_mul(kv_bytes_per_block),
+        );
+        let live_blocks = live_budget.avail_bytes / kv_bytes_per_block.max(1);
+        let usable_kv_blocks = live_blocks.saturating_sub(1).max(64);
+        let total_kv_blocks = usable_kv_blocks + 1;
+        let dummy_kv_block = usable_kv_blocks as i32;
+
+        let sparse_kv = match kv_codec {
+            KvCodecKind::Fp8E4m3 => {
+                let row_bytes = hy4.sparse_kv_bytes_per_token(KvCodecKind::Fp8E4m3) as usize;
+                let layer_bytes = total_kv_blocks * (block_size as usize) * row_bytes;
+                let mut bufs = Vec::with_capacity(num_sparse);
+                for _ in 0..num_sparse {
+                    bufs.push(sess.alloc_zeroed(layer_bytes, stream)?);
+                }
+                SparseKvStorage::Fp8DsMla(bufs)
+            }
+            KvCodecKind::Int8PerTokenHead => {
+                let mut codes = Vec::with_capacity(num_sparse);
+                let mut scales = Vec::with_capacity(num_sparse);
+                let layer_kv_i8_bytes = total_kv_blocks * (block_size as usize) * kv_dim;
+                let layer_kv_scale_bytes = total_kv_blocks * (block_size as usize) * 4;
+                for _ in 0..num_sparse {
+                    codes.push(sess.alloc_zeroed(layer_kv_i8_bytes, stream)?);
+                    scales.push(sess.alloc_zeroed(layer_kv_scale_bytes, stream)?);
+                }
+                SparseKvStorage::Int8 { codes, scales }
+            }
+            _ => {
+                let layer_bytes = total_kv_blocks * (block_size as usize) * kv_dim * 2;
+                let mut bufs = Vec::with_capacity(num_sparse);
+                for _ in 0..num_sparse {
+                    bufs.push(sess.alloc_zeroed(layer_bytes, stream)?);
+                }
+                SparseKvStorage::Fp16(bufs)
+            }
+        };
+
+        let mut idx_caches = Vec::with_capacity(num_sparse);
+        let idx_cache_bytes = total_kv_blocks * ((block_size / ratio) as usize) * idx_dim * 2;
+        for _ in 0..num_sparse {
+            idx_caches.push(sess.alloc_zeroed(idx_cache_bytes, stream)?);
+        }
+
+        let step_io = StepDeviceStaging::alloc(
+            sess,
+            &StepStagingConfig {
+                max_step_tokens,
+                max_batch,
+                max_pad_tokens: (max_batch * (plan.mtp_steps + 1)).max(32),
+                max_blocks_per_seq_cap,
+                dummy_kv_block,
+                dummy_state_slot,
+                has_slot_mapping: true,
+                has_state_slots: true,
+                has_token_to_seq: true,
+                has_mrope_positions: true,
+            },
             stream,
         )?;
         ops_mem::stream_sync(stream)?;
