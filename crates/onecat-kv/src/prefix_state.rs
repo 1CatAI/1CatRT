@@ -324,91 +324,63 @@ impl HybridPrefixCache {
                 .any(|e| e.ref_count == 0 && matches!(e.state, HybridStateKind::GdnSlot(_)))
     }
 
-    /// Allocates an endpoint slot using [Self::alloc_checkpoint_slot_with_tier].
+    /// Allocates a free GDN checkpoint slot for an `Endpoint` checkpoint, reclaiming `Superseded`
+    /// linear-parent turns first, then `Periodic` overflow above the reserve floor, then lowest
+    /// `state_cost` unpinned `Endpoint` entries.
     pub fn alloc_checkpoint_slot(&mut self) -> Option<i32> {
         self.alloc_checkpoint_slot_with_tier(CheckpointTier::Endpoint)
     }
 
-    /// Use a free slot first, then an unpinned superseded turn. Within each tier
-    /// the eviction policy chooses the victim. Endpoint restores prefer periodic
-    /// overflow, then endpoints, then any remaining unpinned slot. Periodic saves
-    /// replace periodic entries at or above their reserve. Below the reserve they
-    /// prefer non-fork endpoints to avoid starving interior checkpoints.
+    /// Allocates a free GDN checkpoint slot with SGLang FlashStates tier + `state_cost` eviction:
+    /// 1. Free slot;
+    /// 2. Lowest-cost unpinned `Superseded` linear-parent turn (always reclaimed first);
+    /// 3. For `Endpoint`: lowest-cost unpinned `Periodic` above `periodic_reserve`, then lowest-cost
+    ///    unpinned `Endpoint`, falling back to any unpinned `Periodic` only if all `Endpoint`s are pinned;
+    /// 4. For `Periodic`: lowest-cost unpinned `Periodic` (when at/above reserve or reserve == 0),
+    ///    or lowest-cost unpinned non-fork `Endpoint` when below `periodic_reserve` so mid-prompt
+    ///    checkpoints are never permanently starved to zero in production pools.
     pub fn alloc_checkpoint_slot_with_tier(&mut self, tier: CheckpointTier) -> Option<i32> {
-        if let Some(slot) = self.free_gdn_slots.pop_front() {
-            return Some(slot);
+        if self.free_gdn_slots.is_empty() && !self.make_room(tier) {
+            return None;
         }
-        if self
-            .evict_one_by_cost(|_, e| {
-                e.tier == CheckpointTier::Superseded
-                    && matches!(e.state, HybridStateKind::GdnSlot(_))
-            })
-            .is_some()
-        {
-            return self.free_gdn_slots.pop_front();
+        self.free_gdn_slots.pop_front()
+    }
+
+    /// Evicts until `free` slots are free, in the order in which new `Endpoint` checkpoints would,
+    /// so that a state which has to be copied away first is gone by the time they come. Pinned
+    /// checkpoints stay.
+    pub fn make_room_ahead(&mut self, free: usize) {
+        while self.free_gdn_slots.len() < free && self.make_room(CheckpointTier::Endpoint) {}
+    }
+
+    /// Evicts one checkpoint for a new one of `tier`, by the rules of
+    /// [`Self::alloc_checkpoint_slot_with_tier`].
+    fn make_room(&mut self, tier: CheckpointTier) -> bool {
+        use CheckpointTier::{Endpoint, Periodic, Superseded};
+        if self.evict_from(Superseded, true) {
+            return true;
         }
-        let cur_periodic = self.periodic_count();
+        let periodic = self.periodic_count();
         match tier {
-            CheckpointTier::Endpoint => {
-                if cur_periodic > self.periodic_reserve
-                    && self
-                        .evict_one_by_cost(|_, e| {
-                            e.tier == CheckpointTier::Periodic
-                                && matches!(e.state, HybridStateKind::GdnSlot(_))
-                        })
-                        .is_some()
-                {
-                    return self.free_gdn_slots.pop_front();
-                }
-                if self
-                    .evict_one_by_cost(|_, e| {
-                        e.tier == CheckpointTier::Endpoint
-                            && matches!(e.state, HybridStateKind::GdnSlot(_))
-                    })
-                    .is_some()
-                {
-                    return self.free_gdn_slots.pop_front();
-                }
-                // Fallback when all Endpoint entries are actively pinned: reclaim any unpinned slot.
-                self.evict_one_by_cost(|_, e| matches!(e.state, HybridStateKind::GdnSlot(_)))?;
-                self.free_gdn_slots.pop_front()
+            Endpoint => {
+                (periodic > self.periodic_reserve && self.evict_from(Periodic, true))
+                    || self.evict_from(Endpoint, true)
+                    || self.evict_from(Periodic, true)
             }
-            CheckpointTier::Periodic => {
-                if (cur_periodic >= self.periodic_reserve || self.periodic_reserve == 0)
-                    && self
-                        .evict_one_by_cost(|_, e| {
-                            e.tier == CheckpointTier::Periodic
-                                && matches!(e.state, HybridStateKind::GdnSlot(_))
-                        })
-                        .is_some()
-                {
-                    return self.free_gdn_slots.pop_front();
-                }
-                if self.periodic_reserve > 0 && cur_periodic < self.periodic_reserve {
-                    if self
-                        .evict_one_by_cost(|_, e| {
-                            e.tier == CheckpointTier::Endpoint
-                                && !e.is_fork
-                                && matches!(e.state, HybridStateKind::GdnSlot(_))
-                        })
-                        .is_some()
-                    {
-                        return self.free_gdn_slots.pop_front();
-                    }
-                    if self
-                        .evict_one_by_cost(|_, e| {
-                            e.tier == CheckpointTier::Periodic
-                                && matches!(e.state, HybridStateKind::GdnSlot(_))
-                        })
-                        .is_some()
-                    {
-                        return self.free_gdn_slots.pop_front();
-                    }
-                }
-                None
-            }
-            CheckpointTier::Superseded => None,
+            Periodic if periodic >= self.periodic_reserve => self.evict_from(Periodic, true),
+            Periodic => self.evict_from(Endpoint, false) || self.evict_from(Periodic, true),
+            Superseded => false,
         }
+    }
+
+    /// Evicts the cheapest unpinned checkpoint of `tier` that holds a slot.
+    fn evict_from(&mut self, tier: CheckpointTier, forks: bool) -> bool {
+        self.evict_one_by_cost(|_, e| {
+            e.tier == tier
+                && (forks || !e.is_fork)
+                && matches!(e.state, HybridStateKind::GdnSlot(_))
+        })
+        .is_some()
     }
 
     /// Returns an unused GDN checkpoint slot back to the checkpoint free-list.
