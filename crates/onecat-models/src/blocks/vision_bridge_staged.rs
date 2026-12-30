@@ -68,17 +68,16 @@ impl VisionBridge {
         }
         let mut new = StagedSize::default();
         let mut tokens = 0usize;
+        let hidden = self.expected_text_hidden as usize;
         for vi in vision_inputs {
-            tokens += vi.step_token_positions.len();
-            let known = vi.precomputed_embeds_fp16.is_some()
-                || self
-                    .embed_cache
-                    .peek(resolve_cache_key(vi, vt.config()))
-                    .is_some();
-            if known {
-                continue;
+            let n = vi.step_token_positions.len();
+            tokens += n;
+            // As `prepare_prefill_with_cache` decides it: embeddings of another length are no hit.
+            let cached = self.embed_cache.peek(resolve_cache_key(vi, vt.config()));
+            if vi.precomputed_embeds_fp16.is_none() && cached.is_none_or(|c| c.len() != n * hidden)
+            {
+                new.add(n, vi.video_frames.len());
             }
-            new.add(vi.step_token_positions.len(), vi.video_frames.len());
         }
         let m2 = vt.config().merge_size * vt.config().merge_size;
         if new.images > 0 {

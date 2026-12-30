@@ -25,7 +25,8 @@ const MAX_SPLIT_RANKS: usize = 8;
 /// Patches that equal shares can add to a batch, at most.
 pub(crate) const SPLIT_SLACK_ROWS: usize = SHARE_ALIGN * MAX_SPLIT_RANKS;
 
-/// The patches `[first, first + rows)` of a batch that this rank runs. All ranks exchange `stride`.
+/// The patches `[first, first + rows)` of a batch that this rank runs. All ranks exchange `stride`,
+/// and a rank's rows have to begin at `rank * stride`, so every rank needs some (`splits`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PatchShare {
     pub first: usize,
@@ -53,6 +54,12 @@ impl PatchShare {
     }
 }
 
+/// Whether the last rank has rows. Eight ranks can cover a small batch without it: 520 patches make
+/// shares of 96, and two of them stay empty.
+fn all_have_work(total: usize, world: usize) -> bool {
+    PatchShare::of(total, world - 1, world).rows > 0
+}
+
 /// Whether the batch can be split at all, and is worth it.
 pub(crate) fn splits(cfg: &VisionTowerConfig, batch: &PreparedVisionBatch, world: usize) -> bool {
     (2..=MAX_SPLIT_RANKS).contains(&world)
@@ -60,6 +67,7 @@ pub(crate) fn splits(cfg: &VisionTowerConfig, batch: &PreparedVisionBatch, world
         && SHARE_ALIGN.is_multiple_of(cfg.merge_size * cfg.merge_size)
         && matches!(cfg.head_dim, 64 | 72 | 80 | 96 | 128)
         && batch.total_patches >= MIN_SPLIT_PATCHES
+        && all_have_work(batch.total_patches, world)
         && batch.total_patches >= 64 * batch.num_images
 }
 
@@ -107,10 +115,20 @@ mod tests {
     }
 
     #[test]
-    fn four_ranks_have_work_in_every_batch_that_is_split() {
-        for total in (MIN_SPLIT_PATCHES..5000).step_by(4) {
-            assert!(PatchShare::of(total, 3, 4).rows > 0, "{total}");
+    fn a_split_batch_has_work_for_every_rank_where_the_exchange_expects_it() {
+        for world in [2usize, 4, 8] {
+            for total in (MIN_SPLIT_PATCHES..5000).step_by(4) {
+                if !all_have_work(total, world) {
+                    assert_eq!(world, 8, "{total} patches");
+                    continue;
+                }
+                for rank in 0..world {
+                    let s = PatchShare::of(total, rank, world);
+                    assert!(s.rows > 0 && s.first == rank * s.stride, "{total}, {rank}");
+                }
+            }
         }
+        assert!(all_have_work(512, 8) && !all_have_work(520, 8));
     }
 
     #[test]
