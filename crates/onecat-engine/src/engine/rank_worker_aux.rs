@@ -571,6 +571,10 @@ pub(super) fn drain_worker_streams(
     step_io::clear_active_decode_ring();
     if let Some(st) = active {
         let _ = st.overlap.drain_streams(stream);
+        if let Some(ref mut slab) = st.state_slab {
+            let _ = slab.finish_ahead();
+            let _ = slab.sync_stream();
+        }
         if let Some(ref hc) = st.hicache_host {
             let _ = hc.sync_stream();
         }

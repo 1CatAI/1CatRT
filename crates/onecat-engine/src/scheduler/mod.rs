@@ -684,7 +684,7 @@ impl ContinuousScheduler {
     /// The states in them go to the host beside the pass. Without that every new state would find
     /// all slots taken, and its pass would wait for the copy of another one.
     pub(super) fn make_state_room_ahead(&mut self) {
-        if self.l2_state_cache.is_none() {
+        if self.l2_state_cache.is_none() || self.policy.pp_stages() > 1 {
             return;
         }
         self.sync_state_unit_evictions(true);
