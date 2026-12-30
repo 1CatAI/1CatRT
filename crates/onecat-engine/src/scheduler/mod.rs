@@ -22,6 +22,7 @@ mod dp_tiering;
 mod gathering;
 mod lane;
 mod loop_guard;
+mod ngram_lookup;
 mod pd_handoff;
 mod policy;
 mod preempt;
@@ -333,6 +334,7 @@ pub struct ContinuousScheduler {
     pub(super) mtp_max_batch: usize,
     pub(super) adaptive_spec: AdaptiveSpecController,
     pub(super) drafts_with_adapters: bool,
+    pub(super) ngram_spec: bool,
     pending_cost: Option<spec_cost::PendingCost>,
     policy: policy::StepBudgetController,
     pub(super) uses_physical_kv_positions: bool,
@@ -419,6 +421,7 @@ impl ContinuousScheduler {
             mtp_max_batch,
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
             drafts_with_adapters: false,
+            ngram_spec: false,
             pending_cost: None,
             policy: policy::StepBudgetController::default(),
             uses_physical_kv_positions: false,
@@ -511,6 +514,7 @@ impl ContinuousScheduler {
         };
         self.short_prompt_chunking = cfg.short_prompt_chunking;
         self.policy.set_interactive_pp(cfg.interactive_pp);
+        self.ngram_spec = cfg.ngram_spec;
         self = self
             .with_radix_eviction_policy(evict)
             .with_hybrid_checkpoint_level(level);

@@ -212,6 +212,9 @@ pub struct SchedulerPolicyConfig {
     /// wait (`--no-gather-prompts` turns it off). Without a pipeline only.
     #[serde(default = "default_gather_prompts")]
     pub gather_prompts: bool,
+    /// CPU N-gram/Suffix speculative override (skips neural draft GPU pass).
+    #[serde(default)]
+    pub ngram_spec: bool,
 }
 
 /// Largest accepted `decode_yield_rounds`: beyond it a long prompt waits for whole answers.
@@ -260,6 +263,7 @@ impl Default for SchedulerPolicyConfig {
             prefill_burst_chunks: None,
             gather_prompts: true,
             topology: TopologyConfig::default(),
+            ngram_spec: false,
         }
     }
 }

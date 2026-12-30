@@ -88,6 +88,11 @@ pub(crate) struct SchedulerCliArgs {
     /// Enforce pure Prefill/Decode phase separation (disable mixed chunked-prefill steps).
     #[arg(long)]
     pub(crate) phase_separated_only: bool,
+    /// Enable the zero-VRAM CPU N-gram/Suffix lookup cascade ahead of the DFlash-2 neural
+    /// drafter: when the recent suffix repeats earlier history, its continuation is drafted
+    /// on CPU (skipping the GPU draft pass); otherwise the round falls back to DFlash-2.
+    #[arg(long)]
+    pub(crate) ngram_spec: bool,
 }
 
 impl SchedulerCliArgs {
@@ -138,6 +143,7 @@ impl SchedulerCliArgs {
                 l3_nvme_gb: self.l3_nvme_gb,
                 phase_separated_only: self.phase_separated_only,
             },
+            ngram_spec: self.ngram_spec,
         };
         cfg.validate()?;
         Ok(cfg)

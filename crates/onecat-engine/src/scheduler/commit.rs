@@ -244,6 +244,26 @@ impl ContinuousScheduler {
             (samp, sds)
         };
         let lora_adapter_ids = self.round_adapter_ids(rows);
+        let override_draft_tokens = if self.ngram_spec && !rows.is_empty() {
+            let mut packed = Vec::with_capacity(num_seqs * k);
+            let mut all_hit = true;
+            for &idx in rows {
+                match super::ngram_lookup::lookup_suffix_draft(
+                    &self.running[idx].req.prompt_tokens,
+                    &self.running[idx].generated_tokens,
+                    k,
+                ) {
+                    Some(cand) if cand.len() == k => packed.extend_from_slice(&cand),
+                    _ => {
+                        all_hit = false;
+                        break;
+                    }
+                }
+            }
+            if all_hit { packed } else { Vec::new() }
+        } else {
+            Vec::new()
+        };
         Some(ScheduledMtpRound {
             round: MtpRoundInput {
                 num_seqs: num_seqs as i32,
@@ -262,6 +282,7 @@ impl ContinuousScheduler {
                 draft_sampling: Vec::new(),
                 plain,
                 lora_adapter_ids,
+                override_draft_tokens,
             },
             seq_ids,
             old_gdn_slots,

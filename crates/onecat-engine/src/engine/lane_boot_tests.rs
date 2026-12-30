@@ -69,6 +69,7 @@ fn dummy_mtp(num_seqs: i32, mtp_steps: i32) -> ScheduledWork {
             draft_sampling: Vec::new(),
             plain: false,
             lora_adapter_ids: Vec::new(),
+            override_draft_tokens: Vec::new(),
         },
         seq_ids: vec![1; num_seqs as usize],
         sampling: Vec::new(),

@@ -294,6 +294,36 @@ impl SharedDFlash2Engine {
         let layout =
             self.prepare_draft_round(sess, graph_cache, round, bucket_size, d_block_table, stream)?;
         let copy_stream = sess.copy_stream();
+        let draft_count = layout.actual_b * layout.active_k;
+        let use_override = !round.override_draft_tokens.is_empty()
+            && round.override_draft_tokens.len() == draft_count;
+        if use_override {
+            // CPU N-gram/Suffix override: skip MTP_DRAFT_GRAPH / forward_draft entirely.
+            self.ver_meta_safe_ev.record(stream)?;
+            self.spec_timer.mark_start(sess, stream)?;
+            self.spec_timer.mark_after_draft(stream)?;
+            let eff_count = layout.eff_b * layout.active_k;
+            if eff_count > self.h_draft_ids.len() {
+                bail!(
+                    "DFlash2 override draft: eff_b*active_k {eff_count} exceeds h_draft_ids capacity {}",
+                    self.h_draft_ids.len()
+                );
+            }
+            self.h_draft_ids[..draft_count].copy_from_slice(&round.override_draft_tokens);
+            self.h_draft_ids[draft_count..eff_count].fill(0);
+            self.draft_d2h_pending = false;
+            self.fill_verify_meta_slab(gdn_pool, round, layout, false);
+            ops_mem::stream_wait_event(copy_stream, &self.ver_meta_safe_ev)?;
+            self.upload_verify_meta_slab(layout.has_rope_delta, copy_stream)?;
+            self.d_draft_out_ids
+                .copy_from_host_slice(&self.h_draft_ids[..eff_count], copy_stream)?;
+            self.ver_meta_h2d_done_ev.record(copy_stream)?;
+            ops_mem::stream_wait_event(stream, &self.ver_meta_h2d_done_ev)?;
+            if !(layout.use_graph && scatter_in_verify_graph) {
+                self.scatter_draft_tokens_to_verify(layout.eff_b, layout.active_k, stream)?;
+            }
+            return Ok(layout);
+        }
 
         self.ver_meta_safe_ev.record(stream)?;
         self.spec_timer.mark_start(sess, stream)?;
