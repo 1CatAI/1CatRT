@@ -131,7 +131,6 @@ void free_to_host(OnecatStreamImpl& s) noexcept;
 // on NVLink hardware and provides an explicit escape hatch on flaky PCIe/ACS hosts).
 bool is_nvlink_disabled_by_env() noexcept;
 
-<<<<<<< HEAD
 // Strict opt-in checks (exact "1" only), read once during comm/kernel setup, never hot path.
 inline bool optin_env_is_exact_one(const char* v) noexcept {
   return v != nullptr && v[0] == '1' && v[1] == '\0';
