@@ -85,8 +85,9 @@ impl ModelRunner for MuseGlimmerRank {
         self.lora.prepare(input, stream)?;
         self.two_part_meta.stage_step(input);
         self.invalidate_dflash2_block_table();
+        // All fallible tower and scratch allocations happen inside prepare_step_lockstep.
         if let Some(vis) = self.vision.as_mut() {
-            vis.stage_and_ensure(sess, input.is_pure_decode, &input.vision_inputs)?;
+            vis.stage_and_ensure(sess, input, stream)?;
         }
         if let Some(ref mut swa) = self.swa_ring {
             swa.reset_slots(&input.reset_state_slots);

@@ -49,6 +49,30 @@ pub fn vision_bytes_left_out<'a>(tensors: impl Iterator<Item = (&'a str, u64)>) 
 #[cfg(test)]
 mod tests {
     use super::is_vision_tensor;
+    use crate::{EngineConfig, SM70ExecutionPlan};
+
+    #[test]
+    fn vision_on_demand_rejects_other_model_families() -> anyhow::Result<()> {
+        let model = crate::fixtures::deepseek_config()?;
+        let scheduler = crate::SchedulerPolicyConfig {
+            vision_on_demand: true,
+            ..Default::default()
+        };
+        let error = SM70ExecutionPlan::resolve_with_scheduler_config(
+            &EngineConfig::default(),
+            &[],
+            &model,
+            false,
+            scheduler,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("--vision-on-demand requires MuseGlimmer")
+        );
+        Ok(())
+    }
 
     #[test]
     fn vision_tensors_by_prefix() {

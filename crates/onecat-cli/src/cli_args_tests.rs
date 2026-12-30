@@ -94,6 +94,7 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             assert_eq!(request_timeout_s, 3000);
             assert!(!scheduler.prefill_lane);
             assert!(!scheduler.no_prefill_lane);
+            assert!(!scheduler.vision_on_demand);
             assert!(!scheduler.into_policy_config().unwrap().prefill_lane);
         }
         other => panic!("expected Serve, got {other:?}"),
@@ -148,6 +149,21 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
         Commands::Serve { scheduler, .. } => {
             assert!(scheduler.prefill_lane);
             assert!(scheduler.into_policy_config().unwrap().prefill_lane);
+        }
+        other => panic!("expected Serve, got {other:?}"),
+    }
+
+    let vision = Cli::try_parse_from([
+        "onecat",
+        "serve",
+        "--model",
+        "/models/muse",
+        "--vision-on-demand",
+    ])
+    .unwrap();
+    match vision.command {
+        Commands::Serve { scheduler, .. } => {
+            assert!(scheduler.into_policy_config().unwrap().vision_on_demand)
         }
         other => panic!("expected Serve, got {other:?}"),
     }

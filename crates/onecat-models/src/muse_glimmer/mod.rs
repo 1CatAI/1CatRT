@@ -275,14 +275,13 @@ impl MuseGlimmerRank {
         let paged_layers = meta.num_hidden_layers - if ring_on { num_swa_layers } else { 0 };
         let df_ring = draft_ring::enabled(ring_on, df_meta.as_ref(), swa_window);
 
-        // All-Fixed-First: load vision sidecar AND DFlash-2 Phase-1 (weights, M8 packs, RoPE,
-        // aux taps, draft scratch, candidate selector) BEFORE measuring live VRAM for KV!
+        // Load vision + DFlash-2 Phase-1 before measuring live VRAM for KV.
         let (vision, vision_scratch, vision_weights) = match vision::MuseGlimmerVisionState::load(
             sess,
-            None,
             arena.pack_dir(),
             rank,
             tp,
+            plan.scheduler.vision_on_demand,
             stream,
         )? {
             Some((v, scratch_bytes, weight_bytes)) => (Some(v), scratch_bytes, weight_bytes),

@@ -108,6 +108,13 @@ impl VisionEmbedCache {
         self.used_bytes = 0;
     }
 
+    /// Inspect a step's workspace needs without changing recency or lookup counters.
+    pub(crate) fn contains_exact(&self, key: VisionCacheKey, elems: usize) -> bool {
+        self.entries
+            .get(&key)
+            .is_some_and(|entry| entry.embeds_fp16.len() == elems)
+    }
+
     /// Looks up a cached FP16 embedding slice, updating LRU recency and hit/miss counters.
     pub fn get(&mut self, key: VisionCacheKey) -> Option<&[u16]> {
         self.tick = self.tick.wrapping_add(1);

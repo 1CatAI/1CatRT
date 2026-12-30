@@ -184,6 +184,12 @@ impl SM70ExecutionPlan {
         enable_dcp: bool,
         scheduler: SchedulerPolicyConfig,
     ) -> Result<Self> {
+        if scheduler.vision_on_demand && model_cfg.family != ModelFamily::MuseGlimmer {
+            bail!(
+                "--vision-on-demand requires MuseGlimmer, got {}",
+                model_cfg.family.as_str()
+            );
+        }
         scheduler.validate_for_stages(config.pp_size())?;
         // Fixed before any capacity decision so every KV backend gets the same positions.
         let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
