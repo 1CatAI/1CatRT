@@ -32,6 +32,15 @@ int main() {
   }
   OnecatComm comm[8];
   CHECK_OC(onecat_comm_create_local_p2p(sess, 8, comm));
+  if (onecat_comm_transport(comm[0]) != ONECAT_COMM_TRANSPORT_NVLINK_MESH) {
+    std::printf("SKIP: TP8 direct-out NVSwitch test requires NVLINK_MESH transport (got %d)\n",
+                int(onecat_comm_transport(comm[0])));
+    for (int r = 0; r < 8; ++r) {
+      onecat_comm_destroy(comm[r]);
+      onecat_session_destroy(sess[r]);
+    }
+    return 77;
+  }
 
   // 1. Test TP8 Bulk FP32 AllReduce (M=2048, H=5120 -> 10,485,760 floats = 40 MiB)
   {
@@ -49,6 +58,7 @@ int main() {
       CHECK_OC(onecat_vram_alloc(sess[r], N * sizeof(float), &d_out[r]));
       CHECK_CUDA(cudaMemcpy(d_in[r], h_in[r].data(), N * sizeof(float), cudaMemcpyHostToDevice));
       CHECK_CUDA(cudaMemset(d_out[r], 0, N * sizeof(float)));
+      CHECK_CUDA(cudaDeviceSynchronize());
     }
     auto run_ar = [&]() {
       std::thread th[8];
@@ -88,6 +98,8 @@ int main() {
     CHECK_CUDA(cudaEventSynchronize(e1));
     float ms = 0;
     CHECK_CUDA(cudaEventElapsedTime(&ms, e0, e1));
+    CHECK_CUDA(cudaEventDestroy(e0));
+    CHECK_CUDA(cudaEventDestroy(e1));
     std::printf("[PASS=%d] TP8 Bulk FP32 AR (40 MiB): mismatches=%zu avg=%.3f ms\n",
                 mismatches == 0 ? 1 : 0, mismatches, ms / iters);
     if (mismatches != 0) return 1;
@@ -141,6 +153,7 @@ int main() {
       }
       CHECK_OC(onecat_vram_alloc(sess[r], size_t(M) * H * 4, &d_out[r]));
       CHECK_CUDA(cudaMemset(d_out[r], 0x5A, size_t(M) * H * 4));
+      CHECK_CUDA(cudaDeviceSynchronize());
     }
     auto run_moe = [&]() {
       std::thread th[8];
