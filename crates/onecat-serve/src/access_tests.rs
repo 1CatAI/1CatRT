@@ -33,14 +33,11 @@ async fn check_denied(app: &Router, req: Request, hardened: bool) {
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(res.headers()[header::WWW_AUTHENTICATE], "Bearer");
     assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], ORIGIN);
-    for key in [
-        "server",
-        "x-request-id",
-        "x-trace-id",
-        "traceparent",
-        "x-powered-by",
-    ] {
+    for key in ["server", "x-powered-by"] {
         assert!(!res.headers().contains_key(key));
+    }
+    for name in ["x-request-id", "x-trace-id", "traceparent"] {
+        assert_eq!(res.headers().contains_key(name), !hardened, "{name}");
     }
     let body = to_bytes(res.into_body(), 512).await.unwrap();
     if hardened {
@@ -52,7 +49,7 @@ async fn check_denied(app: &Router, req: Request, hardened: bool) {
 }
 
 #[tokio::test]
-async fn anonymous_probes_are_read_only_and_only_available_in_standard_mode() {
+async fn standard_probes_preserve_handler_bodies_and_hardened_requires_credentials() {
     for hardened in [true, false] {
         let (app, ops) = app(hardened);
         for path in [
@@ -65,26 +62,17 @@ async fn anonymous_probes_are_read_only_and_only_available_in_standard_mode() {
             "/unknown",
         ] {
             let request = || Request::builder().uri(path).header("origin", ORIGIN);
-            let probe = matches!(path, "/health" | "/ready");
-            if !hardened && probe {
+            if !hardened && crate::ops_middleware::is_admission_exempt_path(path) {
                 let res = app
                     .clone()
                     .oneshot(request().body(Body::empty()).unwrap())
                     .await
                     .unwrap();
                 assert_eq!(res.status(), StatusCode::OK);
-                let body = to_bytes(res.into_body(), 128).await.unwrap();
-                assert_eq!(
-                    body,
-                    if path == "/ready" {
-                        r#"{"ready":true}"#
-                    } else {
-                        r#"{"status":"ok"}"#
-                    }
-                );
-            } else {
-                check_denied(&app, request().body(Body::empty()).unwrap(), hardened).await;
+                assert_eq!(to_bytes(res.into_body(), 128).await.unwrap(), "private");
+                continue;
             }
+            check_denied(&app, request().body(Body::empty()).unwrap(), hardened).await;
             for invalid in [
                 request().header("x-api-key", ""),
                 request().header("authorization", "Basic fixture"),
@@ -136,6 +124,12 @@ async fn cors_preflight_requires_allowed_origin_method_and_headers() {
         let (app, _) = app(hardened);
         for (origin, method, headers, ok) in [
             (ORIGIN, "GET", "authorization", true),
+            (
+                ORIGIN,
+                "POST",
+                "authorization, X-Stainless-Runtime, OpenAI-Organization, OpenAI-Beta, OpenAI-Project",
+                true,
+            ),
             (
                 ORIGIN,
                 "POST",
@@ -193,7 +187,7 @@ async fn both_routers_protect_operational_routes() {
                         .oneshot(req.body(Body::empty()).unwrap())
                         .await
                         .unwrap();
-                    let public = !hardened && key.is_none() && matches!(path, "/health" | "/ready");
+                    let public = !hardened;
                     let allowed = public || key == Some("fixture");
                     assert_eq!(
                         res.status(),
@@ -204,22 +198,37 @@ async fn both_routers_protect_operational_routes() {
                         },
                         "{path}"
                     );
-                    if public || (hardened && !allowed) {
-                        let bytes = to_bytes(res.into_body(), 64).await.unwrap();
-                        if public {
-                            assert_eq!(
-                                bytes,
-                                if path == "/ready" {
-                                    r#"{"ready":true}"#
-                                } else {
-                                    r#"{"status":"ok"}"#
-                                }
-                            );
-                        } else {
-                            assert!(bytes.is_empty());
-                        }
+                    if !allowed {
+                        assert!(to_bytes(res.into_body(), 1).await.unwrap().is_empty());
                     }
                 }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn head_probe_responses_have_no_body() {
+    for hardened in [false, true] {
+        let (app, _) = app(hardened);
+        for path in ["/health", "/ready"] {
+            for authenticated in [false, true] {
+                let mut req = Request::builder().method("HEAD").uri(path);
+                if authenticated {
+                    req = req.header("x-api-key", "fixture");
+                }
+                let res = app
+                    .clone()
+                    .oneshot(req.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let expected = if hardened && !authenticated {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::OK
+                };
+                assert_eq!(res.status(), expected);
+                assert!(to_bytes(res.into_body(), 1).await.unwrap().is_empty());
             }
         }
     }

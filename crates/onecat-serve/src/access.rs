@@ -3,20 +3,12 @@
 
 use crate::ops_middleware::constant_time_eq;
 use axum::{
-    Json,
     extract::Request,
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde_json::json;
 
-pub(crate) enum Access {
-    Full,
-    Probe,
-    Denied,
-}
-
-fn credentials(headers: &HeaderMap, expected: &str) -> Access {
+pub fn validate_api_key_headers(headers: &HeaderMap, expected: &str) -> bool {
     let mut found = false;
     for name in [
         header::AUTHORIZATION,
@@ -26,17 +18,17 @@ fn credentials(headers: &HeaderMap, expected: &str) -> Access {
         let mut values = headers.get_all(&name).iter();
         let Some(value) = values.next() else { continue };
         let Ok(value) = value.to_str() else {
-            return Access::Denied;
+            return false;
         };
         if values.next().is_some() {
-            return Access::Denied;
+            return false;
         }
         let token = if name == header::AUTHORIZATION {
             let Some((scheme, key)) = value.trim().split_once(' ') else {
-                return Access::Denied;
+                return false;
             };
             if !scheme.eq_ignore_ascii_case("bearer") {
-                return Access::Denied;
+                return false;
             }
             key.trim()
         } else if name == header::SEC_WEBSOCKET_PROTOCOL {
@@ -45,42 +37,27 @@ fn credentials(headers: &HeaderMap, expected: &str) -> Access {
                 .filter_map(|s| s.trim().strip_prefix("openai-insecure-api-key."));
             let Some(key) = keys.next() else { continue };
             if keys.next().is_some() {
-                return Access::Denied;
+                return false;
             }
             key
         } else {
             value.trim()
         };
         if token.is_empty() || !constant_time_eq(token.as_bytes(), expected.as_bytes()) {
-            return Access::Denied;
+            return false;
         }
         found = true;
     }
-    if found { Access::Full } else { Access::Probe }
+    found
 }
 
-pub fn validate_api_key_headers(headers: &HeaderMap, expected: &str) -> bool {
-    matches!(credentials(headers, expected), Access::Full)
-}
-
-pub(crate) fn access(req: &Request, key: Option<&str>, hardened: bool) -> Access {
-    let Some(key) = key.filter(|k| !k.trim().is_empty()) else {
-        return if hardened {
-            Access::Denied
-        } else {
-            Access::Full
-        };
-    };
-    match credentials(req.headers(), key) {
-        Access::Full => Access::Full,
-        Access::Probe
-            if !hardened
-                && matches!(*req.method(), Method::GET | Method::HEAD)
-                && matches!(req.uri().path(), "/health" | "/ready") =>
-        {
-            Access::Probe
-        }
-        _ => Access::Denied,
+pub(crate) fn authorized(req: &Request, key: Option<&str>, hardened: bool) -> bool {
+    if !hardened && crate::ops_middleware::is_admission_exempt_path(req.uri().path()) {
+        return true;
+    }
+    match key.filter(|k| !k.trim().is_empty()) {
+        Some(expected) => validate_api_key_headers(req.headers(), expected),
+        None => !hardened,
     }
 }
 
@@ -100,22 +77,12 @@ pub(crate) fn unauthorized(hardened: bool) -> Response {
     response
 }
 
-pub(crate) fn minimal(ready: bool, ok: bool) -> Response {
-    let code = if ok {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-    let body = if ready {
-        json!({"ready":ok})
-    } else {
-        json!({"status":if ok {"ok"} else {"unavailable"}})
-    };
-    (code, Json(body)).into_response()
-}
-
-pub(crate) const ALLOWED_HEADERS: &str =
-    "Authorization, Content-Type, X-API-Key, Anthropic-Version, Anthropic-Beta, X-Request-Id";
+pub(crate) const ALLOWED_HEADERS: &str = concat!(
+    "Authorization, Content-Type, X-API-Key, Anthropic-Version, Anthropic-Beta, X-Request-Id, ",
+    "OpenAI-Organization, OpenAI-Project, OpenAI-Beta, X-Stainless-Lang, X-Stainless-Package-Version, ",
+    "X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, ",
+    "X-Stainless-Retry-Count, X-Stainless-Timeout, X-Stainless-Helper-Method, X-Stainless-Async"
+);
 
 pub(crate) fn preflight(req: &Request, allowed: Option<&str>) -> bool {
     if req.method() != Method::OPTIONS {
@@ -141,7 +108,7 @@ pub(crate) fn preflight(req: &Request, allowed: Option<&str>) -> bool {
         && (allowed == Some("*") || allowed == Some(origin))
         && matches!(
             single(header::ACCESS_CONTROL_REQUEST_METHOD),
-            Some("GET" | "POST" | "OPTIONS")
+            Some("GET" | "HEAD" | "POST" | "OPTIONS")
         )
         && headers
             .get_all(header::ACCESS_CONTROL_REQUEST_HEADERS)

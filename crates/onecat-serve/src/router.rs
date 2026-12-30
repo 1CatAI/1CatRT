@@ -192,6 +192,10 @@ impl PrefixAwareRouter {
         model_family: Option<ModelFamily>,
     ) -> Result<Arc<Self>> {
         config.api_key = config.api_key.filter(|s| !s.trim().is_empty());
+        anyhow::ensure!(
+            !config.hardened || config.api_key.is_some(),
+            "Set ONECAT_API_KEY before enabling --hardened."
+        );
         let urls: Vec<String> = config
             .workers
             .iter()

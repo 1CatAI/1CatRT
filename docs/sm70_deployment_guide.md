@@ -31,7 +31,7 @@ sudo nvidia-smi -lgc 1380,1530
 
 ## 二、快速部署（单机 TP1 / TP2 / TP4）
 
-`onecat serve` 和 `onecat router` 的默认监听地址 `0.0.0.0` 需要密钥。运行下文的网络监听示例前，请通过私有环境设置 `ONECAT_API_KEY`，并为监控与路由器配置同一密钥。仅本机免密钥运行时，指定 `--host 127.0.0.1` 并保持 Hardened 关闭。主机名解析结果中含非回环地址时也需密钥。
+默认监听地址仍为 `0.0.0.0`。请通过防火墙限制访问，或指定 `--host 127.0.0.1` 仅供本机使用。
 
 `onecat serve` 默认自动探测 `--tp`、按显存规划上下文，并启用 Prefix Cache、Tool Calling、多图 Vision 和受支持的自适应投机解码。首次传入 Hugging Face Safetensors 或 GGUF 权重时，引擎会用 Rust 自动流式打包为 `.1cw` 并缓存至 `~/.cache/1cat/packs`（或 `--cache-dir`）。
 
@@ -215,7 +215,7 @@ docker run --gpus all --ipc=host \
 
 ### 生产安全参数
 
-- 使用私有环境变量 `ONECAT_API_KEY` 配置密钥，客户端使用 Bearer 或 `x-api-key`。带密钥的实例只允许匿名 GET/HEAD 探测 `/health` 和 `/ready`，分别返回最小存活与就绪状态。主动提供错误凭据返回 401。监控采集器请携带密钥读取完整状态、指标和前缀缓存摘要。
+- 通过 `ONECAT_API_KEY` 或 `--api-key` 配置密钥。默认保留 `/health`、`/ready`、`/metrics` 与 `/v1/radix_digest` 的匿名访问及完整响应。启用 `--hardened` 后，请给探针、监控与路由器配置相同的密钥。Docker 健康检查从 `ONECAT_API_KEY` 读取密钥。
 - `--hardened` 或 `ONECAT_HARDENED=true` 要求连健康探测也带密钥，认证失败返回空 HTTP 401。启用 CORS 的服务仍响应合法预检，应用请求仍需鉴权。对外提供服务时应使用 TLS 和网络访问控制。
 - `--cors-allow-origin none`（或显式域名）：关闭默认 `*` CORS
 - `--max-body-mb 32` / `--max-queue-depth 256` / `--request-timeout-s 3000`：保护服务免受请求队列与内存耗尽

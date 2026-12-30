@@ -463,11 +463,14 @@ pub async fn serve_http_with_ops(
     port: ReservedPort,
     ops_cfg: ServeOpsConfig,
 ) -> Result<()> {
-    port_reservation::validate_listener(
-        &[port.local_addr()?],
-        ops_cfg.api_key.as_deref(),
-        ops_cfg.hardened,
-    )?;
+    anyhow::ensure!(
+        !ops_cfg.hardened
+            || ops_cfg
+                .api_key
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty()),
+        "Set ONECAT_API_KEY before enabling --hardened."
+    );
     pd_api::attach_pd_client_if_configured(&engine, &ops_cfg)?;
     let state = ServeState::with_ops(engine, served_name.clone(), ops_cfg)?;
     let ops = Arc::clone(&state.ops);
@@ -516,10 +519,7 @@ pub(crate) fn unix_now() -> u64 {
         .as_secs()
 }
 
-async fn health_handler(
-    State(state): State<ServeState>,
-    anonymous: Option<axum::Extension<ops_middleware::AnonymousProbe>>,
-) -> Response {
+async fn health_handler(State(state): State<ServeState>) -> Response {
     if !state.engine.is_alive() {
         state.ops.set_engine_unavailable(true);
     }
@@ -532,9 +532,6 @@ async fn health_handler(
     } else {
         health_status(&state.ops)
     };
-    if anonymous.is_some() {
-        return code.into_response();
-    }
     let st = state.engine.stats();
     let plan = state.engine.plan();
     let plan_summary = format!(

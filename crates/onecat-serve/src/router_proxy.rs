@@ -20,7 +20,6 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::access::Access;
 use crate::openai_types::openai_error;
 use crate::ops_middleware::X_REQUEST_ID;
 use crate::responses::X_ONECAT_RESPONSE_ID;
@@ -263,14 +262,8 @@ async fn router_auth_and_req_id_middleware(
     next: Next,
 ) -> Response {
     let config = state.config();
-    match crate::access::access(&req, config.api_key.as_deref(), config.hardened) {
-        Access::Denied => return crate::access::unauthorized(config.hardened),
-        Access::Probe => {
-            let ready = req.uri().path() == "/ready";
-            let ok = state.healthy_worker_count() > 0 && (!ready || !state.is_draining());
-            return crate::access::minimal(ready, ok);
-        }
-        Access::Full => {}
+    if !crate::access::authorized(&req, config.api_key.as_deref(), config.hardened) {
+        return crate::access::unauthorized(config.hardened);
     }
     let path = req.uri().path().to_string();
     let req_id = req

@@ -32,8 +32,6 @@ pub use crate::otel::{TRACEPARENT, X_TRACE_ID};
 
 /// Header name for request correlation IDs.
 pub static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
-#[derive(Clone)]
-pub(crate) struct AnonymousProbe;
 
 /// Default maximum HTTP request payload size (32 MiB).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -266,7 +264,7 @@ impl Drop for InflightGuard {
 /// Applies the full production ops middleware stack to an Axum router:
 /// 1. `DefaultBodyLimit` (configurable max payload bytes)
 /// 2. `X-Request-Id` propagation/injection + structured `tracing` request log
-/// 3. Bearer / `x-api-key` auth with optional minimal liveness and readiness probes
+/// 3. Bearer / `x-api-key` auth with optional authentication for operational routes
 /// 4. Drain check (503) + atomic `max_queue_depth` backpressure (429 + `Retry-After: 1`)
 pub fn apply_ops_layers(router: Router, ops: Arc<OpsState>) -> Router {
     let max_body = ops.config.max_body_bytes.max(1024);
@@ -359,7 +357,7 @@ async fn wait_for_os_signal() {
     }
 }
 
-fn is_admission_exempt_path(path: &str) -> bool {
+pub(crate) fn is_admission_exempt_path(path: &str) -> bool {
     matches!(path, "/health" | "/ready" | "/metrics" | "/v1/radix_digest")
 }
 
@@ -423,7 +421,7 @@ fn attach_cors_headers(resp: &mut Response, allow_origin: Option<&str>) {
     }
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, OPTIONS"),
+        HeaderValue::from_static("GET, HEAD, POST, OPTIONS"),
     );
     resp.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -486,7 +484,7 @@ async fn ops_guard_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    use crate::access::{Access, access, minimal, preflight, unauthorized};
+    use crate::access::{authorized, preflight, unauthorized};
     let cors_origin = ops.config.cors_allow_origin.as_deref();
     if preflight(&req, cors_origin) {
         let mut response = StatusCode::NO_CONTENT.into_response();
@@ -496,23 +494,6 @@ async fn ops_guard_middleware(
         );
         attach_cors_headers(&mut response, cors_origin);
         return response;
-    }
-    match access(&req, ops.config.api_key.as_deref(), ops.config.hardened) {
-        Access::Denied => {
-            ops.metrics.record_auth_failed();
-            let mut response = unauthorized(ops.config.hardened);
-            attach_cors_headers(&mut response, cors_origin);
-            return response;
-        }
-        Access::Probe => {
-            let ready = req.uri().path() == "/ready";
-            req.extensions_mut().insert(AnonymousProbe);
-            let status = next.run(req).await.status();
-            let mut response = minimal(ready, status == StatusCode::OK);
-            attach_cors_headers(&mut response, cors_origin);
-            return response;
-        }
-        Access::Full => {}
     }
     let start = Instant::now();
     let method = req.method().clone();
@@ -541,6 +522,26 @@ async fn ops_guard_middleware(
         None
     };
 
+    if !authorized(&req, ops.config.api_key.as_deref(), ops.config.hardened) {
+        ops.metrics.record_auth_failed();
+        let mut resp = unauthorized(ops.config.hardened);
+        attach_cors_headers(&mut resp, cors_origin);
+        if !ops.config.hardened {
+            attach_trace_headers(&mut resp, &req_id, &trace_ctx);
+        }
+        let status = resp.status().as_u16();
+        finish_span(active_span, status);
+        info!(
+            request_id = %req_id,
+            trace_id = %trace_ctx.trace_id,
+            %method,
+            %path,
+            status,
+            latency_ms = start.elapsed().as_millis() as u64,
+            "http request rejected (unauthorized)"
+        );
+        return resp;
+    }
     let exempt = is_admission_exempt_path(&path);
 
     // 1a. Mutating sleep/wake control endpoints require a configured `--api-key` (fail-closed).

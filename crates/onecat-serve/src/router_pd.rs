@@ -14,7 +14,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::ReservedPort;
 use anyhow::{Result, bail};
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -26,10 +25,10 @@ use axum::{Json, Router};
 use futures::future::join_all;
 use futures::stream::{self, StreamExt};
 use serde_json::{Value, json};
+use tokio::net::TcpListener;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::access::Access;
 use crate::openai_types::openai_error;
 use crate::ops_middleware::{DEFAULT_DRAIN_TIMEOUT_SECS, X_REQUEST_ID};
 use crate::pd_api::{X_ONECAT_PD_DECODE, X_ONECAT_PD_PREFILL};
@@ -119,12 +118,6 @@ pub fn build_pd_router(state: Arc<PdDisaggRouter>) -> Router {
 
 /// Launches the commercial disaggregated PD router with dual health/digest heartbeats & drain.
 pub async fn serve_pd_router(config: RouterConfig) -> Result<()> {
-    let port = ReservedPort::bind_with_auth(
-        &config.host,
-        config.port,
-        config.api_key.as_deref(),
-        config.hardened,
-    )?;
     let state = PdDisaggRouter::new(config.clone())?;
     let interval = Duration::from_secs(config.health_interval_secs.max(1));
 
@@ -141,7 +134,7 @@ pub async fn serve_pd_router(config: RouterConfig) -> Result<()> {
     let d_digest = spawn_radix_digest_heartbeat(Arc::clone(&state.decode));
 
     let app = build_pd_router(Arc::clone(&state));
-    let listener = port.listen()?;
+    let listener = TcpListener::bind((config.host.as_str(), config.port)).await?;
     let addr = listener.local_addr()?;
     info!(
         %addr,
@@ -198,12 +191,8 @@ async fn pd_router_auth_middleware(
     next: Next,
 ) -> Response {
     let config = &state.config;
-    match crate::access::access(&req, config.api_key.as_deref(), config.hardened) {
-        Access::Denied => return crate::access::unauthorized(config.hardened),
-        Access::Probe => {
-            return crate::access::minimal(req.uri().path() == "/ready", state.is_ready());
-        }
-        Access::Full => {}
+    if !crate::access::authorized(&req, config.api_key.as_deref(), config.hardened) {
+        return crate::access::unauthorized(config.hardened);
     }
     let req_id = req
         .headers()
