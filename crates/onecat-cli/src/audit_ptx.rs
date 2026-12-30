@@ -37,6 +37,10 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     // Grouped-query head_dim 256 paged prefill: its 128x128 tile keeps 128 accumulator and 64
     // score registers per thread live, at one 256-thread CTA per SM.
     "sm75_d256_prefill_kernel",
+    // Turing SM75 D=256 m16n8k8 DCP & QSA union-page prefill kernels: 1 CTA/SM (256 threads)
+    // holding the D=256 output accumulators + score/KV tiles in registers (132-160 regs, 0B spill).
+    "dcp_hmma_d256_sm75",
+    "qsa_page16_union_d256_sm75",
     "fa2_prefill_d128",
     "gqa_decode_tc_d128_sm75",
     "varlen_flash_sdpa",

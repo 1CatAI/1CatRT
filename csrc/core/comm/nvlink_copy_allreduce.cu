@@ -668,6 +668,272 @@ OnecatStatus p2p_all_reduce_peer_dma(OnecatComm comm, const void* send_buf, void
   return ONECAT_OK;
 }
 
+
+// Host-mapped PCIe copy path for bulk AllGather:
+// 4-slot L3/DDIO ring buffer (P=2 ahead D2H pipeline, 1 barrier/chunk, zero CPU compute,
+// zero extra VRAM/pinned allocations). Own slice uses fast local D2D on `cu_stream`.
+OnecatStatus p2p_all_gather_host_copy(OnecatComm comm, const void* send_buf, void* recv_buf,
+                                      size_t slice_bytes, OnecatStream stream) {
+  auto& g = *comm->p2p_group;
+  CopyPath& cp = g.copy_path;
+  const int32_t self = comm->rank;
+  const int32_t W = g.world_size;
+  const size_t chunk_bytes =
+      (slice_bytes <= (1u << 20)) ? (256u << 10) : CopyPath::kMaxChunkBytes;
+  const size_t num_chunks = (slice_bytes + chunk_bytes - 1u) / chunk_bytes;
+  const cudaStream_t cu_stream = detail::unwrap_stream(stream);
+
+  CallStatus status;
+  CopyPath::Slot* me = nullptr;
+  const OnecatStatus claim_st = validate_and_claim_slot(cp, W, self, cu_stream, me, status);
+  if (claim_st != ONECAT_OK) return claim_st;
+
+  const CopyPath::Handles& own = me->handles;
+  uint8_t* const dst_base = static_cast<uint8_t*>(recv_buf);
+  uint8_t* const dst_self = dst_base + static_cast<size_t>(self) * slice_bytes;
+  bool setup_ok =
+      ensure_host_ring(g, cp, *me, self, status) &&
+      status.cuda(cudaEventRecord(own.in_ev, cu_stream), "cudaEventRecord(ag_in)") &&
+      status.cuda(cudaStreamWaitEvent(own.d2h, own.in_ev, 0), "wait(ag_in_d2h)") &&
+      status.cuda(cudaStreamWaitEvent(own.h2d, own.in_ev, 0), "wait(ag_in_h2d)");
+  if (setup_ok && dst_self != send_buf) {
+    setup_ok = status.cuda(
+        cudaMemcpyAsync(dst_self, send_buf, slice_bytes, cudaMemcpyDeviceToDevice, cu_stream),
+        "cudaMemcpyAsync(ag_self_d2d)");
+  }
+  cp.published[self] = me;
+
+  // 2-ahead D2H pipeline across the 4-slot ring: slots {c%4, (c+1)%4} hold D2H/H2D while
+  // slot (c+2)%4 is refilled after every rank waited for chunk_h2d_ev[(c-2)%4].
+  constexpr size_t kAhead = 2u;
+  const size_t prefill = std::min<size_t>(num_chunks, kAhead);
+  for (size_t c = 0; setup_ok && c < prefill; ++c) {
+    const size_t off = c * chunk_bytes;
+    const size_t len = std::min(chunk_bytes, slice_bytes - off);
+    uint8_t* dst = static_cast<uint8_t*>(me->host_in) + c * CopyPath::kMaxChunkBytes;
+    setup_ok =
+        status.cuda(cudaMemcpyAsync(dst, static_cast<const uint8_t*>(send_buf) + off, len,
+                                    cudaMemcpyDeviceToHost, own.d2h),
+                    "cudaMemcpyAsync(ag_d2h)") &&
+        status.cuda(cudaEventRecord(own.chunk_d2h_ev[c], own.d2h), "cudaEventRecord(ag_d2h)");
+  }
+  int32_t failed_rank = cp.chunk_bar.arrive_and_agree(W, self, setup_ok, cp.barrier.aborted_fast);
+  if (failed_rank >= 0) {
+    if (status.ok()) {
+      detail::set_last_error("p2p_all_gather copy path: rank %d of the group failed",
+                             static_cast<int>(failed_rank));
+      return ONECAT_ERR_COMM;
+    }
+    return status.st;
+  }
+
+  const uint8_t* host_in_bases[kMaxP2PRanks] = {};
+  for (int32_t p = 0; p < W; ++p) {
+    host_in_bases[p] = static_cast<const uint8_t*>(cp.published[p]->host_in);
+  }
+
+  bool prev_enq_ok = true;
+  for (size_t c = 0; c < num_chunks; ++c) {
+    const int32_t rs = static_cast<int32_t>(c % static_cast<size_t>(CopyPath::kRingSlots));
+    const size_t ring_off = static_cast<size_t>(rs) * CopyPath::kMaxChunkBytes;
+    const size_t off = c * chunk_bytes;
+    const size_t len = std::min(chunk_bytes, slice_bytes - off);
+
+    bool step_ok = prev_enq_ok && wait_own_event(own.chunk_d2h_ev[rs], cp, g.abort_word, status);
+    // Before reusing slot (c + kAhead) % 4, ensure our H2D from chunk (c - 2) finished reading it.
+    if (step_ok && c >= kAhead) {
+      const int32_t old_rs =
+          static_cast<int32_t>((c - kAhead) % static_cast<size_t>(CopyPath::kRingSlots));
+      step_ok = wait_own_event(own.chunk_h2d_ev[old_rs], cp, g.abort_word, status);
+    }
+    failed_rank = cp.chunk_bar.arrive_and_agree(W, self, step_ok, cp.barrier.aborted_fast);
+    if (failed_rank >= 0) break;
+
+    bool enq_ok = true;
+    for (int32_t step = 1; enq_ok && step < W; ++step) {
+      const int32_t p = (self + step) % W;
+      enq_ok = status.cuda(
+          cudaMemcpyAsync(dst_base + static_cast<size_t>(p) * slice_bytes + off,
+                          host_in_bases[p] + ring_off, len, cudaMemcpyHostToDevice, own.h2d),
+          "cudaMemcpyAsync(ag_h2d)");
+    }
+    if (enq_ok) {
+      enq_ok = status.cuda(cudaEventRecord(own.chunk_h2d_ev[rs], own.h2d),
+                           "cudaEventRecord(ag_h2d)");
+    }
+    const size_t next_c = c + kAhead;
+    if (enq_ok && next_c < num_chunks) {
+      const int32_t next_rs =
+          static_cast<int32_t>(next_c % static_cast<size_t>(CopyPath::kRingSlots));
+      const size_t next_off = next_c * chunk_bytes;
+      const size_t next_len = std::min(chunk_bytes, slice_bytes - next_off);
+      enq_ok =
+          status.cuda(cudaMemcpyAsync(
+                          static_cast<uint8_t*>(me->host_in) +
+                              static_cast<size_t>(next_rs) * CopyPath::kMaxChunkBytes,
+                          static_cast<const uint8_t*>(send_buf) + next_off, next_len,
+                          cudaMemcpyDeviceToHost, own.d2h),
+                      "cudaMemcpyAsync(ag_d2h_next)") &&
+          status.cuda(cudaEventRecord(own.chunk_d2h_ev[next_rs], own.d2h),
+                      "cudaEventRecord(ag_d2h_next)");
+    }
+    prev_enq_ok = enq_ok;
+  }
+
+  // Drain all own H2D reads from peer `host_in` slots before returning so subsequent
+  // `p2p_all_reduce_host_copy` / `p2p_all_gather_host_copy` calls can safely reuse `host_in`.
+  if (failed_rank < 0) {
+    const bool fin_ok =
+        prev_enq_ok &&
+        status.cuda(cudaEventRecord(own.done_ev, own.h2d), "cudaEventRecord(ag_done)") &&
+        wait_own_event(own.done_ev, cp, g.abort_word, status) &&
+        status.cuda(cudaStreamWaitEvent(cu_stream, own.done_ev, 0), "wait(ag_done)");
+    failed_rank = cp.chunk_bar.arrive_and_agree(W, self, fin_ok, cp.barrier.aborted_fast);
+  }
+  if (failed_rank >= 0) {
+    cp.failed[self] = true;
+    if (status.ok()) {
+      detail::set_last_error("p2p_all_gather copy path: rank %d of the group failed",
+                             static_cast<int>(failed_rank));
+      return ONECAT_ERR_COMM;
+    }
+    return status.st;
+  }
+  return ONECAT_OK;
+}
+
+// Host-mapped PCIe copy path for bulk PairExchange (e.g. DCP=2 Q and (O,LSE) exchange):
+// Pair-independent 4-slot L3/DDIO ring buffer synchronized only between `self` and `peer_rank`.
+OnecatStatus p2p_pair_exchange_host_copy(OnecatComm comm, const void* send_buf, void* recv_buf,
+                                         void* self_dst, size_t nbytes, int32_t peer_rank,
+                                         OnecatStream stream) {
+  auto& g = *comm->p2p_group;
+  CopyPath& cp = g.copy_path;
+  const int32_t self = comm->rank;
+  const int32_t pair_id = (self < peer_rank) ? self : peer_rank;
+  const int32_t pair_rank = (self < peer_rank) ? 0 : 1;
+  auto& pbar = cp.pair_bar[pair_id];
+  const size_t chunk_bytes = (nbytes <= (1u << 20)) ? (256u << 10) : CopyPath::kMaxChunkBytes;
+  const size_t num_chunks = (nbytes + chunk_bytes - 1u) / chunk_bytes;
+  const cudaStream_t cu_stream = detail::unwrap_stream(stream);
+
+  CallStatus status;
+  CopyPath::Slot* me = nullptr;
+  if (cu_stream == nullptr) {
+    status.st = ONECAT_ERR_UNSUPPORTED;
+    detail::set_last_error("p2p_pair_exchange copy path: needs explicit stream");
+  } else if (cp.failed[self]) {
+    status.st = ONECAT_ERR_COMM;
+    detail::set_last_error("p2p_pair_exchange copy path: group copy path previously failed");
+  } else {
+    me = find_slot(cp, self, cu_stream);
+    if (me == nullptr) {
+      status.st = ONECAT_ERR_UNSUPPORTED;
+      detail::set_last_error("p2p_pair_exchange copy path: too many issuing streams");
+    } else if (create_handles(*me, status) && me->host_in == nullptr) {
+      const int32_t dev_id = g.device_ids[self];
+      const int32_t my_numa = query_gpu_numa_node(dev_id);
+      (void)status.cuda(alloc_pinned_on_numa(&me->host_in, CopyPath::kRingBytes, dev_id, my_numa),
+                        "cudaHostAlloc(pe_host_in)");
+    }
+  }
+  if (status.ok()) {
+    const CopyPath::Handles& own = me->handles;
+    bool ok =
+        status.cuda(cudaEventRecord(own.in_ev, cu_stream), "cudaEventRecord(pe_in)") &&
+        status.cuda(cudaStreamWaitEvent(own.d2h, own.in_ev, 0), "wait(pe_in_d2h)") &&
+        status.cuda(cudaStreamWaitEvent(own.h2d, own.in_ev, 0), "wait(pe_in_h2d)");
+    if (ok && self_dst != nullptr && self_dst != send_buf) {
+      ok = status.cuda(
+          cudaMemcpyAsync(self_dst, send_buf, nbytes, cudaMemcpyDeviceToDevice, cu_stream),
+          "cudaMemcpyAsync(pe_self_d2d)");
+    }
+    cp.published[self] = me;
+    constexpr size_t kAhead = 2u;
+    const size_t prefill = std::min<size_t>(num_chunks, kAhead);
+    for (size_t c = 0; ok && c < prefill; ++c) {
+      const size_t off = c * chunk_bytes;
+      const size_t len = std::min(chunk_bytes, nbytes - off);
+      uint8_t* dst = static_cast<uint8_t*>(me->host_in) + c * CopyPath::kMaxChunkBytes;
+      ok = status.cuda(cudaMemcpyAsync(dst, static_cast<const uint8_t*>(send_buf) + off, len,
+                                       cudaMemcpyDeviceToHost, own.d2h),
+                       "cudaMemcpyAsync(pe_d2h)") &&
+           status.cuda(cudaEventRecord(own.chunk_d2h_ev[c], own.d2h), "cudaEventRecord(pe_d2h)");
+    }
+  }
+  int32_t failed_rank = pbar.arrive_and_agree(2, pair_rank, status.ok(), cp.barrier.aborted_fast);
+  if (failed_rank >= 0) {
+    if (status.ok()) {
+      detail::set_last_error("p2p_pair_exchange copy path: peer rank %d failed",
+                             static_cast<int>(peer_rank));
+      return ONECAT_ERR_COMM;
+    }
+    return status.st;
+  }
+
+  const CopyPath::Handles& own = me->handles;
+  const uint8_t* peer_host_in = static_cast<const uint8_t*>(cp.published[peer_rank]->host_in);
+  constexpr size_t kAhead = 2u;
+  bool prev_enq_ok = true;
+  for (size_t c = 0; c < num_chunks; ++c) {
+    const int32_t rs = static_cast<int32_t>(c % static_cast<size_t>(CopyPath::kRingSlots));
+    const size_t ring_off = static_cast<size_t>(rs) * CopyPath::kMaxChunkBytes;
+    const size_t off = c * chunk_bytes;
+    const size_t len = std::min(chunk_bytes, nbytes - off);
+
+    bool step_ok = prev_enq_ok && wait_own_event(own.chunk_d2h_ev[rs], cp, g.abort_word, status);
+    if (step_ok && c >= kAhead) {
+      const int32_t old_rs =
+          static_cast<int32_t>((c - kAhead) % static_cast<size_t>(CopyPath::kRingSlots));
+      step_ok = wait_own_event(own.chunk_h2d_ev[old_rs], cp, g.abort_word, status);
+    }
+    failed_rank = pbar.arrive_and_agree(2, pair_rank, step_ok, cp.barrier.aborted_fast);
+    if (failed_rank >= 0) break;
+
+    bool enq_ok =
+        status.cuda(cudaMemcpyAsync(static_cast<uint8_t*>(recv_buf) + off,
+                                    peer_host_in + ring_off, len, cudaMemcpyHostToDevice, own.h2d),
+                    "cudaMemcpyAsync(pe_h2d)") &&
+        status.cuda(cudaEventRecord(own.chunk_h2d_ev[rs], own.h2d), "cudaEventRecord(pe_h2d)");
+    const size_t next_c = c + kAhead;
+    if (enq_ok && next_c < num_chunks) {
+      const int32_t next_rs =
+          static_cast<int32_t>(next_c % static_cast<size_t>(CopyPath::kRingSlots));
+      const size_t next_off = next_c * chunk_bytes;
+      const size_t next_len = std::min(chunk_bytes, nbytes - next_off);
+      enq_ok =
+          status.cuda(cudaMemcpyAsync(
+                          static_cast<uint8_t*>(me->host_in) +
+                              static_cast<size_t>(next_rs) * CopyPath::kMaxChunkBytes,
+                          static_cast<const uint8_t*>(send_buf) + next_off, next_len,
+                          cudaMemcpyDeviceToHost, own.d2h),
+                      "cudaMemcpyAsync(pe_d2h_next)") &&
+          status.cuda(cudaEventRecord(own.chunk_d2h_ev[next_rs], own.d2h),
+                      "cudaEventRecord(pe_d2h_next)");
+    }
+    prev_enq_ok = enq_ok;
+  }
+
+  if (failed_rank < 0) {
+    const bool fin_ok =
+        prev_enq_ok &&
+        status.cuda(cudaEventRecord(own.done_ev, own.h2d), "cudaEventRecord(pe_done)") &&
+        wait_own_event(own.done_ev, cp, g.abort_word, status) &&
+        status.cuda(cudaStreamWaitEvent(cu_stream, own.done_ev, 0), "wait(pe_done)");
+    failed_rank = pbar.arrive_and_agree(2, pair_rank, fin_ok, cp.barrier.aborted_fast);
+  }
+  if (failed_rank >= 0) {
+    cp.failed[self] = true;
+    if (status.ok()) {
+      detail::set_last_error("p2p_pair_exchange copy path: peer rank %d failed",
+                             static_cast<int>(peer_rank));
+      return ONECAT_ERR_COMM;
+    }
+    return status.st;
+  }
+  return ONECAT_OK;
+}
+
 }  // namespace onecat::comm
 
 extern "C" {

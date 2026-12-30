@@ -309,6 +309,44 @@ pub struct OnecatSmPartitionInfo {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatCommHcCombineDesc {
+    pub partial_in: *const c_void,
+    pub x_residual: *const c_void,
+    pub inj_logits: *const c_void,
+    pub norm_w: *const c_void,
+    pub next_w_inj: *const c_void,
+    pub out_hyper: *mut c_void,
+    pub out_normed: *mut c_void,
+    pub out_next_inj: *mut c_void,
+    pub num_tokens: i32,
+    pub hc_count: i32,
+    pub hidden_size: i32,
+    pub eps: f32,
+    pub per_branch_weight: bool,
+}
+
+impl Default for OnecatCommHcCombineDesc {
+    fn default() -> Self {
+        Self {
+            partial_in: std::ptr::null(),
+            x_residual: std::ptr::null(),
+            inj_logits: std::ptr::null(),
+            norm_w: std::ptr::null(),
+            next_w_inj: std::ptr::null(),
+            out_hyper: std::ptr::null_mut(),
+            out_normed: std::ptr::null_mut(),
+            out_next_inj: std::ptr::null_mut(),
+            num_tokens: 0,
+            hc_count: 0,
+            hidden_size: 0,
+            eps: 1e-6,
+            per_branch_weight: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatCommRmsNormDesc {
     pub hidden_inout: *mut c_void,
     pub residual_inout: *mut c_void,
@@ -6875,6 +6913,11 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_comm_all_reduce_rms_norm_fp16(
         comm: OnecatComm,
         desc: *const OnecatCommRmsNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_all_reduce_hc_combine_rms_norm_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommHcCombineDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_barrier(comm: OnecatComm, stream: OnecatStream) -> OnecatStatus;

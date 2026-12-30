@@ -63,7 +63,7 @@ pub fn ensure_eager_cuda_module_loading() {
 pub use onecat_sys::ffi::{
     ONECAT_NCCL_ID_BYTES, OnecatAttnResStackDesc, OnecatAudioConv1dDesc,
     OnecatAudioConvTranspose1dDesc, OnecatBoundedLmHeadDesc, OnecatC2PoolNormDesc,
-    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommPushRmsNormF32Desc,
+    OnecatCommHcCombineDesc, OnecatCommMoeRouteSumRmsNormDesc, OnecatCommPushRmsNormF32Desc,
     OnecatCommQkvRecvSplitRmsNormDesc, OnecatCommRmsNormDesc, OnecatCommSandwichNormDesc,
     OnecatCommSegmentRmsDesc, OnecatCommTransport, OnecatCommWideResDesc, OnecatConcat5WayDesc,
     OnecatDampGateDesc, OnecatDcpLseCombineDesc, OnecatDcpMqaKvWriteDesc, OnecatDcpPagedLseDesc,

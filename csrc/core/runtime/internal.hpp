@@ -33,6 +33,7 @@ struct OnecatStreamImpl {
   bool mla_topk_preallocated = false;
   uint32_t* mla_topk_part_hist = nullptr;
   uint32_t* mla_topk_meta = nullptr;
+  float* hc_down_splitk_partial = nullptr;
   // Fork/join resources of this stream (see alloc_stream_branch): either all
   // three exist or none. Streams that never get them (copy and comm streams,
   // SM partition streams) cannot branch: a plain second stream would leave a
@@ -56,6 +57,7 @@ inline constexpr size_t kCublasWorkspaceBytes = 32ull * 1024ull * 1024ull;
 // Eliminates process-global __device__ BSS contention across concurrent Mini-PD sessions.
 inline constexpr size_t kFp16TinyNPartialElems = 64ull * 8ull * 64ull;
 inline constexpr size_t kFp16TinyNDoneElems = 64ull;
+inline constexpr size_t kHcDownSplitkElems = 8ull * 260ull * 8ull;
 
 // Per-stream Multi-CTA MLA Indexer Top-K scratch (1.25 MiB + 1 KiB).
 // Eliminates process-global __device__ BSS contention across concurrent Mini-PD
@@ -105,6 +107,9 @@ OnecatStatus alloc_mla_topk_mcta_scratch(OnecatStreamImpl& s);
 void free_mla_topk_mcta_scratch(OnecatStreamImpl& s) noexcept;
 void unwrap_mla_topk_mcta_scratch(OnecatStream s, uint32_t** out_hist,
                                   uint32_t** out_meta);
+OnecatStatus alloc_hc_down_splitk_scratch(OnecatStreamImpl& s);
+void free_hc_down_splitk_scratch(OnecatStreamImpl& s) noexcept;
+float* stream_hc_down_splitk_partial(OnecatStream s);
 
 // A second stream plus a fork and a join event for `s`, so one operation can
 // run two independent halves concurrently, also inside CUDA graph capture. They

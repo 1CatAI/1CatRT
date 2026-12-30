@@ -69,12 +69,14 @@ __global__ __launch_bounds__(256, 2) void hc_rms_norm_sm75_kernel(
   }
 }
 
-__global__ __launch_bounds__(256, 2) void hc_inj_proj_hc4_vec_sm75_kernel(
+// 4x wider SM occupancy for small decode batches (1 <= M < 32): 1 CTA per (token, branch).
+__global__ __launch_bounds__(256, 2) void hc_inj_proj_hc4_split_sm75_kernel(
     const half* __restrict__ x_normed, const half* __restrict__ w_inj,
     half* __restrict__ out_inj, int32_t num_tokens, int32_t hidden_size) {
-  __shared__ float s_w[4][8];
+  __shared__ float s_w[8];
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
-  if (tok >= num_tokens) return;
+  const int32_t br = static_cast<int32_t>(blockIdx.y);
+  if (tok >= num_tokens || br >= 4) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
@@ -82,52 +84,29 @@ __global__ __launch_bounds__(256, 2) void hc_inj_proj_hc4_vec_sm75_kernel(
   const int32_t k_vec = total_k >> 3;
   const uint4* xv = reinterpret_cast<const uint4*>(
       x_normed + static_cast<size_t>(tok) * total_k);
-  const uint4* w0 = reinterpret_cast<const uint4*>(w_inj);
-  const uint4* w1 = reinterpret_cast<const uint4*>(w_inj + total_k);
-  const uint4* w2 = reinterpret_cast<const uint4*>(w_inj + 2 * total_k);
-  const uint4* w3 = reinterpret_cast<const uint4*>(w_inj + 3 * total_k);
-  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  const uint4* wv = reinterpret_cast<const uint4*>(
+      w_inj + static_cast<size_t>(br) * total_k);
+  float acc = 0.0f;
   for (int i = tid; i < k_vec; i += 256) {
     const uint4 x = __ldg(xv + i);
+    const uint4 w = __ldg(wv + i);
     const half2* xh = reinterpret_cast<const half2*>(&x);
-    auto dot8 = [&](const uint4* wp, float& acc) {
-      const uint4 w = __ldg(wp + i);
-      const half2* wh = reinterpret_cast<const half2*>(&w);
-      const float2 p0 = __half22float2(xh[0]), q0 = __half22float2(wh[0]);
-      const float2 p1 = __half22float2(xh[1]), q1 = __half22float2(wh[1]);
-      const float2 p2 = __half22float2(xh[2]), q2 = __half22float2(wh[2]);
-      const float2 p3 = __half22float2(xh[3]), q3 = __half22float2(wh[3]);
-      acc = fmaf(
-          p0.x, q0.x,
-          fmaf(p0.y, q0.y,
-               fmaf(p1.x, q1.x,
-                    fmaf(p1.y, q1.y,
-                         fmaf(p2.x, q2.x,
-                              fmaf(p2.y, q2.y,
-                                   fmaf(p3.x, q3.x,
-                                        fmaf(p3.y, q3.y, acc))))))));
-    };
-    dot8(w0, a0);
-    dot8(w1, a1);
-    dot8(w2, a2);
-    dot8(w3, a3);
+    const half2* wh = reinterpret_cast<const half2*>(&w);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 xf = __half22float2(xh[j]);
+      const float2 wf = __half22float2(wh[j]);
+      acc = fmaf(xf.x, wf.x, fmaf(xf.y, wf.y, acc));
+    }
   }
-  a0 = warp_reduce_sum(a0);
-  a1 = warp_reduce_sum(a1);
-  a2 = warp_reduce_sum(a2);
-  a3 = warp_reduce_sum(a3);
-  if (lane == 0) {
-    s_w[0][warp] = a0;
-    s_w[1][warp] = a1;
-    s_w[2][warp] = a2;
-    s_w[3][warp] = a3;
-  }
+  acc = warp_reduce_sum(acc);
+  if (lane == 0) s_w[warp] = acc;
   __syncthreads();
-  if (tid < 4) {
+  if (tid == 0) {
     float s = 0.0f;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) s += s_w[tid][w];
-    out_inj[static_cast<size_t>(tok) * 4 + tid] = __float2half(s);
+    for (int w = 0; w < 8; ++w) s += s_w[w];
+    out_inj[static_cast<size_t>(tok) * 4 + br] = __float2half_rn(s);
   }
 }
 
@@ -534,6 +513,190 @@ __global__ __launch_bounds__(128, 4) void hc_up_mix_tc8_sm75_kernel(
   }
 }
 
+static __device__ __forceinline__ void hc_mma_k16_sm75(
+    float (&acc)[4], const uint4 w_lo, const uint4 w_hi, const uint4 x) {
+  onecat::sm75::mma_m16n8k8_f16_f32(acc[0], acc[1], acc[2], acc[3], w_lo.x, w_hi.x, x.x);
+  onecat::sm75::mma_m16n8k8_f16_f32(acc[0], acc[1], acc[2], acc[3], w_lo.y, w_hi.y, x.y);
+  onecat::sm75::mma_m16n8k8_f16_f32(acc[0], acc[1], acc[2], acc[3], w_lo.z, w_hi.z, x.z);
+  onecat::sm75::mma_m16n8k8_f16_f32(acc[0], acc[1], acc[2], acc[3], w_lo.w, w_hi.w, x.w);
+}
+
+// High-bandwidth Split-K Turing Tensor Core HC down_proj + optional w_inj (1 <= M <= 8, H=2048, R=256).
+// 128-bit __ldcs streaming loads, zero SMEM weight staging, pure FP32 accum, 128-136 CTAs saturating 68 SMs.
+template <int WARPS, int SPLIT_K>
+__global__ __launch_bounds__(WARPS * 32, 2) void hc_down_tc16_splitk_sm75_kernel(
+    const half* __restrict__ x_normed, const half* __restrict__ w_down,
+    const half* __restrict__ w_inj, float* __restrict__ partials,
+    int32_t m_actual, int32_t m_off, bool has_inj) {
+  constexpr int kTotalK = 8192;
+  constexpr int kWin = 64;
+  constexpr int kTotalWin = kTotalK / kWin;
+  constexpr int kWinPerSplit = kTotalWin / SPLIT_K;
+  __shared__ float s_part[WARPS][4][32];
+
+  const int32_t tile = static_cast<int32_t>(blockIdx.x);
+  const int32_t split = static_cast<int32_t>(blockIdx.y);
+  const int32_t row0 = tile * 16;
+  const bool is_inj_tile = (row0 >= 256);
+  if (is_inj_tile && !has_inj) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t g = lane >> 2;
+  const int32_t t = lane & 3;
+
+  const int32_t w_beg = split * kWinPerSplit;
+  const int32_t w_end = w_beg + kWinPerSplit;
+
+  const int32_t r_lo = row0 + g;
+  const int32_t r_hi = row0 + g + 8;
+  const half* w_lo_base = is_inj_tile
+                              ? (w_inj + static_cast<size_t>(min(g, 3)) * kTotalK)
+                              : (w_down + static_cast<size_t>(r_lo) * kTotalK);
+  const half* w_hi_base = is_inj_tile
+                              ? w_lo_base
+                              : (w_down + static_cast<size_t>(r_hi) * kTotalK);
+  const uint4* w_lo_ptr = reinterpret_cast<const uint4*>(w_lo_base) + 2 * t;
+  const uint4* w_hi_ptr = reinterpret_cast<const uint4*>(w_hi_base) + 2 * t;
+  const int32_t tok = m_off + min(g, m_actual - 1);
+  const uint4* x_ptr =
+      reinterpret_cast<const uint4*>(x_normed + static_cast<size_t>(tok) * kTotalK) + 2 * t;
+
+  float acc_a[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc_b[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int32_t w = w_beg + warp; w < w_end; w += WARPS) {
+    const uint4 wl0 = ld_global_cs_u4(w_lo_ptr + 8 * w);
+    const uint4 wl1 = ld_global_cs_u4(w_lo_ptr + 8 * w + 1);
+    const uint4 wh0 = is_inj_tile ? wl0 : ld_global_cs_u4(w_hi_ptr + 8 * w);
+    const uint4 wh1 = is_inj_tile ? wl1 : ld_global_cs_u4(w_hi_ptr + 8 * w + 1);
+    const uint4 xv0 = __ldg(x_ptr + 8 * w);
+    const uint4 xv1 = __ldg(x_ptr + 8 * w + 1);
+    hc_mma_k16_sm75(acc_a, wl0, wh0, xv0);
+    hc_mma_k16_sm75(acc_b, wl1, wh1, xv1);
+  }
+
+  s_part[warp][0][lane] = acc_a[0] + acc_b[0];
+  s_part[warp][1][lane] = acc_a[1] + acc_b[1];
+  s_part[warp][2][lane] = acc_a[2] + acc_b[2];
+  s_part[warp][3][lane] = acc_a[3] + acc_b[3];
+  __syncthreads();
+
+  if (warp == 0) {
+    float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+#pragma unroll
+    for (int w = 0; w < WARPS; ++w) {
+      v0 += s_part[w][0][lane];
+      v1 += s_part[w][1][lane];
+      v2 += s_part[w][2][lane];
+      v3 += s_part[w][3][lane];
+    }
+    float* dst = partials + static_cast<size_t>(split) * (260 * 8);
+    if (!is_inj_tile) {
+      if (2 * t < m_actual) dst[r_lo * 8 + 2 * t] = v0;
+      if (2 * t + 1 < m_actual) dst[r_lo * 8 + 2 * t + 1] = v1;
+      if (2 * t < m_actual) dst[r_hi * 8 + 2 * t] = v2;
+      if (2 * t + 1 < m_actual) dst[r_hi * 8 + 2 * t + 1] = v3;
+    } else if (g < 4) {
+      if (2 * t < m_actual) dst[(256 + g) * 8 + 2 * t] = v0;
+      if (2 * t + 1 < m_actual) dst[(256 + g) * 8 + 2 * t + 1] = v1;
+    }
+  }
+}
+
+template <int SPLIT_K>
+__global__ __launch_bounds__(256, 4) void hc_down_splitk_reduce_silu_sm75_kernel(
+    const float* __restrict__ partials, half* __restrict__ out_lora,
+    half* __restrict__ out_inj, int32_t m_actual, int32_t m_off, bool has_inj) {
+  const int32_t idx = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+  const int32_t total_rows = has_inj ? 260 : 256;
+  if (idx >= total_rows * m_actual) return;
+  const int32_t row = idx / m_actual;
+  const int32_t mi = idx - row * m_actual;
+  float sum = 0.f;
+#pragma unroll
+  for (int s = 0; s < SPLIT_K; ++s) {
+    sum += partials[static_cast<size_t>(s) * (260 * 8) + row * 8 + mi];
+  }
+  const int32_t tok = m_off + mi;
+  if (row >= 256) {
+    out_inj[static_cast<size_t>(tok) * 4 + (row - 256)] = __float2half_rn(sum);
+  } else {
+    const float scaled = __half2float(__float2half_rn(sum)) * 0.25f;
+    out_lora[static_cast<size_t>(tok) * 256 + row] = __float2half_rn(silu_f32(scaled));
+  }
+}
+
+// 128-bit streaming Tensor Core HC up-mix (1 <= M <= 8, H=2048, R=256, HC=4):
+// 128 CTAs (16 cols/CTA), 4 warps = 4 branches, zero shuffles, ~507 GB/s (~8.3 us).
+__global__ __launch_bounds__(128, 4) void hc_up_mix_tc16_sm75_kernel(
+    const half* __restrict__ lora, const half* __restrict__ w_up,
+    const half* __restrict__ x_normed, half* __restrict__ out_hidden,
+    int32_t m_actual, int32_t m_off) {
+  __shared__ float s_br[4][8][16];
+  const int32_t col0 = static_cast<int32_t>(blockIdx.x) * 16;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t br = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t g = lane >> 2;
+  const int32_t t = lane & 3;
+  const int32_t r_lo = col0 + g;
+  const int32_t r_hi = col0 + g + 8;
+
+  const uint4* w_lo_ptr =
+      reinterpret_cast<const uint4*>(w_up + (static_cast<size_t>(br) * 2048 + r_lo) * 256) + 2 * t;
+  const uint4* w_hi_ptr =
+      reinterpret_cast<const uint4*>(w_up + (static_cast<size_t>(br) * 2048 + r_hi) * 256) + 2 * t;
+  const int32_t tok = m_off + min(g, m_actual - 1);
+  const uint4* x_ptr =
+      reinterpret_cast<const uint4*>(lora + static_cast<size_t>(tok) * 256) + 2 * t;
+
+  float acc_a[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc_b[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const uint4 wl0 = ld_global_cs_u4(w_lo_ptr + 8 * w);
+    const uint4 wl1 = ld_global_cs_u4(w_lo_ptr + 8 * w + 1);
+    const uint4 wh0 = ld_global_cs_u4(w_hi_ptr + 8 * w);
+    const uint4 wh1 = ld_global_cs_u4(w_hi_ptr + 8 * w + 1);
+    const uint4 xv0 = __ldg(x_ptr + 8 * w);
+    const uint4 xv1 = __ldg(x_ptr + 8 * w + 1);
+    hc_mma_k16_sm75(acc_a, wl0, wh0, xv0);
+    hc_mma_k16_sm75(acc_b, wl1, wh1, xv1);
+  }
+
+  const int32_t t0 = 2 * t;
+  const int32_t t1 = 2 * t + 1;
+  const float c0 = acc_a[0] + acc_b[0];
+  const float c1 = acc_a[1] + acc_b[1];
+  const float c2 = acc_a[2] + acc_b[2];
+  const float c3 = acc_a[3] + acc_b[3];
+  if (t0 < m_actual) {
+    const size_t base = (static_cast<size_t>(m_off + t0) * 4u + br) * 2048u;
+    const float x0 = __half2float(__ldg(x_normed + base + r_lo));
+    const float x2 = __half2float(__ldg(x_normed + base + r_hi));
+    s_br[br][t0][g] = sigmoid_f32(__half2float(__float2half_rn(c0))) * x0;
+    s_br[br][t0][g + 8] = sigmoid_f32(__half2float(__float2half_rn(c2))) * x2;
+  }
+  if (t1 < m_actual) {
+    const size_t base = (static_cast<size_t>(m_off + t1) * 4u + br) * 2048u;
+    const float x1 = __half2float(__ldg(x_normed + base + r_lo));
+    const float x3 = __half2float(__ldg(x_normed + base + r_hi));
+    s_br[br][t1][g] = sigmoid_f32(__half2float(__float2half_rn(c1))) * x1;
+    s_br[br][t1][g + 8] = sigmoid_f32(__half2float(__float2half_rn(c3))) * x3;
+  }
+  __syncthreads();
+
+  const int32_t out_mi = tid >> 4;
+  const int32_t out_c = tid & 15;
+  if (out_mi < m_actual) {
+    const float s = (s_br[0][out_mi][out_c] + s_br[1][out_mi][out_c] +
+                     s_br[2][out_mi][out_c] + s_br[3][out_mi][out_c]) * 0.25f;
+    out_hidden[static_cast<size_t>(m_off + out_mi) * 2048u + col0 + out_c] =
+        __float2half_rn(s);
+  }
+}
+
 // BM=64, BN=32, BK=32, 256 threads (8 warps = 2 M-groups x 4 branches).
 // Register-staged 2-stage XOR-swizzled SMEM (24 KiB <= 48 KiB / 64 KiB) +
 // native Turing ldmatrix_x4 + mma_m16n8k8_pair_f16_f32.
@@ -603,7 +766,7 @@ extern "C" OnecatStatus onecat_hc_rms_norm_inj_fp16(const OnecatHcNormDesc* desc
     const int32_t hc = (desc->hc_count > 0) ? desc->hc_count : 4;
     const int32_t H = (desc->hidden_size > 0) ? desc->hidden_size : 2048;
     if (hc == 4 && (H & 7) == 0) {
-      if (desc->num_tokens >= 8) {
+      if (desc->num_tokens >= 32) {
         hc_inj_proj_hc4_prefill_sm75_kernel<<<
             static_cast<unsigned>(ceil_div(desc->num_tokens, 4)), 256, 0,
             onecat::detail::unwrap_stream(stream)>>>(
@@ -611,9 +774,9 @@ extern "C" OnecatStatus onecat_hc_rms_norm_inj_fp16(const OnecatHcNormDesc* desc
             static_cast<const half*>(desc->w_inj),
             static_cast<half*>(desc->out_inj), desc->num_tokens, H);
       } else {
-        hc_inj_proj_hc4_vec_sm75_kernel<<<
-            static_cast<unsigned>(desc->num_tokens), 256, 0,
-            onecat::detail::unwrap_stream(stream)>>>(
+        const dim3 grid(static_cast<unsigned>(desc->num_tokens), 4u);
+        hc_inj_proj_hc4_split_sm75_kernel<<<
+            grid, 256, 0, onecat::detail::unwrap_stream(stream)>>>(
             static_cast<const half*>(desc->output),
             static_cast<const half*>(desc->w_inj),
             static_cast<half*>(desc->out_inj), desc->num_tokens, H);
@@ -707,7 +870,7 @@ extern "C" OnecatStatus onecat_hc_combine_rms_norm_inj_fp16(
     const int32_t hc = (desc->hc_count > 0) ? desc->hc_count : 4;
     const int32_t H = (desc->hidden_size > 0) ? desc->hidden_size : 2048;
     if (hc == 4 && (H & 7) == 0) {
-      if (desc->num_tokens >= 8) {
+      if (desc->num_tokens >= 32) {
         hc_inj_proj_hc4_prefill_sm75_kernel<<<
             static_cast<unsigned>(ceil_div(desc->num_tokens, 4)), 256, 0,
             onecat::detail::unwrap_stream(stream)>>>(
@@ -715,9 +878,9 @@ extern "C" OnecatStatus onecat_hc_combine_rms_norm_inj_fp16(
             static_cast<const half*>(desc->next_w_inj),
             static_cast<half*>(desc->out_next_inj), desc->num_tokens, H);
       } else {
-        hc_inj_proj_hc4_vec_sm75_kernel<<<
-            static_cast<unsigned>(desc->num_tokens), 256, 0,
-            onecat::detail::unwrap_stream(stream)>>>(
+        const dim3 grid(static_cast<unsigned>(desc->num_tokens), 4u);
+        hc_inj_proj_hc4_split_sm75_kernel<<<
+            grid, 256, 0, onecat::detail::unwrap_stream(stream)>>>(
             static_cast<const half*>(desc->out_normed),
             static_cast<const half*>(desc->next_w_inj),
             static_cast<half*>(desc->out_next_inj), desc->num_tokens, H);
@@ -772,6 +935,33 @@ extern "C" OnecatStatus onecat_hc_down_silu_inj(
         static_cast<half*>(out_inj), num_tokens, 8192, 256, 4, has_inj);
     return check_kernel_launch("hc_down_silu_inj_prefill_sm75");
   }
+  float* splitk_part = onecat::detail::stream_hc_down_splitk_partial(stream);
+  const bool tc_aligned =
+      splitk_part != nullptr &&
+      (((reinterpret_cast<uintptr_t>(x_normed) |
+         reinterpret_cast<uintptr_t>(w_down) |
+         (has_inj ? reinterpret_cast<uintptr_t>(w_inj) : 0u)) & 15u) == 0u);
+  if (tc_aligned) {
+    constexpr int kSplitK = 8;
+    const unsigned tile_x = has_inj ? 17u : 16u;
+    const int32_t total_rows = has_inj ? 260 : 256;
+    for (int32_t m0 = 0; m0 < num_tokens; m0 += 8) {
+      const int32_t bm = (num_tokens - m0 < 8) ? (num_tokens - m0) : 8;
+      const dim3 g1(tile_x, static_cast<unsigned>(kSplitK));
+      hc_down_tc16_splitk_sm75_kernel<4, kSplitK><<<g1, 128, 0, cu_stream>>>(
+          static_cast<const half*>(x_normed), static_cast<const half*>(w_down),
+          static_cast<const half*>(w_inj), splitk_part, bm, m0, has_inj);
+      OnecatStatus st = check_kernel_launch("hc_down_tc16_splitk_sm75");
+      if (st != ONECAT_OK) return st;
+      const unsigned rblk = static_cast<unsigned>(ceil_div(total_rows * bm, 256));
+      hc_down_splitk_reduce_silu_sm75_kernel<kSplitK><<<rblk, 256, 0, cu_stream>>>(
+          splitk_part, static_cast<half*>(out_lora),
+          static_cast<half*>(out_inj), bm, m0, has_inj);
+      st = check_kernel_launch("hc_down_splitk_reduce_silu_sm75");
+      if (st != ONECAT_OK) return st;
+    }
+    return ONECAT_OK;
+  }
   const unsigned rows = static_cast<unsigned>(256 + (has_inj ? 4 : 0));
   for (int32_t m0 = 0; m0 < num_tokens; m0 += 8) {
     const int32_t bm = (num_tokens - m0 < 8) ? (num_tokens - m0) : 8;
@@ -812,10 +1002,18 @@ extern "C" OnecatStatus onecat_hc_up_mix(const void* lora, const void* w_up,
         num_tokens, 2048, 256);
     return check_kernel_launch("hc_up_mix_prefill_sm75");
   }
+  const bool up_tc16_aligned =
+      (((reinterpret_cast<uintptr_t>(lora) |
+         reinterpret_cast<uintptr_t>(w_up)) & 15u) == 0u);
   const unsigned gx = static_cast<unsigned>(ceil_div(2048, 4));
   for (int32_t m0 = 0; m0 < num_tokens; m0 += 8) {
     const int32_t bm = (num_tokens - m0 < 8) ? (num_tokens - m0) : 8;
-    if (bm == 1) {
+    if (up_tc16_aligned) {
+      hc_up_mix_tc16_sm75_kernel<<<128, 128, 0, cu_stream>>>(
+          static_cast<const half*>(lora), static_cast<const half*>(w_up),
+          static_cast<const half*>(x_normed), static_cast<half*>(out_hidden),
+          bm, m0);
+    } else if (bm == 1) {
       hc_up_mix_vec_sm75_kernel<1><<<gx, 128, 0, cu_stream>>>(
           static_cast<const half*>(lora), static_cast<const half*>(w_up),
           static_cast<const half*>(x_normed), static_cast<half*>(out_hidden),

@@ -488,6 +488,15 @@ OnecatStatus p2p_pair_exchange(OnecatComm comm, const void* send_buf,
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
+  if (g.host_mapped && g.copy_path.enabled[self] &&
+      nbytes >= (128u << 10) && cu_stream != nullptr) {
+    cudaStreamCaptureStatus pe_cap = cudaStreamCaptureStatusNone;
+    ONECAT_CUDA_CHECK(cudaStreamIsCapturing(cu_stream, &pe_cap));
+    if (pe_cap == cudaStreamCaptureStatusNone) {
+      return p2p_pair_exchange_host_copy(comm, send_buf, recv_buf, self_dst, nbytes,
+                                         peer_rank, stream);
+    }
+  }
   if (g.has_device_comm()) {
     int32_t stream_sms = 0;
     const OnecatStatus sms_st = query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);

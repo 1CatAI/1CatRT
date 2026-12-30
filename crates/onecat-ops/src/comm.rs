@@ -7,8 +7,8 @@ use std::ptr;
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    ONECAT_NCCL_ID_BYTES, OnecatCommRmsNormDesc, OnecatDtype, OnecatP2pArConvRmsNormDesc,
-    OnecatStatus, OnecatStream,
+    ONECAT_NCCL_ID_BYTES, OnecatCommHcCombineDesc, OnecatCommRmsNormDesc, OnecatDtype,
+    OnecatP2pArConvRmsNormDesc, OnecatStatus, OnecatStream,
 };
 use onecat_sys::{Comm, check, ffi};
 
@@ -380,6 +380,23 @@ pub fn all_reduce_rms_norm_fp16(
 ) -> Result<()> {
     check(unsafe { ffi::onecat_comm_all_reduce_rms_norm_fp16(comm.raw(), desc, stream) })?;
     Ok(())
+}
+
+/// Fused host-mapped PCIe RS+AG + HyperConnection combine + RMSNorm (+ optional next_inj).
+/// Returns `Ok(true)` when executed, `Ok(false)` when topology/shape is unsupported.
+#[inline]
+pub fn try_all_reduce_hc_combine_rms_norm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommHcCombineDesc,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let st =
+        unsafe { ffi::onecat_comm_all_reduce_hc_combine_rms_norm_fp16(comm.raw(), desc, stream) };
+    if st == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(st)?;
+    Ok(true)
 }
 
 #[inline]

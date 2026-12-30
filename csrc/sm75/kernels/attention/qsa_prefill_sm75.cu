@@ -9,6 +9,7 @@
 
 #include "onecat/ops_attention.h"
 
+#include "kernels/attention/paged_attn_core.cuh"
 #include "kernels/attention/qsa_union_plan.cuh"
 #include "kernels/common/sm75_mma.cuh"
 #include "runtime/internal.hpp"
@@ -49,6 +50,43 @@ static __device__ __forceinline__ half apply_qsa_gate(float val, half g_raw) {
   return __float2half_rn(v_h / (1.0f + __expf(-g)));
 }
 
+static __device__ __forceinline__ uint4 qsa_unpack_int8x8_div64(uint2 r) {
+  const uint32_t wx = r.x ^ 0x80808080u;
+  const uint32_t wy = r.y ^ 0x80808080u;
+  const uint32_t c = 0x4C804C80u;
+  const half2 hc = *reinterpret_cast<const half2*>(&c);
+  const uint32_t b0 = __byte_perm(wx, 0x4C4C4C4Cu, 0x4140u);
+  const uint32_t b1 = __byte_perm(wx, 0x4C4C4C4Cu, 0x4342u);
+  const uint32_t b2 = __byte_perm(wy, 0x4C4C4C4Cu, 0x4140u);
+  const uint32_t b3 = __byte_perm(wy, 0x4C4C4C4Cu, 0x4342u);
+  const half2 h0 = __hsub2(*reinterpret_cast<const half2*>(&b0), hc);
+  const half2 h1 = __hsub2(*reinterpret_cast<const half2*>(&b1), hc);
+  const half2 h2 = __hsub2(*reinterpret_cast<const half2*>(&b2), hc);
+  const half2 h3 = __hsub2(*reinterpret_cast<const half2*>(&b3), hc);
+  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                    *reinterpret_cast<const uint32_t*>(&h1),
+                    *reinterpret_cast<const uint32_t*>(&h2),
+                    *reinterpret_cast<const uint32_t*>(&h3));
+}
+
+static __device__ __forceinline__ uint4 qsa_unpack_fp8x8_div256(uint2 r) {
+  return make_uint4(e4m3x2_to_half2_div256(r.x, 0x4140u),
+                    e4m3x2_to_half2_div256(r.x, 0x4342u),
+                    e4m3x2_to_half2_div256(r.y, 0x4140u),
+                    e4m3x2_to_half2_div256(r.y, 0x4342u));
+}
+
+static __device__ __forceinline__ uint4 qsa_scale_u4_h2(uint4 v, half2 sc) {
+  const half2 h0 = __hmul2(*reinterpret_cast<const half2*>(&v.x), sc);
+  const half2 h1 = __hmul2(*reinterpret_cast<const half2*>(&v.y), sc);
+  const half2 h2 = __hmul2(*reinterpret_cast<const half2*>(&v.z), sc);
+  const half2 h3 = __hmul2(*reinterpret_cast<const half2*>(&v.w), sc);
+  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                    *reinterpret_cast<const uint32_t*>(&h1),
+                    *reinterpret_cast<const uint32_t*>(&h2),
+                    *reinterpret_cast<const uint32_t*>(&h3));
+}
+
 struct __align__(16) SmemQsaUnionD256Sm75 {
   uint4 s_q[64 * 32];      // 32,768 B (64 Q rows x 256 halfs, swiz8<32>)
   union {
@@ -58,18 +96,21 @@ struct __align__(16) SmemQsaUnionD256Sm75 {
   uint4 s_p[64 * 4];       //  4,096 B (64 x 32 FP16 P, swiz4)
   float s_so[64];          //    256 B
   float s_invl[64];        //    256 B
+  float s_ks[32];          //    128 B
+  float s_vs[32];          //    128 B
   int32_t s_qlim[16];      //     64 B
   int32_t s_pb[2];         //      8 B
   int32_t s_lp[2];         //      8 B
   uint16_t s_qmask[2];     //      4 B
-};  // 53,856 B (~52.6 KiB <= 64 KiB SM75 limit!)
+};  // 54,112 B (~52.8 KiB <= 64 KiB SM75 limit!)
 static_assert(sizeof(SmemQsaUnionD256Sm75) <= kSm75MaxSharedBytes,
               "SmemQsaUnionD256Sm75 must fit <= 64 KiB on SM75");
 
-template <int kGroupTok>
+template <int kGroupTok, OnecatKvCodec kCodec>
 __global__ __launch_bounds__(256, 1) void qsa_page16_union_d256_sm75_kernel(
-    const half* __restrict__ q, const half* __restrict__ k_cache,
-    const half* __restrict__ v_cache, const half* __restrict__ q_gate,
+    const half* __restrict__ q, const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache, const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales, const half* __restrict__ q_gate,
     half* __restrict__ output, const int32_t* __restrict__ token_to_seq,
     const int32_t* __restrict__ seq_lens,
     const int32_t* __restrict__ query_positions,
@@ -148,7 +189,28 @@ __global__ __launch_bounds__(256, 1) void qsa_page16_union_d256_sm75_kernel(
   }
   __syncthreads();
 
-  auto load_kv2 = [&](const half* cache) {
+  constexpr float kScaleMul =
+      (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) ? 64.0f : 256.0f;
+
+  auto load_k2 = [&]() {
+    if constexpr (kCodec != ONECAT_KV_FP16) {
+      if (tid < 32) {
+        const int p_loc = tid >> 4;
+        const int boff = tid & 15;
+        const int pb = sm.s_pb[p_loc];
+        float ks = 0.0f, vs = 0.0f;
+        if (pb >= 0) {
+          const size_t th_idx =
+              (static_cast<size_t>(pb) * 16u + boff) * num_kv_heads + kvh;
+          ks = ((k_scales != nullptr) ? __ldg(k_scales + th_idx) : 1.0f) *
+               (kScaleMul * log2_scale);
+          vs = ((v_scales != nullptr) ? __ldg(v_scales + th_idx) : 1.0f) *
+               kScaleMul;
+        }
+        sm.s_ks[tid] = ks;
+        sm.s_vs[tid] = vs;
+      }
+    }
 #pragma unroll
     for (int it = 0; it < 4; ++it) {
       const int v = tid + it * kThreads;
@@ -161,9 +223,47 @@ __global__ __launch_bounds__(256, 1) void qsa_page16_union_d256_sm75_kernel(
       if (pb >= 0) {
         const size_t th_idx =
             (static_cast<size_t>(pb) * 16u + boff) * num_kv_heads + kvh;
-        kv = ld_global_cs_u4(cache + th_idx * 256u + c8 * 8);
+        if constexpr (kCodec == ONECAT_KV_FP16) {
+          kv = ld_global_cs_u4(static_cast<const half*>(k_cache) +
+                               th_idx * 256u + c8 * 8);
+        } else {
+          const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+              static_cast<const uint8_t*>(k_cache) + th_idx * 256u + c8 * 8));
+          kv = (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD)
+                   ? qsa_unpack_int8x8_div64(raw)
+                   : qsa_unpack_fp8x8_div256(raw);
+        }
       }
       sm.s_kv[swiz8<32>(row, c8)] = kv;
+    }
+  };
+
+  auto load_v2 = [&]() {
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+      const int v = tid + it * kThreads;
+      const int row = v >> 5;
+      const int c8 = v & 31;
+      const int p_loc = row >> 4;
+      const int boff = row & 15;
+      const int pb = sm.s_pb[p_loc];
+      uint4 vv = z4;
+      if (pb >= 0) {
+        const size_t th_idx =
+            (static_cast<size_t>(pb) * 16u + boff) * num_kv_heads + kvh;
+        if constexpr (kCodec == ONECAT_KV_FP16) {
+          vv = ld_global_cs_u4(static_cast<const half*>(v_cache) +
+                               th_idx * 256u + c8 * 8);
+        } else {
+          const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+              static_cast<const uint8_t*>(v_cache) + th_idx * 256u + c8 * 8));
+          const uint4 unp = (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD)
+                                ? qsa_unpack_int8x8_div64(raw)
+                                : qsa_unpack_fp8x8_div256(raw);
+          vv = qsa_scale_u4_h2(unp, __float2half2_rn(sm.s_vs[row]));
+        }
+      }
+      sm.s_kv[swiz8<32>(row, c8)] = vv;
     }
   };
 
@@ -199,7 +299,7 @@ __global__ __launch_bounds__(256, 1) void qsa_page16_union_d256_sm75_kernel(
     __syncthreads();
 
     // 1. Load K[32 x 256] into s_kv, compute Q @ K^T via m16n8k8 pairs
-    load_kv2(k_cache);
+    load_k2();
     __syncthreads();
 
     float s[4][4];
@@ -251,8 +351,13 @@ __global__ __launch_bounds__(256, 1) void qsa_page16_union_d256_sm75_kernel(
           ((dw == 0) ? s[nb][0] : s[nb][2]) + sm.s_part[my_r * 32 + c0];
       const float x1 =
           ((dw == 0) ? s[nb][1] : s[nb][3]) + sm.s_part[my_r * 32 + c1];
-      s[nb][0] = v0 ? (x0 * log2_scale) : kNegInf;
-      s[nb][1] = v1 ? (x1 * log2_scale) : kNegInf;
+      if constexpr (kCodec == ONECAT_KV_FP16) {
+        s[nb][0] = v0 ? (x0 * log2_scale) : kNegInf;
+        s[nb][1] = v1 ? (x1 * log2_scale) : kNegInf;
+      } else {
+        s[nb][0] = v0 ? (x0 * sm.s_ks[c0]) : kNegInf;
+        s[nb][1] = v1 ? (x1 * sm.s_ks[c1]) : kNegInf;
+      }
       rm = fmaxf(rm, fmaxf(s[nb][0], s[nb][1]));
     }
     rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, 1));
@@ -282,7 +387,7 @@ __global__ __launch_bounds__(256, 1) void qsa_page16_union_d256_sm75_kernel(
     __syncthreads();  // Done reading s_part; load V into s_kv
 
     // 4. Load V[32 x 256] into s_kv, rescale O, compute P @ V
-    load_kv2(v_cache);
+    load_v2();
     __syncthreads();
 
     const float so0 = sm.s_so[r0];
@@ -593,14 +698,18 @@ OnecatStatus launch_qsa_sparse_prefill_union_d256_sm75(
     cudaStream_t stream) {
   if (!d || d->num_seqs <= 0 || d->num_tokens <= 0) return ONECAT_OK;
   if (d->head_dim != 256 || d->block_size != 16 ||
-      d->kv_codec != ONECAT_KV_FP16 || d->num_kv_heads <= 0 ||
+      (d->kv_codec != ONECAT_KV_FP16 &&
+       d->kv_codec != ONECAT_KV_INT8_PER_TOKEN_HEAD &&
+       d->kv_codec != ONECAT_KV_FP8_E4M3) ||
+      d->num_kv_heads <= 0 ||
       (d->num_q_heads % (d->num_kv_heads * 4)) != 0 ||
       d->topk_num_pages <= 0 || d->topk_num_pages > 192) {
     return ONECAT_ERR_UNSUPPORTED;
   }
+  const uintptr_t kv_align = (d->kv_codec == ONECAT_KV_FP16) ? 15u : 7u;
   if (((reinterpret_cast<uintptr_t>(d->q) & 15u) != 0u) ||
-      ((reinterpret_cast<uintptr_t>(d->k_cache) & 15u) != 0u) ||
-      ((reinterpret_cast<uintptr_t>(d->v_cache) & 15u) != 0u)) {
+      ((reinterpret_cast<uintptr_t>(d->k_cache) & kv_align) != 0u) ||
+      ((reinterpret_cast<uintptr_t>(d->v_cache) & kv_align) != 0u)) {
     return ONECAT_ERR_UNSUPPORTED;
   }
 
@@ -644,47 +753,48 @@ OnecatStatus launch_qsa_sparse_prefill_union_d256_sm75(
       "qsa_page16_union_plan_sm75");
   if (st != ONECAT_OK) return st;
 
-  static std::atomic<uint32_t> s_attr_mask{0u};
-  if (target_dev >= 0 && target_dev < 16) {
-    const uint32_t bit = 1u << static_cast<unsigned>(target_dev);
-    if ((s_attr_mask.load(std::memory_order_acquire) & bit) == 0u) {
-      cudaFuncSetAttribute(qsa_page16_union_d256_sm75_kernel<8>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           static_cast<int>(sizeof(SmemQsaUnionD256Sm75)));
-      cudaFuncSetAttribute(qsa_page16_union_d256_sm75_kernel<8>,
-                           cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      cudaFuncSetAttribute(qsa_page16_union_d256_sm75_kernel<16>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           static_cast<int>(sizeof(SmemQsaUnionD256Sm75)));
-      cudaFuncSetAttribute(qsa_page16_union_d256_sm75_kernel<16>,
-                           cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      s_attr_mask.fetch_or(bit, std::memory_order_release);
-    }
-  }
-
   const dim3 fwd_grid(static_cast<unsigned>(num_groups),
                       static_cast<unsigned>(d->num_kv_heads * groups_per_kv));
   const float log2_scale = d->softmax_scale * kLog2E;
+  auto launch_typed = [&]<int kG, OnecatKvCodec kC>() {
+    static std::atomic<uint32_t> s_attr{0u};
+    if (target_dev >= 0 && target_dev < 32) {
+      const uint32_t bit = 1u << static_cast<unsigned>(target_dev);
+      if ((s_attr.load(std::memory_order_acquire) & bit) == 0u) {
+        cudaFuncSetAttribute(qsa_page16_union_d256_sm75_kernel<kG, kC>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(sizeof(SmemQsaUnionD256Sm75)));
+        cudaFuncSetAttribute(qsa_page16_union_d256_sm75_kernel<kG, kC>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        s_attr.fetch_or(bit, std::memory_order_release);
+      }
+    }
+    qsa_page16_union_d256_sm75_kernel<kG, kC>
+        <<<fwd_grid, 256, sizeof(SmemQsaUnionD256Sm75), stream>>>(
+            static_cast<const half*>(d->q), d->k_cache, d->v_cache,
+            static_cast<const float*>(d->k_scales),
+            static_cast<const float*>(d->v_scales),
+            static_cast<const half*>(q_gate), static_cast<half*>(d->output),
+            d->token_to_seq, d->seq_lens, d->query_positions, group_phys,
+            group_lp, group_qmask, group_num_pages, d->num_seqs, d->num_tokens,
+            d->num_q_heads, d->num_kv_heads, max_union_pages, log2_scale);
+  };
   if (use_g8) {
-    qsa_page16_union_d256_sm75_kernel<8>
-        <<<fwd_grid, 256, sizeof(SmemQsaUnionD256Sm75), stream>>>(
-            static_cast<const half*>(d->q),
-            static_cast<const half*>(d->k_cache),
-            static_cast<const half*>(d->v_cache),
-            static_cast<const half*>(q_gate), static_cast<half*>(d->output),
-            d->token_to_seq, d->seq_lens, d->query_positions, group_phys,
-            group_lp, group_qmask, group_num_pages, d->num_seqs, d->num_tokens,
-            d->num_q_heads, d->num_kv_heads, max_union_pages, log2_scale);
+    if (d->kv_codec == ONECAT_KV_FP16) {
+      launch_typed.template operator()<8, ONECAT_KV_FP16>();
+    } else if (d->kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+      launch_typed.template operator()<8, ONECAT_KV_INT8_PER_TOKEN_HEAD>();
+    } else {
+      launch_typed.template operator()<8, ONECAT_KV_FP8_E4M3>();
+    }
   } else {
-    qsa_page16_union_d256_sm75_kernel<16>
-        <<<fwd_grid, 256, sizeof(SmemQsaUnionD256Sm75), stream>>>(
-            static_cast<const half*>(d->q),
-            static_cast<const half*>(d->k_cache),
-            static_cast<const half*>(d->v_cache),
-            static_cast<const half*>(q_gate), static_cast<half*>(d->output),
-            d->token_to_seq, d->seq_lens, d->query_positions, group_phys,
-            group_lp, group_qmask, group_num_pages, d->num_seqs, d->num_tokens,
-            d->num_q_heads, d->num_kv_heads, max_union_pages, log2_scale);
+    if (d->kv_codec == ONECAT_KV_FP16) {
+      launch_typed.template operator()<16, ONECAT_KV_FP16>();
+    } else if (d->kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+      launch_typed.template operator()<16, ONECAT_KV_INT8_PER_TOKEN_HEAD>();
+    } else {
+      launch_typed.template operator()<16, ONECAT_KV_FP8_E4M3>();
+    }
   }
   return check_kernel_launch("qsa_page16_union_d256_sm75");
 }

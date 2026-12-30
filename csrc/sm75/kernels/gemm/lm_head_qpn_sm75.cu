@@ -292,14 +292,28 @@ OnecatStatus dispatch_lm_head_qpn_sm75(const OnecatLmHeadQpnDesc* desc,
         static_cast<const half*>(desc->input), desc->codes,
         static_cast<const half*>(desc->scales_f16), d_v, d_i, 1, desc->n,
         valid_n, desc->k, cand_k);
+  } else if (desc->m <= 8) {
+    lm_head_qpn_scan_tc8_sm75_kernel<IS_INT4>
+        <<<kLmCtasSm75, 256, 0, cu_stream>>>(
+            static_cast<const half*>(desc->input), desc->codes,
+            static_cast<const half*>(desc->scales_f16), d_v, d_i, desc->m, 0,
+            desc->n, valid_n, desc->k, cand_k);
   } else {
-    for (int32_t m0 = 0; m0 < desc->m; m0 += 8) {
-      const int32_t bm = std::min<int32_t>(8, desc->m - m0);
-      lm_head_qpn_scan_tc8_sm75_kernel<IS_INT4>
-          <<<kLmCtasSm75, 256, 0, cu_stream>>>(
-              static_cast<const half*>(desc->input), desc->codes,
-              static_cast<const half*>(desc->scales_f16), d_v, d_i, bm, m0,
-              desc->n, valid_n, desc->k, cand_k);
+    for (int32_t m0 = 0; m0 < desc->m; m0 += 16) {
+      const int32_t bm = std::min<int32_t>(16, desc->m - m0);
+      if (bm <= 8) {
+        lm_head_qpn_scan_tc8_sm75_kernel<IS_INT4>
+            <<<kLmCtasSm75, 256, 0, cu_stream>>>(
+                static_cast<const half*>(desc->input), desc->codes,
+                static_cast<const half*>(desc->scales_f16), d_v, d_i, bm, m0,
+                desc->n, valid_n, desc->k, cand_k);
+      } else {
+        lm_head_qpn_scan_tc16_sm75_kernel<IS_INT4>
+            <<<kLmCtasSm75, 256, 0, cu_stream>>>(
+                static_cast<const half*>(desc->input), desc->codes,
+                static_cast<const half*>(desc->scales_f16), d_v, d_i, bm, m0,
+                desc->n, valid_n, desc->k, cand_k);
+      }
     }
   }
   st = check_kernel_launch(tag);

@@ -319,6 +319,162 @@ __global__ __launch_bounds__(256, 2) void lm_head_qpn_scan_tc8_sm75_kernel(
   }
 }
 
+template <bool IS_INT4>
+__global__ __launch_bounds__(256, 2) void lm_head_qpn_scan_tc16_sm75_kernel(
+    const half* __restrict__ input, const void* __restrict__ codes,
+    const half* __restrict__ scales_f16, float* __restrict__ cta_vals,
+    int32_t* __restrict__ cta_ids, int m_chunk, int m_off, int n, int valid_n,
+    int k, int cand_k) {
+  constexpr int kWarps = 8;
+  constexpr int kSubG = IS_INT4 ? 4 : 8;
+  __shared__ float s_red[kWarps][16][32];
+
+  const int cta = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g_id = lane >> 2;
+  const int t_id = lane & 3;
+  const int n_tiles = n >> 5;
+  const int groups16 = k >> 4;
+  const int groups_sc = IS_INT4 ? (k >> 6) : (k >> 7);
+  const bool r0_ok = (g_id < m_chunk);
+  const bool r1_ok = (g_id + 8 < m_chunk);
+  const half* a_r0 =
+      input + static_cast<size_t>(m_off + (r0_ok ? g_id : 0)) * k;
+  const half* a_r1 =
+      input + static_cast<size_t>(m_off + (r1_ok ? (g_id + 8) : 0)) * k;
+
+  float best_v0 = -1e30f, best_v1 = -1e30f;
+  int32_t best_i0 = 0x7fffffff, best_i1 = 0x7fffffff;
+  __syncthreads();
+
+  for (int tile = cta; tile < n_tiles; tile += kLmCtasSm75) {
+    const int col_w = tile * 32 + lane;
+    const size_t tile_base = static_cast<size_t>(tile) * groups16 * 32u + lane;
+    float c00 = 0.f, c01 = 0.f, c02 = 0.f, c03 = 0.f;
+    float c10 = 0.f, c11 = 0.f, c12 = 0.f, c13 = 0.f;
+    float c20 = 0.f, c21 = 0.f, c22 = 0.f, c23 = 0.f;
+    float c30 = 0.f, c31 = 0.f, c32 = 0.f, c33 = 0.f;
+
+    for (int gb = warp; gb < groups_sc; gb += kWarps) {
+      const half2 sc_lane = __half2half2(
+          __ldg(scales_f16 + static_cast<size_t>(gb) * n + col_w));
+      const uint32_t sc_u_lane = *reinterpret_cast<const uint32_t*>(&sc_lane);
+      const uint32_t sc_u0 = __shfl_sync(0xffffffffu, sc_u_lane, 0 * 8 + g_id);
+      const uint32_t sc_u1 = __shfl_sync(0xffffffffu, sc_u_lane, 1 * 8 + g_id);
+      const uint32_t sc_u2 = __shfl_sync(0xffffffffu, sc_u_lane, 2 * 8 + g_id);
+      const uint32_t sc_u3 = __shfl_sync(0xffffffffu, sc_u_lane, 3 * 8 + g_id);
+      const half2 sc0 = *reinterpret_cast<const half2*>(&sc_u0);
+      const half2 sc1 = *reinterpret_cast<const half2*>(&sc_u1);
+      const half2 sc2 = *reinterpret_cast<const half2*>(&sc_u2);
+      const half2 sc3 = *reinterpret_cast<const half2*>(&sc_u3);
+
+      const int g0 = gb * kSubG;
+#pragma unroll 2
+      for (int s = 0; s < kSubG; ++s) {
+        const size_t goff = tile_base + static_cast<size_t>(g0 + s) * 32u;
+        uint4 q8_cur = make_uint4(0u, 0u, 0u, 0u);
+        uint2 q4_cur = make_uint2(0u, 0u);
+        if constexpr (IS_INT4) {
+          q4_cur = __ldcs(static_cast<const uint2*>(codes) + goff);
+        } else {
+          q8_cur = __ldcs(static_cast<const uint4*>(codes) + goff);
+        }
+        const int k_off = (g0 + s) * 16;
+        const uint32_t a0 =
+            r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(a_r0 + k_off + 2 * t_id)) : 0u;
+        const uint32_t a1 =
+            r1_ok ? __ldg(reinterpret_cast<const uint32_t*>(a_r1 + k_off + 2 * t_id)) : 0u;
+        const uint32_t a2 =
+            r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(a_r0 + k_off + 2 * t_id + 8)) : 0u;
+        const uint32_t a3 =
+            r1_ok ? __ldg(reinterpret_cast<const uint32_t*>(a_r1 + k_off + 2 * t_id + 8)) : 0u;
+
+        auto step_cb = [&](int cb, half2 sc_cb, float& r0, float& r1, float& r2, float& r3) {
+          const int src = cb * 8 + g_id;
+          half2 b0h, b1h;
+          if constexpr (IS_INT4) {
+            const uint32_t wl = __shfl_sync(0xffffffffu, q4_cur.x, src) >> (t_id * 8);
+            const uint32_t wh = __shfl_sync(0xffffffffu, q4_cur.y, src) >> (t_id * 8);
+            b0h = __hmul2(lm_decode_i4_byte_h2(wl), sc_cb);
+            b1h = __hmul2(lm_decode_i4_byte_h2(wh), sc_cb);
+          } else {
+            const uint32_t qx = __shfl_sync(0xffffffffu, q8_cur.x, src);
+            const uint32_t qy = __shfl_sync(0xffffffffu, q8_cur.y, src);
+            const uint32_t qz = __shfl_sync(0xffffffffu, q8_cur.z, src);
+            const uint32_t qw = __shfl_sync(0xffffffffu, q8_cur.w, src);
+            const uint32_t wl = ((t_id < 2) ? qx : qy) >> ((t_id & 1) * 16);
+            const uint32_t wh = ((t_id < 2) ? qz : qw) >> ((t_id & 1) * 16);
+            b0h = __hmul2(lm_decode_i8_pair_h2(wl), sc_cb);
+            b1h = __hmul2(lm_decode_i8_pair_h2(wh), sc_cb);
+          }
+          onecat::sm75::mma_m16n8k8_pair_f16_f32(
+              r0, r1, r2, r3, a0, a1, a2, a3,
+              *reinterpret_cast<const uint32_t*>(&b0h),
+              *reinterpret_cast<const uint32_t*>(&b1h));
+        };
+        step_cb(0, sc0, c00, c01, c02, c03);
+        step_cb(1, sc1, c10, c11, c12, c13);
+        step_cb(2, sc2, c20, c21, c22, c23);
+        step_cb(3, sc3, c30, c31, c32, c33);
+      }
+    }
+
+    s_red[warp][g_id][2 * t_id] = c00;
+    s_red[warp][g_id][2 * t_id + 1] = c01;
+    s_red[warp][g_id][8 + 2 * t_id] = c10;
+    s_red[warp][g_id][8 + 2 * t_id + 1] = c11;
+    s_red[warp][g_id][16 + 2 * t_id] = c20;
+    s_red[warp][g_id][16 + 2 * t_id + 1] = c21;
+    s_red[warp][g_id][24 + 2 * t_id] = c30;
+    s_red[warp][g_id][24 + 2 * t_id + 1] = c31;
+    s_red[warp][g_id + 8][2 * t_id] = c02;
+    s_red[warp][g_id + 8][2 * t_id + 1] = c03;
+    s_red[warp][g_id + 8][8 + 2 * t_id] = c12;
+    s_red[warp][g_id + 8][8 + 2 * t_id + 1] = c13;
+    s_red[warp][g_id + 8][16 + 2 * t_id] = c22;
+    s_red[warp][g_id + 8][16 + 2 * t_id + 1] = c23;
+    s_red[warp][g_id + 8][24 + 2 * t_id] = c32;
+    s_red[warp][g_id + 8][24 + 2 * t_id + 1] = c33;
+    __syncthreads();
+
+    const int col_idx = tile * 32 + lane;
+    const bool col_ok = col_idx < valid_n;
+    const int32_t id = col_ok ? col_idx : 0x7fffffff;
+    if (warp < m_chunk) {
+      float v0 = col_ok ? (((s_red[0][warp][lane] + s_red[1][warp][lane]) +
+                            (s_red[2][warp][lane] + s_red[3][warp][lane])) +
+                           ((s_red[4][warp][lane] + s_red[5][warp][lane]) +
+                            (s_red[6][warp][lane] + s_red[7][warp][lane])))
+                        : -1e30f;
+      lm_insert_tile(v0, id, best_v0, best_i0, cand_k);
+    }
+    if (warp + 8 < m_chunk) {
+      float v1 = col_ok ? (((s_red[0][warp + 8][lane] + s_red[1][warp + 8][lane]) +
+                            (s_red[2][warp + 8][lane] + s_red[3][warp + 8][lane])) +
+                           ((s_red[4][warp + 8][lane] + s_red[5][warp + 8][lane]) +
+                            (s_red[6][warp + 8][lane] + s_red[7][warp + 8][lane])))
+                        : -1e30f;
+      lm_insert_tile(v1, id, best_v1, best_i1, cand_k);
+    }
+    __syncthreads();
+  }
+
+  if (warp < m_chunk && lane < cand_k) {
+    const size_t base0 =
+        (static_cast<size_t>(m_off + warp) * kLmCtasSm75 + cta) * cand_k + lane;
+    cta_vals[base0] = best_v0;
+    cta_ids[base0] = best_i0;
+  }
+  if (warp + 8 < m_chunk && lane < cand_k) {
+    const size_t base1 =
+        (static_cast<size_t>(m_off + warp + 8) * kLmCtasSm75 + cta) * cand_k + lane;
+    cta_vals[base1] = best_v1;
+    cta_ids[base1] = best_i1;
+  }
+}
+
 __global__ __launch_bounds__(256, 3) void lm_head_reduce_certify_sm75_kernel(
     const half* __restrict__ input, const half* __restrict__ fp16_weight,
     const int32_t* __restrict__ hot_ids, const float* __restrict__ cta_vals,

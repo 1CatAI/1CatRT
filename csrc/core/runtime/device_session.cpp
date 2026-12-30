@@ -57,6 +57,9 @@ struct OnecatSessionImpl {
     onecat::detail::free_mla_topk_mcta_scratch(comm_stream);
     onecat::detail::free_mla_topk_mcta_scratch(copy_stream);
     onecat::detail::free_mla_topk_mcta_scratch(compute_stream);
+    onecat::detail::free_hc_down_splitk_scratch(comm_stream);
+    onecat::detail::free_hc_down_splitk_scratch(copy_stream);
+    onecat::detail::free_hc_down_splitk_scratch(compute_stream);
     onecat::detail::free_stream_branch(compute_stream);
     onecat::detail::free_to_host(comm_stream);
     onecat::detail::free_to_host(copy_stream);
@@ -148,6 +151,26 @@ OnecatStatus alloc_mla_topk_mcta_scratch(OnecatStreamImpl& s) {
   s.mla_topk_meta = meta;
   s.mla_topk_preallocated = true;
   return ONECAT_OK;
+}
+
+OnecatStatus alloc_hc_down_splitk_scratch(OnecatStreamImpl& s) {
+  if (s.hc_down_splitk_partial != nullptr) return ONECAT_OK;
+  ScopedDevice sd(s.device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  ONECAT_CUDA_CHECK(cudaMalloc(&s.hc_down_splitk_partial,
+                               kHcDownSplitkElems * sizeof(float)));
+  return ONECAT_OK;
+}
+
+void free_hc_down_splitk_scratch(OnecatStreamImpl& s) noexcept {
+  if (s.hc_down_splitk_partial == nullptr) return;
+  ScopedDevice sd(s.device_id);
+  (void)cudaFree(s.hc_down_splitk_partial);
+  s.hc_down_splitk_partial = nullptr;
+}
+
+float* stream_hc_down_splitk_partial(OnecatStream s) {
+  return s ? s->hc_down_splitk_partial : nullptr;
 }
 
 void free_mla_topk_mcta_scratch(OnecatStreamImpl& s) noexcept {
@@ -502,6 +525,10 @@ OnecatStatus onecat_session_create(int32_t device_id, OnecatSession* out_sess) {
   if (st != ONECAT_OK) {
     return st;
   }
+  st = onecat::detail::alloc_hc_down_splitk_scratch(impl->compute_stream);
+  if (st != ONECAT_OK) {
+    return st;
+  }
 
   // The compute stream runs the decode MoE, which forks into a second stream;
   // the resources exist before any graph capture, like the scratch above.
@@ -605,7 +632,12 @@ OnecatStatus onecat_stream_create(OnecatSession sess, int32_t high_priority,
   if (st == ONECAT_OK) {
     st = onecat::detail::alloc_to_host(*impl);
   }
+  if (st == ONECAT_OK) {
+    st = onecat::detail::alloc_hc_down_splitk_scratch(*impl);
+  }
   if (st != ONECAT_OK) {
+    onecat::detail::free_hc_down_splitk_scratch(*impl);
+    onecat::detail::free_to_host(*impl);
     onecat::detail::free_stream_branch(*impl);
     (void)cudaStreamDestroy(impl->stream);
     return st;
@@ -621,6 +653,7 @@ void onecat_stream_destroy(OnecatStream stream) {
   }
   onecat::detail::ScopedDevice sd(stream->device_id);
   onecat::detail::free_mla_topk_mcta_scratch(*stream);
+  onecat::detail::free_hc_down_splitk_scratch(*stream);
   onecat::detail::free_stream_branch(*stream);
   onecat::detail::free_to_host(*stream);
   if (stream->stream != nullptr) {

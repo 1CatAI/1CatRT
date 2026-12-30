@@ -3,16 +3,13 @@
 // 1Cat-vLLM 2.0.0 — Qwen4-MoE HyperConnection (mHC, 1-hop TP4, SP-TP4) & residual norm ops (safe Rust).
 
 use anyhow::Result;
-use onecat_ops::comm as ops_comm;
 use onecat_ops::norm_hc as ops_hc;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatCommRmsNormDesc, OnecatDtype,
-    OnecatHc1HopDesc, OnecatHcCombineDesc, OnecatHcNormDesc, OnecatHcPeerReduceDesc,
-    OnecatHcPeerUpMixDesc, OnecatRmsNormDesc, OnecatStream, P2pLlHandle, Session,
+    DeviceMutPtr, DevicePtr, OnecatHc1HopDesc, OnecatHcCombineDesc, OnecatHcNormDesc, OnecatStream,
+    P2pLlHandle, Session,
 };
 
 use crate::LinearWeight;
-use crate::blocks::require_comm;
 
 use super::linear::linear_forward_fast;
 use super::shared::Qwen4ExecView;
@@ -20,7 +17,7 @@ use super::types::HcWeights;
 
 impl Qwen4ExecView<'_> {
     #[inline]
-    fn fp16_inject_ptr(&self, hc: &HcWeights) -> Option<DevicePtr> {
+    pub(super) fn fp16_inject_ptr(&self, hc: &HcWeights) -> Option<DevicePtr> {
         let sh = self.shared;
         match &hc.inject {
             Some(LinearWeight::Fp16 { weight, n, k })
@@ -33,7 +30,7 @@ impl Qwen4ExecView<'_> {
     }
 
     #[inline]
-    fn fp16_up_ptr(&self, hc: &HcWeights, allow_h2560: bool) -> Option<DevicePtr> {
+    pub(super) fn fp16_up_ptr(&self, hc: &HcWeights, allow_h2560: bool) -> Option<DevicePtr> {
         let sh = self.shared;
         let ok = sh.hc_count == 4
             && ((sh.hidden_size == 2048 && sh.hc_lowrank == 256)
@@ -49,7 +46,24 @@ impl Qwen4ExecView<'_> {
     }
 
     #[inline]
-    fn hc_m8_packed_eligible(&self, hc: &HcWeights, num_tokens: i32) -> bool {
+    fn fp16_down_ptr(&self, hc: &HcWeights) -> Option<DevicePtr> {
+        let sh = self.shared;
+        match &hc.down {
+            LinearWeight::Fp16 { weight, n, k }
+                if sh.hidden_size == 2048
+                    && sh.hc_count == 4
+                    && sh.hc_lowrank == 256
+                    && *n == 256
+                    && *k == 8192 =>
+            {
+                Some(*weight)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn hc_m8_packed_eligible(&self, hc: &HcWeights, num_tokens: i32) -> bool {
         let sh = self.shared;
         self.allow_global_bss_decode_kernels()
             && num_tokens <= 8
@@ -61,7 +75,12 @@ impl Qwen4ExecView<'_> {
     }
 
     #[inline]
-    fn run_hc_norm_step(
+    pub(super) fn hc_unpacked_down_silu_eligible(&self, hc: &HcWeights, num_tokens: i32) -> bool {
+        num_tokens > 0 && num_tokens <= 8 && self.fp16_down_ptr(hc).is_some()
+    }
+
+    #[inline]
+    pub(super) fn run_hc_norm_step(
         &self,
         hc: &HcWeights,
         x_ptr: DevicePtr,
@@ -120,8 +139,9 @@ impl Qwen4ExecView<'_> {
         let sh = self.shared;
         if let Some(nhc) = next_hc {
             let m8_fuses_inj = !force_inj_kernel
-                && self.hc_m8_packed_eligible(nhc, num_tokens)
-                && nhc.m8_down_has_inj;
+                && ((self.hc_m8_packed_eligible(nhc, num_tokens) && nhc.m8_down_has_inj)
+                    || (self.hc_unpacked_down_silu_eligible(nhc, num_tokens)
+                        && self.fp16_inject_ptr(nhc).is_some()));
             let next_inj = if !m8_fuses_inj && sh.hc_count <= 32 {
                 self.fp16_inject_ptr(nhc)
             } else {
@@ -192,7 +212,7 @@ impl Qwen4ExecView<'_> {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn run_hc_down_silu(
+    pub(super) fn run_hc_down_silu(
         &self,
         sess: &Session,
         hc: &HcWeights,
@@ -225,7 +245,7 @@ impl Qwen4ExecView<'_> {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn run_hc_up_epilogue(
+    pub(super) fn run_hc_up_epilogue(
         &self,
         sess: &Session,
         hc: &HcWeights,
@@ -261,7 +281,7 @@ impl Qwen4ExecView<'_> {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn run_hc_inject_fallback(
+    pub(super) fn run_hc_inject_fallback(
         &self,
         sess: &Session,
         hc: &HcWeights,
@@ -303,7 +323,9 @@ impl Qwen4ExecView<'_> {
         let sc = self.scratch;
         let mut inj_done = inj_already_done;
         let m8_ok = self.hc_m8_packed_eligible(hc, num_tokens);
-        let m8_fuses_inj = m8_ok && hc.m8_down_has_inj;
+        let unpacked_down_ok = !m8_ok && self.hc_unpacked_down_silu_eligible(hc, num_tokens);
+        let m8_fuses_inj = (m8_ok && hc.m8_down_has_inj)
+            || (unpacked_down_ok && self.fp16_inject_ptr(hc).is_some());
         // 1. Per-stream GemmaRMSNorm (+ fused inject whenever m8_down does not fuse it):
         //    d_hyper -> d_hc_normed [T, HC*H]
         if !norm_already_done {
@@ -344,8 +366,32 @@ impl Qwen4ExecView<'_> {
             return Ok(());
         }
 
-        // Prefill / generic path: down-proj + SiLU(x / hc_count) + up-mix + optional inject.
-        self.run_hc_down_silu(sess, hc, num_tokens, ws_ptr, ws_bytes, stream)?;
+        // Zero-VRAM fused SM75 Tensor Core Split-K down + SiLU + inj for 1 <= M <= 8.
+        if unpacked_down_ok && let Some(w_down) = self.fp16_down_ptr(hc) {
+            let inj_w = if compute_inject && !inj_done {
+                self.fp16_inject_ptr(hc)
+            } else {
+                None
+            };
+            let do_inj = inj_w.is_some();
+            ops_hc::hc_down_silu_inj(
+                self.hc_normed().as_const(),
+                w_down,
+                inj_w.unwrap_or_else(DevicePtr::null),
+                DeviceMutPtr::from_buf(&sc.d_hc_lora),
+                if do_inj {
+                    self.hc_inj()
+                } else {
+                    DeviceMutPtr::null()
+                },
+                num_tokens,
+                stream,
+            )?;
+            inj_done |= do_inj;
+        } else {
+            // Prefill / generic path: down-proj + SiLU(x / hc_count) + up-mix + optional inject.
+            self.run_hc_down_silu(sess, hc, num_tokens, ws_ptr, ws_bytes, stream)?;
+        }
         if let Some(w_up) = self.fp16_up_ptr(hc, false) {
             ops_hc::hc_up_mix(
                 DevicePtr::from_buf(&sc.d_hc_lora),
@@ -498,279 +544,5 @@ impl Qwen4ExecView<'_> {
             num_tokens,
             stream,
         )
-    }
-
-    #[inline]
-    pub(super) fn all_reduce_and_hc_combine_from(
-        &self,
-        comm: Option<&Comm>,
-        src_ptr: DevicePtr,
-        next_hc: Option<&HcWeights>,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<(bool, bool)> {
-        let sh = self.shared;
-        let reduced_ptr = if sh.tp_size > 1 {
-            ops_comm::all_reduce(
-                require_comm(comm, "HC all_reduce_and_hc_combine")?,
-                src_ptr,
-                self.hidden(),
-                (num_tokens as usize) * (sh.hidden_size as usize),
-                OnecatDtype::ONECAT_DTYPE_FP16,
-                stream,
-            )?;
-            self.hidden().as_const()
-        } else {
-            src_ptr
-        };
-        self.run_hc_combine_step(
-            self.hyper().as_const(),
-            self.hyper(),
-            reduced_ptr,
-            next_hc,
-            num_tokens,
-            false,
-            stream,
-        )
-    }
-
-    /// Lazily initializes the lockless 4-GPU NVLink P2P HyperConnection prefill peer pool
-    /// (called in lockstep by all 4 TP ranks on first eligible SP-HC prefill).
-    pub(super) fn ensure_hc_peer_pool(
-        &self,
-        sess: &Session,
-        comm: &Comm,
-        stream: OnecatStream,
-    ) -> Option<&HcPeerPool> {
-        if !matches!(self.shared.hidden_size, 2048 | 2560) {
-            return None;
-        }
-        self.hc_peer_pool
-            .get_or_init(|| {
-                let max_rows = self.max_step_tokens.min(8192) as i32;
-                HcPeerPool::try_create(sess, comm, max_rows, self.shared.hidden_size, stream)
-                    .ok()
-                    .flatten()
-            })
-            .as_ref()
-    }
-
-    /// TP4 Sequence-Parallel HyperConnection mix for prefill (general `H % 8 == 0`, `HC = 4`):
-    /// each rank operates only on its local `[sp_my_rows, hyper_dim]` slice of `d_hyper`.
-    /// For `H=2048, LORA=256` with `hc_peer`, uses zero-local-copy NVLink P2P `hc_up_all4_gate_mix`
-    /// + 3-peer RX pull; for other shapes (e.g. Flash-Next 48L `H=2560, LORA=320`), runs `hc.up`
-    /// + `hc_mix_epilogue_fp16` + in-place NVLink P2P `all_gather` on `d_hidden`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn hc_mix_sp_tp4(
-        &self,
-        sess: &Session,
-        comm: &Comm,
-        hc_peer: Option<&HcPeerPool>,
-        hc: &HcWeights,
-        num_tokens: i32,
-        sp_row_start: usize,
-        sp_my_rows: i32,
-        sp_lt: usize,
-        compute_inject: bool,
-        norm_already_done: bool,
-        inj_already_done: bool,
-        write_to_d_hidden: bool,
-        ws_ptr: DeviceMutPtr,
-        ws_bytes: usize,
-        stream: OnecatStream,
-    ) -> Result<DevicePtr> {
-        let sh = self.shared;
-        let sc = self.scratch;
-        let h = sh.hidden_size as usize;
-        let hyper_bytes = (sh.hyper_dim as usize) * 2;
-        let mut inj_done = inj_already_done;
-        let hyper_slice = self.hyper().as_const().byte_add(sp_row_start * hyper_bytes);
-        if !norm_already_done {
-            inj_done |= self.run_hc_norm_step(
-                hc,
-                hyper_slice,
-                sp_my_rows,
-                compute_inject && !inj_done,
-                stream,
-            )?;
-        }
-        self.run_hc_down_silu(sess, hc, sp_my_rows, ws_ptr, ws_bytes, stream)?;
-        if compute_inject && !inj_done {
-            self.run_hc_inject_fallback(sess, hc, sp_my_rows, ws_ptr, ws_bytes, stream)?;
-        }
-        if let (Some(peer), Some(w_up)) = (hc_peer, self.fp16_up_ptr(hc, true)) {
-            let out_hidden = if write_to_d_hidden {
-                self.hidden().as_mut_ptr()
-            } else {
-                std::ptr::null_mut()
-            };
-            return peer.up_mix_allgather(
-                &OnecatHcPeerUpMixDesc {
-                    x_normed: self.hc_normed().as_ptr(),
-                    lora: sc.d_hc_lora.as_ptr(),
-                    w_up: w_up.as_ptr(),
-                    out_hidden,
-                    stride_rows: sp_lt as i32,
-                    local_rows: sp_my_rows,
-                    out_rows: num_tokens,
-                },
-                stream,
-            );
-        }
-        if let Some(w_up) = self.fp16_up_ptr(hc, false) {
-            ops_hc::hc_up_mix(
-                DevicePtr::from_buf(&sc.d_hc_lora),
-                w_up,
-                self.hc_normed().as_const(),
-                DeviceMutPtr::from_buf(&sc.d_hc_gate_logits),
-                sp_my_rows,
-                stream,
-            )?;
-            ops_comm::all_gather(
-                comm,
-                DevicePtr::from_buf(&sc.d_hc_gate_logits),
-                self.hidden(),
-                sp_lt * h,
-                OnecatDtype::ONECAT_DTYPE_FP16,
-                stream,
-            )?;
-            return Ok(self.hidden().as_const());
-        }
-        let hidden_off = sp_row_start * h * 2;
-        self.run_hc_up_epilogue(
-            sess,
-            hc,
-            self.hidden().byte_add(hidden_off),
-            sp_my_rows,
-            ws_ptr,
-            ws_bytes,
-            stream,
-        )?;
-        ops_comm::all_gather(
-            comm,
-            self.hidden().as_const().byte_add(hidden_off),
-            self.hidden(),
-            sp_lt * h,
-            OnecatDtype::ONECAT_DTYPE_FP16,
-            stream,
-        )?;
-        Ok(self.hidden().as_const())
-    }
-
-    /// TP4 Sequence-Parallel ReduceScatter/AllReduce + local-slice HC combine (+ fused RMSNorm + inject).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn all_reduce_and_hc_combine_sp_tp4(
-        &self,
-        comm: &Comm,
-        hc_peer: Option<&HcPeerPool>,
-        src_ptr: DevicePtr,
-        skip_stage: bool,
-        next_hc: Option<&HcWeights>,
-        num_tokens: i32,
-        sp_row_start: usize,
-        sp_my_rows: i32,
-        sp_lt: usize,
-        stream: OnecatStream,
-    ) -> Result<(bool, bool)> {
-        let sh = self.shared;
-        let h = sh.hidden_size as usize;
-        let hyper_off = sp_row_start * (sh.hyper_dim as usize) * 2;
-        let hyper_in = self.hyper().as_const().byte_add(hyper_off);
-        let hyper_out = self.hyper().byte_add(hyper_off);
-        if let Some(peer) = hc_peer {
-            let (norm_w, out_normed, per_branch_weight, norm_done) = match next_hc {
-                Some(nhc) => (
-                    nhc.hc_norm.as_ptr(),
-                    self.hc_normed().as_mut_ptr(),
-                    nhc.per_branch_norm,
-                    true,
-                ),
-                None => (std::ptr::null(), std::ptr::null_mut(), false, false),
-            };
-            let (next_w_inj, out_next_inj, inj_done) =
-                match next_hc.and_then(|nhc| self.fp16_inject_ptr(nhc)) {
-                    Some(w) => (w.as_ptr(), self.hc_inj().as_mut_ptr(), true),
-                    None => (std::ptr::null(), std::ptr::null_mut(), false),
-                };
-            peer.reduce_combine_norm(
-                &OnecatHcPeerReduceDesc {
-                    first: if skip_stage {
-                        std::ptr::null()
-                    } else {
-                        src_ptr.as_ptr()
-                    },
-                    second: std::ptr::null(),
-                    x_residual: hyper_in.as_ptr(),
-                    inj_logits: self.hc_inj().as_ptr(),
-                    norm_w,
-                    next_w_inj,
-                    out_hyper: hyper_out.as_mut_ptr(),
-                    out_normed,
-                    out_next_inj,
-                    valid_rows: num_tokens,
-                    stride_rows: sp_lt as i32,
-                    local_rows: sp_my_rows,
-                    eps: sh.rms_eps,
-                    per_branch_weight,
-                    skip_stage,
-                    pre_scaled8: false,
-                },
-                stream,
-            )?;
-            return Ok((norm_done, inj_done));
-        }
-        ops_comm::all_reduce(
-            comm,
-            src_ptr,
-            self.hidden(),
-            (num_tokens as usize) * h,
-            OnecatDtype::ONECAT_DTYPE_FP16,
-            stream,
-        )?;
-        let blk_slice = self.hidden().as_const().byte_add(sp_row_start * h * 2);
-        self.run_hc_combine_step(
-            hyper_in, hyper_out, blk_slice, next_hc, sp_my_rows, true, stream,
-        )
-    }
-
-    pub(super) fn all_reduce_add_rms_norm(
-        &self,
-        comm: Option<&Comm>,
-        norm_weight: DevicePtr,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let sh = self.shared;
-        if sh.tp_size > 1 {
-            ops_comm::all_reduce_rms_norm_fp16(
-                require_comm(comm, "all_reduce_add_rms_norm")?,
-                &OnecatCommRmsNormDesc {
-                    hidden_inout: self.hidden().as_mut_ptr(),
-                    residual_inout: self.residual().as_mut_ptr(),
-                    norm_weight: norm_weight.as_ptr(),
-                    num_tokens,
-                    hidden_size: sh.hidden_size,
-                    eps: sh.rms_eps,
-                    gemma_style: sh.gemma_rms_norm,
-                    ..Default::default()
-                },
-                stream,
-            )?;
-        } else {
-            ops_hc::fused_add_rms_norm_fp16(
-                &OnecatRmsNormDesc {
-                    hidden_inout: self.hidden().as_mut_ptr(),
-                    residual_inout: self.residual().as_mut_ptr(),
-                    weight: norm_weight.as_ptr(),
-                    num_tokens,
-                    hidden_size: sh.hidden_size,
-                    eps: sh.rms_eps,
-                    gemma_style: sh.gemma_rms_norm,
-                    ..Default::default()
-                },
-                stream,
-            )?;
-        }
-        Ok(())
     }
 }

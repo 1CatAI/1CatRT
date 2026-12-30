@@ -416,11 +416,7 @@ impl ModelConfig {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         let decoder_sparse_step = get_usize(text, "decoder_sparse_step", 1);
-        let dcp_enabled = text
-            .get("dcp_enabled")
-            .or_else(|| root.get("dcp_enabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        let dcp_enabled = crate::config::resolve_dcp_enabled(text, root);
 
         let mut mtp_num_hidden_layers = text
             .get("mtp_num_hidden_layers")
