@@ -627,6 +627,16 @@ impl GlmStageScratchBytes {
     /// Where the buffers sit: those of different phases, and of one phase when their steps do not
     /// meet, share memory.
     pub fn layout(&self) -> GlmStageScratchLayout {
+        self.layout_of(true)
+    }
+
+    /// The same buffers, none of them sharing memory with another: the card tests read what a block
+    /// left behind in them, which the shared layout lets a later phase overwrite.
+    pub fn layout_disjoint(&self) -> GlmStageScratchLayout {
+        self.layout_of(false)
+    }
+
+    fn layout_of(&self, share: bool) -> GlmStageScratchLayout {
         let mut persistent = PersistentScratch::new();
         let streams = persistent.place("streams", self.streams);
         let hc = self
@@ -639,7 +649,7 @@ impl GlmStageScratchBytes {
             .vision
             .place_persistent(&mut |name, bytes| persistent.place(name, bytes));
         let mut phased = persistent.into_phases();
-        let by_name = place_packed(&mut phased, phase_requests(self, vision_persistent));
+        let by_name = place_packed(&mut phased, phase_requests(self, vision_persistent), share);
         let PhaseSlots {
             kda,
             mla,
