@@ -3,6 +3,8 @@
 // 1CatRT — Hy4 / Hy4.1-Flash DFly2.1 Speculative Drafter Weights & State.
 // Zero unsafe. Zero production `.unwrap()/.expect()`.
 
+use std::collections::HashSet;
+
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DevicePtr, OnecatStream, Session};
@@ -90,6 +92,9 @@ pub(super) struct Hy4DflyState {
     // Engram history snapshot taken before Target Verify for exact rollback on partial accept
     pub(super) engram_snap: Vec<Vec<(usize, [i32; 2])>>,
     pub(super) verify_tokens_snap: Vec<Vec<i32>>,
+    pub(super) graph_seen: HashSet<u64>,
+    pub(super) graph_failed: HashSet<u64>,
+    pub(super) p2p_primed: bool,
 }
 
 fn opt_ptr(arena: &WeightArena, name: &str) -> Option<DevicePtr> {
@@ -258,6 +263,9 @@ impl Hy4DflyState {
             d_drafts_sm: sess.alloc_zeroed(max_bw * 4, stream)?,
             engram_snap: Vec::new(),
             verify_tokens_snap: Vec::new(),
+            graph_seen: HashSet::new(),
+            graph_failed: HashSet::new(),
+            p2p_primed: false,
         }))
     }
 }

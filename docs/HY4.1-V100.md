@@ -115,16 +115,17 @@ Measured on `Hy4.1-Flash-Uncensored v5` (identical architecture, weight layout, 
 
 | Concurrency | Prompt Len | TP4 TTFT (ms) | TP4 Prefill (tok/s) | TP4 Decode (tok/s) | TP8 TTFT (ms) | TP8 Prefill (tok/s) | TP8 Decode (tok/s) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| C1 | `1,024` | `544.3` | `1,881.5` | `168.8` (`33.5 ms/rd`, AL `5.67`) | **`438.3`** | **`2,336.4`** | `166.6` (`30.1 ms/rd`, AL `5.08`) |
-| C1 | `4,096` | `2,656.0` | `1,542.2` | `200.8` (`38.4 ms/rd`, AL `7.73`) | **`1,995.9`** | **`2,052.2`** | **`222.4`** (`34.6 ms/rd`, AL `7.73`) |
-| C1 | `8,192` | `5,605.9` | `1,461.3` | `191.2` (`41.6 ms/rd`, AL `7.97`) | **`4,188.1`** | **`1,956.0`** | **`210.4`** (`37.8 ms/rd`, AL `7.97`) |
-| C1 | `16,384` | `11,890.6` | `1,377.9` | `160.3` (`48.1 ms/rd`, AL `7.73`) | **`8,992.4`** | **`1,822.0`** | **`175.9`** (`43.8 ms/rd`, AL `7.73`) |
-| C1 | `32,768` | `26,154.0` | `1,252.9` | `125.4` (`61.5 ms/rd`, AL `7.73`) | **`20,238.5`** | **`1,619.1`** | **`137.2`** (`56.2 ms/rd`, AL `7.73`) |
-| C4 | `4×1,024` | `1,840.4` | `2,225.6` | `420.1` (`466.7` steady, `53.4 ms/rd`) | **`1,321.9`** | **`3,098.5`** | **`470.6`** (**`557.3`** steady, `41.3 ms/rd`) |
-| C4 | `4×4,096` | `11,742.0` | `1,395.3` | `92.2` (`500.8` steady, `63.4 ms/rd`) | **`8,558.0`** | **`1,914.5`** | **`164.0`** (**`637.7`** steady, `49.9 ms/rd`) |
-| C8 | `8×1,024` | `4,739.1` | `1,728.6` | `256.5` (`507.9` steady, `90.3 ms/rd`) | **`2,600.8`** | **`3,149.8`** | **`595.8`** (**`683.1`** steady, `74.8 ms/rd`) |
+| C1 | `1,024` | `331.0` | `3,093.6` | `242.6` (`25.8 ms/rd` p50, AL `6.35`) | **`276.9`** | **`3,698.8`** | **`327.6`** (`22.0 ms/rd` p50, AL `7.29`) |
+| C1 | `4,096` | `1,557.3` | `2,630.1` | `236.9` (`28.6 ms/rd` p50, AL `7.29`) | **`1,241.4`** | **`3,299.5`** | **`260.1`** (`25.0 ms/rd` p50, AL `7.73`) |
+| C1 | `8,192` | `3,257.9` | `2,514.5` | `248.8` (`29.8 ms/rd` p50, AL `7.97`) | **`2,605.7`** | **`3,143.9`** | **`273.7`** (`26.0 ms/rd` p50, AL `7.97`) |
+| C1 | `16,384` | `6,943.4` | `2,359.7` | `219.4` (`32.1 ms/rd` p50, AL `7.73`) | **`5,619.7`** | **`2,915.5`** | **`248.8`** (`27.9 ms/rd` p50, AL `7.73`) |
+| C1 | `32,768` | `15,402.1` | `2,127.5` | `193.4` (`36.5 ms/rd` p50, AL `7.73`) | **`12,748.1`** | **`2,570.4`** | **`213.4`** (`32.1 ms/rd` p50, AL `7.73`) |
+| C4 | `4×1,024` | `1,254.8` | `3,264.4` | `415.9` (`451.7` steady, `53.4 ms/rd`) | **`944.3`** | **`4,337.4`** | **`374.2`** (**`511.7`** steady, `42.8 ms/rd`) |
+| C4 | `4×4,096` | `6,822.5` | `2,401.5` | `140.9` (`493.0` steady, `63.4 ms/rd`) | **`5,451.5`** | **`3,005.4`** | **`204.6`** (**`617.5`** steady, `51.6 ms/rd`) |
+| C8 | `8×1,024` | `2,736.5` | `2,993.6` | `263.9` (`489.1` steady, `82.1 ms/rd`) | **`1,852.3`** | **`4,422.6`** | **`456.5`** (**`750.0`** steady, `61.9 ms/rd`) |
 
-- **Resident KV Capacity (`fp8_ds_mla`, `--gpu-memory-util 0.96`)**: TP4 **`265,312` tokens** (`max_conc=4`, warm boot `27.4s`), TP8 **`1,457,264` tokens** (`max_conc=4`, warm boot `31.0s`) / **`1,382,624` tokens** (`max_conc=8`).
+- **SM70 V100 Optimizations**: Token- and head-tiled WMMA (`16×16×16` FP16×FP16→FP32) latent-576 MLA prefill (`fp16` & `fp8_ds_mla`, `num_tokens >= 128`, `0B` spill), 64-stripe parallel compressed-indexer pool + 64-group/CTA scorer + exact 4-pass 8-bit radix Top-K select, 512-thread SMEM-cached `ihc_pre` + multi-CTA `uint4` `ihc_post`, grouped HMMA MoE verify (`M >= 6`) with deterministic slot-reduce epilogue (zero FP32 `atomicAdd` jitter for `M <= 64`), DFly2.1 Draft + 42-layer Verify CUDA Graph capture/replay, 1-hop NVLink `p2p_ll_top1x` logit-correction argmax, lossless QPN4/QPN8 LM-head certification, and 4-thread parallel Engram host staging.
+- **Resident KV Capacity (`fp8_ds_mla`, `--gpu-memory-util 0.96`)**: TP4 **`111,952`–`181,120` tokens** (`max_conc=4`–`8`, warm boot `30.2s`), TP8 **`1,151,792` tokens** (`max_conc=16`, full `1M` native context + `96` prefix state slots, warm boot `30.7s`). Note: on TP4, pass `--max-concurrency 4` (or `8`) so `effective_max_context` stays at `71K–105K` instead of clamping to `25K` at default `max_concurrency=16`.
 
 ### L2 Baseline Reference — `Hy4.1-flash-W4A16-AWQ` TP4 FP16 KV (`1,024`-tok prompt, `--gpu-memory-util 0.96`)
 

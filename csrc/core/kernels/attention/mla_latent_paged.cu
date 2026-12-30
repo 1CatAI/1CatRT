@@ -12,6 +12,7 @@
 
 #include "onecat/ops_attention_mla.h"
 #include "runtime/internal.hpp"
+#include "kernels/attention/mla_latent_paged_hmma.cuh"
 
 namespace {
 
@@ -1160,8 +1161,15 @@ extern "C" OnecatStatus onecat_attn_mla_latent_fp16(
 
   const int32_t head_groups = (desc->num_q_heads + 7) / 8;
   int32_t num_splits = 1;
-  if (desc->workspace != nullptr && desc->num_tokens <= 32) {
-    int32_t target = (desc->num_tokens <= 4) ? 16 : ((desc->num_tokens <= 16) ? 8 : 4);
+  if (desc->workspace != nullptr && desc->num_tokens <= 64) {
+    int32_t target = (desc->num_tokens <= 4)
+                         ? 16
+                         : ((desc->num_tokens <= 16)
+                                ? 8
+                                : ((desc->num_tokens <= 32) ? 4 : 2));
+    if (desc->window_size == 0 && desc->num_tokens <= 8 && head_groups <= 2) {
+      target = (desc->topk == 0) ? 32 : 16;
+    }
     const size_t per_split_bytes =
         static_cast<size_t>(desc->num_tokens) * desc->num_q_heads * (2 + 512) * sizeof(float);
     while (target > 1 && static_cast<size_t>(target) * per_split_bytes > desc->workspace_bytes) {
@@ -1182,6 +1190,14 @@ extern "C" OnecatStatus onecat_attn_mla_latent_fp16(
   }
 
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  if (desc->extra_kv_fp16 == nullptr && desc->extra_kv_width == 0 && desc->num_tokens >= 128) {
+    return onecat::mla_hmma::launch_prefill_hmma<false>(
+        static_cast<const __half*>(desc->q_fp16), desc->kv_cache_fp16, desc->block_table,
+        desc->token_to_seq, desc->positions, desc->topk_indices, desc->attn_sink_fp32,
+        static_cast<__half*>(desc->out_fp16), desc->num_tokens, desc->num_q_heads,
+        desc->max_blocks_per_seq, desc->block_size, desc->window_size, desc->topk,
+        desc->softmax_scale, cu_stream);
+  }
   const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
                   static_cast<unsigned int>(head_groups),
                   static_cast<unsigned int>(num_splits));
@@ -1270,8 +1286,15 @@ extern "C" OnecatStatus onecat_attn_mla_latent_i8(
 
   const int32_t head_groups = (desc->num_q_heads + 7) / 8;
   int32_t num_splits = 1;
-  if (desc->workspace != nullptr && desc->num_tokens <= 32) {
-    int32_t target = (desc->num_tokens <= 4) ? 16 : ((desc->num_tokens <= 16) ? 8 : 4);
+  if (desc->workspace != nullptr && desc->num_tokens <= 64) {
+    int32_t target = (desc->num_tokens <= 4)
+                         ? 16
+                         : ((desc->num_tokens <= 16)
+                                ? 8
+                                : ((desc->num_tokens <= 32) ? 4 : 2));
+    if (desc->window_size == 0 && desc->num_tokens <= 8 && head_groups <= 2) {
+      target = (desc->topk == 0) ? 32 : 16;
+    }
     const size_t per_split_bytes =
         static_cast<size_t>(desc->num_tokens) * desc->num_q_heads * (2 + 512) * sizeof(float);
     while (target > 1 && static_cast<size_t>(target) * per_split_bytes > desc->workspace_bytes) {
@@ -1378,8 +1401,15 @@ extern "C" OnecatStatus onecat_attn_mla_latent_fp8_ds(
 
   const int32_t head_groups = (desc->num_q_heads + 7) / 8;
   int32_t num_splits = 1;
-  if (desc->workspace != nullptr && desc->num_tokens <= 32) {
-    int32_t target = (desc->num_tokens <= 4) ? 16 : ((desc->num_tokens <= 16) ? 8 : 4);
+  if (desc->workspace != nullptr && desc->num_tokens <= 64) {
+    int32_t target = (desc->num_tokens <= 4)
+                         ? 16
+                         : ((desc->num_tokens <= 16)
+                                ? 8
+                                : ((desc->num_tokens <= 32) ? 4 : 2));
+    if (desc->window_size == 0 && desc->num_tokens <= 8 && head_groups <= 2) {
+      target = (desc->topk == 0) ? 32 : 16;
+    }
     const size_t per_split_bytes =
         static_cast<size_t>(desc->num_tokens) * desc->num_q_heads * (2 + 512) * sizeof(float);
     while (target > 1 && static_cast<size_t>(target) * per_split_bytes > desc->workspace_bytes) {
@@ -1400,6 +1430,14 @@ extern "C" OnecatStatus onecat_attn_mla_latent_fp8_ds(
   }
 
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  if (desc->extra_kv_fp16 == nullptr && desc->extra_kv_width == 0 && desc->num_tokens >= 128) {
+    return onecat::mla_hmma::launch_prefill_hmma<true>(
+        static_cast<const __half*>(desc->q_fp16), desc->kv_cache_fp8_ds, desc->block_table,
+        desc->token_to_seq, desc->positions, desc->topk_indices, desc->attn_sink_fp32,
+        static_cast<__half*>(desc->out_fp16), desc->num_tokens, desc->num_q_heads,
+        desc->max_blocks_per_seq, desc->block_size, desc->window_size, desc->topk,
+        desc->softmax_scale, cu_stream);
+  }
   const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
                   static_cast<unsigned int>(head_groups),
                   static_cast<unsigned int>(num_splits));

@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use anyhow::{Result, bail};
-use onecat_ops::{DeviceMutPtr, OnecatStream, PinnedBuf, Session};
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, OnecatStream, PinnedBuf};
 use onecat_plan::{Hy4EngramLayerSpec, Hy4FlashConfig};
 use onecat_weights::{SafetensorsSource, WeightSource};
 
@@ -283,21 +283,10 @@ impl Hy4EngramChannel {
 
     /// Computes exact rolling n-gram hashes for `input`, gathers local FP8 rows + BF16 scales
     /// into pinned host staging, updates per-slot lookback history, and enqueues async H2D.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare_step_and_upload(
-        &mut self,
-        _sess: &Session,
-        input: &StepInput,
-        padded_tokens: usize,
-        d_raw: DeviceMutPtr,
-        d_scales: DeviceMutPtr,
-        d_owned: DeviceMutPtr,
-        d_valid: DeviceMutPtr,
-        stream: OnecatStream,
-    ) -> Result<()> {
+    pub(super) fn prepare_step_host(&mut self, input: &StepInput, padded_tokens: usize) -> usize {
         let num_tokens = padded_tokens.max(input.num_tokens.max(0) as usize);
         if num_tokens == 0 {
-            return Ok(());
+            return 0;
         }
         let pad_id = self.pad_token_id;
         let pad_mapped = self.token_map.get(pad_id as usize).copied().unwrap_or(0) as i64;
@@ -403,8 +392,23 @@ impl Hy4EngramChannel {
             }
         }
 
-        // Async H2D into device staging buffers
-        let rows = num_tokens * lh;
+        num_tokens
+    }
+
+    pub(super) fn upload_prepared(
+        &self,
+        num_tokens: usize,
+        d_raw: DeviceMutPtr,
+        d_scales: DeviceMutPtr,
+        d_owned: DeviceMutPtr,
+        d_valid: DeviceMutPtr,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if num_tokens == 0 {
+            return Ok(());
+        }
+        let rows = num_tokens * self.local_heads;
+        let hd = self.head_dim;
         onecat_ops::mem::memcpy_h2d_raw_bytes(d_raw, &self.h_raw.as_slice()[..rows * hd], stream)?;
         onecat_ops::mem::memcpy_h2d_raw_bytes(
             d_scales,
@@ -466,20 +470,14 @@ impl Hy4EngramChannel {
         self.slot_history[slot_idx] = h;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare_verify_and_upload(
+    pub(super) fn prepare_verify_host(
         &mut self,
         slots: &[usize],
         seq_tokens: &[Vec<i32>],
-        d_raw: DeviceMutPtr,
-        d_scales: DeviceMutPtr,
-        d_owned: DeviceMutPtr,
-        d_valid: DeviceMutPtr,
-        stream: OnecatStream,
-    ) -> Result<()> {
+    ) -> usize {
         let total: usize = seq_tokens.iter().map(Vec::len).sum();
         if total == 0 {
-            return Ok(());
+            return 0;
         }
         let pad_id = self.pad_token_id;
         let pad_mapped = self.token_map.get(pad_id as usize).copied().unwrap_or(0) as i64;
@@ -545,17 +543,92 @@ impl Hy4EngramChannel {
             }
             t_cur += toks.len();
         }
-        let rows = total * lh;
-        onecat_ops::mem::memcpy_h2d_raw_bytes(d_raw, &self.h_raw.as_slice()[..rows * hd], stream)?;
-        onecat_ops::mem::memcpy_h2d_raw_bytes(
-            d_scales,
-            &self.h_scales.as_slice()[..rows * 2],
+        total
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_engram_step_parallel(
+    channels: &mut [Hy4EngramChannel],
+    input: &StepInput,
+    padded_tokens: usize,
+    d_raw: &[DeviceBuffer],
+    d_scales: &[DeviceBuffer],
+    d_owned: &[DeviceBuffer],
+    d_valid: &[DeviceBuffer],
+    stream: OnecatStream,
+) -> Result<()> {
+    let num_tokens = padded_tokens.max(input.num_tokens.max(0) as usize);
+    if channels.is_empty() || num_tokens == 0 {
+        return Ok(());
+    }
+    if channels.len() > 1 {
+        std::thread::scope(|scope| {
+            for ch in channels.iter_mut() {
+                scope.spawn(move || {
+                    let _ = ch.prepare_step_host(input, padded_tokens);
+                });
+            }
+        });
+    } else {
+        channels[0].prepare_step_host(input, padded_tokens);
+    }
+    for (i, ch) in channels.iter().enumerate() {
+        ch.upload_prepared(
+            num_tokens,
+            DeviceMutPtr::from_buf(&d_raw[i]),
+            DeviceMutPtr::from_buf(&d_scales[i]),
+            DeviceMutPtr::from_buf(&d_owned[i]),
+            DeviceMutPtr::from_buf(&d_valid[i]),
             stream,
         )?;
-        onecat_ops::mem::memcpy_h2d_raw_bytes(d_owned, &self.h_owned.as_slice()[..rows], stream)?;
-        onecat_ops::mem::memcpy_h2d_raw_bytes(d_valid, &self.h_valid.as_slice()[..total], stream)?;
-        Ok(())
     }
+    Ok(())
+}
+
+pub(super) type EngramChannelSnap = Vec<(usize, [i32; 2])>;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_engram_verify_parallel(
+    channels: &mut [Hy4EngramChannel],
+    slots: &[usize],
+    seq_tokens: &[Vec<i32>],
+    d_raw: &[DeviceBuffer],
+    d_scales: &[DeviceBuffer],
+    d_owned: &[DeviceBuffer],
+    d_valid: &[DeviceBuffer],
+    stream: OnecatStream,
+) -> Result<Vec<EngramChannelSnap>> {
+    let mut snaps = Vec::with_capacity(channels.len());
+    for ch in channels.iter() {
+        snaps.push(ch.snapshot_slots(slots));
+    }
+    let total: usize = seq_tokens.iter().map(Vec::len).sum();
+    if channels.is_empty() || total == 0 {
+        return Ok(snaps);
+    }
+    if channels.len() > 1 {
+        std::thread::scope(|scope| {
+            for ch in channels.iter_mut() {
+                scope.spawn(move || {
+                    let _ = ch.prepare_verify_host(slots, seq_tokens);
+                });
+            }
+        });
+    } else {
+        channels[0].prepare_verify_host(slots, seq_tokens);
+    }
+    for (i, ch) in channels.iter().enumerate() {
+        ch.upload_prepared(
+            total,
+            DeviceMutPtr::from_buf(&d_raw[i]),
+            DeviceMutPtr::from_buf(&d_scales[i]),
+            DeviceMutPtr::from_buf(&d_owned[i]),
+            DeviceMutPtr::from_buf(&d_valid[i]),
+            stream,
+        )?;
+    }
+    Ok(snaps)
 }
 
 #[cfg(test)]

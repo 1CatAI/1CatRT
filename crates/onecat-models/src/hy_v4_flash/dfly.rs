@@ -6,21 +6,25 @@
 use std::ptr;
 
 use anyhow::{Result, bail};
-use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::lm_head as ops_lm_head;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatChannelGateAddDesc, OnecatDtype,
-    OnecatGemmFp16Desc, OnecatRmsNormDesc, OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatChannelGateAddDesc, OnecatGemmFp16Desc,
+    OnecatRmsNormDesc, OnecatStream, Session,
 };
 
-use crate::blocks::{SpecRoundHelpers, finish_ngram_verify_lm_head, require_comm};
+use crate::blocks::SpecRoundHelpers;
 use crate::{MtpRoundInput, MtpSyncInput, StepInput};
 
 use super::HyV4FlashRank;
+use super::dfly_graph::{
+    dfly_reduce_argmax, draft_graph_key, run_or_capture_graph, upload_dfly_block_table,
+    verify_graph_key, verify_indexer_bucket,
+};
+use super::engram::stage_engram_verify_parallel;
 use super::mlp_moe::gemm_fp16_simple;
 
 impl HyV4FlashRank {
@@ -68,13 +72,13 @@ impl HyV4FlashRank {
         &mut self,
         sess: &Session,
         comm: Option<&Comm>,
-        _graph_cache: &GraphCache,
+        graph_cache: &GraphCache,
         round: &MtpRoundInput,
         _bucket_size: Option<usize>,
         stream: OnecatStream,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
-        let (max_k, max_b) = match self.dfly.as_ref() {
-            Some(d) => (d.steps, d.max_batch),
+        let (max_k, max_b, p2p_primed) = match self.dfly.as_ref() {
+            Some(d) => (d.steps, d.max_batch, d.p2p_primed),
             None => bail!("Hy4 DFly2.1 drafter not active"),
         };
         let actual_b = round.num_seqs as usize;
@@ -86,16 +90,45 @@ impl HyV4FlashRank {
             );
         }
 
-        // 1. Upload shared block_table for DFly attention reading backbone KV caches.
+        // Prime 1-hop P2P-LL top1x handle once before any CUDA Graph capture.
+        if !p2p_primed {
+            let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
+            if let Some(ref mut d) = self.dfly {
+                d.p2p_primed = true;
+            }
+        }
+        let can_graph = self.enable_cudagraph && comm.is_none_or(|c| c.is_local_p2p());
         let bt_stride = round.max_blocks_per_seq as usize;
-        self.step_io
-            .d_block_table
-            .copy_from_host_slice(&round.block_table[..actual_b * bt_stride], stream)?;
+        let dfly_bt_stride = if can_graph {
+            self.step_io.max_blocks_per_seq_cap
+        } else {
+            bt_stride.max(1)
+        };
+
+        // 1. Upload shared block_table for DFly attention reading backbone KV caches.
+        upload_dfly_block_table(
+            &self.step_io.d_block_table,
+            &round.block_table,
+            actual_b,
+            bt_stride,
+            dfly_bt_stride,
+            stream,
+        )?;
 
         // 2. Run DFly2.1 parallel-block proposal (`B * k` tokens -> `drafts [B * k]`).
-        let drafts = self.run_dfly_proposal(sess, comm, round, actual_b, k, stream)?;
+        let drafts = self.run_dfly_proposal(
+            sess,
+            comm,
+            graph_cache,
+            round,
+            actual_b,
+            k,
+            dfly_bt_stride,
+            can_graph,
+            stream,
+        )?;
 
-        // 3. Snapshot Engram lookback tails before Target Verify, then stage Verify N-grams.
+        // 3. Snapshot Engram lookback tails before Target Verify, then stage Verify N-grams in parallel.
         let verify_total = actual_b * k1;
         let mut verify_seq_toks = Vec::with_capacity(actual_b);
         let mut verify_slots = Vec::with_capacity(actual_b);
@@ -113,31 +146,27 @@ impl HyV4FlashRank {
                 .unwrap_or(b as i32) as usize;
             verify_slots.push(slot);
         }
-        let mut engram_snap = Vec::with_capacity(self.engram_channels.len());
-        for (c_idx, ch) in self.engram_channels.iter_mut().enumerate() {
-            let snap = ch.snapshot_slots(&verify_slots);
-            engram_snap.push(snap);
-            ch.prepare_verify_and_upload(
-                &verify_slots,
-                &verify_seq_toks,
-                DeviceMutPtr::from_buf(&self.engram_d_raw[c_idx]),
-                DeviceMutPtr::from_buf(&self.engram_d_scales[c_idx]),
-                DeviceMutPtr::from_buf(&self.engram_d_owned[c_idx]),
-                DeviceMutPtr::from_buf(&self.engram_d_valid[c_idx]),
-                stream,
-            )?;
-        }
+        let engram_snap = stage_engram_verify_parallel(
+            &mut self.engram_channels,
+            &verify_slots,
+            &verify_seq_toks,
+            &self.engram_d_raw,
+            &self.engram_d_scales,
+            &self.engram_d_owned,
+            &self.engram_d_valid,
+            stream,
+        )?;
         if let Some(ref mut dfly) = self.dfly {
             dfly.engram_snap = engram_snap;
             dfly.verify_tokens_snap = verify_seq_toks;
         }
 
-        // 4. Backbone Target Verify over `[last_accepted, draft_0..draft_{k-1}]` (`actual_b * (k+1)`).
-        let (dst_stride, eff_max_kv_len) = self.step_io.upload_mtp_verify_round(
+        // 4. Stage Verify metadata + SWA ring, then run 42-Layer Verify + LM Head (CUDA Graph).
+        let (dst_stride, _) = self.step_io.upload_mtp_verify_round(
             round,
             &drafts,
             actual_b,
-            false,
+            can_graph,
             self.dummy_kv_block,
             self.block_size,
             self.dummy_state_slot,
@@ -147,29 +176,94 @@ impl HyV4FlashRank {
         if let Some(ref mut swa) = self.swa_ring {
             swa.stage_mtp_verify_k1(round, actual_b, k1, dst_stride, stream)?;
         }
-        self.forward_backbone_to_hidden(
-            sess,
-            comm,
-            actual_b as i32,
-            verify_total as i32,
-            eff_max_kv_len,
-            dst_stride as i32,
-            false,
-            stream,
-        )?;
 
-        // 5. Target Verify LM Head (greedy argmax or full materialized logits for stochastic).
-        finish_ngram_verify_lm_head(
-            sess,
-            comm,
-            &self.lm_head,
-            &self.scratch.d_block_in,
-            &self.scratch.d_workspace,
-            verify_total as i32,
+        let idx_thresh =
+            (self.hy4.compressed_indexer_group_topk * self.hy4.compressed_indexer_ratio) as i32;
+        let (idx_bucket, graph_kv_len) = if can_graph {
+            verify_indexer_bucket(round.max_kv_len, idx_thresh, self.graph_max_kv_len)
+        } else {
+            (0, round.max_kv_len)
+        };
+        let v_key = verify_graph_key(
+            actual_b,
+            k,
+            idx_bucket,
             round.materialize_logits,
-            drafts,
+            self.step_io.has_active_mrope,
+        );
+        let (v_seen, v_failed) = match self.dfly.as_ref() {
+            Some(d) => (
+                d.graph_seen.contains(&v_key),
+                d.graph_failed.contains(&v_key),
+            ),
+            None => (false, true),
+        };
+        let (new_seen, new_failed) = run_or_capture_graph(
+            graph_cache,
+            v_key,
+            can_graph,
+            v_seen,
+            v_failed,
+            self.rank,
+            "verify",
             stream,
-        )
+            || {
+                self.forward_backbone_to_hidden(
+                    sess,
+                    comm,
+                    actual_b as i32,
+                    verify_total as i32,
+                    graph_kv_len,
+                    dst_stride as i32,
+                    false,
+                    stream,
+                )?;
+                let ws_ptr = DeviceMutPtr::from_buf(&self.scratch.d_workspace);
+                let ws_bytes = self.scratch.d_workspace.len();
+                if round.materialize_logits {
+                    self.lm_head.project_logits_only(
+                        sess,
+                        DevicePtr::from_buf(&self.scratch.d_block_in),
+                        verify_total as i32,
+                        ws_ptr,
+                        ws_bytes,
+                        0,
+                        0,
+                        stream,
+                    )
+                } else {
+                    self.lm_head.run_qpn8_certify_argmax(
+                        sess,
+                        comm,
+                        DevicePtr::from_buf(&self.scratch.d_block_in),
+                        verify_total as i32,
+                        DeviceMutPtr::from_buf(&self.lm_head.d_verify_tokens),
+                        false,
+                        ws_ptr,
+                        ws_bytes,
+                        stream,
+                    )
+                }
+            },
+        )?;
+        if let Some(ref mut d) = self.dfly {
+            if new_seen {
+                d.graph_seen.insert(v_key);
+            }
+            if new_failed {
+                d.graph_failed.insert(v_key);
+            }
+        }
+
+        if round.materialize_logits {
+            return Ok((drafts, vec![0i32; verify_total]));
+        }
+        let mut verify_tokens = vec![0i32; verify_total];
+        self.lm_head
+            .d_verify_tokens
+            .copy_to_host_slice(&mut verify_tokens, stream)?;
+        ops_mem::stream_sync(stream)?;
+        Ok((drafts, verify_tokens))
     }
 
     /// Commits accepted backbone hidden state into `dfly.d_seq_hidden` and rolls back
@@ -216,13 +310,17 @@ impl HyV4FlashRank {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_dfly_proposal(
         &mut self,
         sess: &Session,
         comm: Option<&Comm>,
+        graph_cache: &GraphCache,
         round: &MtpRoundInput,
         b: usize,
         w: usize,
+        bt_stride: usize,
+        can_graph: bool,
         stream: OnecatStream,
     ) -> Result<Vec<i32>> {
         let dfly = self
@@ -274,6 +372,69 @@ impl HyV4FlashRank {
                 stream,
             )?;
         }
+
+        // Stage initial prev_toks BEFORE graph capture/launch so step 0 reads live anchors.
+        dfly.d_prev_toks
+            .copy_from_host_slice(&round.last_accepted_tokens[..b], stream)?;
+
+        let d_key = draft_graph_key(b, w);
+        let d_seen = dfly.graph_seen.contains(&d_key);
+        let d_failed = dfly.graph_failed.contains(&d_key);
+        let (new_seen, new_failed) = run_or_capture_graph(
+            graph_cache,
+            d_key,
+            can_graph,
+            d_seen,
+            d_failed,
+            self.rank,
+            "draft",
+            stream,
+            || self.run_dfly_proposal_gpu(sess, comm, b, w, bt_stride, stream),
+        )?;
+        if let Some(ref mut d) = self.dfly {
+            if new_seen {
+                d.graph_seen.insert(d_key);
+            }
+            if new_failed {
+                d.graph_failed.insert(d_key);
+            }
+        }
+
+        // Single D2H readback of all `W * B` draft tokens, transposed to `[B, W]`
+        let dfly = self
+            .dfly
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Hy4 DFly2.1 drafter missing"))?;
+        let mut sm = vec![0i32; bw];
+        dfly.d_drafts_sm.copy_to_host_slice(&mut sm, stream)?;
+        ops_mem::stream_sync(stream)?;
+        let mut drafts = vec![0i32; bw];
+        for seq in 0..b {
+            for step in 0..w {
+                drafts[seq * w + step] = sm[step * b + seq];
+            }
+        }
+        Ok(drafts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_dfly_proposal_gpu(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        b: usize,
+        w: usize,
+        bt_stride: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let dfly = self
+            .dfly
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Hy4 DFly2.1 drafter missing"))?;
+        let h = self.hidden_size;
+        let h_u = h as usize;
+        let bw = b * w;
+        let row_bytes = h_u * 2;
 
         // Embed `[B * W]` tokens -> `d_blocks [B * W, H]`.
         ops_tensor::embedding_lookup_fp16(
@@ -372,8 +533,8 @@ impl HyV4FlashRank {
                 d,
                 bw_i,
                 w as i32,
-                round.max_blocks_per_seq,
-                round.max_kv_len,
+                bt_stride as i32,
+                self.graph_max_kv_len,
                 stream,
             )?;
         }
@@ -423,9 +584,7 @@ impl HyV4FlashRank {
             stream,
         )?;
 
-        // Autoregressive low-rank logit correction loop (`step = 0..w`)
-        dfly.d_prev_toks
-            .copy_from_host_slice(&round.last_accepted_tokens[..b], stream)?;
+        // Autoregressive low-rank logit correction loop (`step = 0..w`; `d_prev_toks` pre-staged)
         let lc = &dfly.logit_correction;
         let b_i = b as i32;
         let lc_inter = lc.inter_size;
@@ -574,28 +733,15 @@ impl HyV4FlashRank {
                     self.lm_head.vocab_offset,
                     stream,
                 )?;
-                let c = require_comm(comm, "Hy4 DFly logit-correction argmax AllGather")?;
-                ops_comm::all_gather(
-                    c,
-                    DevicePtr::from_buf(&dfly.d_local_v),
-                    DeviceMutPtr::from_buf(&dfly.d_gath_v),
-                    b_i as usize,
-                    OnecatDtype::ONECAT_DTYPE_FP32,
-                    stream,
-                )?;
-                ops_comm::all_gather(
-                    c,
-                    DevicePtr::from_buf(&dfly.d_local_id),
-                    DeviceMutPtr::from_buf(&dfly.d_gath_id),
-                    b_i as usize,
-                    OnecatDtype::ONECAT_DTYPE_INT32,
-                    stream,
-                )?;
-                ops_lm_head::reduce_local_argmax(
-                    DevicePtr::from_buf(&dfly.d_gath_v),
-                    DevicePtr::from_buf(&dfly.d_gath_id),
-                    DeviceMutPtr::from_buf(&dfly.d_prev_toks),
-                    self.tp_size as i32,
+                dfly_reduce_argmax(
+                    &self.lm_head,
+                    comm,
+                    self.tp_size,
+                    &dfly.d_local_v,
+                    &dfly.d_local_id,
+                    &dfly.d_gath_v,
+                    &dfly.d_gath_id,
+                    &dfly.d_prev_toks,
                     b_i,
                     stream,
                 )?;
@@ -608,16 +754,6 @@ impl HyV4FlashRank {
             )?;
         }
 
-        // Single D2H readback of all `W * B` draft tokens, transposed to `[B, W]`
-        let mut sm = vec![0i32; bw];
-        dfly.d_drafts_sm.copy_to_host_slice(&mut sm, stream)?;
-        ops_mem::stream_sync(stream)?;
-        let mut drafts = vec![0i32; bw];
-        for seq in 0..b {
-            for step in 0..w {
-                drafts[seq * w + step] = sm[step * b + seq];
-            }
-        }
-        Ok(drafts)
+        Ok(())
     }
 }

@@ -4,6 +4,7 @@
 
 mod attn_mla;
 mod dfly;
+mod dfly_graph;
 mod dfly_layer;
 mod dfly_weights;
 mod engram;
@@ -36,7 +37,7 @@ use crate::{
 };
 
 use self::dfly_weights::Hy4DflyState;
-use self::engram::Hy4EngramChannel;
+use self::engram::{Hy4EngramChannel, stage_engram_step_parallel};
 use self::types::{Hy4IhcWeights, Hy4LayerWeights, Hy4Scratch, SparseKvStorage};
 use self::weights::resolve_hy4_weights;
 
@@ -63,6 +64,7 @@ pub struct HyV4FlashRank {
     pub(super) num_prefix_state_slots: usize,
     pub(super) max_idx_groups: i32,
     pub(super) graph_max_kv_len: i32,
+    pub(super) enable_cudagraph: bool,
 
     pub(super) embed_tokens: DevicePtr,
     pub(super) final_norm: DevicePtr,
@@ -238,7 +240,7 @@ impl HyV4FlashRank {
             idx_tail_pos_rings.push(sess.alloc_zeroed(tail_pos_bytes, stream)?);
         }
 
-        let lm_head = UnifiedLmHead::new(
+        let mut lm_head = UnifiedLmHead::new(
             sess,
             LmHeadConfig {
                 rank,
@@ -263,6 +265,9 @@ impl HyV4FlashRank {
             },
             stream,
         )?;
+        if plan.mtp_steps > 0 {
+            lm_head.init_qpn8_qpn4_heads(sess, true, stream)?;
+        }
 
         let h_u = hidden_size as usize;
         let hc_u = hy4.hc_mult;
@@ -445,6 +450,7 @@ impl HyV4FlashRank {
             num_prefix_state_slots,
             max_idx_groups,
             graph_max_kv_len: plan.max_context as i32,
+            enable_cudagraph: plan.enable_cudagraph,
             embed_tokens: resolved.embed_tokens,
             final_norm: resolved.final_norm,
             hc_head: resolved.hc_head,
@@ -482,18 +488,17 @@ impl ModelRunner for HyV4FlashRank {
             swa.stage_step(input, stream)?;
         }
         self.step_io.upload_step(input, |s| s, stream)?;
-        for (i, ch) in self.engram_channels.iter_mut().enumerate() {
-            ch.prepare_step_and_upload(
-                sess,
-                input,
-                input.num_tokens.max(0) as usize,
-                DeviceMutPtr::from_buf(&self.engram_d_raw[i]),
-                DeviceMutPtr::from_buf(&self.engram_d_scales[i]),
-                DeviceMutPtr::from_buf(&self.engram_d_owned[i]),
-                DeviceMutPtr::from_buf(&self.engram_d_valid[i]),
-                stream,
-            )?;
-        }
+        let _ = sess;
+        stage_engram_step_parallel(
+            &mut self.engram_channels,
+            input,
+            input.num_tokens.max(0) as usize,
+            &self.engram_d_raw,
+            &self.engram_d_scales,
+            &self.engram_d_owned,
+            &self.engram_d_valid,
+            stream,
+        )?;
         Ok(())
     }
 
@@ -532,18 +537,17 @@ impl ModelRunner for HyV4FlashRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        for (i, ch) in self.engram_channels.iter_mut().enumerate() {
-            ch.prepare_step_and_upload(
-                sess,
-                input,
-                bucket_size,
-                DeviceMutPtr::from_buf(&self.engram_d_raw[i]),
-                DeviceMutPtr::from_buf(&self.engram_d_scales[i]),
-                DeviceMutPtr::from_buf(&self.engram_d_owned[i]),
-                DeviceMutPtr::from_buf(&self.engram_d_valid[i]),
-                stream,
-            )?;
-        }
+        let _ = sess;
+        stage_engram_step_parallel(
+            &mut self.engram_channels,
+            input,
+            bucket_size,
+            &self.engram_d_raw,
+            &self.engram_d_scales,
+            &self.engram_d_owned,
+            &self.engram_d_valid,
+            stream,
+        )?;
         self.step_io.prepare_decode_graph_replay(
             input,
             bucket_size,
