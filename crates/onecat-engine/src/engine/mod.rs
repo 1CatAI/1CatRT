@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
 // and Full MTP k=1..4 Speculative Decoding.
 
-mod compiled_loop;
+pub(crate) mod compiled_loop;
 mod compiled_vision;
 mod host_kv_slab;
 pub(crate) mod host_state_slab;
@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_models::PoolingStrategy;
-use onecat_ops::{Comm, Session, SmPartition, query_backend_info, verify_abi_version};
+use onecat_ops::{Comm, Session, SmPartition, query_backend_info, verify_abi_version_for_devices};
 use onecat_plan::{
     BackendCapabilities, EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan,
     SchedulerPolicyConfig, SpecAccelPolicy,
@@ -110,7 +110,7 @@ impl OnecatEngine {
         if config.pp_size <= 1 {
             onecat_ops::ensure_eager_cuda_module_loading();
         }
-        let abi = verify_abi_version()?;
+        let abi = verify_abi_version_for_devices(compiled_loop::stage_devices_for_config(&config))?;
         let hw_infos = SM70ExecutionPlan::probe_devices(&config)?;
         let model_cfg = ModelConfig::from_engine_config(&config)?;
         let mut plan = SM70ExecutionPlan::resolve_with_scheduler_config(

@@ -121,15 +121,19 @@ pub fn abi_version() -> u32 {
 }
 
 pub fn verify_abi_version() -> Result<u32> {
-    let actual = abi_version();
-    if actual == 0
-        && let Some(err) = loader::backend_load_error()
-    {
+    verify_abi_version_for_devices(&[])
+}
+
+/// Verify the backend ABI for the selected CUDA ordinals, defaulting to device 0.
+/// Fails closed if selected ordinals span mixed/unsupported SMs or disagree with an already loaded backend.
+pub fn verify_abi_version_for_devices(devices: &[i32]) -> Result<u32> {
+    if let Err(err) = loader::init_backend(devices) {
         return Err(OnecatError::Abi {
             status: OnecatStatus::ONECAT_ERR_UNSUPPORTED,
             detail: err.to_string(),
         });
     }
+    let actual = abi_version();
     if actual != ONECAT_ABI_VERSION {
         return Err(OnecatError::AbiVersionMismatch {
             expected: ONECAT_ABI_VERSION,

@@ -66,7 +66,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
-use onecat_ops::{ONECAT_NCCL_ID_BYTES, verify_abi_version};
+use onecat_ops::{ONECAT_NCCL_ID_BYTES, query_backend_info, verify_abi_version_for_devices};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use tracing::{error, info, warn};
 
@@ -115,7 +115,9 @@ pub fn run_pp_worker_with_scheduler_config(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("--pp-master <ip:port> is required for PP worker"))?;
 
-    let abi = verify_abi_version()?;
+    let abi = verify_abi_version_for_devices(
+        crate::engine::compiled_loop::stage_devices_for_config(&config),
+    )?;
     let hw_infos = SM70ExecutionPlan::probe_devices(&config)?;
     let model_cfg = ModelConfig::from_engine_config(&config)?;
     let plan = SM70ExecutionPlan::resolve_with_scheduler_config(
@@ -124,6 +126,12 @@ pub fn run_pp_worker_with_scheduler_config(
         &model_cfg,
         model_cfg.dcp_enabled,
         scheduler_policy,
+    )?;
+    let backend_info = query_backend_info()?;
+    crate::engine::compiled_loop::validate_backend_sm_range(
+        &backend_info,
+        &plan.devices,
+        &hw_infos,
     )?;
     plan.print_manifest();
     let _dma_latency_guard = CpuDmaLatencyGuard::acquire_zero_latency();

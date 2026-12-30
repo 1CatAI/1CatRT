@@ -43,6 +43,48 @@ use crate::preflight::{
 };
 use crate::verify_ci::{VerifyArgs, run_verify};
 
+fn stage_backend_devices(devices: &[i32], tp: Option<usize>, pp: usize, pp_stage: usize) -> &[i32] {
+    if devices.is_empty() || pp <= 1 {
+        return devices;
+    }
+    let stage_tp = tp.unwrap_or(if devices.len().is_multiple_of(pp) {
+        devices.len() / pp
+    } else {
+        0
+    });
+    if stage_tp > 0 && devices.len() == stage_tp * pp && pp_stage < pp {
+        let start = pp_stage * stage_tp;
+        &devices[start..start + stage_tp]
+    } else {
+        devices
+    }
+}
+
+impl Commands {
+    pub(crate) fn backend_devices(&self) -> &[i32] {
+        match self {
+            Self::Plan {
+                devices, tp, pp, ..
+            } => stage_backend_devices(devices, *tp, *pp, 0),
+            Self::Bench {
+                devices,
+                tp,
+                pp,
+                pp_stage,
+                ..
+            }
+            | Self::Serve {
+                devices,
+                tp,
+                pp,
+                pp_stage,
+                ..
+            } => stage_backend_devices(devices, *tp, *pp, *pp_stage),
+            _ => &[],
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -59,7 +101,7 @@ async fn main() -> Result<()> {
     ) {
         onecat_ops::ensure_eager_cuda_module_loading();
     }
-    onecat_ops::verify_abi_version()?;
+    onecat_ops::verify_abi_version_for_devices(cli.command.backend_devices())?;
     match cli.command {
         Commands::Image(args) => image::run(args),
         Commands::Video(args) => video::run(args),
@@ -252,6 +294,25 @@ async fn main() -> Result<()> {
             let hw = SM70ExecutionPlan::probe_devices(&cfg)?;
             let plan =
                 resolve_preflight_plan_with_scheduler(&pre, cfg, mtp_steps, &hw, sched_policy)?;
+            let backend_info = onecat_ops::query_backend_info()?;
+            if backend_info.min_sm > 0 || backend_info.max_sm > 0 {
+                for &dev in &plan.devices {
+                    if let Some(info) = hw.iter().find(|h| h.device_id == dev) {
+                        let sm = (info.sm_major.max(0) as u32) * 10 + (info.sm_minor.max(0) as u32);
+                        if sm < backend_info.min_sm || sm > backend_info.max_sm {
+                            anyhow::bail!(
+                                "GPU {} ({}) is SM{}, outside loaded backend {} range SM{}..=SM{}",
+                                info.device_id,
+                                info.name,
+                                sm,
+                                backend_info.backend_lib,
+                                backend_info.min_sm,
+                                backend_info.max_sm
+                            );
+                        }
+                    }
+                }
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {

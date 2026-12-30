@@ -32,8 +32,22 @@ use super::types::{ControlCmd, EngineStats, SharedState};
 
 const STATS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Returns the CUDA ordinals owned by the local pipeline stage for backend plugin selection.
+pub(crate) fn stage_devices_for_config(config: &EngineConfig) -> &[i32] {
+    if config.pp_size > 1
+        && config.tp_size > 0
+        && config.devices.len() == config.tp_size * config.pp_size
+        && config.pp_stage < config.pp_size
+    {
+        let start = config.pp_stage * config.tp_size;
+        &config.devices[start..start + config.tp_size]
+    } else {
+        &config.devices
+    }
+}
+
 /// Validates CUDA compute capability range for SM-gated backends (`min_sm == max_sm == 0` skips).
-pub(super) fn validate_backend_sm_range(
+pub(crate) fn validate_backend_sm_range(
     backend_info: &BackendInfo,
     devices: &[i32],
     hw_infos: &[DeviceInfo],

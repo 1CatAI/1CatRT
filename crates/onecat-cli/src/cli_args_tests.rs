@@ -12,6 +12,65 @@ use super::{
 };
 
 #[test]
+fn backend_devices_follow_cli_selection() {
+    for command in ["plan", "bench", "serve"] {
+        let args = ["onecat", command, "--model", "m"];
+        let cli = Cli::try_parse_from(args.into_iter().chain(["--devices", "1,2"])).unwrap();
+        assert_eq!(cli.command.backend_devices(), &[1, 2]);
+        let cli = Cli::try_parse_from(args.into_iter().chain(["--devices=1,2"])).unwrap();
+        assert_eq!(cli.command.backend_devices(), &[1, 2]);
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(cli.command.backend_devices().is_empty());
+    }
+    let cli = Cli::try_parse_from([
+        "onecat",
+        "serve",
+        "--model",
+        "m",
+        "--tp",
+        "2",
+        "--pp",
+        "2",
+        "--pp-stage",
+        "1",
+        "--devices",
+        "0,1,2,3",
+    ])
+    .unwrap();
+    assert_eq!(cli.command.backend_devices(), &[2, 3]);
+    let cli = Cli::try_parse_from([
+        "onecat",
+        "bench",
+        "--model",
+        "m",
+        "--tp",
+        "2",
+        "--pp",
+        "2",
+        "--pp-stage",
+        "1",
+        "--devices",
+        "1,2",
+    ])
+    .unwrap();
+    assert_eq!(cli.command.backend_devices(), &[1, 2]);
+    let cli = Cli::try_parse_from([
+        "onecat",
+        "plan",
+        "--model",
+        "m",
+        "--pp",
+        "2",
+        "--devices",
+        "0,1,2,3",
+    ])
+    .unwrap();
+    assert_eq!(cli.command.backend_devices(), &[0, 1]);
+    let cli = Cli::try_parse_from(["onecat", "doctor"]).unwrap();
+    assert!(cli.command.backend_devices().is_empty());
+}
+
+#[test]
 fn verify_fixed_width_is_local_only() {
     let args = ["onecat", "verify", "--model", "m", "--no-spec-dynamic"];
     let cli = Cli::try_parse_from(args).unwrap();
