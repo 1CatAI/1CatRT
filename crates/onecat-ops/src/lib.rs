@@ -99,7 +99,7 @@ pub use onecat_sys::ffi::{
     OnecatMoeRouterSqrtSpDesc, OnecatMoeSigmoidTopkDesc, OnecatMoeSkinnyNvfp4W2Desc,
     OnecatMoeSkinnyNvfp4W13Desc, OnecatMoeSkinnyPrefillDesc, OnecatMoeSkinnyW2Desc,
     OnecatMoeSkinnyW13Desc, OnecatMoeWna16Desc, OnecatMtpAdvanceDesc, OnecatMtpCommitSyncDesc,
-    OnecatMtpPrepRoundDesc, OnecatNgramDilatedConvDesc, OnecatNgramGateDesc,
+    OnecatMtpPrepRoundDesc, OnecatNgramDilatedConvDesc, OnecatNgramGateDesc, OnecatNgramSparseGateDesc,
     OnecatNvfp4ArgmaxRemapDesc, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc,
     OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatP2pArConvRmsNormDesc,
     OnecatPad3dIm2colDesc, OnecatPagedAttnDesc, OnecatPagedLatentInt8WriteDesc,

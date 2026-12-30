@@ -3,18 +3,18 @@
 // 1Cat-vLLM 2.3.1 — Production Muse-Glimmer 1.5 Rank Model Runner (NVFP4 & BF16->FP16 + DFlash-2).
 //
 // Zero unsafe. Zero production `.unwrap()/.expect()`.
-
 mod attention;
 mod budget;
 mod dflash2;
 mod draft_ring;
+mod engram_graft;
+mod engram_graft_host;
 mod layers;
 mod runner;
 mod trees;
 mod two_part;
 mod types;
 mod vision;
-
 use std::fs;
 use std::sync::Arc;
 
@@ -24,11 +24,16 @@ use onecat_ops::spec as ops_spec;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 use onecat_plan::{AccelerationProfile, CommAccelPolicy, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{
-    MuseGlimmerPackMeta, WeightArena, muse_glimmer_padded_vocab, parse_muse_glimmer_meta,
+    LinearWeight, MuseGlimmerPackMeta, WeightArena, muse_glimmer_padded_vocab,
+    parse_muse_glimmer_meta,
 };
 use serde_json::Value;
 use tracing::info;
 
+use self::layers::forward_backbone;
+use self::two_part::StagedParts;
+pub use self::types::muse_glimmer_spec_widths_for_bucket;
+use self::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
 use crate::blocks::dflash2::{
     DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, DFlash2Rope,
     SharedDFlash2Engine, detect_dflash2_meta, spec_batch_cap,
@@ -39,12 +44,6 @@ use crate::blocks::{
     StepStagingConfig, TwoPartMetaBuf, UnifiedLmHead, resolve_max_batch,
 };
 use crate::inkling2::swa_ring::SwaRingManager;
-use onecat_weights::LinearWeight;
-
-use self::layers::forward_backbone;
-use self::two_part::StagedParts;
-pub use self::types::muse_glimmer_spec_widths_for_bucket;
-use self::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
 
 const FP16_ONE_BITS: u16 = 0x3C00;
 const DFLASH2_MAX_STEPS_CAP: usize = 7;
@@ -70,6 +69,8 @@ pub struct MuseGlimmerRank {
     vision: Option<self::vision::MuseGlimmerVisionState>,
     /// PEFT adapters in FP16 beside the weights, chosen by request.
     lora: LoraPool,
+    /// Layer-1 Engram Graft (None: `sources.engram_graft` unset).
+    engram_graft: Option<self::engram_graft::MuseGlimmerEngramGraft>,
 }
 
 impl MuseGlimmerRank {
@@ -152,9 +153,7 @@ impl MuseGlimmerRank {
                     *global_scale *= mult;
                     true
                 }
-                // `pack_muse_glimmer` folds `output_multiplier` into dense FP16 `lm_head.weight`,
-                // so target logits need no scaling launch of their own. The DFlash-2 selector reads
-                // the same head and follows its scale (`follow_head_scale`).
+                // Folded into dense FP16 `lm_head.weight` by `pack_muse_glimmer`.
                 LinearWeight::Fp16 { .. } => true,
                 _ => false,
             }
@@ -275,8 +274,7 @@ impl MuseGlimmerRank {
         let paged_layers = meta.num_hidden_layers - if ring_on { num_swa_layers } else { 0 };
         let df_ring = draft_ring::enabled(ring_on, df_meta.as_ref(), swa_window);
 
-        // All-Fixed-First: load vision sidecar AND DFlash-2 Phase-1 (weights, M8 packs, RoPE,
-        // aux taps, draft scratch, candidate selector) BEFORE measuring live VRAM for KV!
+        // Load vision + DFlash-2 Phase-1 before measuring live VRAM for KV.
         let (vision, vision_scratch, vision_weights) = match vision::MuseGlimmerVisionState::load(
             sess,
             None,
@@ -463,6 +461,19 @@ impl MuseGlimmerRank {
         if let Some(df) = dflash2.as_mut().filter(|d| d.candidate_selector.is_some()) {
             df.tree = trees::alloc(sess, df, &layers, &kv_arena, swa_ring.as_ref(), tp, stream)?;
         }
+        let engram_graft = match model_cfg.sources.engram_graft.as_ref() {
+            Some(cfg) => Some(self::engram_graft::MuseGlimmerEngramGraft::load(
+                sess,
+                cfg,
+                &model_cfg.sources.model_dir,
+                arena.pack_dir(),
+                model_cfg.bos_token_id.unwrap_or(-1),
+                usable_state_slots + num_prefix_state_slots,
+                max_step_tokens,
+                stream,
+            )?),
+            None => None,
+        };
         ops_mem::stream_sync(stream)?;
         let use_direct_push =
             plan.accel.comm.policy == CommAccelPolicy::DirectPushArRmsNorm && tp > 1;
@@ -537,11 +548,11 @@ impl MuseGlimmerRank {
             num_prefix_state_slots,
             df_tails,
             vision,
+            engram_graft,
         })
     }
 
-    /// Applies `output_multiplier` (for unscaled FP16 `lm_head`), projects logits, and applies
-    /// exact `final_logit_softcapping` + unpadded vocabulary tail mask.
+    /// Projects logits with `output_multiplier`, softcap, and tail mask.
     pub(super) fn project_exact_logits(
         &self,
         sess: &Session,
@@ -588,7 +599,7 @@ impl MuseGlimmerRank {
         self.finish_exact_logits(num_rows, run_local_argmax, stream)
     }
 
-    /// The part of `project_exact_logits` behind the projection.
+    /// Softcap/mask part of `project_exact_logits`.
     pub(super) fn finish_exact_logits(
         &self,
         num_rows: i32,
@@ -649,7 +660,11 @@ impl MuseGlimmerRank {
             row_sees: DevicePtr::null(),
         };
         let meta = &mut self.two_part_meta;
-        let two_part = StagedParts::stage(meta, comm, &self.shared, num_tokens, stream)?;
+        let two_part = if self.engram_graft.as_ref().is_some_and(|e| e.is_active()) {
+            None
+        } else {
+            StagedParts::stage(meta, comm, &self.shared, num_tokens, stream)?
+        };
         let completed = forward_backbone(
             sess,
             comm,
@@ -669,6 +684,7 @@ impl MuseGlimmerRank {
             self.vision.as_mut(),
             two_part.as_ref(),
             Some(&self.lora),
+            self.engram_graft.as_ref(),
         )?;
         if !completed {
             return Ok(ForwardOutcome::Aborted);

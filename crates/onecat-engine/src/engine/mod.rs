@@ -96,12 +96,9 @@ pub struct OnecatEngine {
 }
 
 impl OnecatEngine {
-    /// Boots the single-process multi-thread TP1/TP2/TP4 engine with default scheduler policies.
     pub fn start(config: EngineConfig) -> Result<Self> {
         Self::start_with_scheduler_config(config, SchedulerPolicyConfig::default())
     }
-
-    /// Boots the engine with an explicit SGLang-aligned [`SchedulerPolicyConfig`].
     pub fn start_with_scheduler_config(
         config: EngineConfig,
         scheduler_policy: SchedulerPolicyConfig,
@@ -114,7 +111,10 @@ impl OnecatEngine {
         }
         let abi = verify_abi_version()?;
         let hw_infos = SM70ExecutionPlan::probe_devices(&config)?;
-        let model_cfg = ModelConfig::from_engine_config(&config)?;
+        let mut model_cfg = ModelConfig::from_engine_config(&config)?;
+        if let Some(eg) = scheduler_policy.engram_graft.clone() {
+            model_cfg.with_engram_graft(eg);
+        }
         let mut plan = SM70ExecutionPlan::resolve_with_scheduler_config(
             &config,
             &hw_infos,
@@ -428,7 +428,7 @@ impl OnecatEngine {
             dcp_size: plan.dcp_size,
             eos_token_ids: eos_token_ids.clone(),
             prefill_lane: plan.prefill_lane.enabled.then(|| plan.prefill_lane.clone()),
-            scheduler_policy: plan.scheduler,
+            scheduler_policy: plan.scheduler.clone(),
         };
         let split_saves = reports
             .iter()

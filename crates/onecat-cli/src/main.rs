@@ -372,7 +372,7 @@ async fn main() -> Result<()> {
                     pre_cfg,
                     mtp_steps,
                     &hw,
-                    sched_policy,
+                    sched_policy.clone(),
                     &query_backend_info()?,
                 )?;
             }
@@ -553,7 +553,7 @@ async fn main() -> Result<()> {
                     pre_cfg,
                     mtp_steps,
                     &hw,
-                    sched_policy,
+                    sched_policy.clone(),
                     &query_backend_info()?,
                 )?;
             }
