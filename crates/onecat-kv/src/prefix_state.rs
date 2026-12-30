@@ -314,21 +314,26 @@ impl HybridPrefixCache {
         self.evictions
     }
 
-    /// Allocates a free GDN checkpoint slot for an `Endpoint` checkpoint, reclaiming `Superseded`
-    /// linear-parent turns first, then `Periodic` overflow above the reserve floor, then lowest
-    /// `state_cost` unpinned `Endpoint` entries.
+    /// Whether an endpoint restore could allocate a slot without displacing
+    /// an in-flight copy. The endpoint allocator can reclaim any unpinned tier.
+    pub fn can_alloc_checkpoint_slot(&self) -> bool {
+        !self.free_gdn_slots.is_empty()
+            || self
+                .entries
+                .values()
+                .any(|e| e.ref_count == 0 && matches!(e.state, HybridStateKind::GdnSlot(_)))
+    }
+
+    /// Allocates an endpoint slot using [Self::alloc_checkpoint_slot_with_tier].
     pub fn alloc_checkpoint_slot(&mut self) -> Option<i32> {
         self.alloc_checkpoint_slot_with_tier(CheckpointTier::Endpoint)
     }
 
-    /// Allocates a free GDN checkpoint slot with SGLang FlashStates tier + `state_cost` eviction:
-    /// 1. Free slot;
-    /// 2. Lowest-cost unpinned `Superseded` linear-parent turn (always reclaimed first);
-    /// 3. For `Endpoint`: lowest-cost unpinned `Periodic` above `periodic_reserve`, then lowest-cost
-    ///    unpinned `Endpoint`, falling back to any unpinned `Periodic` only if all `Endpoint`s are pinned;
-    /// 4. For `Periodic`: lowest-cost unpinned `Periodic` (when at/above reserve or reserve == 0),
-    ///    or lowest-cost unpinned non-fork `Endpoint` when below `periodic_reserve` so mid-prompt
-    ///    checkpoints are never permanently starved to zero in production pools.
+    /// Use a free slot first, then an unpinned superseded turn. Within each tier
+    /// the eviction policy chooses the victim. Endpoint restores prefer periodic
+    /// overflow, then endpoints, then any remaining unpinned slot. Periodic saves
+    /// replace periodic entries at or above their reserve. Below the reserve they
+    /// prefer non-fork endpoints to avoid starving interior checkpoints.
     pub fn alloc_checkpoint_slot_with_tier(&mut self, tier: CheckpointTier) -> Option<i32> {
         if let Some(slot) = self.free_gdn_slots.pop_front() {
             return Some(slot);
