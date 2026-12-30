@@ -4,12 +4,13 @@
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatKvMoveDesc, OnecatKvMoveLayer, OnecatLogitSoftcapDesc, OnecatMtpAdvanceDesc,
-    OnecatMtpCommitSyncDesc, OnecatMtpPrepRoundDesc, OnecatSampleDesc, OnecatSpecConvPrepareDesc,
-    OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc, OnecatSpecGateUpSiluDesc,
-    OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc,
-    OnecatSpecMixRmsNormDesc, OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc,
-    OnecatSpecSelectorDesc, OnecatSpecTreeDesc, OnecatSpecTreeRowsDesc, OnecatStream,
+    OnecatAuxCaptureDesc, OnecatKvMoveDesc, OnecatKvMoveLayer, OnecatLogitSoftcapDesc,
+    OnecatMtpAdvanceDesc, OnecatMtpCommitSyncDesc, OnecatMtpPrepRoundDesc, OnecatSampleDesc,
+    OnecatSpecConvPrepareDesc, OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc,
+    OnecatSpecGateUpSiluDesc, OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc,
+    OnecatSpecMarkovDesc, OnecatSpecMixRmsNormDesc, OnecatSpecRmsNormResDesc,
+    OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSpecTreeDesc, OnecatSpecTreeRowsDesc,
+    OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -323,26 +324,8 @@ pub fn spec_scatter_draft_tokens_stepmajor(
 // ============================================================================
 
 #[inline]
-pub fn tensor_aux_capture_fp16(
-    hidden_fp32: DevicePtr,
-    src_tok_indices: DevicePtr,
-    out_aux_fp16: DeviceMutPtr,
-    count: i32,
-    slot_idx: i32,
-    hidden_size: i32,
-    stream: OnecatStream,
-) -> Result<()> {
-    check(unsafe {
-        ffi::onecat_tensor_aux_capture_fp16(
-            hidden_fp32.as_typed_ptr::<f32>(),
-            src_tok_indices.as_typed_ptr::<i32>(),
-            out_aux_fp16.as_mut_ptr(),
-            count,
-            slot_idx,
-            hidden_size,
-            stream,
-        )
-    })?;
+pub fn tensor_aux_capture_fp16(desc: &OnecatAuxCaptureDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_tensor_aux_capture_fp16(desc, stream) })?;
     Ok(())
 }
 

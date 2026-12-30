@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20409;
+pub const ONECAT_ABI_VERSION: u32 = 20410;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -1960,6 +1960,34 @@ impl Default for OnecatHcCollapseExpandDesc {
             hidden_size: 0,
             eps: 0.0,
             block_out_fp32: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatAuxCaptureDesc {
+    pub hidden_fp32: *const f32,
+    pub src_tok_indices: *const i32,
+    pub out_fp16: *mut c_void,
+    pub count: i32,
+    pub hidden_size: i32,
+    pub out_row_stride: i32,
+    pub out_col_offset: i32,
+    pub scale: f32,
+}
+
+impl Default for OnecatAuxCaptureDesc {
+    fn default() -> Self {
+        Self {
+            hidden_fp32: std::ptr::null(),
+            src_tok_indices: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            count: 0,
+            hidden_size: 0,
+            out_row_stride: 0,
+            out_col_offset: 0,
+            scale: 1.0,
         }
     }
 }
@@ -7993,12 +8021,7 @@ crate::onecat_ffi_dispatch! {
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_tensor_aux_capture_fp16(
-        hidden_fp32: *const f32,
-        src_tok_indices: *const i32,
-        out_aux_fp16: *mut c_void,
-        count: i32,
-        slot_idx: i32,
-        hidden_size: i32,
+        desc: *const OnecatAuxCaptureDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_tensor_pack_fp32_to_fp16_scaled(
