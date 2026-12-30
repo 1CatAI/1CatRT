@@ -5093,6 +5093,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, scale_format),
     ),
     (
+        "OnecatMoeSkinnyNvfp4W13Desc",
+        Some("gate_softcap"),
+        offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, gate_softcap),
+    ),
+    (
+        "OnecatMoeSkinnyNvfp4W13Desc",
+        Some("up_softcap"),
+        offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, up_softcap),
+    ),
+    (
         "OnecatMoeSkinnyNvfp4W2Desc",
         None,
         size_of::<ffi::OnecatMoeSkinnyNvfp4W2Desc>(),
@@ -5371,6 +5381,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeNvfp4GroupedDesc",
         Some("scale_format"),
         offset_of!(ffi::OnecatMoeNvfp4GroupedDesc, scale_format),
+    ),
+    (
+        "OnecatMoeNvfp4GroupedDesc",
+        Some("gate_softcap"),
+        offset_of!(ffi::OnecatMoeNvfp4GroupedDesc, gate_softcap),
+    ),
+    (
+        "OnecatMoeNvfp4GroupedDesc",
+        Some("up_softcap"),
+        offset_of!(ffi::OnecatMoeNvfp4GroupedDesc, up_softcap),
     ),
     (
         "OnecatMoeDenseDesc",
