@@ -374,9 +374,15 @@ pub(crate) fn check_status_drain(label: &str, status: &Value, fails: &mut Vec<St
             "{label}: server did not drain (running={running}, waiting={waiting})"
         ));
     }
-    if let (Some(f), Some(t)) = (free, total)
-        && f != t
-    {
+    let (Some(f), Some(t)) = (free, total) else {
+        fails.push(format!("{label}: missing or invalid KV block counters"));
+        return;
+    };
+    if t == 0 || f > t {
+        fails.push(format!(
+            "{label}: invalid KV counters (blocks_free={f}, blocks_total={t})"
+        ));
+    } else if f < t {
         fails.push(format!(
             "{label}: KV block leak detected (blocks_free={f} != blocks_total={t})"
         ));
