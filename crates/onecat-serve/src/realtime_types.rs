@@ -279,6 +279,7 @@ impl RealtimeSessionConfig {
             "tool_choice": self.tool_choice.clone().unwrap_or_else(|| json!("auto")),
             "parallel_tool_calls": self.parallel_tool_calls,
             "turn_detection": self.turn_detection,
+            "audio_input_mode": self.audio_input_mode,
             "enable_thinking": self.enable_thinking,
             "temperature": self.temperature,
             "max_response_output_tokens": self.max_response_output_tokens,

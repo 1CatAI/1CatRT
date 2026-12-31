@@ -98,6 +98,59 @@ onecat serve \
   --port 18000
 ```
 
+### MiniCPM-o 5.5 与 Agent-Venus 35B（NVFP4）
+
+以下两个示例分别占用四张卡。单机测试时先停止前一个示例，再启动另一个。两个模型都使用 Qwen4-MoE 主干，职责不同。
+
+#### MiniCPM-o 5.5 连续音频与画面输入
+
+使用包含 `llm.model`、`vpm`、`resampler`、`apm` 和 `audio_projection_layer` 的完整检查点。打包时把词表补齐到投影所需的行数，生成时屏蔽补齐的行。启动时仍需从原检查点读取音频权重。
+
+```bash
+model=/path/to/MiniCPM-o-5_5-NVFP4
+pack=/path/to/packs/minicpmo55-tp4
+onecat pack --model "$model" --out "$pack" --tp 4 --shard-embed
+onecat serve --model "$model" --pack-dir "$pack" --tp 4 \
+  --host 127.0.0.1 --port 18082 --served-name minicpm-o-5.5 \
+  --minicpmo-omni-dir "$model" --audio-device 1 \
+  --max-context 4096 --max-concurrency 1 --prefill-chunk 512 --mtp-steps 0 --no-cudagraph
+```
+
+向 `POST /v1/realtime/sessions` 发送空 JSON 对象，确认 `capabilities.minicpmo_full_duplex` 为真。新建 `/v1/realtime` WebSocket 连接，发送以下事件，等待 `session.updated`。
+
+```json
+{
+  "type": "session.update",
+  "session": {
+    "audio_input_mode": "minicpmo_duplex",
+    "input_audio_format": "pcm16",
+    "input_audio_sample_rate": 16000,
+    "modalities": ["text"],
+    "turn_detection": {"type": "server_vad", "interrupt_response": true}
+  }
+}
+```
+
+- 持续发送 `input_audio_buffer.append`，将单声道小端 PCM16 编成 Base64 放入 `audio`。建议每包 40 ms，包含静音，每包最多 1 秒。可选的 `input_image_buffer.append` 在下一单元使用最新画面。
+- 首个单元需要 16,480 个采样点，后续每 16,000 个采样点产生 10 个音频词元。`duplex.unit.ack` 表示编码完成，`duplex.unit.done` 标明继续听或回复。VAD 用于插话和限制工具调用，模型逐单元决定何时反馈。无需提交音频或手动创建回复。
+- 读取 `response.output_text.delta` 获取文字。该模式不合成语音。用户插话或发送 `response.cancel` 会取消旧回复，已接收的音频仍在上下文中。`input_audio_buffer.clear` 重置会话内的音频缓存和历史。
+- 每个服务进程只允许一个原生双工会话。持续超过处理能力时会返回错误并关闭连接，客户端需重连。要改变模式，请打开新连接。
+
+#### Agent-Venus 35BA3B 桌面规划
+
+ModelOpt NVFP4 检查点沿用 Qwen4-MoE 的专家权重、PLE 和图像路径。保留完整的 PLE 侧文件。
+
+```bash
+model=/path/to/Agent-Venus-35BA3B-NVFP4
+pack=/path/to/packs/venus-tp4
+onecat pack --model "$model" --out "$pack" --tp 4 --shard-embed
+onecat serve --model "$model" --pack-dir "$pack" --tp 4 \
+  --host 127.0.0.1 --port 18083 --served-name agent-venus \
+  --max-context 4096 --max-concurrency 1 --prefill-chunk 256 --mtp-steps 0 --no-cudagraph
+```
+
+通过 `/v1/chat/completions` 提交任务和截图。要联动两个服务，客户端在双工会话中声明工具，收到 `response.function_call_arguments.done` 后校验参数及权限，自行调用规划服务。客户端通过 `conversation.item.create` 回传包含对应 `call_id` 的 `function_call_output`。工具事件只表示模型提出调用，操作是否执行成功由客户端回执确认。
+
 ### 4. Gemma 4（E2B / E4B / 26B-A4B MoE / 31B Dense）
 
 ```bash

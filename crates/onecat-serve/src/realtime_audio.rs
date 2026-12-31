@@ -22,6 +22,8 @@ pub struct AudioBridgeConfig {
     pub projector_dir: Option<PathBuf>,
     /// Optional CUDA device index hosting the single-GPU AudioTower (defaults to last engine GPU).
     pub audio_device_id: Option<i32>,
+    /// Native MiniCPM-o streaming encoder and projection checkpoint.
+    pub minicpmo_omni_dir: Option<PathBuf>,
 }
 
 impl AudioBridgeConfig {
@@ -314,7 +316,8 @@ pub async fn realtime_sessions_handler(
             "image_buffer": true,
             "standalone_text_and_video": true,
             "audio_buffer_log_mel": true,
-            "native_audio_tower": state.audio_tower.is_some(),
+            "native_audio_tower": state.audio_tower.is_some() || state.minicpmo_audio.is_some(),
+            "minicpmo_full_duplex": state.minicpmo_audio.is_some(),
             "audio_input_asr": state.ops.config.audio_bridge.has_asr() || has_native_asr,
             "native_whisper_decoder": has_native_asr,
             "audio_output_tts": state.ops.config.audio_bridge.has_tts(),

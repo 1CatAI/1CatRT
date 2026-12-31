@@ -63,42 +63,27 @@ async fn handle_realtime_socket(socket: WebSocket, state: ServeState, model: Str
     }
 
     loop {
-        if let Some(active) = session.active.as_mut() {
-            tokio::select! {
-                biased;
-                ws_msg = ws_rx.next() => {
-                    match ws_msg {
-                        Some(Ok(msg)) => {
-                            if !handle_ws_frame(&state, &mut session, &mut ws_tx, msg).await {
-                                break;
-                            }
-                        }
-                        Some(Err(e)) => {
-                            debug!(session_id = %session.session_id, error = %e, "ws recv error");
-                            break;
-                        }
-                        None => break,
-                    }
-                }
-                tok = active.handle.next_token() => {
-                    if !handle_engine_token(&state, &mut session, &mut ws_tx, tok).await {
-                        break;
-                    }
-                }
-            }
-        } else {
-            match ws_rx.next().await {
-                Some(Ok(msg)) => {
-                    if !handle_ws_frame(&state, &mut session, &mut ws_tx, msg).await {
-                        break;
-                    }
-                }
+        let keep_going = tokio::select! {
+            biased;
+            ws_msg = ws_rx.next() => match ws_msg {
+                Some(Ok(msg)) => handle_ws_frame(&state, &mut session, &mut ws_tx, msg).await,
                 Some(Err(e)) => {
                     debug!(session_id = %session.session_id, error = %e, "ws recv error");
-                    break;
+                    false
                 }
-                None => break,
-            }
+                None => false,
+            },
+            tok = async {
+                match session.active.as_mut() {
+                    Some(active) => active.handle.next_token().await,
+                    None => std::future::pending().await,
+                }
+            } => handle_engine_token(&state, &mut session, &mut ws_tx, tok).await,
+            event = crate::minicpmo_live::next_event(&mut session.duplex) =>
+                crate::minicpmo_live::emit(&mut session, &mut ws_tx, event).await,
+        };
+        if !keep_going {
+            break;
         }
     }
 
@@ -134,7 +119,11 @@ async fn handle_ws_frame(
         }
         Message::Ping(payload) => ws_tx.send(Message::Pong(payload)).await.is_ok(),
         Message::Pong(_) => true,
-        Message::Close(_) => false,
+        Message::Close(_) => {
+            // Tungstenite queues the closing handshake on read. Flush before dropping the sink.
+            let _ = ws_tx.flush().await;
+            false
+        }
     }
 }
 
@@ -180,6 +169,9 @@ async fn handle_client_json(
         return send_json(ws_tx, &ev_error("invalid_json", "malformed JSON payload")).await;
     };
     let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+    if let Some(ok) = crate::minicpmo_live::route(state, session, ws_tx, &val, kind).await {
+        return ok;
+    }
     match kind {
         "session.update" => {
             if let Some(patch) = val.get("session") {

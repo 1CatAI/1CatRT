@@ -194,6 +194,9 @@ pub(crate) struct AudioCliArgs {
     /// Local Ultravox audio-to-LLM projector checkpoint directory for native GPU `AudioTower`.
     #[arg(long)]
     pub(crate) audio_projector_dir: Option<PathBuf>,
+    /// MiniCPM-o checkpoint containing the native streaming audio encoder and projection.
+    #[arg(long, conflicts_with_all = ["audio_whisper_dir", "audio_projector_dir"])]
+    pub(crate) minicpmo_omni_dir: Option<PathBuf>,
     /// CUDA device ordinal for the dedicated GPU `AudioTower` worker (default: last engine device).
     #[arg(long)]
     pub(crate) audio_device: Option<i32>,
@@ -207,6 +210,7 @@ impl AudioCliArgs {
             whisper_dir: self.audio_whisper_dir,
             projector_dir: self.audio_projector_dir,
             audio_device_id: self.audio_device,
+            minicpmo_omni_dir: self.minicpmo_omni_dir,
         }
     }
 }

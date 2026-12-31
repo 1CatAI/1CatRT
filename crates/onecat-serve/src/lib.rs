@@ -23,6 +23,7 @@ mod media_parse;
 pub mod media_policy;
 pub mod metrics;
 mod metrics_spec;
+mod minicpmo_live;
 pub mod openai;
 mod openai_completion_stream;
 mod openai_multi_stream;
@@ -120,6 +121,7 @@ pub struct ServeState {
     pub metrics: Arc<ServeMetrics>,
     pub ops: Arc<OpsState>,
     pub vision_meta: VisionModelMetadata,
+    pub(crate) minicpmo_audio: Option<minicpmo_live::AudioWorker>,
     pub audio_tower: Option<audio_tower_worker::AudioTowerHandle>,
     pictures: Arc<vision_input::PictureCache>,
     pub http_client: reqwest::Client,
@@ -164,6 +166,8 @@ impl ServeState {
         );
         let parser_family = ParserFamily::detect(arch_hint, &served_name);
         let vision_meta = VisionModelMetadata::from_model_dirs(&cfg.model_path, &cfg.pack_dir);
+        let minicpmo_audio =
+            minicpmo_live::AudioWorker::load(&ops_cfg.audio_bridge, &engine, vision_meta.arch)?;
         let audio_tower = match (
             ops_cfg.audio_bridge.whisper_dir.clone(),
             ops_cfg.audio_bridge.projector_dir.clone(),
@@ -246,6 +250,7 @@ impl ServeState {
             metrics,
             ops,
             vision_meta,
+            minicpmo_audio,
             audio_tower,
             pictures: Arc::default(),
             http_client,
