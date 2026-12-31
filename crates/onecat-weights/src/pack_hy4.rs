@@ -169,6 +169,52 @@ pub fn pack_hy4_to_onecw(
                 &format!("{src_lp}.mlp"),
                 &format!("{dst_lp}.mlp"),
             )?;
+        } else if src
+            .meta(&format!("{src_lp}.mlp.experts.0.gate_proj.weight_packed"))
+            .is_some()
+        {
+            crate::pack_hy4_quant::pack_hy4_nvfp4_moe_layer(
+                &mut writers,
+                &src,
+                &src_lp,
+                &dst_lp,
+                model_cfg.num_experts,
+            )?;
+            let use_w8_shared = w8_sidecar.as_ref().is_some_and(|sc| sc.has_layer(i));
+            if let Some(sc) = w8_sidecar.as_ref().filter(|_| use_w8_shared) {
+                sc.pack_layer(&mut writers, i, opts.prepack_qpn2)?;
+                w8_shared_layers += 1;
+            } else {
+                pack_hy4_dense_mlp_sharded(
+                    &mut writers,
+                    &src,
+                    &format!("{src_lp}.mlp.shared_experts"),
+                    &format!("{dst_lp}.mlp.shared_expert"),
+                )?;
+            }
+        } else if src
+            .meta(&format!("{src_lp}.mlp.experts.0.gate_proj.blocks"))
+            .is_some()
+        {
+            crate::pack_hy4_quant::pack_hy4_mxfp4_moe_layer(
+                &mut writers,
+                &src,
+                &src_lp,
+                &dst_lp,
+                model_cfg.num_experts,
+            )?;
+            let use_w8_shared = w8_sidecar.as_ref().is_some_and(|sc| sc.has_layer(i));
+            if let Some(sc) = w8_sidecar.as_ref().filter(|_| use_w8_shared) {
+                sc.pack_layer(&mut writers, i, opts.prepack_qpn2)?;
+                w8_shared_layers += 1;
+            } else {
+                pack_hy4_dense_mlp_sharded(
+                    &mut writers,
+                    &src,
+                    &format!("{src_lp}.mlp.shared_experts"),
+                    &format!("{dst_lp}.mlp.shared_expert"),
+                )?;
+            }
         } else if let Some(mut layout) = detect_moe_layer(&src, &src_lp, model_cfg.num_experts) {
             let use_w8_shared = w8_sidecar.as_ref().is_some_and(|sc| sc.has_layer(i));
             if use_w8_shared {
@@ -382,15 +428,26 @@ fn emit_dfly_replicated(
         for suf in [
             "input_layernorm.weight",
             "post_attention_layernorm.weight",
-            "self_attn.q_a_proj.weight",
             "self_attn.q_a_layernorm.weight",
-            "self_attn.kv_a_proj_with_mqa.weight",
             "self_attn.kv_a_layernorm.weight",
             "self_attn.post_proj_norm.weight",
         ] {
             let sk = format!("model.dfly_layers.{d}.{suf}");
             if src.meta(&sk).is_some() {
                 emit_rep_fp16_all(writers, src, &sk, &format!("dfly.layers.{d}.{suf}"))?;
+            }
+        }
+        for pfx in ["self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa"] {
+            let sp = format!("model.dfly_layers.{d}.{pfx}");
+            if src.meta(&format!("{sp}.weight")).is_some()
+                || src.meta(&format!("{sp}.weight_packed")).is_some()
+            {
+                crate::pack_hy4_quant::emit_rep_linear(
+                    writers,
+                    src,
+                    &sp,
+                    &format!("dfly.layers.{d}.{pfx}"),
+                )?;
             }
         }
     }

@@ -20,7 +20,6 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 
 use super::HyV4FlashRank;
-use super::mlp_moe::gemm_fp16_simple;
 use super::types::SparseKvStorage;
 
 impl HyV4FlashRank {
@@ -49,7 +48,7 @@ impl HyV4FlashRank {
         let nope = self.hy4.qk_nope_head_dim as i32;
         let rope = self.hy4.qk_rope_head_dim as i32;
         let v_dim = self.hy4.v_head_dim as i32;
-        let kv_dim = kv_rank + rope;
+        let _kv_dim = kv_rank + rope;
 
         // 1. Pre-attention RMSNorm (`d_blocks` -> `d_norm`)
         ops_norm::rms_norm_fp16(
@@ -67,15 +66,13 @@ impl HyV4FlashRank {
         )?;
 
         // 2. MLA Q + private KV projection
-        gemm_fp16_simple(
+        attn.q_a_proj.forward(
             sess,
             dfly.d_norm.as_ptr(),
-            attn.q_a_proj.as_ptr(),
             self.scratch.d_q_c.as_mut_ptr(),
             bw,
-            q_rank,
-            h,
-            0.0,
+            self.scratch.d_workspace.as_mut_ptr(),
+            self.scratch.d_workspace.len(),
             stream,
         )?;
         ops_norm::rms_norm_fp16(
@@ -91,15 +88,13 @@ impl HyV4FlashRank {
             },
             stream,
         )?;
-        gemm_fp16_simple(
+        attn.q_b_proj.forward(
             sess,
             self.scratch.d_q_c.as_ptr(),
-            attn.q_b_proj.as_ptr(),
             self.scratch.d_q_b.as_mut_ptr(),
             bw,
-            h_loc * (nope + rope),
-            q_rank,
-            0.0,
+            self.scratch.d_workspace.as_mut_ptr(),
+            self.scratch.d_workspace.len(),
             stream,
         )?;
         ops_tensor::split_4way_fp16(
@@ -141,15 +136,13 @@ impl HyV4FlashRank {
             },
             stream,
         )?;
-        gemm_fp16_simple(
+        attn.kv_a_proj.forward(
             sess,
             dfly.d_norm.as_ptr(),
-            attn.kv_a_proj.as_ptr(),
             self.scratch.d_kv_a.as_mut_ptr(),
             bw,
-            kv_dim,
-            h,
-            0.0,
+            self.scratch.d_workspace.as_mut_ptr(),
+            self.scratch.d_workspace.len(),
             stream,
         )?;
         ops_tensor::split_4way_fp16(
@@ -317,15 +310,13 @@ impl HyV4FlashRank {
             },
             stream,
         )?;
-        gemm_fp16_simple(
+        attn.linear_gate.forward(
             sess,
             dfly.d_norm.as_ptr(),
-            attn.linear_gate.as_ptr(),
             self.scratch.d_attn_gate.as_mut_ptr(),
             bw,
-            h_loc * v_dim,
-            h,
-            0.0,
+            self.scratch.d_workspace.as_mut_ptr(),
+            self.scratch.d_workspace.len(),
             stream,
         )?;
         ops_norm::sigmoid_mul_fp16(
@@ -335,15 +326,13 @@ impl HyV4FlashRank {
             i64::from(bw) * i64::from(h_loc) * i64::from(v_dim),
             stream,
         )?;
-        gemm_fp16_simple(
+        attn.o_proj.forward(
             sess,
             self.scratch.d_attn_v.as_ptr(),
-            attn.o_proj.as_ptr(),
             dfly.d_out.as_mut_ptr(),
             bw,
-            h,
-            h_loc * v_dim,
-            0.0,
+            self.scratch.d_workspace.as_mut_ptr(),
+            self.scratch.d_workspace.len(),
             stream,
         )?;
         if self.tp_size > 1 {
@@ -396,15 +385,13 @@ impl HyV4FlashRank {
             stream,
         )?;
         let inter_loc = layer.mlp_inter_local;
-        gemm_fp16_simple(
+        layer.mlp_gate_up.forward(
             sess,
             dfly.d_norm.as_ptr(),
-            layer.mlp_gate_up.as_ptr(),
             dfly.d_mlp_gu.as_mut_ptr(),
             bw,
-            2 * inter_loc,
-            h,
-            0.0,
+            self.scratch.d_workspace.as_mut_ptr(),
+            self.scratch.d_workspace.len(),
             stream,
         )?;
         ops_norm::silu_and_mul_fp16(
@@ -415,15 +402,13 @@ impl HyV4FlashRank {
             0.0,
             stream,
         )?;
-        gemm_fp16_simple(
+        layer.mlp_down.forward(
             sess,
             dfly.d_mlp_act.as_ptr(),
-            layer.mlp_down.as_ptr(),
             dfly.d_out.as_mut_ptr(),
             bw,
-            h,
-            inter_loc,
-            0.0,
+            self.scratch.d_workspace.as_mut_ptr(),
+            self.scratch.d_workspace.len(),
             stream,
         )?;
         if self.tp_size > 1 {

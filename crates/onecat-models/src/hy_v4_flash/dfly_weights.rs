@@ -11,6 +11,8 @@ use onecat_ops::{DeviceBuffer, DevicePtr, OnecatStream, Session};
 use onecat_plan::{Hy4FlashConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 
+use crate::LinearWeight;
+
 use super::types::Hy4MlaWeights;
 
 pub(super) struct Hy4DflyFusionWeights {
@@ -40,8 +42,8 @@ pub(super) struct Hy4DflyLayerWeights {
     pub(super) input_layernorm: DevicePtr,
     pub(super) post_attention_layernorm: DevicePtr,
     pub(super) attn: Hy4MlaWeights,
-    pub(super) mlp_gate_up: DevicePtr,
-    pub(super) mlp_down: DevicePtr,
+    pub(super) mlp_gate_up: LinearWeight,
+    pub(super) mlp_down: LinearWeight,
     pub(super) mlp_inter_local: i32,
 }
 
@@ -182,8 +184,9 @@ impl Hy4DflyState {
         for d in 0..hy4.dfly_num_layers {
             let lp = format!("dfly.layers.{d}");
             let ap = format!("{lp}.self_attn");
-            let (gu_meta, _) = arena.get(&format!("{lp}.mlp.gate_up_proj.weight"))?;
-            let inter_loc = (gu_meta.shape[0] / 2) as usize;
+            let mlp_gate_up = LinearWeight::resolve(arena, &format!("{lp}.mlp.gate_up_proj"))?;
+            let mlp_down = LinearWeight::resolve(arena, &format!("{lp}.mlp.down_proj"))?;
+            let inter_loc = (mlp_gate_up.out_features() / 2) as usize;
             max_mlp_inter_loc = max_mlp_inter_loc.max(inter_loc);
             let target_kv_layer = hy4
                 .dfly_target_kv_layers
@@ -199,22 +202,22 @@ impl Hy4DflyState {
                     &format!("{lp}.post_attention_layernorm.weight"),
                 )?,
                 attn: Hy4MlaWeights {
-                    q_a_proj: req_ptr(arena, &format!("{ap}.q_a_proj.weight"))?,
+                    q_a_proj: LinearWeight::resolve(arena, &format!("{ap}.q_a_proj"))?,
                     q_a_norm: req_ptr(arena, &format!("{ap}.q_a_layernorm.weight"))?,
-                    q_b_proj: req_ptr(arena, &format!("{ap}.q_b_proj.weight"))?,
-                    kv_a_proj: req_ptr(arena, &format!("{ap}.kv_a_proj_with_mqa.weight"))?,
+                    q_b_proj: LinearWeight::resolve(arena, &format!("{ap}.q_b_proj"))?,
+                    kv_a_proj: LinearWeight::resolve(arena, &format!("{ap}.kv_a_proj_with_mqa"))?,
                     kv_a_norm: req_ptr(arena, &format!("{ap}.kv_a_layernorm.weight"))?,
                     w_uk: req_ptr(arena, &format!("{ap}.w_uk.weight"))?,
                     w_uv: req_ptr(arena, &format!("{ap}.w_uv.weight"))?,
-                    linear_gate: req_ptr(arena, &format!("{ap}.linear_gate.weight"))?,
-                    o_proj: req_ptr(arena, &format!("{ap}.o_proj.weight"))?,
+                    linear_gate: LinearWeight::resolve(arena, &format!("{ap}.linear_gate"))?,
+                    o_proj: LinearWeight::resolve(arena, &format!("{ap}.o_proj"))?,
                     post_proj_norm: opt_ptr(arena, &format!("{ap}.post_proj_norm.weight"))
                         .unwrap_or_else(DevicePtr::null),
                     sink: req_ptr(arena, &format!("{ap}.learnable_sink_param"))?,
                     indexer: None,
                 },
-                mlp_gate_up: req_ptr(arena, &format!("{lp}.mlp.gate_up_proj.weight"))?,
-                mlp_down: req_ptr(arena, &format!("{lp}.mlp.down_proj.weight"))?,
+                mlp_gate_up,
+                mlp_down,
                 mlp_inter_local: inter_loc as i32,
             });
         }

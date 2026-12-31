@@ -4,6 +4,8 @@
 
 use onecat_ops::{DeviceBuffer, DevicePtr, OnecatQuantLayout};
 
+use crate::LinearWeight;
+
 pub(super) struct Hy4IhcWeights {
     pub(super) fn_w: DevicePtr,  // [2*C, C*H] or [C, C*H] FP32
     pub(super) scale: DevicePtr, // [2] or [1] FP32
@@ -22,24 +24,24 @@ pub(super) struct Hy4IndexerWeights {
 }
 
 pub(super) struct Hy4MlaWeights {
-    pub(super) q_a_proj: DevicePtr,       // [1024, 3072] FP16
+    pub(super) q_a_proj: LinearWeight,    // [1024, 3072] FP16/FP8/NVFP4
     pub(super) q_a_norm: DevicePtr,       // [1024] FP16
-    pub(super) q_b_proj: DevicePtr,       // [H_loc * 256, 1024] FP16
-    pub(super) kv_a_proj: DevicePtr,      // [576, 3072] FP16
+    pub(super) q_b_proj: LinearWeight,    // [H_loc * 256, 1024] FP16/FP8/NVFP4
+    pub(super) kv_a_proj: LinearWeight,   // [576, 3072] FP16/FP8/NVFP4
     pub(super) kv_a_norm: DevicePtr,      // [512] FP16
     pub(super) w_uk: DevicePtr,           // [H_loc, 192, 512] FP16
     pub(super) w_uv: DevicePtr,           // [H_loc, 512, 256] FP16
-    pub(super) linear_gate: DevicePtr,    // [H_loc * 256, 3072] FP16
-    pub(super) o_proj: DevicePtr,         // [3072, H_loc * 256] FP16
+    pub(super) linear_gate: LinearWeight, // [H_loc * 256, 3072] FP16/FP8/NVFP4
+    pub(super) o_proj: LinearWeight,      // [3072, H_loc * 256] FP16/FP8/NVFP4
     pub(super) post_proj_norm: DevicePtr, // [3072] FP16
     pub(super) sink: DevicePtr,           // [H_loc] FP32
     pub(super) indexer: Option<Hy4IndexerWeights>,
 }
 
 pub(super) enum Hy4SharedExpertWeights {
-    Fp16 {
-        gate_up: DevicePtr, // [2 * inter_loc, 3072] FP16
-        down: DevicePtr,    // [3072, inter_loc] FP16
+    Linear {
+        gate_up: LinearWeight, // [2 * inter_loc, 3072] FP16/FP8/NVFP4
+        down: LinearWeight,    // [3072, inter_loc] FP16/FP8/NVFP4
     },
     W8A16 {
         gate_up_qweight: DevicePtr, // [2 * inter_loc, 3072] W8A16 u8b128
@@ -62,22 +64,45 @@ pub(super) enum SparseKvStorage {
     Fp8DsMla(Vec<DeviceBuffer>),
 }
 
+pub(super) enum Hy4RoutedExperts {
+    Wna16 {
+        w13_qweight: DevicePtr,
+        w13_scales: DevicePtr,
+        w13_qzeros: Option<DevicePtr>,
+        w2_qweight: DevicePtr,
+        w2_scales: DevicePtr,
+        w2_qzeros: Option<DevicePtr>,
+        wna16_layout: OnecatQuantLayout,
+        bits: i32,
+        group_size: i32,
+        has_zp: bool,
+        zeros_are_fp16: bool,
+    },
+    Nvfp4 {
+        w13_codes: DevicePtr,
+        w13_scales: DevicePtr,
+        w13_gscales: DevicePtr,
+        w2_codes: DevicePtr,
+        w2_scales: DevicePtr,
+        w2_gscales: DevicePtr,
+        vec4_interleaved: bool,
+    },
+    Mxfp4QpnGu {
+        w13_codes: DevicePtr,
+        w13_scales: DevicePtr,
+        w13_gscales: DeviceBuffer,
+        w2_codes: DevicePtr,
+        w2_scales: DevicePtr,
+        w2_gscales: DeviceBuffer,
+    },
+}
+
 pub(super) struct Hy4LatentMoeWeights {
-    pub(super) gate: DevicePtr,        // [512, 3072] FP16
-    pub(super) router_bias: DevicePtr, // [512] FP32
-    pub(super) down_proj: DevicePtr,   // [1536, 3072] FP16
-    pub(super) up_proj: DevicePtr,     // [3072, 1536] FP16
-    pub(super) w13_qweight: DevicePtr, // [512, ...] WNA16
-    pub(super) w13_scales: DevicePtr,  // [512, ...] FP16
-    pub(super) w13_qzeros: Option<DevicePtr>,
-    pub(super) w2_qweight: DevicePtr,
-    pub(super) w2_scales: DevicePtr,
-    pub(super) w2_qzeros: Option<DevicePtr>,
-    pub(super) wna16_layout: OnecatQuantLayout,
-    pub(super) bits: i32,
-    pub(super) group_size: i32,
-    pub(super) has_zp: bool,
-    pub(super) zeros_are_fp16: bool,
+    pub(super) gate: DevicePtr,         // [512, 3072] FP16
+    pub(super) router_bias: DevicePtr,  // [512] FP32
+    pub(super) down_proj: LinearWeight, // [1536, 3072] FP16/FP8/NVFP4
+    pub(super) up_proj: LinearWeight,   // [3072, 1536] FP16/FP8/NVFP4
+    pub(super) experts: Hy4RoutedExperts,
     pub(super) shared: Hy4SharedExpertWeights,
     pub(super) combine_output_norm: DevicePtr, // [3072] FP16
     pub(super) inter_local: i32,
@@ -85,8 +110,8 @@ pub(super) struct Hy4LatentMoeWeights {
 
 pub(super) enum Hy4MlpWeights {
     Dense {
-        gate_up: DevicePtr,       // [2 * inter_loc, 3072] FP16
-        down: DevicePtr,          // [3072, inter_loc] FP16
+        gate_up: LinearWeight,    // [2 * inter_loc, 3072] FP16/FP8/NVFP4
+        down: LinearWeight,       // [3072, inter_loc] FP16/FP8/NVFP4
         post_fc2_norm: DevicePtr, // [3072] FP16
         inter_local: i32,
     },
@@ -157,5 +182,6 @@ pub(super) struct Hy4Scratch {
     pub(super) d_eng_keys: DeviceBuffer,  // [max_tok, 4 * H] FP16
     pub(super) d_eng_val: DeviceBuffer,   // [max_tok, H] FP16
     // Shared general workspace (MoE WNA16 + Split-K MLA + LM head)
+    pub(super) d_moe_out_f32: Option<DeviceBuffer>,
     pub(super) d_workspace: DeviceBuffer,
 }

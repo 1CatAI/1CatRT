@@ -144,19 +144,26 @@ pub(crate) fn emit_hy4_layer_replicated(
         }
     }
 
-    // LayerNorms & MLA replicated projections (FP16)
+    // LayerNorms (FP16)
     for suf in [
         "input_layernorm.weight",
         "post_attention_layernorm.weight",
-        "self_attn.q_a_proj.weight",
         "self_attn.q_a_layernorm.weight",
-        "self_attn.kv_a_proj_with_mqa.weight",
         "self_attn.kv_a_layernorm.weight",
         "self_attn.post_proj_norm.weight",
     ] {
         let sk = format!("{src_lp}.{suf}");
         if src.meta(&sk).is_some() {
             emit_rep_fp16_all(writers, src, &sk, &format!("{dst_lp}.{suf}"))?;
+        }
+    }
+    // MLA replicated projections (FP16, FP8_BLOCK32, or NVFP4_RAW)
+    for pfx in ["self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa"] {
+        let sp = format!("{src_lp}.{pfx}");
+        if src.meta(&format!("{sp}.weight")).is_some()
+            || src.meta(&format!("{sp}.weight_packed")).is_some()
+        {
+            crate::pack_hy4_quant::emit_rep_linear(writers, src, &sp, &format!("{dst_lp}.{pfx}"))?;
         }
     }
 
@@ -214,18 +221,20 @@ pub(crate) fn emit_hy4_layer_replicated(
             &format!("{src_lp}.mlp.gate.e_score_correction_bias"),
             &format!("{dst_lp}.mlp.gate.e_score_correction_bias"),
         )?;
-        for suf in [
-            "mlp.routed_expert_down_proj.weight",
-            "mlp.routed_expert_up_proj.weight",
-            "mlp.combine_output_norm.weight",
-        ] {
-            emit_rep_fp16_all(
+        for pfx in ["mlp.routed_expert_down_proj", "mlp.routed_expert_up_proj"] {
+            crate::pack_hy4_quant::emit_rep_linear(
                 writers,
                 src,
-                &format!("{src_lp}.{suf}"),
-                &format!("{dst_lp}.{suf}"),
+                &format!("{src_lp}.{pfx}"),
+                &format!("{dst_lp}.{pfx}"),
             )?;
         }
+        emit_rep_fp16_all(
+            writers,
+            src,
+            &format!("{src_lp}.mlp.combine_output_norm.weight"),
+            &format!("{dst_lp}.mlp.combine_output_norm.weight"),
+        )?;
     }
 
     // Engram replicated GPU tensors
@@ -325,27 +334,27 @@ pub(crate) fn pack_hy4_mla_sharded(
     let qk_dim = qk_nope_dim + qk_rope_dim;
 
     // 1. q_b_proj: row-sharded [H * qk_dim, q_lora_rank]
-    pack_row_sharded_fp16(
+    crate::pack_hy4_quant::pack_row_sharded_linear(
         writers,
         src,
-        &format!("{src_attn}.q_b_proj.weight"),
-        &format!("{dst_attn}.q_b_proj.weight"),
+        &format!("{src_attn}.q_b_proj"),
+        &format!("{dst_attn}.q_b_proj"),
     )?;
 
     // 2. linear_gate: row-sharded [H * v_head_dim, hidden_size]
-    pack_row_sharded_fp16(
+    crate::pack_hy4_quant::pack_row_sharded_linear(
         writers,
         src,
-        &format!("{src_attn}.linear_gate.weight"),
-        &format!("{dst_attn}.linear_gate.weight"),
+        &format!("{src_attn}.linear_gate"),
+        &format!("{dst_attn}.linear_gate"),
     )?;
 
     // 3. o_proj: col-sharded [hidden_size, H * v_head_dim]
-    pack_col_sharded_fp16(
+    crate::pack_hy4_quant::pack_col_sharded_linear(
         writers,
         src,
-        &format!("{src_attn}.o_proj.weight"),
-        &format!("{dst_attn}.o_proj.weight"),
+        &format!("{src_attn}.o_proj"),
+        &format!("{dst_attn}.o_proj"),
     )?;
 
     // 4. learnable_sink_param: sliced [H_loc] FP32
@@ -426,40 +435,7 @@ pub(crate) fn pack_hy4_dense_mlp_sharded(
     src_mlp: &str,
     dst_mlp: &str,
 ) -> Result<()> {
-    let tp = writers.len();
-    let gk = format!("{src_mlp}.gate_proj.weight");
-    let uk = format!("{src_mlp}.up_proj.weight");
-    let gm = src
-        .meta(&gk)
-        .ok_or_else(|| anyhow::anyhow!("missing '{gk}'"))?;
-    let um = src
-        .meta(&uk)
-        .ok_or_else(|| anyhow::anyhow!("missing '{uk}'"))?;
-    let (inter, hidden) = (gm.shape[0], gm.shape[1]);
-    if !inter.is_multiple_of(tp) {
-        bail!("MLP inter={inter} not divisible by tp={tp}");
-    }
-    let inter_loc = inter / tp;
-    let g_fp16 = bytes_to_fp16(gm.dtype, &src.read_tensor_vec(&gk)?)?;
-    let u_fp16 = bytes_to_fp16(um.dtype, &src.read_tensor_vec(&uk)?)?;
-    let row_b = hidden * 2;
-    for_each_rank_parallel(writers, |rank, w| {
-        let lo = rank * inter_loc * row_b;
-        let hi = lo + inter_loc * row_b;
-        let cat = concat_rows(&[&g_fp16[lo..hi], &u_fp16[lo..hi]]);
-        add_fp16_sharded(
-            w,
-            format!("{dst_mlp}.gate_up_proj.weight"),
-            &cat,
-            vec![(2 * inter_loc) as i64, hidden as i64],
-        )
-    })?;
-    pack_col_sharded_fp16(
-        writers,
-        src,
-        &format!("{src_mlp}.down_proj.weight"),
-        &format!("{dst_mlp}.down_proj.weight"),
-    )
+    crate::pack_hy4_quant::pack_hy4_dense_mlp_linear(writers, src, src_mlp, dst_mlp)
 }
 
 /// Emits TP-sharded Engram GPU weights:

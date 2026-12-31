@@ -11,12 +11,13 @@ use onecat_ops::moe as ops_moe;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatGemmWna16Desc,
-    OnecatMoeActivation, OnecatMoeSigmoidTopkDesc, OnecatMoeWna16Desc, OnecatRmsNormDesc,
+    OnecatMoeActivation, OnecatMoeMxfp4QpnGuForwardDesc, OnecatMoeNvfp4GroupedDesc,
+    OnecatMoeSigmoidTopkDesc, OnecatMoeWna16Desc, OnecatQuantLayout, OnecatRmsNormDesc,
     OnecatStream, Session,
 };
 
 use super::HyV4FlashRank;
-use super::types::{Hy4MlpWeights, Hy4SharedExpertWeights};
+use super::types::{Hy4MlpWeights, Hy4RoutedExperts, Hy4SharedExpertWeights};
 use crate::blocks::require_comm;
 
 impl HyV4FlashRank {
@@ -29,6 +30,8 @@ impl HyV4FlashRank {
         stream: OnecatStream,
     ) -> Result<()> {
         let h = self.hidden_size;
+        let ws_ptr = self.scratch.d_workspace.as_mut_ptr();
+        let ws_len = self.scratch.d_workspace.len();
         match &self.layers[layer_idx].mlp {
             Hy4MlpWeights::Dense {
                 gate_up,
@@ -36,15 +39,13 @@ impl HyV4FlashRank {
                 post_fc2_norm,
                 inter_local,
             } => {
-                gemm_fp16_simple(
+                gate_up.forward(
                     sess,
                     self.scratch.d_block_in.as_ptr(),
-                    gate_up.as_ptr(),
                     self.scratch.d_dense_gu.as_mut_ptr(),
                     num_tokens,
-                    2 * *inter_local,
-                    h,
-                    0.0,
+                    ws_ptr,
+                    ws_len,
                     stream,
                 )?;
                 ops_norm::silu_and_mul_fp16(
@@ -55,15 +56,13 @@ impl HyV4FlashRank {
                     0.0,
                     stream,
                 )?;
-                gemm_fp16_simple(
+                down.forward(
                     sess,
                     self.scratch.d_dense_act.as_ptr(),
-                    down.as_ptr(),
                     self.scratch.d_block_out.as_mut_ptr(),
                     num_tokens,
-                    h,
-                    *inter_local,
-                    0.0,
+                    ws_ptr,
+                    ws_len,
                     stream,
                 )?;
                 if self.tp_size > 1 {
@@ -99,7 +98,7 @@ impl HyV4FlashRank {
                         gate_weight_fp16: moe.gate.as_ptr(),
                         logits_fp32: ptr::null(),
                         router_biases: moe.router_bias.as_typed_ptr::<f32>(),
-                        logits_scratch: self.scratch.d_workspace.as_mut_ptr().cast::<f32>(),
+                        logits_scratch: ws_ptr.cast::<f32>(),
                         out_topk_ids: self.scratch.d_topk_ids.as_mut_ptr().cast::<i32>(),
                         out_topk_weights: self.scratch.d_topk_weights.as_mut_ptr().cast::<f32>(),
                         num_tokens,
@@ -112,73 +111,174 @@ impl HyV4FlashRank {
                     stream,
                 )?;
 
-                gemm_fp16_simple(
+                moe.down_proj.forward(
                     sess,
                     self.scratch.d_block_in.as_ptr(),
-                    moe.down_proj.as_ptr(),
                     self.scratch.d_moe_latent_in.as_mut_ptr(),
                     num_tokens,
-                    latent,
-                    h,
-                    0.0,
+                    ws_ptr,
+                    ws_len,
                     stream,
                 )?;
 
-                ops_moe::moe_wna16_forward(
-                    sess,
-                    &OnecatMoeWna16Desc {
-                        hidden_states: self.scratch.d_moe_latent_in.as_ptr(),
-                        w13_qweight: moe.w13_qweight.as_ptr(),
-                        w13_scales: moe.w13_scales.as_ptr(),
-                        w13_qzeros: moe.w13_qzeros.map_or(ptr::null(), DevicePtr::as_ptr),
-                        w2_qweight: moe.w2_qweight.as_ptr(),
-                        w2_scales: moe.w2_scales.as_ptr(),
-                        w2_qzeros: moe.w2_qzeros.map_or(ptr::null(), DevicePtr::as_ptr),
-                        expert_ids: self.scratch.d_topk_ids.as_ptr().cast::<i32>(),
-                        expert_weights: self.scratch.d_topk_weights.as_ptr().cast::<f32>(),
-                        output: self.scratch.d_moe_latent_out.as_mut_ptr(),
-                        workspace: self.scratch.d_workspace.as_mut_ptr(),
-                        workspace_bytes: self.scratch.d_workspace.len(),
-                        num_tokens,
-                        num_experts: self.num_experts,
-                        top_k: self.top_k,
-                        hidden_size: latent,
-                        intermediate_size: moe.inter_local,
-                        bits: moe.bits,
-                        group_size: moe.group_size,
-                        has_zero_point: moe.has_zp,
-                        zeros_are_fp16: moe.zeros_are_fp16,
-                        swiglu_limit: self.hy4.swiglu_limit,
-                        layout: moe.wna16_layout,
-                        per_expert_scale: ptr::null(),
-                        activation: OnecatMoeActivation::ONECAT_MOE_ACT_SWIGLU,
-                    },
-                    stream,
-                )?;
+                match &moe.experts {
+                    Hy4RoutedExperts::Wna16 {
+                        w13_qweight,
+                        w13_scales,
+                        w13_qzeros,
+                        w2_qweight,
+                        w2_scales,
+                        w2_qzeros,
+                        wna16_layout,
+                        bits,
+                        group_size,
+                        has_zp,
+                        zeros_are_fp16,
+                    } => {
+                        ops_moe::moe_wna16_forward(
+                            sess,
+                            &OnecatMoeWna16Desc {
+                                hidden_states: self.scratch.d_moe_latent_in.as_ptr(),
+                                w13_qweight: w13_qweight.as_ptr(),
+                                w13_scales: w13_scales.as_ptr(),
+                                w13_qzeros: w13_qzeros.map_or(ptr::null(), DevicePtr::as_ptr),
+                                w2_qweight: w2_qweight.as_ptr(),
+                                w2_scales: w2_scales.as_ptr(),
+                                w2_qzeros: w2_qzeros.map_or(ptr::null(), DevicePtr::as_ptr),
+                                expert_ids: self.scratch.d_topk_ids.as_ptr().cast::<i32>(),
+                                expert_weights: self.scratch.d_topk_weights.as_ptr().cast::<f32>(),
+                                output: self.scratch.d_moe_latent_out.as_mut_ptr(),
+                                workspace: ws_ptr,
+                                workspace_bytes: ws_len,
+                                num_tokens,
+                                num_experts: self.num_experts,
+                                top_k: self.top_k,
+                                hidden_size: latent,
+                                intermediate_size: moe.inter_local,
+                                bits: *bits,
+                                group_size: *group_size,
+                                has_zero_point: *has_zp,
+                                zeros_are_fp16: *zeros_are_fp16,
+                                swiglu_limit: self.hy4.swiglu_limit,
+                                layout: *wna16_layout,
+                                per_expert_scale: ptr::null(),
+                                activation: OnecatMoeActivation::ONECAT_MOE_ACT_SWIGLU,
+                            },
+                            stream,
+                        )?;
+                    }
+                    Hy4RoutedExperts::Nvfp4 {
+                        w13_codes,
+                        w13_scales,
+                        w13_gscales,
+                        w2_codes,
+                        w2_scales,
+                        w2_gscales,
+                        vec4_interleaved,
+                    } => {
+                        ops_moe::moe_nvfp4_grouped_forward(
+                            sess,
+                            &OnecatMoeNvfp4GroupedDesc {
+                                hidden_states: self.scratch.d_moe_latent_in.as_ptr(),
+                                w13_codes: w13_codes.as_ptr(),
+                                w13_scales: w13_scales.as_ptr(),
+                                w13_gscales: w13_gscales.as_typed_ptr::<f32>(),
+                                w13_global_scale_host: 1.0,
+                                w2_codes: w2_codes.as_ptr(),
+                                w2_scales: w2_scales.as_ptr(),
+                                w2_gscales: w2_gscales.as_typed_ptr::<f32>(),
+                                w2_global_scale_host: 1.0,
+                                expert_ids: self.scratch.d_topk_ids.as_ptr().cast::<i32>(),
+                                expert_weights: self.scratch.d_topk_weights.as_ptr().cast::<f32>(),
+                                shared_out: ptr::null(),
+                                shared_gate_logits: ptr::null(),
+                                output: self.scratch.d_moe_latent_out.as_mut_ptr(),
+                                workspace: ws_ptr,
+                                workspace_bytes: ws_len,
+                                num_tokens,
+                                num_experts: self.num_experts,
+                                top_k: self.top_k,
+                                hidden_size: latent,
+                                intermediate_size: moe.inter_local,
+                                swiglu_limit: self.hy4.swiglu_limit,
+                                layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2,
+                                vec4_interleaved: *vec4_interleaved,
+                                per_expert_scale: ptr::null(),
+                                activation: OnecatMoeActivation::ONECAT_MOE_ACT_SWIGLU,
+                                scale_format: 0,
+                            },
+                            stream,
+                        )?;
+                    }
+                    Hy4RoutedExperts::Mxfp4QpnGu {
+                        w13_codes,
+                        w13_scales,
+                        w13_gscales,
+                        w2_codes,
+                        w2_scales,
+                        w2_gscales,
+                    } => {
+                        let out_f32 = self
+                            .scratch
+                            .d_moe_out_f32
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("missing d_moe_out_f32 for MXFP4 MoE"))?;
+                        ops_moe::moe_mxfp4_qpngu_forward_f32(
+                            sess,
+                            &OnecatMoeMxfp4QpnGuForwardDesc {
+                                w13_qcodes_qpngu: w13_codes.as_ptr(),
+                                w13_qscales_qpngu: w13_scales.as_ptr(),
+                                w13_gscales: w13_gscales.as_ptr().cast::<f32>(),
+                                w2_qcodes_qpn: w2_codes.as_ptr(),
+                                w2_qscales_qpn: w2_scales.as_ptr(),
+                                w2_gscales: w2_gscales.as_ptr().cast::<f32>(),
+                                hidden_fp16: self.scratch.d_moe_latent_in.as_ptr(),
+                                expert_ids: self.scratch.d_topk_ids.as_ptr().cast::<i32>(),
+                                expert_weights: self.scratch.d_topk_weights.as_ptr().cast::<f32>(),
+                                perm: ptr::null(),
+                                gids: ptr::null(),
+                                goff: ptr::null(),
+                                shared_out_fp16: ptr::null(),
+                                moe_out_f32: out_f32.as_mut_ptr().cast::<f32>(),
+                                workspace: ws_ptr,
+                                workspace_bytes: ws_len,
+                                num_tokens,
+                                num_experts: self.num_experts,
+                                top_k: self.top_k,
+                                hidden_size: latent,
+                                intermediate_size: moe.inter_local,
+                                swiglu_limit: self.hy4.swiglu_limit,
+                            },
+                            stream,
+                        )?;
+                        ops_moe::moe_f32_to_f16_zero(
+                            DeviceMutPtr::from_buf(out_f32),
+                            DeviceMutPtr::from_buf(&self.scratch.d_moe_latent_out),
+                            num_tokens * latent,
+                            stream,
+                        )?;
+                    }
+                }
 
-                gemm_fp16_simple(
+                moe.up_proj.forward(
                     sess,
                     self.scratch.d_moe_latent_out.as_ptr(),
-                    moe.up_proj.as_ptr(),
                     self.scratch.d_block_out.as_mut_ptr(),
                     num_tokens,
-                    h,
-                    latent,
-                    0.0,
+                    ws_ptr,
+                    ws_len,
                     stream,
                 )?;
 
                 match &moe.shared {
-                    Hy4SharedExpertWeights::Fp16 { gate_up, down } => {
-                        gemm_fp16_simple(
+                    Hy4SharedExpertWeights::Linear { gate_up, down } => {
+                        gate_up.forward(
                             sess,
                             self.scratch.d_block_in.as_ptr(),
-                            gate_up.as_ptr(),
                             self.scratch.d_dense_gu.as_mut_ptr(),
                             num_tokens,
-                            2 * moe.inter_local,
-                            h,
-                            0.0,
+                            ws_ptr,
+                            ws_len,
                             stream,
                         )?;
                         ops_norm::silu_and_mul_fp16(
@@ -189,15 +289,20 @@ impl HyV4FlashRank {
                             0.0,
                             stream,
                         )?;
-                        gemm_fp16_simple(
+                        down.forward(
                             sess,
                             self.scratch.d_dense_act.as_ptr(),
-                            down.as_ptr(),
-                            self.scratch.d_block_out.as_mut_ptr(),
+                            self.scratch.d_block_in.as_mut_ptr(),
                             num_tokens,
-                            h,
-                            moe.inter_local,
-                            1.0,
+                            ws_ptr,
+                            ws_len,
+                            stream,
+                        )?;
+                        ops_norm::add_fp16(
+                            DevicePtr::from_buf(&self.scratch.d_block_in),
+                            DevicePtr::from_buf(&self.scratch.d_block_out),
+                            DeviceMutPtr::from_buf(&self.scratch.d_block_out),
+                            (num_tokens as i64) * (h as i64),
                             stream,
                         )?;
                     }
@@ -220,8 +325,8 @@ impl HyV4FlashRank {
                                 qzeros: ptr::null(),
                                 bias: ptr::null(),
                                 output: self.scratch.d_dense_act.as_mut_ptr(),
-                                workspace: self.scratch.d_workspace.as_mut_ptr(),
-                                workspace_bytes: self.scratch.d_workspace.len(),
+                                workspace: ws_ptr,
+                                workspace_bytes: ws_len,
                                 m: num_tokens,
                                 n: 2 * moe.inter_local,
                                 k: h,
@@ -234,8 +339,6 @@ impl HyV4FlashRank {
                             },
                             stream,
                         )?;
-                        // `d_block_in` is dead after `gate_up_proj`; reuse it to stage `down_proj`
-                        // before accumulating into `d_block_out` (zero extra VRAM).
                         ops_linear::gemm_wna16(
                             sess,
                             &OnecatGemmWna16Desc {
@@ -245,8 +348,8 @@ impl HyV4FlashRank {
                                 qzeros: ptr::null(),
                                 bias: ptr::null(),
                                 output: self.scratch.d_block_in.as_mut_ptr(),
-                                workspace: self.scratch.d_workspace.as_mut_ptr(),
-                                workspace_bytes: self.scratch.d_workspace.len(),
+                                workspace: ws_ptr,
+                                workspace_bytes: ws_len,
                                 m: num_tokens,
                                 n: h,
                                 k: moe.inter_local,

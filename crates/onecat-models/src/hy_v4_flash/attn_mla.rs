@@ -46,17 +46,15 @@ impl HyV4FlashRank {
         let qk_rope = self.hy4.qk_rope_head_dim as i32;
         let qk_dim = qk_nope + qk_rope;
         let v_dim = self.hy4.v_head_dim as i32;
-        let kv_dim = kv_rank + qk_rope;
+        let _kv_dim = kv_rank + qk_rope;
 
-        gemm_fp16_simple(
+        attn.q_a_proj.forward(
             sess,
             self.scratch.d_block_in.as_ptr(),
-            attn.q_a_proj.as_ptr(),
             self.scratch.d_q_c.as_mut_ptr(),
             num_tokens,
-            q_rank,
-            h,
-            0.0,
+            self.scratch.d_workspace.as_mut_ptr(),
+            self.scratch.d_workspace.len(),
             stream,
         )?;
         ops_norm::rms_norm_fp16(
@@ -72,15 +70,13 @@ impl HyV4FlashRank {
             },
             stream,
         )?;
-        gemm_fp16_simple(
+        attn.q_b_proj.forward(
             sess,
             self.scratch.d_q_c.as_ptr(),
-            attn.q_b_proj.as_ptr(),
             self.scratch.d_q_b.as_mut_ptr(),
             num_tokens,
-            h_loc * qk_dim,
-            q_rank,
-            0.0,
+            self.scratch.d_workspace.as_mut_ptr(),
+            self.scratch.d_workspace.len(),
             stream,
         )?;
         ops_tensor::split_4way_fp16(
@@ -124,15 +120,13 @@ impl HyV4FlashRank {
             stream,
         )?;
 
-        gemm_fp16_simple(
+        attn.kv_a_proj.forward(
             sess,
             self.scratch.d_block_in.as_ptr(),
-            attn.kv_a_proj.as_ptr(),
             self.scratch.d_kv_a.as_mut_ptr(),
             num_tokens,
-            kv_dim,
-            h,
-            0.0,
+            self.scratch.d_workspace.as_mut_ptr(),
+            self.scratch.d_workspace.len(),
             stream,
         )?;
         ops_tensor::split_4way_fp16(
@@ -579,15 +573,13 @@ impl HyV4FlashRank {
             stream,
         )?;
 
-        gemm_fp16_simple(
+        attn.linear_gate.forward(
             sess,
             self.scratch.d_block_in.as_ptr(),
-            attn.linear_gate.as_ptr(),
             self.scratch.d_attn_gate.as_mut_ptr(),
             num_tokens,
-            h_loc * v_dim,
-            h,
-            0.0,
+            self.scratch.d_workspace.as_mut_ptr(),
+            self.scratch.d_workspace.len(),
             stream,
         )?;
         let gate_numel = (num_tokens as i64) * (h_loc as i64) * (v_dim as i64);
@@ -599,15 +591,13 @@ impl HyV4FlashRank {
             stream,
         )?;
 
-        gemm_fp16_simple(
+        attn.o_proj.forward(
             sess,
             self.scratch.d_attn_v.as_ptr(),
-            attn.o_proj.as_ptr(),
             self.scratch.d_block_out.as_mut_ptr(),
             num_tokens,
-            h,
-            h_loc * v_dim,
-            0.0,
+            self.scratch.d_workspace.as_mut_ptr(),
+            self.scratch.d_workspace.len(),
             stream,
         )?;
         if self.tp_size > 1 {

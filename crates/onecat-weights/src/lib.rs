@@ -34,6 +34,7 @@ pub mod pack_glm_loop;
 mod pack_glm_loop_layers;
 pub mod pack_hy4;
 mod pack_hy4_layers;
+mod pack_hy4_quant;
 pub mod pack_hy4_w8_sidecar;
 pub mod pack_inkling2;
 pub mod pack_mistral5;

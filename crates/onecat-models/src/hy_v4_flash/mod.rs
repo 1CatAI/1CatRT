@@ -120,7 +120,7 @@ impl HyV4FlashRank {
             bail!("Hy4 block_size={block_size} must be a positive multiple of ratio={ratio}");
         }
 
-        let resolved = resolve_hy4_weights(&arena, model_cfg, &hy4, plan, rank)?;
+        let resolved = resolve_hy4_weights(sess, &arena, model_cfg, &hy4, plan, rank, sess.compute_stream())?;
         let num_layers = resolved.layers.len();
         let num_sparse = hy4.num_sparse_layers();
         let kv_dim = hy4.kv_head_dim();
@@ -280,7 +280,27 @@ impl HyV4FlashRank {
             + max_step_tokens * model_cfg.moe_latent_dim * 4
             + max_step_tokens * model_cfg.num_experts * 4
             + 8 * 1024 * 1024;
-        let ws_bytes = splitk_ws.max(moe_ws).max(64 * 1024 * 1024);
+        let nvfp4_ws = if resolved.has_nvfp4_moe {
+            onecat_ops::moe::moe_nvfp4_grouped_workspace_bytes(
+                max_step_tokens as i32,
+                model_cfg.num_experts as i32,
+                model_cfg.num_experts_per_tok as i32,
+                model_cfg.moe_latent_dim as i32,
+                moe_inter_loc as i32,
+            )
+        } else {
+            0
+        };
+        let ws_bytes = splitk_ws
+            .max(moe_ws)
+            .max(nvfp4_ws)
+            .max(resolved.max_linear_ws_bytes)
+            .max(64 * 1024 * 1024);
+        let d_moe_out_f32 = if resolved.has_mxfp4_moe {
+            Some(sess.alloc_zeroed(max_step_tokens * model_cfg.moe_latent_dim * 4, stream)?)
+        } else {
+            None
+        };
 
         let scratch = Hy4Scratch {
             d_streams: sess.alloc_buffer(max_step_tokens * hc_u * h_u * 2)?,
@@ -324,6 +344,7 @@ impl HyV4FlashRank {
             d_eng_kv: sess.alloc_buffer(max_step_tokens * (hc_u + 1) * h_u * 2)?,
             d_eng_keys: sess.alloc_buffer(max_step_tokens * hc_u * h_u * 2)?,
             d_eng_val: sess.alloc_buffer(max_step_tokens * h_u * 2)?,
+            d_moe_out_f32,
             d_workspace: sess.alloc_buffer(ws_bytes)?,
         };
 
