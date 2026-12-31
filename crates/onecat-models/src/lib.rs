@@ -4,6 +4,7 @@
 
 pub mod blocks;
 pub mod deepseek_v41;
+pub mod dispatch_audit;
 pub mod gemma4;
 pub mod glm_loop;
 pub mod inkling2;
