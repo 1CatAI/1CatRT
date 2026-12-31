@@ -117,23 +117,11 @@ impl SchedulerCliArgs {
         // Omitting `--hicache-gb` keeps lazy-pinned State-Only L2 auto-enabled; passing
         // `--hicache-gb 0` explicitly disables ALL L2 offload (both KV and prefix state).
         let auto_l2_state_pool = !matches!(hicache_gb, Some(v) if v <= 0.0);
-        if self.engram_graft.is_some() != self.engram_tables.is_some() {
-            anyhow::bail!("--engram-graft and --engram-tables must be given together");
-        }
-        if !self.engram_graft_alpha.is_finite() || self.engram_graft_alpha < 0.0 {
-            anyhow::bail!(
-                "--engram-graft-alpha must be finite and >= 0.0, got {}",
-                self.engram_graft_alpha
-            );
-        }
-        let engram_graft = match (self.engram_graft, self.engram_tables) {
-            (Some(adapter_path), Some(tables_dir)) => Some(onecat_plan::EngramGraftConfig {
-                adapter_path,
-                tables_dir,
-                alpha: self.engram_graft_alpha,
-            }),
-            _ => None,
-        };
+        let engram_graft = onecat_plan::EngramGraftConfig::from_cli_opt(
+            self.engram_graft,
+            self.engram_tables,
+            self.engram_graft_alpha,
+        )?;
         let cfg = SchedulerPolicyConfig {
             interactive_pp: self.interactive_pp,
             hybrid_suffix_draft: self.hybrid_suffix_draft,
