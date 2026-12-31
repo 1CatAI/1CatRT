@@ -277,7 +277,6 @@ fn omitted_seed_varies_across_requests_while_explicit_seed_stays_deterministic()
         top_k: None,
         max_tokens: 64,
         stop_strings: Vec::new(),
-        reasoning_stop_guard: None,
         seed,
         repetition_penalty: None,
         presence_penalty: None,
@@ -445,15 +444,16 @@ fn mistral5_family_fallback_defaults_and_greedy_override() {
 fn muse_stop_guard_wiring_keeps_content_channel_separate() {
     use crate::parsers::{OutputStreamParser, ParsedEvent};
 
-    let guard = ParserFamily::MuseGlimmer.reasoning_stop_guard().unwrap();
+    let guard = ParserFamily::MuseGlimmer.stop_guard_if(true).unwrap();
     assert_eq!(guard.start, "to=self<|message|>");
-    assert_eq!(ParserFamily::Generic.reasoning_stop_guard(), None);
-    let params = build_sampling_params(SamplingInput {
+    assert_eq!(ParserFamily::Generic.stop_guard_if(true), None);
+    let mut params = build_sampling_params(SamplingInput {
         stop_strings: vec!["#".to_string()],
-        reasoning_stop_guard: Some(guard),
         ..Default::default()
     });
+    params.reasoning_stop_guard = ParserFamily::MuseGlimmer.stop_guard_if(true);
     assert_eq!(params.reasoning_stop_guard, Some(guard));
+    assert_eq!(ParserFamily::MuseGlimmer.stop_guard_if(false), None);
 
     let mut parser = OutputStreamParser::new(ParserFamily::MuseGlimmer, false, true, false);
     let raw = "<|start|>assistant to=self<|message|>Reasoning # step<|eom|><|start|>assistant to=user<|message|>Answer done";

@@ -7,7 +7,6 @@ use std::fs;
 use std::path::Path;
 
 use base64::Engine as _;
-use onecat_engine::request::ReasoningStopGuard;
 use onecat_engine::{MAX_TOP_LOGPROBS, SamplingParams};
 use serde_json::Value;
 
@@ -191,7 +190,6 @@ pub(crate) struct SamplingInput<'a> {
     pub top_k: Option<i32>,
     pub max_tokens: usize,
     pub stop_strings: Vec<String>,
-    pub reasoning_stop_guard: Option<ReasoningStopGuard>,
     pub seed: Option<u64>,
     pub repetition_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
@@ -252,7 +250,6 @@ pub(crate) fn build_sampling_params(inp: SamplingInput<'_>) -> SamplingParams {
         top_k: inp.top_k.unwrap_or(-1),
         max_tokens: inp.max_tokens.max(1),
         stop_strings: inp.stop_strings,
-        reasoning_stop_guard: inp.reasoning_stop_guard,
         seed: inp.seed.unwrap_or_else(random_request_seed),
         repetition_penalty: inp.repetition_penalty.unwrap_or(1.0).max(1e-4),
         presence_penalty: inp.presence_penalty.unwrap_or(0.0),

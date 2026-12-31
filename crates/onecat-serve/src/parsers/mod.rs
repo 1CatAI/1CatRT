@@ -145,15 +145,14 @@ impl ParserFamily {
         }
     }
 
-    /// Reasoning boundaries for `stop_strings` evaluation; `None` keeps raw-text stop semantics.
-    pub fn reasoning_stop_guard(self) -> Option<ReasoningStopGuard> {
-        match self {
-            Self::MuseGlimmer => Some(ReasoningStopGuard {
-                start: "to=self<|message|>",
-                ends: &["<|eom|>", "<|eot|>"],
-            }),
-            _ => None,
+    pub fn stop_guard_if(self, parse_reasoning: bool) -> Option<ReasoningStopGuard> {
+        if !parse_reasoning || self != Self::MuseGlimmer {
+            return None;
         }
+        Some(ReasoningStopGuard {
+            start: "to=self<|message|>",
+            ends: &["<|eom|>", "<|eot|>"],
+        })
     }
 
     pub fn tool_parser_kind(self) -> ToolParserKind {

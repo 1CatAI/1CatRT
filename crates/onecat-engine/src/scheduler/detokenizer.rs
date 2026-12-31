@@ -535,11 +535,8 @@ pub(super) fn emit_deferred_token<T: TokenizerDecode + ?Sized>(
         // structural tag injection so e.g. "\n</think>" matches).
         let stop_search_start = detok.stop_search_start();
         if !detok.stop_strings.is_empty()
-            && let Some((match_pos, stop)) = find_earliest_stop(
-                &detok.decoded_text,
-                stop_search_start,
-                &detok.stop_strings,
-            )
+            && let Some((match_pos, stop)) =
+                find_earliest_stop(&detok.decoded_text, stop_search_start, &detok.stop_strings)
         {
             detok.decoded_text.truncate(match_pos);
             finish_reason = Some(FinishReason::Stop);
@@ -606,6 +603,9 @@ pub(super) fn emit_deferred_token<T: TokenizerDecode + ?Sized>(
     finish_reason.is_some()
 }
 
+#[cfg(test)]
+#[path = "stop_guard_tests.rs"]
+mod stop_guard_tests;
 #[cfg(test)]
 #[path = "detokenizer_tests.rs"]
 mod tests;

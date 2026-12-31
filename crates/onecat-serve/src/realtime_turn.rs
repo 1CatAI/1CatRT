@@ -433,7 +433,6 @@ pub(super) async fn start_realtime_response(
             top_k: None,
             max_tokens,
             stop_strings: Vec::new(),
-            reasoning_stop_guard: None,
             seed: None,
             repetition_penalty: None,
             presence_penalty: None,

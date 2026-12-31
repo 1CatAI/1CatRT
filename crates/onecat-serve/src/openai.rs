@@ -169,9 +169,6 @@ pub async fn chat_completions_handler(
             top_k: req.top_k,
             max_tokens,
             stop_strings: req.stop.map_or_else(Vec::new, StopParam::into_vec),
-            reasoning_stop_guard: parse_reasoning
-                .then_some(state.parser_family.reasoning_stop_guard())
-                .flatten(),
             seed: req.seed,
             repetition_penalty: req.repetition_penalty,
             presence_penalty: req.presence_penalty,
@@ -185,6 +182,7 @@ pub async fn chat_completions_handler(
         },
     );
     sampling.ignore_eos = req.ignore_eos.unwrap_or(false);
+    sampling.reasoning_stop_guard = state.parser_family.stop_guard_if(parse_reasoning);
     let seeds = derive_choice_seeds(req.seed, sampling.n);
     let active_mask_constraint =
         resolve_active_mask_constraint(&tool_choice, tool_constraint.as_ref(), constraint.as_ref());
@@ -573,7 +571,6 @@ pub async fn completions_handler(
             top_k: req.top_k,
             max_tokens: prompt_entries[0].1,
             stop_strings: req.stop.map_or_else(Vec::new, StopParam::into_vec),
-            reasoning_stop_guard: None,
             seed: req.seed,
             repetition_penalty: req.repetition_penalty,
             presence_penalty: req.presence_penalty,
