@@ -16,7 +16,7 @@ use crate::pack_qwen4::pack_qwen4_moe::{
     PreparedMoePayload, prepare_moe_or_dense_mlp, write_moe_payload_for_rank,
 };
 use crate::pack_qwen4::pack_qwen4_mtp::{MtpPackSource, emit_mtp_sharded};
-use crate::pack_qwen4::{Qwen4Spec, emit_sharded_fp16};
+use crate::pack_qwen4::{Qwen4Spec, emit_vocab};
 use crate::pack_qwen4_aux::{
     emit_dflash2_sharded, packer_threads, row_slice_bytes, run_ordered_pipeline,
     write_ranks_parallel,
@@ -424,8 +424,8 @@ pub(crate) fn emit_sharded_phase(
     tp: usize,
 ) -> Result<()> {
     let lm_pref = format!("{}.lm_head.weight", spec.prefix);
-    if let Some(lm_key) = store.resolve_key(&["lm_head.weight", &lm_pref]) {
-        emit_sharded_fp16(writers, store, &lm_key, "lm_head.weight", 0)?;
+    if let Some(lm_key) = store.resolve_key(&["lm_head.weight", &lm_pref, "llm.lm_head.weight"]) {
+        emit_vocab(writers, store, &lm_key, "lm_head.weight", spec, true)?;
     } else if !spec.tie_word_embeddings {
         bail!("lm_head.weight missing in Qwen4 checkpoint (and tie_word_embeddings=false)");
     }

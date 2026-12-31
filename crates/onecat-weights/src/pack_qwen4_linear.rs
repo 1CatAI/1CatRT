@@ -602,6 +602,67 @@ pub(crate) fn prepare_fused_gate_up_fp16(
     })
 }
 
+/// Pad before partitioning so rank offsets match the runtime vocabulary.
+/// Leave the regular parallel conversion path untouched for aligned checkpoints.
+pub(crate) fn emit_vocab(
+    writers: &mut [StreamingOnecwWriter],
+    store: &RawSafetensorsStore,
+    src_key: &str,
+    canon: &str,
+    spec: &super::Qwen4Spec,
+    sharded: bool,
+) -> Result<()> {
+    if spec.raw_vocab_size == spec.vocab_size {
+        return if sharded {
+            emit_sharded_fp16(writers, store, src_key, canon, 0)
+        } else {
+            super::emit_rep_fp16(writers, store, src_key, canon)
+        };
+    }
+    let cols = spec.hidden_size;
+    let rows = spec.vocab_size;
+    let tp = if sharded { writers.len() } else { 1 };
+    if store
+        .meta(src_key)
+        .is_none_or(|m| m.shape != [spec.raw_vocab_size, cols])
+        || tp == 0
+        || !rows.is_multiple_of(tp)
+        || cols == 0
+    {
+        bail!("invalid vocabulary tensor {src_key} for TP{tp}");
+    }
+    let (dtype, raw) = read_tensor_fp16_if_fp8(store, src_key)?;
+    let mut bytes = parallel_bytes_to_fp16_with_threads(dtype, &raw, packer_threads())?;
+    let size = |n: usize| {
+        n.checked_mul(cols)
+            .and_then(|x| x.checked_mul(2))
+            .ok_or_else(|| anyhow::anyhow!("vocabulary size overflow"))
+    };
+    if bytes.len() != size(spec.raw_vocab_size)? {
+        bail!("invalid payload for {src_key}");
+    }
+    bytes.resize(size(rows)?, 0);
+    let shape = vec![(rows / tp) as i64, cols as i64];
+    if !sharded {
+        return super::emit_rep_raw(writers, canon, &bytes, "fp16", shape);
+    }
+    let stride = bytes.len() / tp;
+    write_ranks_parallel(writers, |rank, w| {
+        let chunk = &bytes[rank * stride..(rank + 1) * stride];
+        w.add_tensor(
+            canon,
+            Some(chunk),
+            "fp16",
+            "row_major",
+            shape.clone(),
+            stride as u64,
+            false,
+            1.0,
+            false,
+        )
+    })
+}
+
 pub(crate) fn emit_sharded_fp16(
     writers: &mut [StreamingOnecwWriter],
     store: &RawSafetensorsStore,

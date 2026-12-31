@@ -184,6 +184,7 @@ fn detect_hf_prefix(src: &SafetensorsSource) -> String {
     for (needle, prefix) in [
         ("model.language_model.layers.", "model.language_model"),
         ("language_model.model.layers.", "language_model.model"),
+        ("llm.model.layers.", "llm.model"),
         ("model.layers.", "model"),
     ] {
         if names.iter().any(|n| n.starts_with(needle)) {
@@ -295,7 +296,8 @@ fn is_mistral5_cfg(arch: &str, mt: &str) -> bool {
 fn is_qwen4_moe_cfg(arch: &str, mt: &str, num_experts: usize) -> bool {
     arch.contains("qwen4")
         || mt.contains("qwen4")
-        || ((arch.contains("qwen3_5")
+        || ((onecat_plan::model_config::is_minicpmo(arch, mt)
+            || arch.contains("qwen3_5")
             || arch.contains("qwen3_6")
             || mt.contains("qwen3_5_moe")
             || mt.contains("qwen3_6_moe"))

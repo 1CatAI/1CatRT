@@ -544,3 +544,144 @@ fn dflash2_subconfig_inkling2_prefused_and_hf_fp8_gated_bias_work() {
         .collect();
     assert_eq!(av, vec![10.0, 10.0, 100.0, 100.0, 2.0, 2.0, 4.0, 4.0]);
 }
+
+#[test]
+fn minicpmo_vocab_padding_precedes_partition_and_preserves_rows() -> Result<()> {
+    let tmp = TmpGuard::new("minicpmo_vocab");
+    let cfg = json!({
+        "architectures": ["MiniCPMO"], "model_type":"minicpmo",
+        "hidden_size":16, "vocab_size":137, "num_hidden_layers":1,
+        "num_attention_heads":4, "num_key_value_heads":2, "head_dim":4,
+        "num_experts":2, "moe_intermediate_size":16, "layer_types":["full_attention"]
+    });
+    fs::write(tmp.0.join("config.json"), serde_json::to_vec(&cfg)?)?;
+    let data = bf16(
+        &(0..137 * 16)
+            .map(|i| (1 + i / 16) as f32)
+            .collect::<Vec<_>>(),
+    );
+    write_st(
+        &tmp.0.join("model.safetensors"),
+        &[
+            (
+                "llm.model.layers.0.input_layernorm.weight",
+                "BF16",
+                vec![16],
+                bf16(&[1.; 16]),
+            ),
+            (
+                "llm.model.embed_tokens.weight",
+                "BF16",
+                vec![137, 16],
+                data.clone(),
+            ),
+            ("llm.lm_head.weight", "BF16", vec![137, 16], data),
+        ],
+    );
+    let store = RawSafetensorsStore::open(&tmp.0)?;
+    let model = onecat_plan::ModelConfig::from_json_value(&cfg)?;
+    assert_eq!(model.family, onecat_plan::ModelFamily::Qwen4Moe);
+    assert_eq!((model.vocab_size, model.unpadded_vocab_size), (256, 137));
+    for tp in [1, 2, 4] {
+        let spec = parse_qwen4_spec(&tmp.0, &store, tp)?;
+        assert_eq!(spec.prefix, "llm.model");
+        assert_eq!(spec.vocab_size, model.vocab_size);
+        let path = |rank| tmp.0.join(format!("tp{tp}-rank{rank}.1cw"));
+        let mut writers = (0..tp)
+            .map(|rank| {
+                StreamingOnecwWriter::create(
+                    path(rank),
+                    rank as u32,
+                    tp as u32,
+                    tp as u32,
+                    1,
+                    0,
+                    None,
+                    None,
+                    "MiniCPMO",
+                    false,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        emit_vocab(
+            &mut writers,
+            &store,
+            "llm.model.embed_tokens.weight",
+            "embed_tokens.weight",
+            &spec,
+            false,
+        )?;
+        for w in &mut writers {
+            w.finish_replicated_phase()?;
+        }
+        emit_vocab(
+            &mut writers,
+            &store,
+            "llm.lm_head.weight",
+            "lm_head.weight",
+            &spec,
+            true,
+        )?;
+        for (rank, w) in writers.into_iter().enumerate() {
+            w.finish()?;
+            let file = OnecwFile::open(&path(rank))?;
+            let embed = file.read_tensor_bytes("embed_tokens.weight")?.unwrap();
+            let head = file.read_tensor_bytes("lm_head.weight")?.unwrap();
+            assert_eq!(embed.len(), 256 * 32);
+            let stride = embed.len() / tp;
+            assert_eq!(head, embed[rank * stride..(rank + 1) * stride]);
+            for (idx, row) in embed.chunks_exact(32).enumerate() {
+                let expected = if idx < 137 { (idx + 1) as f32 } else { 0. };
+                assert!(
+                    row.chunks_exact(2)
+                        .all(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])) == expected)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn agent_venus_keeps_qwen4_modelopt_expert_layout() -> Result<()> {
+    let tmp = TmpGuard::new("venus");
+    let cfg = json!({
+        "architectures":["Qwen4MoeForConditionalGeneration"],
+        "text_config":{"model_type":"qwen4_moe_text","vocab_size":248320,"num_experts":256,
+            "num_hidden_layers":1, "hidden_size":2048, "num_attention_heads":16,
+            "num_key_value_heads":2,"moe_intermediate_size":512},
+        "quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4"}
+    });
+    fs::write(tmp.0.join("config.json"), serde_json::to_vec(&cfg)?)?;
+    let key = "model.language_model.layers.0.mlp.experts.0.gate_proj";
+    write_st(
+        &tmp.0.join("model.safetensors"),
+        &[
+            (&format!("{key}.weight"), "U8", vec![16, 8], vec![0x11; 128]),
+            (
+                &format!("{key}.weight_scale"),
+                "F8_E4M3",
+                vec![16, 1],
+                vec![0x38; 16],
+            ),
+            (
+                &format!("{key}.weight_scale_2"),
+                "F32",
+                vec![1],
+                f32b(&[0.25]),
+            ),
+        ],
+    );
+    let store = RawSafetensorsStore::open(&tmp.0)?;
+    let spec = parse_qwen4_spec(&tmp.0, &store, 2)?;
+    let model = onecat_plan::ModelConfig::from_json_value(&cfg)?;
+    assert_eq!(spec.prefix, "model.language_model");
+    assert_eq!(model.family, onecat_plan::ModelFamily::Qwen4Moe);
+    assert_eq!(model.vocab_size, 248320);
+    assert_eq!(spec.vocab_size, spec.raw_vocab_size);
+    assert_eq!(
+        pack_qwen4_linear::nvfp4_linear_info(&store, key)?,
+        Some((format!("{key}.weight"), format!("{key}.weight_scale"), 0.25))
+    );
+    Ok(())
+}

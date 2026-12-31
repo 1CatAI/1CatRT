@@ -2,6 +2,11 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — HuggingFace config.json / Mistral params.json parser across all V2 model families.
 
+#[path = "model_family.rs"]
+mod family;
+use family::detect_family;
+pub use family::{aligned_vocab_size, is_minicpmo};
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -278,9 +283,10 @@ impl ModelConfig {
 
         let raw_vocab_size = get_usize(text, "vocab_size", 248320);
         let unpadded_vocab_size = get_usize(text, "unpadded_vocab_size", raw_vocab_size);
-        // Muse-Glimmer's 202,048 vocab leaves 50,512 (not % 32) rows/rank on TP=4; pad to 256.
-        let vocab_size = if family == ModelFamily::MuseGlimmer {
-            raw_vocab_size.next_multiple_of(256)
+        let vocab_size = if family == ModelFamily::MuseGlimmer
+            || (family == ModelFamily::Qwen4Moe && is_minicpmo(&architecture, &model_type))
+        {
+            aligned_vocab_size(raw_vocab_size)?
         } else {
             raw_vocab_size
         };
@@ -572,43 +578,6 @@ impl ModelConfig {
 
 fn default_dcp_enabled() -> bool {
     true
-}
-
-fn detect_family(arch: &str, model_type: &str, num_experts: usize) -> ModelFamily {
-    let a = arch.to_ascii_lowercase();
-    let m = model_type.to_ascii_lowercase();
-    if a.contains("mistral5")
-        || m.contains("mistral5")
-        || a.contains("nemochonk")
-        || m.contains("nemochonk")
-    {
-        ModelFamily::Mistral5
-    } else if a.contains("gemma4") || m.contains("gemma4") {
-        ModelFamily::Gemma4
-    } else if a.contains("muse_glimmer")
-        || a.contains("museglimmer")
-        || m.contains("muse_glimmer")
-        || m.contains("museglimmer")
-    {
-        ModelFamily::MuseGlimmer
-    } else if a.contains("qwen4")
-        || m.contains("qwen4")
-        || ((a.contains("qwen3_5")
-            || a.contains("qwen3_6")
-            || m.contains("qwen3_5")
-            || m.contains("qwen3_6"))
-            && num_experts > 0)
-    {
-        ModelFamily::Qwen4Moe
-    } else if a.contains("glm_loop") || a.contains("glmloop") || m.contains("glm_loop") {
-        ModelFamily::GlmLoop
-    } else if a.contains("deepseek") || m.contains("deepseek") {
-        ModelFamily::DeepseekV41
-    } else if a.contains("inkling") || m.contains("inkling") {
-        ModelFamily::Inkling2
-    } else {
-        ModelFamily::Qwen35Dense
-    }
 }
 
 fn detect_quant_scheme(root: &Value, text: &Value) -> (QuantScheme, f32) {

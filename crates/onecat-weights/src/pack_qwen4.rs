@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tracing::info;
 
 pub(crate) use self::pack_qwen4_linear::{
-    emit_fused_gate_up_fp16, emit_kv_sharded_fp16, emit_sharded_fp16,
+    emit_fused_gate_up_fp16, emit_kv_sharded_fp16, emit_sharded_fp16, emit_vocab,
 };
 use crate::auto_pack::PackSummary;
 use crate::onecw_writer::OnecwWriteStats;
@@ -66,6 +66,8 @@ pub(crate) struct Qwen4Spec {
     pub(crate) prefix: String,
     pub(crate) num_layers: usize,
     pub(crate) hidden_size: usize,
+    pub(crate) vocab_size: usize,
+    pub(crate) raw_vocab_size: usize,
     pub(crate) hc_count: usize,
     pub(crate) hc_lowrank: usize,
     pub(crate) num_q_heads: usize,
@@ -218,6 +220,7 @@ pub fn pack_qwen4_to_onecw_with_options(
     )?;
     if store.has("model.visual.patch_embed.proj.weight")
         || store.has("visual.patch_embed.proj.weight")
+        || store.has("vpm.embeddings.patch_embedding.weight")
     {
         let n_vis =
             crate::pack_vision::emit_vision_tensors_to_streaming_writers(&store, &mut writers)?;
@@ -230,12 +233,13 @@ pub fn pack_qwen4_to_onecw_with_options(
         w.finish_replicated_phase()?;
     }
     if shard_embed {
-        emit_sharded_fp16(
+        emit_vocab(
             &mut writers,
             &store,
             &format!("{}.embed_tokens.weight", spec.prefix),
             "embed_tokens.weight",
-            0,
+            &spec,
+            true,
         )?;
     }
     emit_sharded_phase(
@@ -318,7 +322,17 @@ fn parse_qwen4_spec(model_dir: &Path, store: &RawSafetensorsStore, tp: usize) ->
         .to_string();
     let num_layers = req_u(text, "num_hidden_layers")?;
     let hidden_size = req_u(text, "hidden_size")?;
-    let vocab_size = req_u(text, "vocab_size")?;
+    let raw_vocab_size = req_u(text, "vocab_size")?;
+    let mt = text
+        .get("model_type")
+        .or_else(|| root.get("model_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let vocab_size = if onecat_plan::model_config::is_minicpmo(&arch, mt) {
+        onecat_plan::model_config::aligned_vocab_size(raw_vocab_size)?
+    } else {
+        raw_vocab_size
+    };
     let hc_count = opt_u(text, "hc_count").unwrap_or(4);
     let hc_lowrank = opt_u(text, "hc_lowrank").unwrap_or(256);
     let num_q_heads = req_u(text, "num_attention_heads")?;
@@ -439,6 +453,8 @@ fn parse_qwen4_spec(model_dir: &Path, store: &RawSafetensorsStore, tp: usize) ->
         prefix,
         num_layers,
         hidden_size,
+        vocab_size,
+        raw_vocab_size,
         hc_count,
         hc_lowrank,
         num_q_heads,
@@ -465,6 +481,7 @@ pub(crate) fn detect_prefix(store: &RawSafetensorsStore) -> String {
     for (needle, pref) in [
         ("model.language_model.layers.", "model.language_model"),
         ("language_model.model.layers.", "language_model.model"),
+        ("llm.model.layers.", "llm.model"),
         ("model.layers.", "model"),
     ] {
         if store.keys().iter().any(|k| k.starts_with(needle)) {
@@ -640,11 +657,13 @@ fn emit_replicated_phase(
 ) -> Result<()> {
     let p = &spec.prefix;
     if !shard_embed {
-        emit_rep_fp16(
+        emit_vocab(
             writers,
             store,
             &format!("{p}.embed_tokens.weight"),
             "embed_tokens.weight",
+            spec,
+            false,
         )?;
     }
 

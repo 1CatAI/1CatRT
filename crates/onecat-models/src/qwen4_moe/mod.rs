@@ -409,7 +409,8 @@ impl Qwen4MoeRank {
                 weight: embed_lm.lm_head,
             },
             stream,
-        )?;
+        )?
+        .with_unpadded_vocab_size(model_cfg.unpadded_vocab_size as i32);
         if df_meta_early.is_some() || mtp_steps > 0 {
             lm_head.init_qpn8_qpn4_heads(sess, true, stream)?;
         }

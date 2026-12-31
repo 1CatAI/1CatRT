@@ -26,6 +26,9 @@ const VISION_PREFIXES: &[&str] = &[
     "model.multi_modal_projector.",
     "embed_vision.",
     "model.embed_vision.",
+    "vpm.",
+    "vit_merger.",
+    "resampler.",
 ];
 
 /// `true` for tensors that belong to a vision tower or its projector.

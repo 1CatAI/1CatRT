@@ -263,18 +263,35 @@ fn load_vision_tensor_fp16(src: &dyn WeightSource, entry: &VisionTensorEntry) ->
 
 #[inline]
 fn is_vision_key(name: &str) -> bool {
-    name.starts_with("model.visual.") || name.starts_with("visual.")
+    name.starts_with("model.visual.")
+        || name.starts_with("visual.")
+        || name.starts_with("vpm.")
+        || name.starts_with("vit_merger.")
+        || name.starts_with("resampler.")
 }
 
 #[inline]
 fn canonicalize_vision_name(src_name: &str) -> String {
-    src_name
-        .strip_prefix("model.visual.")
-        .map_or_else(|| src_name.to_string(), |rest| format!("visual.{rest}"))
+    if let Some(rest) = src_name.strip_prefix("model.visual.") {
+        return format!("visual.{rest}");
+    }
+    if let Some(rest) = src_name.strip_prefix("vit_merger.") {
+        return format!("vpm.vit_merger.{rest}");
+    }
+    if let Some(rest) = src_name.strip_prefix("resampler.mlp.0.mlp.0.") {
+        return format!("resampler.mlp.0.linear_1.{rest}");
+    }
+    if let Some(rest) = src_name.strip_prefix("resampler.mlp.0.mlp.2.") {
+        return format!("resampler.mlp.0.linear_2.{rest}");
+    }
+    src_name.to_string()
 }
 
 fn normalize_vision_shape(canon_name: &str, shape: &[usize]) -> Result<Vec<i64>> {
-    if canon_name == "visual.patch_embed.proj.weight" && shape.len() >= 4 {
+    if (canon_name == "visual.patch_embed.proj.weight"
+        || canon_name == "vpm.embeddings.patch_embedding.weight")
+        && shape.len() >= 4
+    {
         let mut patch_dim = 1usize;
         for &d in &shape[1..] {
             patch_dim = patch_dim
