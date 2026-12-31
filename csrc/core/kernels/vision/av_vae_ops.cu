@@ -20,6 +20,11 @@ using onecat::detail::unwrap_stream;
 using onecat::sm70::block_reduce_sum;
 using onecat::sm70::check_kernel_launch;
 
+__global__ void relu_fp16_kernel(half* data, int32_t count) {
+  const int32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count && __hlt(data[i], __float2half(0.0f))) data[i] = __float2half(0.0f);
+}
+
 __device__ __forceinline__ int reflect_index(int idx, int limit) {
   if (limit <= 1) return 0;
   while (idx < 0 || idx >= limit) {
@@ -838,4 +843,15 @@ extern "C" OnecatStatus onecat_vision_tail_query_sdpa_fp16(
       static_cast<const half*>(qkv), rope, static_cast<half*>(out_tail), seq,
       tail_queries, heads, pairs, eps);
   return check_kernel_launch("vision_tail_query_sdpa_d64_fp16");
+}
+
+extern "C" OnecatStatus onecat_vision_relu_fp16(void* data, int32_t count,
+                                                 OnecatStream stream) {
+  if (!data || count < 0) return ONECAT_ERR_INVALID_ARG;
+  if (count == 0) return ONECAT_OK;
+  onecat::detail::ScopedDevice guard(onecat::detail::unwrap_stream_device(stream));
+  ONECAT_CUDA_CHECK(guard.err);
+  relu_fp16_kernel<<<1 + (count - 1) / 256, 256, 0, unwrap_stream(stream)>>>(
+      static_cast<half*>(data), count);
+  return check_kernel_launch("vision_relu_fp16");
 }

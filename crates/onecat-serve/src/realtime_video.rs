@@ -289,6 +289,11 @@ pub fn decode_and_presize_realtime_frame(
     bounds: VisionPixelBounds,
 ) -> Result<RgbImage> {
     let img = decode_realtime_image_payload(payload, meta.arch.transparency())?;
+    if meta.arch == VisionArch::MiniCpmO {
+        let (prepped, _, _) =
+            onecat_vision::prepare_minicpmo_image(&img, onecat_vision::MINICPMO_SCALE_RESOLUTION)?;
+        return Ok(prepped);
+    }
     if meta.arch != VisionArch::QwenVl {
         return Ok(img);
     }
@@ -396,7 +401,15 @@ impl AudioStreamBuffer {
                 .decode(trimmed)
                 .context("failed to decode base64 audio chunk")?
         };
-        let rms = compute_pcm16_rms(&bytes);
+        self.append_pcm_chunk(&bytes, vad)
+    }
+
+    pub(super) fn append_pcm_chunk(
+        &mut self,
+        bytes: &[u8],
+        vad: Option<&TurnDetectionConfig>,
+    ) -> Result<(f32, VadTransition)> {
+        let rms = compute_pcm16_rms(bytes);
         let samples = bytes.len() / PCM16_BYTES_PER_SAMPLE;
         let chunk_ms = if self.sample_rate > 0 {
             ((samples as u64) * 1000) / u64::from(self.sample_rate)
@@ -408,14 +421,17 @@ impl AudioStreamBuffer {
             if self.pcm16_bytes.len().saturating_add(bytes.len()) > MAX_AUDIO_BYTES {
                 bail!("audio buffer exceeds {MAX_AUDIO_BYTES}-byte limit");
             }
-            self.pcm16_bytes.extend_from_slice(&bytes);
+            self.pcm16_bytes.extend_from_slice(bytes);
             return Ok((rms, VadTransition::None));
         };
 
         let rms_threshold = crate::realtime_types::map_vad_threshold_to_rms(cfg.threshold);
         if !self.in_speech {
             if rms >= rms_threshold {
-                self.onset_bytes.extend_from_slice(&bytes);
+                if self.onset_bytes.len().saturating_add(bytes.len()) > MAX_AUDIO_BYTES {
+                    bail!("audio onset buffer exceeds {MAX_AUDIO_BYTES}-byte limit");
+                }
+                self.onset_bytes.extend_from_slice(bytes);
                 self.onset_ms = self.onset_ms.saturating_add(chunk_ms.max(10));
                 if self.onset_ms < MIN_VAD_SPEECH_MS {
                     return Ok((rms, VadTransition::None));
@@ -436,12 +452,14 @@ impl AudioStreamBuffer {
                 self.trailing_silence_bytes = 0;
                 return Ok((rms, VadTransition::SpeechStarted));
             }
-            let prefix_bytes = ((cfg
+            let prefix_bytes = (((cfg
                 .prefix_padding_ms
+                .min(10_000)
                 .saturating_mul(u64::from(self.sample_rate))
                 .saturating_mul(PCM16_BYTES_PER_SAMPLE as u64))
                 / 1000) as usize
-                & !1;
+                & !1)
+                .min(MAX_AUDIO_BYTES);
             if !self.onset_bytes.is_empty() {
                 if prefix_bytes > 0 {
                     self.pre_roll.extend(self.onset_bytes.drain(..));
@@ -451,7 +469,7 @@ impl AudioStreamBuffer {
                 self.onset_ms = 0;
             }
             if prefix_bytes > 0 {
-                self.pre_roll.extend(&bytes);
+                self.pre_roll.extend(bytes);
                 let excess = self.pre_roll.len().saturating_sub(prefix_bytes);
                 let drop_n = (excess + 1) & !1;
                 let drop_clamped = drop_n.min(self.pre_roll.len());
@@ -467,7 +485,7 @@ impl AudioStreamBuffer {
             self.trailing_silence_bytes = 0;
             return Ok((rms, VadTransition::SpeechStopped));
         }
-        self.pcm16_bytes.extend_from_slice(&bytes);
+        self.pcm16_bytes.extend_from_slice(bytes);
         if rms >= rms_threshold {
             self.silence_ms = 0;
             self.trailing_silence_bytes = 0;

@@ -16,11 +16,14 @@ use crate::VisionStepInput;
 
 #[path = "vision_bridge_inkling2.rs"]
 mod inkling2_bridge;
+#[path = "vision_bridge_minicpmo.rs"]
+mod minicpmo_bridge;
 #[path = "vision_bridge_budget.rs"]
 mod vision_bridge_budget;
 #[path = "vision_bridge_cache.rs"]
 mod vision_bridge_cache;
 use inkling2_bridge::Inkling2BridgeState;
+use minicpmo_bridge::MiniCpmOBridgeState;
 use vision_bridge_budget::{resolve_live_subbatch_limit, upload_resolved_embeds};
 pub use vision_bridge_cache::{
     DEFAULT_VISION_CACHE_MAX_BYTES, DEFAULT_VISION_CACHE_MAX_ENTRIES, VisionCacheKey,
@@ -105,6 +108,7 @@ pub struct VisionBridge {
     tower: Option<VisionTower>,
     workspace: Option<VisionWorkspace>,
     inkling2: Option<Inkling2BridgeState>,
+    minicpmo: Option<MiniCpmOBridgeState>,
     embed_cache: VisionEmbedCache,
     expected_text_hidden: i32,
     pending_vision_tokens: i32,
@@ -142,10 +146,16 @@ impl VisionBridge {
         } else {
             None
         };
+        let minicpmo = if tower.is_none() && inkling2.is_none() {
+            MiniCpmOBridgeState::try_from_arena(arena)?
+        } else {
+            None
+        };
         Ok(Self {
             tower,
             workspace,
             inkling2,
+            minicpmo,
             embed_cache: VisionEmbedCache::default(),
             expected_text_hidden,
             pending_vision_tokens: 0,
@@ -175,7 +185,7 @@ impl VisionBridge {
 
     #[inline]
     pub fn has_vision(&self) -> bool {
-        self.tower.is_some() || self.inkling2.is_some()
+        self.tower.is_some() || self.inkling2.is_some() || self.minicpmo.is_some()
     }
 
     #[inline]
@@ -262,6 +272,11 @@ impl VisionBridge {
         }
         if let Some(ref mut ink) = self.inkling2 {
             let n = ink.prepare_prefill(sess, vision_inputs, self.expected_text_hidden, stream)?;
+            self.pending_vision_tokens = n;
+            return Ok(n);
+        }
+        if let Some(ref mut mc) = self.minicpmo {
+            let n = mc.prepare_prefill(sess, vision_inputs, self.expected_text_hidden, stream)?;
             self.pending_vision_tokens = n;
             return Ok(n);
         }
@@ -562,6 +577,15 @@ impl VisionBridge {
         if self.pending_vision_tokens > 0 {
             if let Some(ref ink) = self.inkling2 {
                 return ink.scatter(
+                    self.pending_vision_tokens,
+                    text_embeds_inout,
+                    num_text_tokens,
+                    self.expected_text_hidden,
+                    stream,
+                );
+            }
+            if let Some(ref mc) = self.minicpmo {
+                return mc.scatter(
                     self.pending_vision_tokens,
                     text_embeds_inout,
                     num_text_tokens,

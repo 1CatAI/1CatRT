@@ -17,13 +17,16 @@ pub enum VisionArch {
     Inkling2,
     MistralPixtral,
     MuseGlimmer,
+    MiniCpmO,
 }
 
 impl VisionArch {
     /// Detects the vision adapter architecture from HuggingFace `model_type` or `architectures`.
     pub fn from_model_hint(hint: &str) -> Self {
         let lower = hint.to_ascii_lowercase();
-        if lower.contains("muse_glimmer") || lower.contains("museglimmer") {
+        if lower == "minicpmo" {
+            Self::MiniCpmO
+        } else if lower.contains("muse_glimmer") || lower.contains("museglimmer") {
             Self::MuseGlimmer
         } else if lower.contains("mistral5")
             || lower.contains("nemochonk")
@@ -48,6 +51,19 @@ impl VisionArch {
 
     /// Detects the vision adapter architecture from a parsed HuggingFace `config.json` root object.
     pub fn from_config_json(root: &Value) -> Self {
+        if root
+            .get("model_type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("minicpmo"))
+            || root
+                .get("architectures")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .is_some_and(|a| a.eq_ignore_ascii_case("MiniCPMO"))
+        {
+            return Self::MiniCpmO;
+        }
         if root.get("vision_encoder").is_some_and(Value::is_object)
             && root
                 .get("model_type")
@@ -101,6 +117,7 @@ impl VisionArch {
             Self::Inkling2 => "inkling2_vision",
             Self::MistralPixtral => "mistral_pixtral",
             Self::MuseGlimmer => "muse_glimmer_vision",
+            Self::MiniCpmO => "minicpmo_vision",
         }
     }
 }
@@ -208,6 +225,20 @@ impl VisionAdapterConfig {
                 use_mrope_3d: false,
                 interleaved_mrope: false,
                 mrope_section: [0, 0, 0],
+                merge_grouped_patches: false,
+            },
+            VisionArch::MiniCpmO => Self {
+                arch,
+                patch_size: 14,
+                temporal_patch_size: 1,
+                merge_size: 4,
+                min_pixels: 56 * 56,
+                max_pixels: 448 * 448 * 9,
+                image_mean: [0.5, 0.5, 0.5],
+                image_std: [0.5, 0.5, 0.5],
+                use_mrope_3d: true,
+                interleaved_mrope: true,
+                mrope_section: [11, 11, 10],
                 merge_grouped_patches: false,
             },
         }

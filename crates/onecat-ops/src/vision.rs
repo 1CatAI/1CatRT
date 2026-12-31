@@ -15,6 +15,14 @@ use onecat_sys::{check, ffi};
 
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
+/// Rectify a contiguous FP16 projection in place.
+pub fn relu_fp16(data: &crate::DeviceBuffer, count: usize, stream: OnecatStream) -> Result<()> {
+    anyhow::ensure!(count <= data.len() / 2, "short ReLU buffer");
+    let count = i32::try_from(count)?;
+    check(unsafe { ffi::onecat_vision_relu_fp16(data.as_mut_ptr().cast(), count, stream) })?;
+    Ok(())
+}
+
 /// Converts packed uint8 RGB patch pixels into FP16 normalized patch vectors.
 #[inline]
 pub fn normalize_patchify_fp16(

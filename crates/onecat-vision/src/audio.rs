@@ -10,7 +10,10 @@ use anyhow::{Context, Result, bail};
 #[path = "audio_mel.rs"]
 mod audio_mel;
 
+pub(crate) use audio_mel::WhisperMelExtractor;
 pub use audio_mel::extract_log_mel_spectrogram;
+#[cfg(test)]
+pub(crate) use audio_mel::extract_log_mel_with_floor;
 #[cfg(test)]
 use audio_mel::{FftPlan, hz_to_mel};
 

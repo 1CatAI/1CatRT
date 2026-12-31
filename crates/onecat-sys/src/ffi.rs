@@ -9182,6 +9182,11 @@ crate::onecat_ffi_dispatch! {
         b: f32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_vision_relu_fp16(
+        data: *mut c_void,
+        count: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_vision_tail_query_sdpa_fp16(
         qkv: *const c_void,
         rope: *const f32,

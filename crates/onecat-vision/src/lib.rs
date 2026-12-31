@@ -15,6 +15,11 @@ pub mod deepseek_vit;
 pub mod gemma4_vit;
 pub mod inkling2_vit;
 pub mod load;
+mod minicpmo_audio;
+mod minicpmo_audio_mel;
+mod minicpmo_preprocess;
+mod minicpmo_vit;
+mod minicpmo_vit_load;
 pub mod mrope;
 mod muse_glimmer_layout;
 pub mod muse_glimmer_vit;
@@ -52,6 +57,9 @@ pub use load::{
     DEFAULT_VISION_START_TOKEN_ID, VisionModelMetadata, VisionPosEmbed, has_vision_weights,
     interpolate_pos_embed_fp16, interpolate_pos_embed_rows_fp16,
 };
+pub use minicpmo_audio::{MiniCpmOAudioTower, MiniCpmOStreamingMel};
+pub use minicpmo_preprocess::{MINICPMO_SCALE_RESOLUTION, prepare_minicpmo_image};
+pub use minicpmo_vit::MiniCpmOVisionTower;
 pub use mrope::{build_mrope_3d_positions, default_mrope_section, resolve_mrope_config};
 pub use pixtral_vit::{
     PIXTRAL_CLIP_MEAN, PIXTRAL_CLIP_STD, PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID,

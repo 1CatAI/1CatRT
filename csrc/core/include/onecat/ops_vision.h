@@ -369,6 +369,9 @@ OnecatStatus onecat_vision_attn_decode_fp16(const void* q, const void* k, const 
                                             int32_t head_dim, float softmax_scale,
                                             OnecatStream stream);
 
+// In-place rectification of a contiguous FP16 projection.
+OnecatStatus onecat_vision_relu_fp16(void* data, int32_t count, OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

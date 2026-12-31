@@ -456,6 +456,41 @@ fn expand_single_media_item(
         v.grid_thw = Some(gthw);
         return Ok((v, gthw));
     }
+    if eff.arch == VisionArch::MiniCpmO {
+        let scale_res = onecat_vision::MINICPMO_SCALE_RESOLUTION;
+        if is_video {
+            let mut resized_frames = Vec::with_capacity(frames.len());
+            let mut first_gthw = [1i32, 0, 0];
+            let mut total_toks = 0usize;
+            for (idx, frame) in frames.into_iter().enumerate() {
+                let (prepped, gthw, n_tok) =
+                    onecat_vision::prepare_minicpmo_image(&frame, scale_res)?;
+                if idx == 0 {
+                    first_gthw = gthw;
+                } else {
+                    anyhow::ensure!(
+                        gthw == first_gthw,
+                        "all MiniCPM-o frames must share a patch grid"
+                    );
+                }
+                total_toks = total_toks.saturating_add(n_tok);
+                resized_frames.push(Arc::new(prepped));
+            }
+            let gthw = [resized_frames.len() as i32, first_gthw[1], first_gthw[2]];
+            let first_f = &resized_frames[0];
+            let chash = salt_content_hash(base_hash, first_f.width, first_f.height, gthw);
+            let toff = push_vision_span(prompt_tokens, eff, total_toks);
+            let entry = VisionImageInput::new_video(resized_frames, gthw, chash, toff, total_toks)?;
+            return Ok((entry, gthw));
+        }
+        let (prepped, gthw, n_tok) =
+            onecat_vision::prepare_minicpmo_image(&frames.remove(0), scale_res)?;
+        let chash = salt_content_hash(base_hash, prepped.width, prepped.height, gthw);
+        let toff = push_vision_span(prompt_tokens, eff, n_tok);
+        let mut v = VisionImageInput::new(prepped, chash, toff, n_tok);
+        v.grid_thw = Some(gthw);
+        return Ok((v, gthw));
+    }
     if !is_video && eff.arch == VisionArch::DeepSeekVl {
         let dg = plan_deepseek_v41_grid(
             first.width,
@@ -523,7 +558,8 @@ fn check_item_tokens(tokens: usize, eff: &VisionModelMetadata) -> Result<()> {
         VisionArch::DeepSeekVl
         | VisionArch::Inkling2
         | VisionArch::MistralPixtral
-        | VisionArch::MuseGlimmer => {
+        | VisionArch::MuseGlimmer
+        | VisionArch::MiniCpmO => {
             return Ok(());
         }
     }

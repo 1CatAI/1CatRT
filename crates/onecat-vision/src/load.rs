@@ -159,6 +159,7 @@ fn linspace_f32(max_val: usize, count: usize) -> Vec<f32> {
 pub fn has_vision_weights(arena: &WeightArena) -> bool {
     detect_vision_prefix(arena).is_some()
         || crate::inkling2_vit::detect_inkling2_vision_prefix(arena).is_some()
+        || crate::minicpmo_vit::has_minicpmo_vision_weights(arena)
 }
 
 fn detect_vision_prefix(arena: &WeightArena) -> Option<&'static str> {
@@ -600,6 +601,19 @@ impl VisionModelMetadata {
                 let cell = meta.patch_size * meta.merge_size;
                 meta.min_pixels = cell * cell;
                 meta.max_pixels = meta.max_image_tokens.saturating_mul(cell * cell);
+                return meta;
+            }
+            if meta.arch == VisionArch::MiniCpmO {
+                use crate::minicpmo_preprocess as mc;
+                meta.patch_size = mc::MINICPMO_PATCH_SIZE;
+                meta.merge_size = mc::MINICPMO_DOWNSAMPLE_FACTOR;
+                meta.temporal_patch_size = 1;
+                meta.vision_start_token_id = mc::MINICPMO_IMAGE_START_TOKEN_ID;
+                meta.vision_end_token_id = mc::MINICPMO_IMAGE_END_TOKEN_ID;
+                meta.image_token_id = mc::MINICPMO_IMAGE_TOKEN_ID;
+                meta.min_pixels = mc::MINICPMO_SIZE_DIVISOR * mc::MINICPMO_SIZE_DIVISOR;
+                meta.max_pixels = mc::MINICPMO_SCALE_RESOLUTION * mc::MINICPMO_SCALE_RESOLUTION * 9;
+                meta.max_image_tokens = 1024;
                 return meta;
             }
             if meta.arch == VisionArch::DeepSeekVl {

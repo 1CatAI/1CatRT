@@ -254,6 +254,80 @@ struct SparseMelBin {
     weights: Vec<f64>,
 }
 
+/// Reusable per-frame Whisper log10-mel extractor (caches Hann window, Slaney filterbank, and FFT plan).
+pub(crate) struct WhisperMelExtractor {
+    n_fft: usize,
+    hop_length: usize,
+    num_mel_bins: usize,
+    window: Vec<f64>,
+    filterbank: Vec<SparseMelBin>,
+    fft: FftPlan,
+    frame_buf: Vec<f64>,
+    power: Vec<f64>,
+}
+
+impl WhisperMelExtractor {
+    pub(crate) fn new(cfg: &AudioMelConfig) -> Self {
+        let n_freqs = cfg.n_fft / 2 + 1;
+        let window: Vec<f64> = (0..cfg.n_fft)
+            .map(|n| 0.5 * (1.0 - (2.0 * PI * (n as f64) / (cfg.n_fft as f64)).cos()))
+            .collect();
+        Self {
+            n_fft: cfg.n_fft,
+            hop_length: cfg.hop_length,
+            num_mel_bins: cfg.num_mel_bins,
+            window,
+            filterbank: build_mel_filterbank(cfg),
+            fft: FftPlan::new(cfg.n_fft),
+            frame_buf: vec![0.0f64; cfg.n_fft],
+            power: vec![0.0f64; n_freqs],
+        }
+    }
+
+    /// Computes exact raw `log10(max(mel_energy, 1e-10))` for STFT frame `frame_idx` into `out_bins`.
+    pub(crate) fn compute_frame_log10(
+        &mut self,
+        samples: &[f32],
+        frame_idx: usize,
+        out_bins: &mut [f64],
+    ) {
+        let pad = (self.n_fft / 2) as isize;
+        let center = (frame_idx * self.hop_length) as isize;
+        let len = samples.len();
+        if center >= pad && (center as usize) + (self.n_fft - (pad as usize)) <= len {
+            let start = (center - pad) as usize;
+            let src = &samples[start..start + self.n_fft];
+            for ((dst, &s), &win) in self
+                .frame_buf
+                .iter_mut()
+                .zip(src.iter())
+                .zip(self.window.iter())
+            {
+                *dst = f64::from(s) * win;
+            }
+        } else {
+            for (j, (dst, &win)) in self
+                .frame_buf
+                .iter_mut()
+                .zip(self.window.iter())
+                .enumerate()
+            {
+                let src_idx = reflect_index(center + (j as isize) - pad, len);
+                *dst = f64::from(samples[src_idx]) * win;
+            }
+        }
+        self.fft
+            .real_power_spectrum(&self.frame_buf, &mut self.power);
+        for (m, bin) in self.filterbank.iter().enumerate().take(self.num_mel_bins) {
+            let mut energy = 0.0f64;
+            for (off, &w) in bin.weights.iter().enumerate() {
+                energy += w * self.power[bin.start_k + off];
+            }
+            out_bins[m] = energy.max(1e-10).log10();
+        }
+    }
+}
+
 fn build_mel_filterbank(cfg: &AudioMelConfig) -> Vec<SparseMelBin> {
     let n_freqs = cfg.n_fft / 2 + 1;
     let nyquist = f64::from(cfg.sample_rate) * 0.5;
@@ -397,6 +471,16 @@ pub fn extract_log_mel_spectrogram(
     audio: &DecodedAudio,
     cfg: &AudioMelConfig,
 ) -> Result<AudioFeatures> {
+    extract_log_mel_with_floor(audio, cfg, None)
+}
+
+/// Same as [`extract_log_mel_spectrogram`], with optional fixed log10 floor (e.g. `Some(-10.0)`
+/// used by MiniCPM-o 5.5 streaming audio before 5 seconds of history accumulate).
+pub(crate) fn extract_log_mel_with_floor(
+    audio: &DecodedAudio,
+    cfg: &AudioMelConfig,
+    fixed_floor_db: Option<f64>,
+) -> Result<AudioFeatures> {
     validate_mel_config(cfg)?;
     if audio.samples.is_empty() {
         bail!("cannot extract log-mel spectrogram from empty audio");
@@ -425,47 +509,26 @@ pub fn extract_log_mel_spectrogram(
     } else {
         1
     };
-    let n_freqs = cfg.n_fft / 2 + 1;
-    let pad = (cfg.n_fft / 2) as isize;
-    let window: Vec<f64> = (0..cfg.n_fft)
-        .map(|n| 0.5 * (1.0 - (2.0 * PI * (n as f64) / (cfg.n_fft as f64)).cos()))
-        .collect();
-    let filterbank = build_mel_filterbank(cfg);
-    let mut fft = FftPlan::new(cfg.n_fft);
-
+    let mut extractor = WhisperMelExtractor::new(cfg);
+    let mut bins = vec![0.0f64; cfg.num_mel_bins];
     let total_bins = cfg
         .num_mel_bins
         .checked_mul(num_frames)
         .context("log-mel spectrogram element count overflow")?;
     let mut log_vals = vec![0.0f64; total_bins];
-    let mut frame_buf = vec![0.0f64; cfg.n_fft];
-    let mut power = vec![0.0f64; n_freqs];
     let mut max_log = f64::NEG_INFINITY;
-
     for t in 0..num_frames {
-        let center = (t * cfg.hop_length) as isize;
-        for (j, (dst, &win)) in frame_buf.iter_mut().zip(window.iter()).enumerate() {
-            let src_idx = reflect_index(center + (j as isize) - pad, samples.len());
-            *dst = f64::from(samples[src_idx]) * win;
-        }
-        fft.real_power_spectrum(&frame_buf, &mut power);
-        for (m, bin) in filterbank.iter().enumerate() {
-            let mut energy = 0.0f64;
-            for (off, &w) in bin.weights.iter().enumerate() {
-                energy += w * power[bin.start_k + off];
-            }
-            let lg = energy.max(1e-10).log10();
-            if lg > max_log {
-                max_log = lg;
-            }
+        extractor.compute_frame_log10(samples, t, &mut bins);
+        for (m, &lg) in bins.iter().enumerate() {
+            max_log = max_log.max(lg);
             log_vals[m * num_frames + t] = lg;
         }
     }
 
-    let floor_log = if max_log.is_finite() {
-        max_log - 8.0
-    } else {
-        -10.0
+    let floor_log = match fixed_floor_db {
+        Some(fixed) => fixed,
+        None if max_log.is_finite() => max_log - 8.0,
+        None => -10.0,
     };
     let log_mel: Vec<f32> = log_vals
         .into_iter()

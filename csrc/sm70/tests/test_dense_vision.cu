@@ -1057,6 +1057,29 @@ int main() {
       cudaFree(drope);
       cudaFree(dout);
     }
+    // In-place audio projection with two full blocks, a tail and a canary.
+    {
+      constexpr int n = 513;
+      std::vector<half> values(n + 1);
+      for (int i = 0; i <= n; ++i) values[i] = __float2half(float(i % 7) - 3.f);
+      values[n] = __float2half(-7.f);
+      half* ptr = nullptr;
+      const auto bytes = values.size() * sizeof(half);
+      CHECK(cudaMalloc(&ptr, bytes) == cudaSuccess);
+      CHECK(cudaMemcpy(ptr, values.data(), bytes, cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+      CHECK(onecat_vision_relu_fp16(ptr, -1, stream) == ONECAT_ERR_INVALID_ARG);
+      CHECK(onecat_vision_relu_fp16(ptr, 0, stream) == ONECAT_OK);
+      CHECK(onecat_vision_relu_fp16(ptr, n, stream) == ONECAT_OK);
+      CHECK(onecat_stream_sync(stream) == ONECAT_OK);
+      CHECK(cudaMemcpy(values.data(), ptr, bytes, cudaMemcpyDeviceToHost) ==
+            cudaSuccess);
+      for (int i = 0; i < n; ++i) {
+        CHECK(__half2float(values[i]) == fmaxf(0.f, float(i % 7) - 3.f));
+      }
+      CHECK(__half2float(values[n]) == -7.f);
+      CHECK(cudaFree(ptr) == cudaSuccess);
+    }
     std::printf("[PASS] test_dense_vision: AV-VAE & indexed-slot kernels\n");
   }
 
