@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! Zero-VRAM CPU N-gram/Suffix lookup drafter: drafts from a repeated suffix
-//! of the prompt+generated history, ahead of the DFlash-2 neural drafter.
+//! of the prompt+generated history, ahead of the neural drafter (DFlash-2 / MTP).
 
 pub(super) const NGRAM_MAX_N: usize = 5;
 pub(super) const NGRAM_MIN_N: usize = 3;
