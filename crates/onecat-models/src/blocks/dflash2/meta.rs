@@ -142,7 +142,7 @@ impl DFlash2Meta {
         block_size: usize,
         kv_codec: KvCodecKind,
     ) -> usize {
-        let eff_codec = onecat_plan::resolve_dflash2_draft_kv_codec(kv_codec, true, false);
+        let eff_codec = onecat_plan::resolve_dflash2_draft_kv_codec(kv_codec, false, false);
         df_kv_bytes_per_block(
             self.num_layers,
             self.num_key_value_heads,
