@@ -365,7 +365,7 @@ impl SharedEngramGraftHost {
         }
         let mut missing = Vec::new();
         if let Ok(cache) = self.row_cache.read() {
-            for &(_, ref hids) in reqs {
+            for (_, hids) in reqs {
                 for &id in hids {
                     if !cache.contains_key(&id) {
                         missing.push(id);
@@ -376,7 +376,7 @@ impl SharedEngramGraftHost {
                 return Ok(());
             }
         } else {
-            for &(_, ref hids) in reqs {
+            for (_, hids) in reqs {
                 missing.extend_from_slice(hids);
             }
         }
