@@ -299,6 +299,19 @@ pub(super) struct Mistral5DsaKvPool {
     pub(super) layers: Vec<Mistral5DsaKvLayer>,
 }
 
+/// Privately owned side-stream resources for overlapping Mistral-5 Shortcut LatentMoE's
+/// shared branch (`shared_w1 + clamped_relu2 + shared_w2`) behind the routed branch on
+/// main decode steps (`M = 2..=8`). Allocated ONLY when opt-in `ONECAT_MISTRAL5_SIDE_SHARED=1`
+/// is set on the main rank scratch (never on Mini-PD prefill lane or when disabled).
+/// Strictly owned by a single `Mistral5Scratch` (zero aliasing with `sess.comm_stream()`
+/// or concurrent Mini-PD prefill lane; RAII cleanup on drop).
+pub(super) struct Mistral5SideSharedState {
+    pub(super) stream: onecat_ops::Stream,
+    pub(super) d_workspace: DeviceBuffer,
+    pub(super) fork_ev: onecat_ops::Event,
+    pub(super) join_ev: onecat_ops::Event,
+}
+
 /// Runtime scratch buffers for all 40 blocks + DSA indexer + DCP + LatentMoE (zero runtime alloc).
 pub(super) struct Mistral5Scratch {
     pub(super) d_hidden: DeviceBuffer,
@@ -337,6 +350,7 @@ pub(super) struct Mistral5Scratch {
     pub(super) d_topk_ids: DeviceBuffer,
     pub(super) d_topk_weights: DeviceBuffer,
     pub(super) d_workspace: DeviceBuffer,
+    pub(super) side_shared: Option<Mistral5SideSharedState>,
 }
 
 /// Geometry inputs for allocating either Main Path or Mini-PD Prefill Lane `Mistral5Scratch`.

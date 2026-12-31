@@ -389,6 +389,7 @@ pub(super) fn alloc_mistral5_scratch(
     sess: &Session,
     c: &Mistral5ScratchCfg,
     stream: OnecatStream,
+    allow_side_shared: bool,
 ) -> Result<Mistral5Scratch> {
     let (tp, dcp, mt, max_batch, max_bt) = (c.tp, c.dcp, c.max_tokens, c.max_batch, c.max_bt);
     let (idx_stride, gdp_conv_dim) = (c.idx_stride, c.gdp_conv_dim);
@@ -442,6 +443,7 @@ pub(super) fn alloc_mistral5_scratch(
         d_topk_ids: b(mt * k_tok * 4)?,
         d_topk_weights: b(mt * k_tok * 4)?,
         d_workspace: b(ws_bytes)?,
+        side_shared: super::moe::alloc_side_shared_opt_in(sess, allow_side_shared)?,
     })
 }
 
@@ -581,7 +583,7 @@ pub(super) fn alloc_mistral5_runtime(
         ],
         lkv,
     );
-    let scratch = alloc_mistral5_scratch(sess, &sc_cfg, stream)?;
+    let scratch = alloc_mistral5_scratch(sess, &sc_cfg, stream, true)?;
 
     let lane_extra_gdn = if plan.prefill_lane.enabled {
         plan.prefill_lane.max_concurrent_jobs

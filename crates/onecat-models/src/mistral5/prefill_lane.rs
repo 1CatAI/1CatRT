@@ -65,7 +65,7 @@ impl Mistral5PrefillLaneRunner {
         let max_lane_seqs = 4usize;
 
         let sc_cfg = shared.scratch_cfg(max_chunk_tokens, max_lane_seqs);
-        let scratch = alloc_mistral5_scratch(lane_sess, &sc_cfg, stream)?;
+        let scratch = alloc_mistral5_scratch(lane_sess, &sc_cfg, stream, false)?;
         let step_io = StepDeviceStaging::alloc(
             lane_sess,
             &StepStagingConfig {

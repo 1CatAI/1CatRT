@@ -7,6 +7,7 @@ use std::ptr;
 
 use anyhow::{Result, bail, ensure};
 use onecat_ops::comm as ops_comm;
+use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::tensor as ops_tensor;
@@ -36,6 +37,37 @@ pub(super) fn moe_normed_scratch_bytes(max_tokens: usize, top_k: usize, latent: 
         .saturating_mul(latent)
         .saturating_mul(4);
     fp16_bytes.max(route_sum_f32_bytes)
+}
+
+/// Returns `true` when Shortcut LatentMoE can overlap its shared branch on its privately owned
+/// side stream (`M = 2..=8`, opt-in `side_shared` state present, non-empty shared expert, and no
+/// fused row-major shared weights).
+#[inline]
+pub(crate) fn can_overlap_shared_branch(
+    has_side_state: bool,
+    num_tokens: i32,
+    shared_inter_local: i32,
+    has_fused_shared: bool,
+) -> bool {
+    has_side_state && (2..=8).contains(&num_tokens) && shared_inter_local > 0 && !has_fused_shared
+}
+
+pub(super) fn alloc_side_shared_opt_in(
+    sess: &Session,
+    allow_side_shared: bool,
+) -> Result<Option<super::types::Mistral5SideSharedState>> {
+    let enabled = std::env::var("ONECAT_MISTRAL5_SIDE_SHARED")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !allow_side_shared || !enabled {
+        return Ok(None);
+    }
+    Ok(Some(super::types::Mistral5SideSharedState {
+        stream: onecat_ops::Stream::new(sess, true)?,
+        d_workspace: sess.alloc_buffer(4 * 1024 * 1024)?,
+        fork_ev: onecat_ops::Event::new(sess, false)?,
+        join_ev: onecat_ops::Event::new(sess, false)?,
+    }))
 }
 
 /// Returns `true` when SM70 LatentMoE can fuse Sigmoid+Bias Top-K + route planning (`M <= 64`).
@@ -118,16 +150,61 @@ impl Mistral5ExecView<'_> {
         let fuse_router_plan = can_fuse_router_plan(num_tokens, sh.num_experts, sh.top_k);
         let mut router_fused_in_moe = false;
         let mut shared_w1_done = false;
-        let latent_in = if decode_rows_fit(num_tokens, h)
+        let mut shared_overlapped = false;
+        let has_fused_shared = decode_rows_fit(num_tokens, h)
+            && down_rep.is_some()
+            && matches!(
+                moe.shared_w1,
+                LinearWeight::Fp16 { n, k, .. } if [n, k] == [sh.shared_inter_local, h]
+            )
+            && decode_rows_stack(sh.moe_latent_dim)
+            && decode_rows_stack(sh.num_experts);
+        let can_overlap_shared = can_overlap_shared_branch(
+            sc.side_shared.is_some(),
+            num_tokens,
+            sh.shared_inter_local,
+            has_fused_shared,
+        );
+        if can_overlap_shared && let Some(ref side_st) = sc.side_shared {
+            let side = side_st.stream.raw();
+            ops_mem::event_record(&side_st.fork_ev, stream)?;
+            ops_mem::stream_wait_event(side, &side_st.fork_ev)?;
+            let side_ws = side_st.d_workspace.as_mut_ptr();
+            let side_ws_b = side_st.d_workspace.len();
+            moe.shared_w1.forward(
+                sess,
+                ffn_in.as_ptr(),
+                sc.d_ffn_inter.as_mut_ptr(),
+                num_tokens,
+                side_ws,
+                side_ws_b,
+                side,
+            )?;
+            ops_norm::clamped_relu2_fp16(
+                DevicePtr::from_buf(&sc.d_ffn_inter),
+                DeviceMutPtr::from_buf(&sc.d_ffn_inter),
+                (num_tokens as i64) * (sh.shared_inter_local as i64),
+                sh.moe_clamp_limit,
+                side,
+            )?;
+            moe.shared_w2.forward(
+                sess,
+                sc.d_ffn_inter.as_ptr(),
+                out_buf.as_mut_ptr(),
+                num_tokens,
+                side_ws,
+                side_ws_b,
+                side,
+            )?;
+            ops_mem::event_record(&side_st.join_ev, side)?;
+            shared_w1_done = true;
+            shared_overlapped = true;
+        }
+        let latent_in = if has_fused_shared
             && let Some(rep) = down_rep
             && let LinearWeight::Fp16 {
-                weight: shared_w1,
-                n: shared_w1_n,
-                k: shared_w1_k,
+                weight: shared_w1, ..
             } = moe.shared_w1
-            && [shared_w1_n, shared_w1_k] == [sh.shared_inter_local, h]
-            && decode_rows_stack(sh.moe_latent_dim)
-            && decode_rows_stack(sh.num_experts)
         {
             forward_decode_rows_split(
                 shortcut_in,
@@ -466,7 +543,31 @@ impl Mistral5ExecView<'_> {
                 sh.moe_latent_dim,
             )
         };
-        if !try_decode_rows_sum(
+        if shared_overlapped && let Some(ref side_st) = sc.side_shared {
+            ops_mem::stream_wait_event(stream, &side_st.join_ev)?;
+            if let LinearWeight::Fp16 { weight, n, k } = moe.up_proj {
+                gemm_fp16_beta(
+                    sess, up_ptr, weight, out_buf, num_tokens, n, k, 1.0, false, stream,
+                )?;
+            } else {
+                moe.up_proj.forward(
+                    sess,
+                    up_ptr.as_ptr(),
+                    sc.d_update_tmp.as_mut_ptr(),
+                    num_tokens,
+                    ws_raw,
+                    ws_b,
+                    stream,
+                )?;
+                ops_norm::add_fp16(
+                    out_buf.as_const(),
+                    DevicePtr::from_buf(&sc.d_update_tmp),
+                    out_buf,
+                    (num_tokens as i64) * (h as i64),
+                    stream,
+                )?;
+            }
+        } else if !try_decode_rows_sum(
             &moe.shared_w2,
             DevicePtr::from_buf(&sc.d_ffn_inter),
             &moe.up_proj,
@@ -545,5 +646,29 @@ impl Mistral5ExecView<'_> {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_overlap_shared_branch;
+
+    #[test]
+    fn mistral5_side_shared_overlap_boundaries() {
+        // Opt-in disabled -> NEVER eligible regardless of M
+        for m in [0, 1, 2, 4, 8, 9] {
+            assert!(!can_overlap_shared_branch(false, m, 512, false));
+        }
+        // Opt-in enabled, no m8_packed -> eligible strictly for M in 2..=8
+        assert!(!can_overlap_shared_branch(true, 0, 512, false));
+        assert!(!can_overlap_shared_branch(true, 1, 512, false));
+        assert!(can_overlap_shared_branch(true, 2, 512, false));
+        assert!(can_overlap_shared_branch(true, 4, 512, false));
+        assert!(can_overlap_shared_branch(true, 8, 512, false));
+        assert!(!can_overlap_shared_branch(true, 9, 512, false));
+        // Packed m8 shared weights present -> NEVER overlaps (already fused)
+        assert!(!can_overlap_shared_branch(true, 4, 512, true));
+        // Zero shared_inter_local -> NEVER overlaps
+        assert!(!can_overlap_shared_branch(true, 4, 0, false));
     }
 }
