@@ -582,7 +582,8 @@ OnecatStatus launch_paged_gqa_decode_impl(const OnecatPagedAttnDesc* desc,
                                           const __half* gate,
                                           bool& gate_applied,
                                           cudaStream_t cu_stream,
-                                          const uint32_t* row_sees) {
+                                          const uint32_t* row_sees,
+                                          int32_t stream_sms) {
   const int32_t gqa_ratio = desc->num_q_heads / desc->num_kv_heads;
   const int32_t max_group_queries = desc->max_q_len * gqa_ratio;
 
@@ -624,13 +625,14 @@ OnecatStatus launch_paged_gqa_decode_impl(const OnecatPagedAttnDesc* desc,
   }
 
   if (desc->workspace != nullptr && eff_kv >= 64) {
-    const int32_t target_ctas = 240;  // 3 waves x 80 SMs
+    const int32_t sms = (stream_sms > 0) ? stream_sms : 80;
+    const int32_t target_ctas = sms * 3;  // 3 waves x stream SMs
     int32_t desired = static_cast<int32_t>(
         (target_ctas + base_ctas - 1) / (base_ctas > 0 ? base_ctas : 1));
     const int32_t max_by_len = (eff_kv + 31) / 32;
     if (desired > max_by_len) desired = max_by_len;
     const int32_t max_splits_cap =
-        (base_ctas == 1 && eff_kv >= 65536) ? 240 : 160;
+        (base_ctas == 1 && eff_kv >= 65536) ? (sms * 3) : (sms * 2);
     if (desired > max_splits_cap) desired = max_splits_cap;
     if (desired < 1) desired = 1;
 
@@ -687,19 +689,20 @@ OnecatStatus launch_paged_gqa_decode_codec(const OnecatPagedAttnDesc* desc,
                                            const __half* gate,
                                            bool& gate_applied,
                                            cudaStream_t cu_stream,
-                                           const uint32_t* row_sees) {
+                                           const uint32_t* row_sees,
+                                           int32_t stream_sms) {
   const bool tree = row_sees != nullptr;
   switch (desc->head_dim) {
     case 64:
       return tree ? launch_paged_gqa_decode_impl<64, kCodec, true>(
-                        desc, gate, gate_applied, cu_stream, row_sees)
+                        desc, gate, gate_applied, cu_stream, row_sees, stream_sms)
                   : launch_paged_gqa_decode_impl<64, kCodec, false>(
-                        desc, gate, gate_applied, cu_stream, row_sees);
+                        desc, gate, gate_applied, cu_stream, row_sees, stream_sms);
     case 128:
       return tree ? launch_paged_gqa_decode_impl<128, kCodec, true>(
-                        desc, gate, gate_applied, cu_stream, row_sees)
+                        desc, gate, gate_applied, cu_stream, row_sees, stream_sms)
                   : launch_paged_gqa_decode_impl<128, kCodec, false>(
-                        desc, gate, gate_applied, cu_stream, row_sees);
+                        desc, gate, gate_applied, cu_stream, row_sees, stream_sms);
     default:
       onecat::detail::set_last_error(
           "onecat_paged_attention(gqa_decode): unsupported head_dim");
@@ -714,20 +717,21 @@ namespace onecat::paged_attn_detail {
 OnecatStatus launch_paged_gqa_decode(const OnecatPagedAttnDesc* desc,
                                      const __half* gate, bool& gate_applied,
                                      cudaStream_t cu_stream,
-                                     const uint32_t* row_sees) {
+                                     const uint32_t* row_sees,
+                                     int32_t stream_sms) {
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:
       return launch_paged_gqa_decode_codec<ONECAT_KV_FP16>(
-          desc, gate, gate_applied, cu_stream, row_sees);
+          desc, gate, gate_applied, cu_stream, row_sees, stream_sms);
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
       return launch_paged_gqa_decode_codec<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
-          desc, gate, gate_applied, cu_stream, row_sees);
+          desc, gate, gate_applied, cu_stream, row_sees, stream_sms);
     case ONECAT_KV_FP8_E4M3:
       return launch_paged_gqa_decode_codec<ONECAT_KV_FP8_E4M3>(
-          desc, gate, gate_applied, cu_stream, row_sees);
+          desc, gate, gate_applied, cu_stream, row_sees, stream_sms);
     case ONECAT_KV_K8V4:
       return launch_paged_gqa_decode_codec<ONECAT_KV_K8V4>(
-          desc, gate, gate_applied, cu_stream, row_sees);
+          desc, gate, gate_applied, cu_stream, row_sees, stream_sms);
     default:
       onecat::detail::set_last_error(
           "onecat_paged_attention: unsupported kv_codec");
