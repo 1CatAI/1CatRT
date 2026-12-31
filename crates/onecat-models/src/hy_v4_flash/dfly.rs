@@ -21,8 +21,9 @@ use crate::{MtpRoundInput, MtpSyncInput, StepInput};
 
 use super::HyV4FlashRank;
 use super::dfly_graph::{
-    dfly_reduce_argmax, draft_graph_key, run_or_capture_graph, upload_dfly_block_table,
-    verify_graph_key, verify_indexer_bucket,
+    broadcast_dfly_step_topk, commit_dfly_seq_topk, dfly_reduce_argmax, draft_graph_key,
+    run_or_capture_graph, upload_dfly_block_table, upload_dfly_query_block, verify_graph_key,
+    verify_indexer_bucket,
 };
 use super::engram::stage_engram_verify_parallel;
 use super::mlp_moe::gemm_fp16_simple;
@@ -34,11 +35,15 @@ impl HyV4FlashRank {
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
-        let Some(ref dfly) = self.dfly else {
+        let Some(ref mut dfly) = self.dfly else {
             return Ok(());
         };
         let num_seqs = input.num_seqs.max(0) as usize;
         let row_bytes = (self.hidden_size as usize) * 2;
+        let idx_thresh =
+            (self.hy4.compressed_indexer_group_topk * self.hy4.compressed_indexer_ratio) as i32;
+        let captured_topk = input.max_kv_len > idx_thresh;
+        let topk_bytes = dfly.target_index_topk * 4;
         for s in 0..num_seqs {
             if !input.mtp_produces_output.get(s).copied().unwrap_or(false) {
                 continue;
@@ -53,8 +58,9 @@ impl HyV4FlashRank {
             if src_tok < 0 || src_tok >= input.num_tokens {
                 continue;
             }
+            let slot_u = slot as usize;
             ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&dfly.d_seq_hidden, (slot as usize) * row_bytes),
+                DeviceMutPtr::from_buf_offset(&dfly.d_seq_hidden, slot_u * row_bytes),
                 DevicePtr::from_buf_offset(
                     &self.scratch.d_block_in,
                     (src_tok as usize) * row_bytes,
@@ -62,6 +68,12 @@ impl HyV4FlashRank {
                 row_bytes,
                 stream,
             )?;
+            if captured_topk {
+                commit_dfly_seq_topk(&dfly.d_seq_topk, &dfly.d_cand_topk, slot_u, s, topk_bytes, stream)?;
+                dfly.seq_topk_valid[slot_u] = true;
+            } else {
+                dfly.seq_topk_valid[slot_u] = false;
+            }
         }
         Ok(())
     }
@@ -167,7 +179,7 @@ impl HyV4FlashRank {
             &drafts,
             actual_b,
             can_graph,
-            self.dummy_kv_block,
+            self.active_dummy_kv_block(),
             self.block_size,
             self.dummy_state_slot,
             self.graph_max_kv_len,
@@ -175,6 +187,9 @@ impl HyV4FlashRank {
         )?;
         if let Some(ref mut swa) = self.swa_ring {
             swa.stage_mtp_verify_k1(round, actual_b, k1, dst_stride, stream)?;
+        }
+        if let Some(ref mut tkv) = self.tiered_kv {
+            tkv.stage_dfly_verify(actual_b, k1, &round.base_kv_lens);
         }
 
         let idx_thresh =
@@ -184,12 +199,17 @@ impl HyV4FlashRank {
         } else {
             (0, round.max_kv_len)
         };
+        let tiered_overflow = self.tiered_kv.as_ref().is_some_and(|t| t.is_overflow_active());
+        if let Some(ref mut d) = self.dfly {
+            d.last_verify_captured_topk = graph_kv_len > idx_thresh;
+        }
         let v_key = verify_graph_key(
             actual_b,
             k,
             idx_bucket,
             round.materialize_logits,
             self.step_io.has_active_mrope,
+            tiered_overflow,
         );
         let (v_seen, v_failed) = match self.dfly.as_ref() {
             Some(d) => (
@@ -216,6 +236,7 @@ impl HyV4FlashRank {
                     graph_kv_len,
                     dst_stride as i32,
                     false,
+                    None,
                     stream,
                 )?;
                 let ws_ptr = DeviceMutPtr::from_buf(&self.scratch.d_workspace);
@@ -283,17 +304,25 @@ impl HyV4FlashRank {
         let k = sync.mtp_steps.max(0) as usize;
         let k1 = k + 1;
         let row_bytes = (self.hidden_size as usize) * 2;
+        let topk_bytes = dfly.target_index_topk * 4;
         for s in 0..num_seqs {
             let slot = sync.mtp_seq_slots.get(s).copied().unwrap_or(-1);
             let acc_idx = SpecRoundHelpers::clamped_accept_index(&sync.accept_indices, s, k);
             if slot >= 0 && (slot as usize) < dfly.max_batch {
+                let slot_u = slot as usize;
                 let src_row = s * k1 + acc_idx;
                 ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf_offset(&dfly.d_seq_hidden, (slot as usize) * row_bytes),
+                    DeviceMutPtr::from_buf_offset(&dfly.d_seq_hidden, slot_u * row_bytes),
                     DevicePtr::from_buf_offset(&self.scratch.d_block_in, src_row * row_bytes),
                     row_bytes,
                     stream,
                 )?;
+                if dfly.last_verify_captured_topk {
+                    commit_dfly_seq_topk(&dfly.d_seq_topk, &dfly.d_cand_topk, slot_u, src_row, topk_bytes, stream)?;
+                    dfly.seq_topk_valid[slot_u] = true;
+                } else {
+                    dfly.seq_topk_valid[slot_u] = false;
+                }
             }
             // Restore pre-verify Engram tail and advance strictly by accepted tokens `[0..=acc_idx]`.
             if let Some(v_toks) = dfly.verify_tokens_snap.get(s) {
@@ -332,33 +361,25 @@ impl HyV4FlashRank {
         let bw = b * w;
         let row_bytes = h_u * 2;
 
-        // Build query block `[B, W]`: `[anchor, mask_id, ..., mask_id]` at `base_kv_len + 0..W`
-        let mut h_tokens = vec![dfly.mask_token_id; bw];
-        let mut h_pos = vec![0i32; bw];
-        let mut h_hist_pos = vec![-1i32; bw];
-        let mut h_slots = vec![0i32; bw];
-        let mut h_t2s = vec![0i32; bw];
-        let mut h_perm = vec![0i32; bw];
-        for seq in 0..b {
-            let delta = round.rope_pos_deltas.get(seq).copied().unwrap_or(0);
-            let base_p = round.base_kv_lens[seq] + delta;
-            let hist_last = round.base_kv_lens[seq] - 1;
-            h_tokens[seq * w] = round.last_accepted_tokens[seq];
-            for j in 0..w {
-                let idx = seq * w + j;
-                h_pos[idx] = base_p + (j as i32);
-                h_hist_pos[idx] = hist_last;
-                h_slots[idx] = idx as i32;
-                h_t2s[idx] = seq as i32;
-                h_perm[j * b + seq] = idx as i32;
-            }
+        // Build and upload query block `[B, W]`: `[anchor, mask_id, ..., mask_id]` at `base_kv_len + 0..W`
+        upload_dfly_query_block(dfly, round, b, w, stream)?;
+
+        let max_base_kv = round.base_kv_lens.iter().take(b).copied().max().unwrap_or(0);
+        let use_sparse_dfly = max_base_kv > (dfly.target_index_topk as i32)
+            && round.mtp_seq_slots.iter().take(b).all(|&slot| {
+                slot >= 0 && dfly.seq_topk_valid.get(slot as usize).copied().unwrap_or(false)
+            });
+        if use_sparse_dfly {
+            broadcast_dfly_step_topk(
+                &dfly.d_step_topk,
+                &dfly.d_seq_topk,
+                &round.mtp_seq_slots,
+                b,
+                w,
+                dfly.target_index_topk * 4,
+                stream,
+            )?;
         }
-        dfly.d_tokens.copy_from_host_slice(&h_tokens, stream)?;
-        dfly.d_positions.copy_from_host_slice(&h_pos, stream)?;
-        dfly.d_slot_map.copy_from_host_slice(&h_slots, stream)?;
-        dfly.d_t2s.copy_from_host_slice(&h_t2s, stream)?;
-        dfly.d_kv_lens.copy_from_host_slice(&h_hist_pos, stream)?;
-        dfly.d_perm_idx.copy_from_host_slice(&h_perm, stream)?;
 
         // Gather committed target hidden `[B, H]` into `d_target_h`.
         for (seq, &slot) in round.mtp_seq_slots.iter().enumerate().take(b) {
@@ -377,7 +398,8 @@ impl HyV4FlashRank {
         dfly.d_prev_toks
             .copy_from_host_slice(&round.last_accepted_tokens[..b], stream)?;
 
-        let d_key = draft_graph_key(b, w);
+        let tiered_overflow = self.tiered_kv.as_ref().is_some_and(|t| t.is_overflow_active());
+        let d_key = draft_graph_key(b, w, use_sparse_dfly, tiered_overflow);
         let d_seen = dfly.graph_seen.contains(&d_key);
         let d_failed = dfly.graph_failed.contains(&d_key);
         let (new_seen, new_failed) = run_or_capture_graph(
@@ -389,7 +411,7 @@ impl HyV4FlashRank {
             self.rank,
             "draft",
             stream,
-            || self.run_dfly_proposal_gpu(sess, comm, b, w, bt_stride, stream),
+            || self.run_dfly_proposal_gpu(sess, comm, b, w, bt_stride, use_sparse_dfly, stream),
         )?;
         if let Some(ref mut d) = self.dfly {
             if new_seen {
@@ -425,6 +447,7 @@ impl HyV4FlashRank {
         b: usize,
         w: usize,
         bt_stride: usize,
+        use_sparse_dfly: bool,
         stream: OnecatStream,
     ) -> Result<()> {
         let dfly = self
@@ -531,10 +554,12 @@ impl HyV4FlashRank {
                 sess,
                 comm,
                 d,
+                b as i32,
                 bw_i,
                 w as i32,
                 bt_stride as i32,
                 self.graph_max_kv_len,
+                use_sparse_dfly,
                 stream,
             )?;
         }

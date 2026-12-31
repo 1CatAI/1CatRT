@@ -186,7 +186,7 @@ impl ModelFamily {
                 uses_deepseek_prompt_format: false,
                 bos_prefix: None,
                 fixed_kv_codec: None,
-                supports_l2_hicache: false,
+                supports_l2_hicache: true,
                 supports_l2_state_offload: false,
             },
         }

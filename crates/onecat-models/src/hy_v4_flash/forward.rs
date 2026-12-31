@@ -48,6 +48,7 @@ impl HyV4FlashRank {
             max_kv_len,
             max_blocks_per_seq,
             false,
+            logit_token_indices,
             stream,
         )?;
         let (lm_in, lm_rows) = self.lm_head.select_lm_input(
@@ -81,6 +82,7 @@ impl HyV4FlashRank {
         max_kv_len: i32,
         max_blocks_per_seq: i32,
         _is_pure_decode: bool,
+        logit_token_indices: Option<&[i32]>,
         stream: OnecatStream,
     ) -> Result<()> {
         if num_tokens <= 0 {
@@ -147,6 +149,7 @@ impl HyV4FlashRank {
                 num_tokens,
                 max_kv_len,
                 max_blocks_per_seq,
+                logit_token_indices,
                 stream,
             )?;
 
@@ -201,6 +204,10 @@ impl HyV4FlashRank {
             )?;
         }
 
+        if let Some(ref tkv) = self.tiered_kv {
+            tkv.join_write_behind(stream)?;
+        }
+
         // 3. Final iHC head collapse + fused model.norm -> [T, H] FP16 in d_block_in
         ops_norm::ihc_pre_fp16(
             &OnecatIhcPreDesc {
@@ -249,7 +256,7 @@ impl HyV4FlashRank {
                 scales_bf16: self.engram_d_scales[ch].as_ptr(),
                 owned_mask: self.engram_d_owned[ch].as_ptr().cast::<u8>(),
                 head_norm_w_fp16: eng.lookup_per_head_norms.as_ptr(),
-                out_fp16: self.scratch.d_eng_embed.as_mut_ptr(),
+                out_fp16: self.scratch.eng_embed_mut().as_mut_ptr(),
                 num_tokens,
                 local_heads: eng.local_heads,
                 head_dim: eng.head_dim,
@@ -266,10 +273,10 @@ impl HyV4FlashRank {
         ops_linear::gemm_fp16(
             sess,
             &OnecatGemmFp16Desc {
-                a: self.scratch.d_eng_embed.as_ptr(),
+                a: self.scratch.eng_embed().as_ptr(),
                 b: eng.kv_proj.as_ptr(),
                 bias: bias_ptr,
-                c: self.scratch.d_eng_kv.as_mut_ptr(),
+                c: self.scratch.eng_kv_mut().as_mut_ptr(),
                 m: num_tokens,
                 n: (hc_mult + 1) * h,
                 k: local_in,
@@ -286,8 +293,8 @@ impl HyV4FlashRank {
             let count = (num_tokens as usize) * ((hc_mult + 1) as usize) * (h as usize);
             ops_comm::all_reduce(
                 c,
-                DevicePtr::from_buf(&self.scratch.d_eng_kv),
-                DeviceMutPtr::from_buf(&self.scratch.d_eng_kv),
+                self.scratch.eng_kv(),
+                self.scratch.eng_kv_mut(),
                 count,
                 OnecatDtype::ONECAT_DTYPE_FP16,
                 stream,
@@ -296,9 +303,9 @@ impl HyV4FlashRank {
 
         ops_tensor::split_4way_fp16(
             &OnecatSplit4WayDesc {
-                src: self.scratch.d_eng_kv.as_ptr(),
-                out0: self.scratch.d_eng_keys.as_mut_ptr(),
-                out1: self.scratch.d_eng_val.as_mut_ptr(),
+                src: self.scratch.eng_kv().as_ptr(),
+                out0: self.scratch.eng_keys_mut().as_mut_ptr(),
+                out1: self.scratch.eng_val_mut().as_mut_ptr(),
                 out2: ptr::null_mut(),
                 out3: ptr::null_mut(),
                 num_tokens,
@@ -314,8 +321,8 @@ impl HyV4FlashRank {
             &OnecatNgramMultiheadGateAddDesc {
                 streams_inout_fp16: self.scratch.d_streams.as_mut_ptr(),
                 valid_mask: self.engram_d_valid[ch].as_ptr().cast::<u8>(),
-                keys_fp16: self.scratch.d_eng_keys.as_ptr(),
-                value_fp16: self.scratch.d_eng_val.as_ptr(),
+                keys_fp16: self.scratch.eng_keys().as_ptr(),
+                value_fp16: self.scratch.eng_val().as_ptr(),
                 norm_key_w_fp16: eng.norm_key.as_ptr(),
                 norm_query_w_fp16: eng.norm_query.as_ptr(),
                 pre_gamma_fp16: eng.pre_gamma.as_ptr(),

@@ -54,6 +54,8 @@ pub struct Hy4FlashConfig {
     pub dfly_intermediate_size: usize,
     pub dfly_mask_token_id: i32,
     pub dfly_target_kv_layers: Vec<usize>,
+    pub dfly_target_index_layers: Vec<usize>,
+    pub dfly_target_index_topk: usize,
     pub dfly_sample_from_anchor: bool,
     pub dfly_use_fuse012: bool,
     pub dfly_enable_logit_correction: bool,
@@ -131,6 +133,55 @@ impl Hy4FlashConfig {
         }
     }
 
+    /// Active SWA modulo rings for `max_batch`. Single-stream (`max_batch == 1`) needs only
+    /// 2 active rings (1 live + 1 spare) plus the dummy ring, avoiding 150+ MiB of idle ring VRAM.
+    #[inline]
+    pub const fn swa_active_rings(max_batch: usize) -> usize {
+        if max_batch <= 1 { 2 } else { max_batch + 2 }
+    }
+
+    /// Resolves Hy4 SWA modulo-ring layout using [`Self::swa_active_rings`].
+    pub fn swa_ring_layout(
+        &self,
+        block_size: usize,
+        max_chunk: usize,
+        max_batch: usize,
+        prefix_slots: usize,
+    ) -> crate::Inkling2CacheLayout {
+        let swa_paired = self.swa_paired_layers();
+        let kv_dim = self.kv_head_dim();
+        let swa_window = self.sliding_window.max(512);
+        let mut layout = crate::Inkling2CacheLayout::resolve(
+            self.num_sparse_layers(),
+            swa_paired,
+            0,
+            0,
+            KvCodecKind::Fp16,
+            block_size,
+            1,
+            kv_dim,
+            swa_window,
+            max_chunk,
+            max_batch,
+            prefix_slots,
+        );
+        let rings = Self::swa_active_rings(max_batch);
+        if rings != layout.num_active_rings && layout.ring_blocks > 0 {
+            let aux_bpb = crate::Inkling2CacheLayout::bytes_per_block_per_visit(
+                block_size,
+                1,
+                kv_dim,
+                KvCodecKind::Fp16,
+            );
+            layout.num_active_rings = rings;
+            layout.swa_ring_total_blocks = (rings + 1) * layout.ring_blocks + 1;
+            layout.main_swa_fixed_bytes =
+                swa_paired * (layout.swa_ring_total_blocks + layout.swa_prefix_total_blocks) * aux_bpb;
+            layout.total_swa_fixed_bytes = layout.main_swa_fixed_bytes;
+        }
+        layout
+    }
+
     /// Computes `(eff_kv_bytes, swa_fixed_bytes, kv_block_bytes, prefix_slots)` for Hy4/Hy4.1-Flash.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn kv_layout(
@@ -151,23 +202,9 @@ impl Hy4FlashConfig {
             .max(1);
         let swa_paired = self.swa_paired_layers();
         let kv_dim = self.kv_head_dim();
-        let swa_window = self.sliding_window.max(512);
         let max_batch = config.max_concurrency.clamp(1, 64);
         let chunk_eff = prefill_chunk.max(mtp_steps + 1);
-        let base_layout = crate::Inkling2CacheLayout::resolve(
-            self.num_sparse_layers(),
-            swa_paired,
-            0,
-            0,
-            KvCodecKind::Fp16,
-            block_size,
-            1,
-            kv_dim,
-            swa_window,
-            chunk_eff,
-            max_batch,
-            0,
-        );
+        let base_layout = self.swa_ring_layout(block_size, chunk_eff, max_batch, 0);
         let free_after_rings =
             kv_cache_bytes.saturating_sub(base_layout.total_swa_fixed_bytes as u64);
         let min_kv =
@@ -189,20 +226,7 @@ impl Hy4FlashConfig {
             min_kv,
             prefix_ratio,
         );
-        let layout = crate::Inkling2CacheLayout::resolve(
-            self.num_sparse_layers(),
-            swa_paired,
-            0,
-            0,
-            KvCodecKind::Fp16,
-            block_size,
-            1,
-            kv_dim,
-            swa_window,
-            chunk_eff,
-            max_batch,
-            prefix_slots,
-        );
+        let layout = self.swa_ring_layout(block_size, chunk_eff, max_batch, prefix_slots);
         let swa_fixed = layout.total_swa_fixed_bytes as u64;
         (
             kv_cache_bytes.saturating_sub(swa_fixed),
@@ -358,6 +382,23 @@ pub(crate) fn apply_hy4_json_overrides(cfg: &mut ModelConfig, root: &Value, text
                 .collect()
         })
         .unwrap_or_default();
+    let dfly_target_index_layers: Vec<usize> = root
+        .get("dfly_target_index_layer")
+        .or_else(|| root.get("dfly_target_index_layers"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_u64)
+                .map(|v| v as usize)
+                .collect()
+        })
+        .unwrap_or_else(|| dfly_target_kv_layers.clone());
+    let dfly_target_index_topk = opt_usize(
+        root,
+        "dfly_target_index_topk",
+        opt_usize(text, "compressed_indexer_group_topk", 512)
+            .saturating_mul(opt_usize(text, "compressed_indexer_compress_ratio", 4)),
+    );
     let dfly_sample_from_anchor = opt_bool(root, "dfly_sample_from_anchor", false);
     let dfly_use_fuse012 = opt_bool(root, "dfly_use_mtp_fuse012", false)
         || root.get("dfly_mtp_fusion").and_then(Value::as_str) == Some("fuse012");
@@ -424,6 +465,8 @@ pub(crate) fn apply_hy4_json_overrides(cfg: &mut ModelConfig, root: &Value, text
         dfly_intermediate_size,
         dfly_mask_token_id,
         dfly_target_kv_layers,
+        dfly_target_index_layers,
+        dfly_target_index_topk,
         dfly_sample_from_anchor,
         dfly_use_fuse012,
         dfly_enable_logit_correction,
@@ -506,7 +549,7 @@ mod tests {
             "v_head_dim": 256,
             "swa_num_attention_heads": 32,
             "sliding_window": 4096,
-            "num_routed_experts": 512,
+            "n_routed_experts": 512,
             "num_experts_per_tok": 16,
             "moe_latent_dim": 1536,
             "moe_intermediate_size": 768,
@@ -545,5 +588,118 @@ mod tests {
             hy4.kv_bytes_per_block(42, 16, KvCodecKind::Int8PerTokenHead),
             123_648
         );
+        assert_eq!(Hy4FlashConfig::swa_active_rings(1), 2);
+        assert_eq!(Hy4FlashConfig::swa_active_rings(4), 6);
+        assert_eq!(hy4.dfly_target_index_layers, vec![26, 29, 32, 35, 38]);
+        assert_eq!(hy4.dfly_target_index_topk, 2048);
+    }
+
+    #[test]
+    fn hy4_tp4_active_sparse_host_kv_plans_full_1m_and_auto_expands() {
+        use onecat_ops::DeviceInfo;
+
+        use crate::config::EngineConfig;
+        use crate::host_kv_budget::HostKvTierMode;
+        use crate::plan::SM70ExecutionPlan;
+
+        let mut layer_types = Vec::with_capacity(42);
+        for i in 0..42 {
+            if i < 2 || (i - 1) % 4 == 0 {
+                layer_types.push("indexed_attention");
+            } else {
+                layer_types.push("sliding_attention");
+            }
+        }
+        let mut mlp_types = vec!["moe"; 42];
+        mlp_types[0] = "dense";
+        let cfg_json = serde_json::json!({
+            "architectures": ["HyV4FlashForConditionalGeneration"],
+            "model_type": "hy_v4_flash",
+            "quantization_config": {"quant_method": "awq", "bits": 4, "group_size": 32},
+            "vocab_size": 120832,
+            "hidden_size": 3072,
+            "intermediate_size": 13824,
+            "num_hidden_layers": 42,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 32,
+            "max_position_embeddings": 1048576,
+            "rms_norm_eps": 1e-6,
+            "layer_types": layer_types,
+            "mlp_layer_types": mlp_types,
+            "q_lora_rank": 1024,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "swa_num_attention_heads": 64,
+            "sliding_window": 512,
+            "n_routed_experts": 512,
+            "num_experts_per_tok": 16,
+            "moe_latent_dim": 1536,
+            "moe_intermediate_size": 768,
+            "engram_layer_ids": [2, 12, 22, 32],
+            "engram_vocab_size": [131072, 131072],
+            "dfly_num_hidden_layers": 5,
+            "dfly_block_size": 8,
+            "dfly_target_kv_layers": [25, 29, 33, 37, 41],
+            "dfly_target_index_layer": [25, 29, 33, 37, 41],
+            "dfly_target_index_topk": 2048,
+            "dfly_sample_from_anchor": true,
+            "dfly_mtp_fusion": "fuse012",
+            "dfly_enable_logit_correction": true,
+            "dfly_logit_correction_rank": 128,
+            "dfly_logit_correction_intermediate_size": 1024
+        });
+        let model = ModelConfig::from_json_value(&cfg_json).expect("parse hy41");
+        assert!(ModelFamily::HyV4Flash.capabilities().supports_l2_hicache);
+
+        let gib: u64 = 1024 * 1024 * 1024;
+        let hw: Vec<DeviceInfo> = (0..4)
+            .map(|id| DeviceInfo {
+                device_id: id,
+                sm_major: 7,
+                sm_minor: 0,
+                sm_count: 80,
+                sm_clock_mhz: 1530,
+                mem_clock_mhz: 877,
+                total_vram_bytes: 32 * gib,
+                free_vram_bytes: Some(31 * gib),
+                nvlink_peers_mask: 0xF & !(1u32 << id),
+                ecc_uncorrected: 0,
+                name: "Tesla V100-SXM2-32GB".to_string(),
+            })
+            .collect();
+        let mut cfg = EngineConfig {
+            tp_size: 4,
+            devices: vec![0, 1, 2, 3],
+            max_concurrency: 1,
+            max_context: 1_048_576,
+            gpu_memory_util: 0.96,
+            hicache_cpu_gb: 48.0,
+            mtp_steps: 7,
+            kv_codec: KvCodecKind::Fp8E4m3,
+            ..EngineConfig::default()
+        };
+        let plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model).expect("plan TP4 1M");
+        assert_eq!(
+            plan.host_kv.mode,
+            HostKvTierMode::UnifiedActiveSparse,
+            "vram={:?} host_kv={:?} dcp={} kv={:?}",
+            plan.vram,
+            plan.host_kv,
+            plan.dcp_size,
+            plan.kv_codec
+        );
+        assert!(plan.host_kv.total_capacity_tokens >= 1_048_576);
+        assert_eq!(plan.max_context, 1_048_576);
+
+        // Auto mode (max_context == 0) expands cleanly to post-load capacity at concurrency=1
+        cfg.max_context = 0;
+        cfg.hicache_cpu_gb = 0.0;
+        let mut auto_plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model).expect("plan TP4 auto");
+        let expanded_blocks = (auto_plan.max_context / 16) + 5_000;
+        let expanded_ctx = expanded_blocks * 16;
+        auto_plan.expand_auto_context(&cfg, expanded_blocks, 1_048_576, expanded_ctx);
+        assert_eq!(auto_plan.max_context, expanded_ctx);
     }
 }

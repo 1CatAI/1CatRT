@@ -29,10 +29,12 @@ impl HyV4FlashRank {
         sess: &Session,
         comm: Option<&Comm>,
         d: usize,
+        num_seqs: i32,
         bw: i32,
         w: i32,
         max_blocks_per_seq: i32,
         max_kv_len: i32,
+        use_sparse_dfly: bool,
         stream: OnecatStream,
     ) -> Result<()> {
         let dfly = self
@@ -69,7 +71,7 @@ impl HyV4FlashRank {
         attn.q_a_proj.forward(
             sess,
             dfly.d_norm.as_ptr(),
-            self.scratch.d_q_c.as_mut_ptr(),
+            self.scratch.q_c_mut().as_mut_ptr(),
             bw,
             self.scratch.d_workspace.as_mut_ptr(),
             self.scratch.d_workspace.len(),
@@ -77,9 +79,9 @@ impl HyV4FlashRank {
         )?;
         ops_norm::rms_norm_fp16(
             &OnecatRmsNormDesc {
-                input: self.scratch.d_q_c.as_ptr(),
+                input: self.scratch.q_c().as_ptr(),
                 weight: attn.q_a_norm.as_ptr(),
-                output: self.scratch.d_q_c.as_mut_ptr(),
+                output: self.scratch.q_c_mut().as_mut_ptr(),
                 num_tokens: bw,
                 hidden_size: q_rank,
                 eps: self.rms_eps,
@@ -90,8 +92,8 @@ impl HyV4FlashRank {
         )?;
         attn.q_b_proj.forward(
             sess,
-            self.scratch.d_q_c.as_ptr(),
-            self.scratch.d_q_b.as_mut_ptr(),
+            self.scratch.q_c().as_ptr(),
+            self.scratch.q_b_mut().as_mut_ptr(),
             bw,
             self.scratch.d_workspace.as_mut_ptr(),
             self.scratch.d_workspace.len(),
@@ -99,9 +101,9 @@ impl HyV4FlashRank {
         )?;
         ops_tensor::split_4way_fp16(
             &OnecatSplit4WayDesc {
-                src: self.scratch.d_q_b.as_ptr(),
-                out0: self.scratch.d_q_nope_t.as_mut_ptr(),
-                out1: self.scratch.d_q_pe.as_mut_ptr(),
+                src: self.scratch.q_b().as_ptr(),
+                out0: self.scratch.q_nope_t_mut().as_mut_ptr(),
+                out1: self.scratch.q_pe_mut().as_mut_ptr(),
                 out2: ptr::null_mut(),
                 out3: ptr::null_mut(),
                 num_tokens: bw * h_loc,
@@ -115,9 +117,9 @@ impl HyV4FlashRank {
         ops_linear::gemm_fp16_strided_batched_ex(
             sess,
             &OnecatGemmFp16StridedBatchedExDesc {
-                a: self.scratch.d_q_nope_t.as_ptr(),
+                a: self.scratch.q_nope_t().as_ptr(),
                 b: attn.w_uk.as_ptr(),
-                c: self.scratch.d_q_latent.as_mut_ptr(),
+                c: self.scratch.q_latent_mut().as_mut_ptr(),
                 m: bw,
                 n: kv_rank,
                 k: nope,
@@ -139,7 +141,7 @@ impl HyV4FlashRank {
         attn.kv_a_proj.forward(
             sess,
             dfly.d_norm.as_ptr(),
-            self.scratch.d_kv_a.as_mut_ptr(),
+            self.scratch.kv_a_mut().as_mut_ptr(),
             bw,
             self.scratch.d_workspace.as_mut_ptr(),
             self.scratch.d_workspace.len(),
@@ -147,9 +149,9 @@ impl HyV4FlashRank {
         )?;
         ops_tensor::split_4way_fp16(
             &OnecatSplit4WayDesc {
-                src: self.scratch.d_kv_a.as_ptr(),
-                out0: self.scratch.d_kv_c.as_mut_ptr(),
-                out1: self.scratch.d_k_pe.as_mut_ptr(),
+                src: self.scratch.kv_a().as_ptr(),
+                out0: self.scratch.kv_c_mut().as_mut_ptr(),
+                out1: self.scratch.k_pe_mut().as_mut_ptr(),
                 out2: ptr::null_mut(),
                 out3: ptr::null_mut(),
                 num_tokens: bw,
@@ -162,9 +164,9 @@ impl HyV4FlashRank {
         )?;
         ops_norm::rms_norm_fp16(
             &OnecatRmsNormDesc {
-                input: self.scratch.d_kv_c.as_ptr(),
+                input: self.scratch.kv_c().as_ptr(),
                 weight: attn.kv_a_norm.as_ptr(),
-                output: self.scratch.d_kv_c.as_mut_ptr(),
+                output: self.scratch.kv_c_mut().as_mut_ptr(),
                 num_tokens: bw,
                 hidden_size: kv_rank,
                 eps: self.rms_eps,
@@ -176,15 +178,15 @@ impl HyV4FlashRank {
         // Interleaved RoPE + write private DFly KV directly into `dfly.d_extra_kv`
         ops_mla::mla_interleaved_rope_join_fp16(
             &OnecatInterleavedRopeJoinDesc {
-                q_latent_fp16: self.scratch.d_q_latent.as_ptr(),
-                q_pe_fp16: self.scratch.d_q_pe.as_ptr(),
-                kv_c_fp16: self.scratch.d_kv_c.as_ptr(),
-                k_pe_fp16: self.scratch.d_k_pe.as_ptr(),
+                q_latent_fp16: self.scratch.q_latent().as_ptr(),
+                q_pe_fp16: self.scratch.q_pe().as_ptr(),
+                kv_c_fp16: self.scratch.kv_c().as_ptr(),
+                k_pe_fp16: self.scratch.k_pe().as_ptr(),
                 inv_freq_fp32: self.d_inv_freq_sparse.as_ptr().cast::<f32>(),
                 positions: dfly.d_positions.as_ptr().cast::<i32>(),
                 mrope_pos3: ptr::null(),
                 slot_mapping: dfly.d_slot_map.as_ptr().cast::<i32>(),
-                q_out_fp16: self.scratch.d_q_full.as_mut_ptr(),
+                q_out_fp16: self.scratch.q_full_mut().as_mut_ptr(),
                 kv_cache_fp16: dfly.d_extra_kv.as_mut_ptr(),
                 num_tokens: bw,
                 num_heads: h_loc,
@@ -209,18 +211,55 @@ impl HyV4FlashRank {
                         layer.target_kv_layer
                     )
                 })?;
+        let (topk_ptr, topk_width, topk_groups) = if use_sparse_dfly {
+            let ratio = self.hy4.compressed_indexer_ratio.max(1);
+            let groups = (dfly.target_index_topk / ratio).max(1) as i32;
+            (
+                dfly.d_step_topk[d].as_ptr().cast::<i32>(),
+                dfly.target_index_topk as i32,
+                groups,
+            )
+        } else {
+            (ptr::null(), 0i32, 0i32)
+        };
+        let bt_ptr = if let Some(ref tkv) = self.tiered_kv
+            && tkv.is_overflow_active()
+        {
+            tkv.resolve_layer_read(
+                &self.sparse_kv,
+                target_sparse_slot,
+                DevicePtr::from_buf(&self.step_io.d_block_table),
+                if use_sparse_dfly {
+                    DevicePtr::from_buf(&dfly.d_step_topk[d])
+                } else {
+                    DevicePtr::null()
+                },
+                DevicePtr::from_buf(&dfly.d_seq_lens),
+                DevicePtr::from_buf(&dfly.d_q_start),
+                DevicePtr::from_buf(&dfly.d_kv_lens),
+                num_seqs,
+                bw,
+                max_blocks_per_seq,
+                topk_groups,
+                false,
+                stream,
+            )?
+            .as_typed_ptr::<i32>()
+        } else {
+            self.step_io.d_block_table.as_ptr().cast::<i32>()
+        };
         match &self.sparse_kv {
             SparseKvStorage::Fp16(caches) => ops_mla::attn_mla_latent_fp16(
                 &OnecatMlaLatentAttnDesc {
-                    q_fp16: self.scratch.d_q_full.as_ptr(),
+                    q_fp16: self.scratch.q_full().as_ptr(),
                     kv_cache_fp16: caches[target_sparse_slot].as_ptr(),
                     extra_kv_fp16: dfly.d_extra_kv.as_ptr(),
-                    block_table: self.step_io.d_block_table.as_ptr().cast::<i32>(),
+                    block_table: bt_ptr,
                     token_to_seq: dfly.d_t2s.as_ptr().cast::<i32>(),
                     positions: dfly.d_kv_lens.as_ptr().cast::<i32>(),
-                    topk_indices: ptr::null(),
+                    topk_indices: topk_ptr,
                     attn_sink_fp32: attn.sink.as_typed_ptr::<f32>(),
-                    out_fp16: self.scratch.d_attn_latent.as_mut_ptr(),
+                    out_fp16: self.scratch.attn_latent_mut().as_mut_ptr(),
                     workspace: self.scratch.d_workspace.as_mut_ptr(),
                     workspace_bytes: self.scratch.d_workspace.len(),
                     num_tokens: bw,
@@ -228,7 +267,7 @@ impl HyV4FlashRank {
                     max_blocks_per_seq,
                     block_size: self.block_size,
                     window_size: 0,
-                    topk: 0,
+                    topk: topk_width,
                     extra_kv_width: w,
                     softmax_scale,
                 },
@@ -236,16 +275,16 @@ impl HyV4FlashRank {
             )?,
             SparseKvStorage::Int8 { codes, scales } => ops_mla::attn_mla_latent_i8(
                 &OnecatMlaLatentAttnI8Desc {
-                    q_fp16: self.scratch.d_q_full.as_ptr(),
+                    q_fp16: self.scratch.q_full().as_ptr(),
                     kv_cache_i8: codes[target_sparse_slot].as_ptr().cast::<i8>(),
                     kv_scales_fp32: scales[target_sparse_slot].as_ptr().cast::<f32>(),
                     extra_kv_fp16: dfly.d_extra_kv.as_ptr(),
-                    block_table: self.step_io.d_block_table.as_ptr().cast::<i32>(),
+                    block_table: bt_ptr,
                     token_to_seq: dfly.d_t2s.as_ptr().cast::<i32>(),
                     positions: dfly.d_kv_lens.as_ptr().cast::<i32>(),
-                    topk_indices: ptr::null(),
+                    topk_indices: topk_ptr,
                     attn_sink_fp32: attn.sink.as_typed_ptr::<f32>(),
-                    out_fp16: self.scratch.d_attn_latent.as_mut_ptr(),
+                    out_fp16: self.scratch.attn_latent_mut().as_mut_ptr(),
                     workspace: self.scratch.d_workspace.as_mut_ptr(),
                     workspace_bytes: self.scratch.d_workspace.len(),
                     num_tokens: bw,
@@ -253,7 +292,7 @@ impl HyV4FlashRank {
                     max_blocks_per_seq,
                     block_size: self.block_size,
                     window_size: 0,
-                    topk: 0,
+                    topk: topk_width,
                     extra_kv_width: w,
                     softmax_scale,
                 },
@@ -261,15 +300,15 @@ impl HyV4FlashRank {
             )?,
             SparseKvStorage::Fp8DsMla(caches) => ops_mla::attn_mla_latent_fp8_ds(
                 &OnecatMlaLatentAttnFp8DsDesc {
-                    q_fp16: self.scratch.d_q_full.as_ptr(),
+                    q_fp16: self.scratch.q_full().as_ptr(),
                     kv_cache_fp8_ds: caches[target_sparse_slot].as_ptr().cast::<u8>(),
                     extra_kv_fp16: dfly.d_extra_kv.as_ptr(),
-                    block_table: self.step_io.d_block_table.as_ptr().cast::<i32>(),
+                    block_table: bt_ptr,
                     token_to_seq: dfly.d_t2s.as_ptr().cast::<i32>(),
                     positions: dfly.d_kv_lens.as_ptr().cast::<i32>(),
-                    topk_indices: ptr::null(),
+                    topk_indices: topk_ptr,
                     attn_sink_fp32: attn.sink.as_typed_ptr::<f32>(),
-                    out_fp16: self.scratch.d_attn_latent.as_mut_ptr(),
+                    out_fp16: self.scratch.attn_latent_mut().as_mut_ptr(),
                     workspace: self.scratch.d_workspace.as_mut_ptr(),
                     workspace_bytes: self.scratch.d_workspace.len(),
                     num_tokens: bw,
@@ -277,7 +316,7 @@ impl HyV4FlashRank {
                     max_blocks_per_seq,
                     block_size: self.block_size,
                     window_size: 0,
-                    topk: 0,
+                    topk: topk_width,
                     extra_kv_width: w,
                     softmax_scale,
                 },
@@ -289,9 +328,9 @@ impl HyV4FlashRank {
         ops_linear::gemm_fp16_strided_batched_ex(
             sess,
             &OnecatGemmFp16StridedBatchedExDesc {
-                a: self.scratch.d_attn_latent.as_ptr(),
+                a: self.scratch.attn_latent().as_ptr(),
                 b: attn.w_uv.as_ptr(),
-                c: self.scratch.d_attn_v.as_mut_ptr(),
+                c: self.scratch.attn_v_mut().as_mut_ptr(),
                 m: bw,
                 n: v_dim,
                 k: kv_rank,
@@ -313,22 +352,22 @@ impl HyV4FlashRank {
         attn.linear_gate.forward(
             sess,
             dfly.d_norm.as_ptr(),
-            self.scratch.d_attn_gate.as_mut_ptr(),
+            self.scratch.attn_gate_mut().as_mut_ptr(),
             bw,
             self.scratch.d_workspace.as_mut_ptr(),
             self.scratch.d_workspace.len(),
             stream,
         )?;
         ops_norm::sigmoid_mul_fp16(
-            DevicePtr::from_buf(&self.scratch.d_attn_v),
-            DevicePtr::from_buf(&self.scratch.d_attn_gate),
-            DeviceMutPtr::from_buf(&self.scratch.d_attn_v),
+            self.scratch.attn_v(),
+            self.scratch.attn_gate(),
+            self.scratch.attn_v_mut(),
             i64::from(bw) * i64::from(h_loc) * i64::from(v_dim),
             stream,
         )?;
         attn.o_proj.forward(
             sess,
-            self.scratch.d_attn_v.as_ptr(),
+            self.scratch.attn_v().as_ptr(),
             dfly.d_out.as_mut_ptr(),
             bw,
             self.scratch.d_workspace.as_mut_ptr(),

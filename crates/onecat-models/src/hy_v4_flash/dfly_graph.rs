@@ -19,8 +19,12 @@ const DFLY_DRAFT_GRAPH_BASE: u64 = 0xD000_0000_0000_0000;
 const DFLY_VERIFY_GRAPH_BASE: u64 = 0xD100_0000_0000_0000;
 
 #[inline]
-pub(super) fn draft_graph_key(b: usize, w: usize) -> u64 {
-    DFLY_DRAFT_GRAPH_BASE | ((b as u64) << 16) | (w as u64)
+pub(super) fn draft_graph_key(b: usize, w: usize, sparse: bool, tiered_overflow: bool) -> u64 {
+    DFLY_DRAFT_GRAPH_BASE
+        | ((b as u64) << 24)
+        | ((w as u64) << 8)
+        | (u64::from(sparse) << 1)
+        | u64::from(tiered_overflow)
 }
 
 #[inline]
@@ -47,10 +51,12 @@ pub(super) fn verify_graph_key(
     idx_bucket: u64,
     materialize_logits: bool,
     has_mrope: bool,
+    tiered_overflow: bool,
 ) -> u64 {
     DFLY_VERIFY_GRAPH_BASE
         | ((b as u64) << 24)
         | ((k as u64) << 16)
+        | (u64::from(tiered_overflow) << 8)
         | (idx_bucket << 2)
         | (u64::from(materialize_logits) << 1)
         | u64::from(has_mrope)
@@ -82,6 +88,97 @@ pub(super) fn upload_dfly_block_table(
             stream,
         )?;
     }
+    Ok(())
+}
+
+/// Commits one sequence's sparse top-K row from `d_cand_topk[d][src_row]` into `d_seq_topk[d][slot]`.
+pub(super) fn commit_dfly_seq_topk(
+    d_seq_topk: &[DeviceBuffer],
+    d_cand_topk: &[DeviceBuffer],
+    slot: usize,
+    src_row: usize,
+    topk_bytes: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    for (dst, src) in d_seq_topk.iter().zip(d_cand_topk.iter()) {
+        ops_mem::memcpy_d2d_async(
+            DeviceMutPtr::from_buf_offset(dst, slot * topk_bytes),
+            DevicePtr::from_buf_offset(src, src_row * topk_bytes),
+            topk_bytes,
+            stream,
+        )?;
+    }
+    Ok(())
+}
+
+/// Broadcasts each active sequence's committed top-K row into all `w` draft positions of `d_step_topk`.
+pub(super) fn broadcast_dfly_step_topk(
+    d_step_topk: &[DeviceBuffer],
+    d_seq_topk: &[DeviceBuffer],
+    mtp_seq_slots: &[i32],
+    b: usize,
+    w: usize,
+    topk_bytes: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    for (dst, src) in d_step_topk.iter().zip(d_seq_topk.iter()) {
+        for (seq, &slot) in mtp_seq_slots.iter().enumerate().take(b) {
+            let src_ptr = DevicePtr::from_buf_offset(src, (slot as usize) * topk_bytes);
+            for j in 0..w {
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf_offset(dst, (seq * w + j) * topk_bytes),
+                    src_ptr,
+                    topk_bytes,
+                    stream,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Builds and uploads the `[B, W]` DFly query-block metadata (`tokens`, `positions`, `slot_map`,
+/// `t2s`, `kv_lens`, `seq_lens`, `q_start`, `perm_idx`) before draft graph capture/replay.
+pub(super) fn upload_dfly_query_block(
+    dfly: &super::dfly_weights::Hy4DflyState,
+    round: &crate::MtpRoundInput,
+    b: usize,
+    w: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    let bw = b * w;
+    let mut h_tokens = vec![dfly.mask_token_id; bw];
+    let mut h_pos = vec![0i32; bw];
+    let mut h_hist_pos = vec![-1i32; bw];
+    let mut h_slots = vec![0i32; bw];
+    let mut h_t2s = vec![0i32; bw];
+    let mut h_perm = vec![0i32; bw];
+    let mut h_q_start = Vec::with_capacity(b + 1);
+    for seq in 0..=b {
+        h_q_start.push((seq * w) as i32);
+    }
+    for seq in 0..b {
+        let delta = round.rope_pos_deltas.get(seq).copied().unwrap_or(0);
+        let base_p = round.base_kv_lens[seq] + delta;
+        let hist_last = round.base_kv_lens[seq] - 1;
+        h_tokens[seq * w] = round.last_accepted_tokens[seq];
+        for j in 0..w {
+            let idx = seq * w + j;
+            h_pos[idx] = base_p + (j as i32);
+            h_hist_pos[idx] = hist_last;
+            h_slots[idx] = idx as i32;
+            h_t2s[idx] = seq as i32;
+            h_perm[j * b + seq] = idx as i32;
+        }
+    }
+    dfly.d_tokens.copy_from_host_slice(&h_tokens, stream)?;
+    dfly.d_positions.copy_from_host_slice(&h_pos, stream)?;
+    dfly.d_slot_map.copy_from_host_slice(&h_slots, stream)?;
+    dfly.d_t2s.copy_from_host_slice(&h_t2s, stream)?;
+    dfly.d_kv_lens.copy_from_host_slice(&h_hist_pos, stream)?;
+    dfly.d_seq_lens.copy_from_host_slice(&round.base_kv_lens[..b], stream)?;
+    dfly.d_q_start.copy_from_host_slice(&h_q_start, stream)?;
+    dfly.d_perm_idx.copy_from_host_slice(&h_perm, stream)?;
     Ok(())
 }
 

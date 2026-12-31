@@ -103,7 +103,7 @@ pub fn kv_replica_group_size(model_cfg: &ModelConfig, tp_size: usize, dcp_size: 
     }
     if matches!(
         model_cfg.family,
-        ModelFamily::DeepseekV41 | ModelFamily::GlmLoop
+        ModelFamily::DeepseekV41 | ModelFamily::GlmLoop | ModelFamily::HyV4Flash
     ) {
         return tp;
     }
@@ -232,6 +232,24 @@ pub(crate) fn resolve_host_kv_plan(
         kv_replica_group_size: replica_group,
     };
 
+    // Active Sparse Host KV for Hy4 / Hy4.1-Flash (12 sparse MLA layers + GPU-resident
+    // ratio-4 compressed indexer; 100% of `--hicache-gb` backs active host MLA KV pages).
+    if model_cfg.family == ModelFamily::HyV4Flash {
+        return resolve_hy4_host_kv_plan(
+            model_cfg,
+            kv_codec,
+            block_size,
+            tp,
+            pp_size,
+            dcp,
+            avail_kv_vram_bytes,
+            native_gpu_blocks,
+            total_host_ram_bytes,
+            replica_group,
+            prefix_only,
+        );
+    }
+
     // Active Sparse Host KV requires colocated PP1 sparse-indexed attention (QSA) with a
     // supported 16B-aligned KV codec and DCP in {1, 2}.
     let has_qsa = model_cfg.has_qsa_indexer(pack_probe);
@@ -328,6 +346,79 @@ pub(crate) fn resolve_host_kv_plan(
         total_host_ram_bytes,
         active_host_bytes_per_rank: active_per_rank_bytes,
         prefix_hicache_bytes_per_rank: prefix_per_rank_bytes,
+        total_virtual_blocks,
+        l1_hot_virtual_blocks,
+        total_capacity_tokens: total_virtual_blocks.saturating_mul(block_size),
+        l1_hot_capacity_tokens: l1_hot_virtual_blocks.saturating_mul(block_size),
+        kv_replica_group_size: replica_group,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_hy4_host_kv_plan(
+    model_cfg: &ModelConfig,
+    kv_codec: KvCodecKind,
+    block_size: usize,
+    tp: usize,
+    pp_size: usize,
+    dcp: usize,
+    avail_kv_vram_bytes: u64,
+    native_gpu_blocks: usize,
+    total_host_ram_bytes: u64,
+    replica_group: usize,
+    prefix_only: HostKvPlan,
+) -> HostKvPlan {
+    let Some(hy4) = model_cfg.hy4.as_ref() else {
+        return prefix_only;
+    };
+    let num_sparse = hy4.num_sparse_layers();
+    let codec_supported = matches!(
+        kv_codec,
+        KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+    );
+    if num_sparse == 0 || pp_size != 1 || dcp != 1 || !codec_supported || avail_kv_vram_bytes == 0 {
+        return prefix_only;
+    }
+    let active_per_rank_bytes = total_host_ram_bytes / (tp as u64);
+    let page_bytes = (block_size as u64).saturating_mul(hy4.sparse_kv_bytes_per_token(kv_codec)) as usize;
+    let host_bytes_per_block = num_sparse.saturating_mul(page_bytes);
+    if host_bytes_per_block == 0 {
+        return prefix_only;
+    }
+    let host_virt_blocks = (active_per_rank_bytes as usize) / host_bytes_per_block;
+
+    let ratio = hy4.compressed_indexer_ratio.max(1);
+    let groups_per_block = block_size.div_ceil(ratio);
+    let idx_bytes_per_block = num_sparse
+        .saturating_mul(groups_per_block)
+        .saturating_mul(hy4.compressed_indexer_head_dim)
+        .saturating_mul(2);
+    let idx_per_vblock = idx_bytes_per_block
+        .saturating_add(num_sparse * 8)
+        .saturating_add(8);
+    let max_idx_vram = ((avail_kv_vram_bytes as f64) * MAX_IDX_VRAM_FRACTION) as usize;
+    let max_indexable_blocks = (i32::MAX as usize) / block_size - 1;
+    let gpu_idx_virt_blocks = (max_idx_vram / idx_per_vblock.max(1)).min(max_indexable_blocks);
+
+    let total_virtual_blocks = host_virt_blocks.min(gpu_idx_virt_blocks);
+    if total_virtual_blocks <= native_gpu_blocks {
+        return prefix_only;
+    }
+    let idx_vram_used = total_virtual_blocks.saturating_mul(idx_per_vblock);
+    let hot_vram_avail = (avail_kv_vram_bytes as usize).saturating_sub(idx_vram_used);
+    let hot_bytes_per_block = num_sparse.saturating_mul(page_bytes + 20).max(1);
+    let l1_hot_virtual_blocks = (hot_vram_avail / hot_bytes_per_block)
+        .min(total_virtual_blocks)
+        .saturating_sub(1);
+    let min_hot = MIN_L1_HOT_BLOCKS.min(native_gpu_blocks / 2).max(64);
+    if l1_hot_virtual_blocks < min_hot || total_virtual_blocks <= l1_hot_virtual_blocks {
+        return prefix_only;
+    }
+    HostKvPlan {
+        mode: HostKvTierMode::UnifiedActiveSparse,
+        total_host_ram_bytes,
+        active_host_bytes_per_rank: active_per_rank_bytes,
+        prefix_hicache_bytes_per_rank: 0,
         total_virtual_blocks,
         l1_hot_virtual_blocks,
         total_capacity_tokens: total_virtual_blocks.saturating_mul(block_size),

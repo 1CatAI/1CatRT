@@ -165,10 +165,19 @@ impl VramBudget {
         let block_size = config.block_size.max(1);
         let max_indexable = (i32::MAX as usize) / block_size - 1;
         let hard_max = match model_cfg.family {
-            ModelFamily::Qwen35Dense
-            | ModelFamily::Inkling2
-            | ModelFamily::MuseGlimmer
-            | ModelFamily::HyV4Flash => conservative,
+            ModelFamily::Qwen35Dense | ModelFamily::Inkling2 | ModelFamily::MuseGlimmer => {
+                conservative
+            }
+            ModelFamily::HyV4Flash => {
+                // HyV4Flash uses All-Fixed-First live post-load KV sizing; never reject a
+                // physically feasible `--max-context` based on the conservative pre-load estimate.
+                let phys_blocks = (self.usable_vram_bytes / self.kv_block_bytes.max(1)) as usize;
+                phys_blocks
+                    .min(max_indexable)
+                    .saturating_sub(1)
+                    .saturating_mul(block_size)
+                    .max(conservative)
+            }
             ModelFamily::DeepseekV41 | ModelFamily::GlmLoop => {
                 let arena_cap = 2_250_000usize.saturating_mul(block_size);
                 let phys_blocks = (self.usable_vram_bytes / self.kv_block_bytes.max(1)) as usize;
@@ -304,6 +313,36 @@ impl SM70ExecutionPlan {
             self.max_context = capacity;
         }
         Ok(())
+    }
+
+    /// Expands auto-resolved `max_context` (`config.max_context == 0`) up to the real post-load
+    /// resident/virtual capacity bounded by `native_max_context` and `runner_cap_tokens`
+    /// (preventing All-Fixed-First families from staying clamped to a conservative pre-load estimate).
+    pub fn expand_auto_context(
+        &mut self,
+        config: &EngineConfig,
+        usable_blocks: usize,
+        native_max_context: usize,
+        runner_cap_tokens: usize,
+    ) {
+        if config.max_context != 0 || self.block_size == 0 {
+            return;
+        }
+        let capacity = usable_blocks.saturating_mul(self.block_size);
+        let native = if native_max_context > 0 {
+            native_max_context
+        } else {
+            self.max_context
+        };
+        let cap = if runner_cap_tokens > 0 {
+            capacity.min(native).min(runner_cap_tokens)
+        } else {
+            capacity.min(native)
+        };
+        let aligned = (cap / self.block_size) * self.block_size;
+        if aligned > self.max_context {
+            self.max_context = aligned;
+        }
     }
 
     /// Crisp 11-line deterministic execution plan manifest + audited Acceleration Matrix.

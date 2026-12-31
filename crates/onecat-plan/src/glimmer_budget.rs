@@ -32,10 +32,17 @@ pub(crate) fn family_aux_headroom_bytes(
     let h_u64 = model_cfg.hidden_size as u64;
     let mut aux = match model_cfg.family {
         ModelFamily::HyV4Flash => {
-            // Tiled compressed-indexer score buffer (256 rows * (ctx / 4) * 4B) + Hy4/DFly2.1 scratch headroom.
-            (ctx_tokens.max(4096) as u64)
-                .saturating_mul(256)
-                .saturating_add(1024 * MIB)
+            // Capped tiled compressed-indexer score buffer (<= 32 MiB), QPN8 LM head (when MTP
+            // active), and DFly2.1 / Engram scratch delta beyond generic `base_act_bytes`.
+            let idx_scores = ((ctx_tokens.max(4096) as u64).saturating_mul(256)).min(32 * MIB);
+            let qpn8_lm = if mtp_steps > 0 {
+                let local_v =
+                    (model_cfg.vocab_size as u64).div_ceil(config.tp_size.max(1) as u64);
+                local_v.saturating_mul(h_u64)
+            } else {
+                0
+            };
+            idx_scores.saturating_add(qpn8_lm).saturating_add(128 * MIB)
         }
         ModelFamily::Gemma4 => {
             let gd = model_cfg.head_dim.max(512) as u64;

@@ -60,8 +60,20 @@ __device__ __forceinline__ HotPartition get_partition(
 
 __device__ __forceinline__ int64_t compact_page_stride(
     const OnecatTieredKvLayerDesc& d) {
-  return 2LL * (static_cast<int64_t>(d.data_bytes_per_page) +
-                static_cast<int64_t>(d.scale_bytes_per_page));
+  const int64_t one = static_cast<int64_t>(d.data_bytes_per_page) +
+                      static_cast<int64_t>(d.scale_bytes_per_page);
+  return (d.hot_v != nullptr) ? (2LL * one) : one;
+}
+
+__device__ __forceinline__ int32_t read_topk_page(
+    const OnecatTieredKvLayerDesc& d, const OnecatTieredKvResolveDesc& r,
+    int32_t row, int32_t i) {
+  if ((r.is_causal & 4) != 0) {
+    const int32_t tok =
+        r.topk_pages[static_cast<int64_t>(row) * (r.topk_num_pages * 4) + i * 4];
+    return (tok >= 0) ? (tok / d.block_size) : -1;
+  }
+  return r.topk_pages[static_cast<int64_t>(row) * r.topk_num_pages + i];
 }
 
 __device__ __forceinline__ void copy_host_page_to_hot(
@@ -71,30 +83,45 @@ __device__ __forceinline__ void copy_host_page_to_hot(
       static_cast<const uint8_t*>(d.host_pages_base) + stride * pb;
   const int32_t data_u4 = d.data_bytes_per_page / static_cast<int32_t>(sizeof(uint4));
   const auto* src_k = reinterpret_cast<const uint4*>(src_bytes);
-  const auto* src_v =
-      reinterpret_cast<const uint4*>(src_bytes + d.data_bytes_per_page);
   auto* dst_k = static_cast<uint4*>(d.hot_k) + static_cast<int64_t>(hs) * data_u4;
-  auto* dst_v = static_cast<uint4*>(d.hot_v) + static_cast<int64_t>(hs) * data_u4;
-  for (int32_t i = static_cast<int32_t>(threadIdx.x); i < data_u4;
-       i += static_cast<int32_t>(blockDim.x)) {
-    dst_k[i] = __ldg(src_k + i);
-    dst_v[i] = __ldg(src_v + i);
+  if (d.hot_v != nullptr) {
+    const auto* src_v =
+        reinterpret_cast<const uint4*>(src_bytes + d.data_bytes_per_page);
+    auto* dst_v = static_cast<uint4*>(d.hot_v) + static_cast<int64_t>(hs) * data_u4;
+    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < data_u4;
+         i += static_cast<int32_t>(blockDim.x)) {
+      dst_k[i] = __ldg(src_k + i);
+      dst_v[i] = __ldg(src_v + i);
+    }
+  } else {
+    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < data_u4;
+         i += static_cast<int32_t>(blockDim.x)) {
+      dst_k[i] = __ldg(src_k + i);
+    }
   }
-  if (d.scale_bytes_per_page > 0 && d.hot_ks != nullptr && d.hot_vs != nullptr) {
+  if (d.scale_bytes_per_page > 0 && d.hot_ks != nullptr) {
     const int32_t scale_f4 =
         d.scale_bytes_per_page / static_cast<int32_t>(sizeof(float4));
-    const int64_t ks_off = 2LL * d.data_bytes_per_page;
-    const int64_t vs_off = ks_off + d.scale_bytes_per_page;
+    const int64_t ks_off =
+        (d.hot_v != nullptr) ? (2LL * d.data_bytes_per_page) : d.data_bytes_per_page;
     const auto* src_ks = reinterpret_cast<const float4*>(src_bytes + ks_off);
-    const auto* src_vs = reinterpret_cast<const float4*>(src_bytes + vs_off);
     auto* dst_ks = reinterpret_cast<float4*>(d.hot_ks) +
                    static_cast<int64_t>(hs) * scale_f4;
-    auto* dst_vs = reinterpret_cast<float4*>(d.hot_vs) +
-                   static_cast<int64_t>(hs) * scale_f4;
-    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < scale_f4;
-         i += static_cast<int32_t>(blockDim.x)) {
-      dst_ks[i] = __ldg(src_ks + i);
-      dst_vs[i] = __ldg(src_vs + i);
+    if (d.hot_v != nullptr && d.hot_vs != nullptr) {
+      const auto* src_vs =
+          reinterpret_cast<const float4*>(src_bytes + ks_off + d.scale_bytes_per_page);
+      auto* dst_vs = reinterpret_cast<float4*>(d.hot_vs) +
+                     static_cast<int64_t>(hs) * scale_f4;
+      for (int32_t i = static_cast<int32_t>(threadIdx.x); i < scale_f4;
+           i += static_cast<int32_t>(blockDim.x)) {
+        dst_ks[i] = __ldg(src_ks + i);
+        dst_vs[i] = __ldg(src_vs + i);
+      }
+    } else {
+      for (int32_t i = static_cast<int32_t>(threadIdx.x); i < scale_f4;
+           i += static_cast<int32_t>(blockDim.x)) {
+        dst_ks[i] = __ldg(src_ks + i);
+      }
     }
   }
 }
@@ -114,9 +141,10 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_pack_blocks_kernel(
   if (pb < 0) {
     return;
   }
-  const int64_t layer_stride =
-      2LL * (static_cast<int64_t>(d.data_bytes_per_block) +
-             static_cast<int64_t>(d.scale_bytes_per_block));
+  const bool has_v = (d.layer_v_ptrs != nullptr);
+  const int64_t one_stride = static_cast<int64_t>(d.data_bytes_per_block) +
+                             static_cast<int64_t>(d.scale_bytes_per_block);
+  const int64_t layer_stride = has_v ? (2LL * one_stride) : one_stride;
   const int64_t block_stride = static_cast<int64_t>(d.num_layers) * layer_stride;
   auto* stage_base =
       static_cast<uint8_t*>(d.packed_staging) + block_stride * b + layer_stride * l;
@@ -125,51 +153,74 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_pack_blocks_kernel(
       d.data_bytes_per_block / static_cast<int32_t>(sizeof(uint4));
   auto* k_arena = static_cast<uint4*>(d.layer_k_ptrs[l]) +
                   static_cast<int64_t>(pb) * data_u4;
-  auto* v_arena = static_cast<uint4*>(d.layer_v_ptrs[l]) +
-                  static_cast<int64_t>(pb) * data_u4;
   auto* k_stage = reinterpret_cast<uint4*>(stage_base);
-  auto* v_stage = reinterpret_cast<uint4*>(stage_base + d.data_bytes_per_block);
-
-  if (d.pack_to_staging != 0) {
+  if (has_v) {
+    auto* v_arena = static_cast<uint4*>(d.layer_v_ptrs[l]) +
+                    static_cast<int64_t>(pb) * data_u4;
+    auto* v_stage = reinterpret_cast<uint4*>(stage_base + d.data_bytes_per_block);
+    if (d.pack_to_staging != 0) {
+      for (int32_t i = static_cast<int32_t>(threadIdx.x); i < data_u4;
+           i += static_cast<int32_t>(blockDim.x)) {
+        k_stage[i] = __ldg(k_arena + i);
+        v_stage[i] = __ldg(v_arena + i);
+      }
+    } else {
+      for (int32_t i = static_cast<int32_t>(threadIdx.x); i < data_u4;
+           i += static_cast<int32_t>(blockDim.x)) {
+        k_arena[i] = __ldg(k_stage + i);
+        v_arena[i] = __ldg(v_stage + i);
+      }
+    }
+  } else if (d.pack_to_staging != 0) {
     for (int32_t i = static_cast<int32_t>(threadIdx.x); i < data_u4;
          i += static_cast<int32_t>(blockDim.x)) {
       k_stage[i] = __ldg(k_arena + i);
-      v_stage[i] = __ldg(v_arena + i);
     }
   } else {
     for (int32_t i = static_cast<int32_t>(threadIdx.x); i < data_u4;
          i += static_cast<int32_t>(blockDim.x)) {
       k_arena[i] = __ldg(k_stage + i);
-      v_arena[i] = __ldg(v_stage + i);
     }
   }
 
-  if (d.scale_bytes_per_block > 0 && d.layer_ks_ptrs != nullptr &&
-      d.layer_vs_ptrs != nullptr) {
+  if (d.scale_bytes_per_block > 0 && d.layer_ks_ptrs != nullptr) {
     const int32_t scale_f4 =
         d.scale_bytes_per_block / static_cast<int32_t>(sizeof(float4));
     void* ks_ptr = d.layer_ks_ptrs[l];
-    void* vs_ptr = d.layer_vs_ptrs[l];
-    if (ks_ptr != nullptr && vs_ptr != nullptr) {
+    if (ks_ptr != nullptr) {
       auto* ks_arena =
           static_cast<float4*>(ks_ptr) + static_cast<int64_t>(pb) * scale_f4;
-      auto* vs_arena =
-          static_cast<float4*>(vs_ptr) + static_cast<int64_t>(pb) * scale_f4;
-      const int64_t ks_off = 2LL * d.data_bytes_per_block;
-      const int64_t vs_off = ks_off + d.scale_bytes_per_block;
+      const int64_t ks_off =
+          has_v ? (2LL * d.data_bytes_per_block) : d.data_bytes_per_block;
       auto* ks_stage = reinterpret_cast<float4*>(stage_base + ks_off);
-      auto* vs_stage = reinterpret_cast<float4*>(stage_base + vs_off);
-      if (d.pack_to_staging != 0) {
+      void* vs_ptr = (has_v && d.layer_vs_ptrs != nullptr) ? d.layer_vs_ptrs[l] : nullptr;
+      if (vs_ptr != nullptr) {
+        auto* vs_arena =
+            static_cast<float4*>(vs_ptr) + static_cast<int64_t>(pb) * scale_f4;
+        auto* vs_stage =
+            reinterpret_cast<float4*>(stage_base + ks_off + d.scale_bytes_per_block);
+        if (d.pack_to_staging != 0) {
+          for (int32_t i = static_cast<int32_t>(threadIdx.x); i < scale_f4;
+               i += static_cast<int32_t>(blockDim.x)) {
+            ks_stage[i] = __ldg(ks_arena + i);
+            vs_stage[i] = __ldg(vs_arena + i);
+          }
+        } else {
+          for (int32_t i = static_cast<int32_t>(threadIdx.x); i < scale_f4;
+               i += static_cast<int32_t>(blockDim.x)) {
+            ks_arena[i] = __ldg(ks_stage + i);
+            vs_arena[i] = __ldg(vs_stage + i);
+          }
+        }
+      } else if (d.pack_to_staging != 0) {
         for (int32_t i = static_cast<int32_t>(threadIdx.x); i < scale_f4;
              i += static_cast<int32_t>(blockDim.x)) {
           ks_stage[i] = __ldg(ks_arena + i);
-          vs_stage[i] = __ldg(vs_arena + i);
         }
       } else {
         for (int32_t i = static_cast<int32_t>(threadIdx.x); i < scale_f4;
              i += static_cast<int32_t>(blockDim.x)) {
           ks_arena[i] = __ldg(ks_stage + i);
-          vs_arena[i] = __ldg(vs_stage + i);
         }
       }
     }
@@ -460,31 +511,43 @@ __global__ __launch_bounds__(128, 4) void tiered_kv_flush_writes_kernel(
   const int64_t stride = compact_page_stride(d);
   auto* dst_page = static_cast<uint8_t*>(d.host_pages_base) + stride * pb;
   auto* dst_k = reinterpret_cast<uint4*>(dst_page + static_cast<int64_t>(off) * tok_data_bytes);
-  auto* dst_v = reinterpret_cast<uint4*>(dst_page + d.data_bytes_per_page +
-                                         static_cast<int64_t>(off) * tok_data_bytes);
   const auto* src_k =
       static_cast<const uint4*>(d.hot_k) + static_cast<int64_t>(ps) * tok_u4;
-  const auto* src_v =
-      static_cast<const uint4*>(d.hot_v) + static_cast<int64_t>(ps) * tok_u4;
-
-  for (int32_t i = lane; i < tok_u4; i += 32) {
-    dst_k[i] = __ldg(src_k + i);
-    dst_v[i] = __ldg(src_v + i);
+  if (d.hot_v != nullptr) {
+    auto* dst_v = reinterpret_cast<uint4*>(dst_page + d.data_bytes_per_page +
+                                           static_cast<int64_t>(off) * tok_data_bytes);
+    const auto* src_v =
+        static_cast<const uint4*>(d.hot_v) + static_cast<int64_t>(ps) * tok_u4;
+    for (int32_t i = lane; i < tok_u4; i += 32) {
+      dst_k[i] = __ldg(src_k + i);
+      dst_v[i] = __ldg(src_v + i);
+    }
+  } else {
+    for (int32_t i = lane; i < tok_u4; i += 32) {
+      dst_k[i] = __ldg(src_k + i);
+    }
   }
-  if (d.scale_bytes_per_page > 0 && d.hot_ks != nullptr && d.hot_vs != nullptr) {
+  if (d.scale_bytes_per_page > 0 && d.hot_ks != nullptr) {
     const int32_t tok_scales =
         (d.scale_bytes_per_page / static_cast<int32_t>(sizeof(float))) / d.block_size;
-    const int64_t ks_off = 2LL * d.data_bytes_per_page;
-    const int64_t vs_off = ks_off + d.scale_bytes_per_page;
+    const int64_t ks_off =
+        (d.hot_v != nullptr) ? (2LL * d.data_bytes_per_page) : d.data_bytes_per_page;
     auto* dst_ks = reinterpret_cast<float*>(dst_page + ks_off) +
                    static_cast<int64_t>(off) * tok_scales;
-    auto* dst_vs = reinterpret_cast<float*>(dst_page + vs_off) +
-                   static_cast<int64_t>(off) * tok_scales;
     const float* src_ks = d.hot_ks + static_cast<int64_t>(ps) * tok_scales;
-    const float* src_vs = d.hot_vs + static_cast<int64_t>(ps) * tok_scales;
-    for (int32_t i = lane; i < tok_scales; i += 32) {
-      dst_ks[i] = __ldg(src_ks + i);
-      dst_vs[i] = __ldg(src_vs + i);
+    if (d.hot_v != nullptr && d.hot_vs != nullptr) {
+      auto* dst_vs =
+          reinterpret_cast<float*>(dst_page + ks_off + d.scale_bytes_per_page) +
+          static_cast<int64_t>(off) * tok_scales;
+      const float* src_vs = d.hot_vs + static_cast<int64_t>(ps) * tok_scales;
+      for (int32_t i = lane; i < tok_scales; i += 32) {
+        dst_ks[i] = __ldg(src_ks + i);
+        dst_vs[i] = __ldg(src_vs + i);
+      }
+    } else {
+      for (int32_t i = lane; i < tok_scales; i += 32) {
+        dst_ks[i] = __ldg(src_ks + i);
+      }
     }
   }
 }
@@ -575,11 +638,9 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_resolve_mark_kernel(
         probe_and_mark_read_page(d, part, cur_ep, bt_row[lp], dcp_mask, dcp_shift);
       }
     } else {
-      const int32_t* topk =
-          r.topk_pages + static_cast<int64_t>(row) * r.topk_num_pages;
       for (int32_t i = static_cast<int32_t>(threadIdx.x); i < r.topk_num_pages;
            i += static_cast<int32_t>(blockDim.x)) {
-        const int32_t lp = topk[i];
+        const int32_t lp = read_topk_page(d, r, row, i);
         if (lp >= 0 && lp < limit) {
           probe_and_mark_read_page(d, part, cur_ep, bt_row[lp], dcp_mask,
                                    dcp_shift);
@@ -709,11 +770,9 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_resolve_remap_kernel(
         dst_row[lp] = remap_virtual_block(d, src_row[lp], dcp_mask, dcp_shift);
       }
     } else {
-      const int32_t* topk =
-          r.topk_pages + static_cast<int64_t>(row) * r.topk_num_pages;
       for (int32_t i = static_cast<int32_t>(threadIdx.x); i < r.topk_num_pages;
            i += static_cast<int32_t>(blockDim.x)) {
-        const int32_t lp = topk[i];
+        const int32_t lp = read_topk_page(d, r, row, i);
         if (lp >= 0 && lp < limit) {
           dst_row[lp] = remap_virtual_block(d, src_row[lp], dcp_mask, dcp_shift);
         }
@@ -911,31 +970,43 @@ __device__ __forceinline__ void copy_host_page_to_hot_warp(
   const int32_t data_u4 =
       d.data_bytes_per_page / static_cast<int32_t>(sizeof(uint4));
   const auto* src_k = reinterpret_cast<const uint4*>(src_page);
-  const auto* src_v =
-      reinterpret_cast<const uint4*>(src_page + d.data_bytes_per_page);
   auto* dst_k =
       static_cast<uint4*>(d.hot_k) + static_cast<int64_t>(hs) * data_u4;
-  auto* dst_v =
-      static_cast<uint4*>(d.hot_v) + static_cast<int64_t>(hs) * data_u4;
-  for (int32_t i = lane; i < data_u4; i += 32) {
-    dst_k[i] = __ldg(src_k + i);
-    dst_v[i] = __ldg(src_v + i);
+  if (d.hot_v != nullptr) {
+    const auto* src_v =
+        reinterpret_cast<const uint4*>(src_page + d.data_bytes_per_page);
+    auto* dst_v =
+        static_cast<uint4*>(d.hot_v) + static_cast<int64_t>(hs) * data_u4;
+    for (int32_t i = lane; i < data_u4; i += 32) {
+      dst_k[i] = __ldg(src_k + i);
+      dst_v[i] = __ldg(src_v + i);
+    }
+  } else {
+    for (int32_t i = lane; i < data_u4; i += 32) {
+      dst_k[i] = __ldg(src_k + i);
+    }
   }
-  if (d.scale_bytes_per_page > 0 && d.hot_ks != nullptr &&
-      d.hot_vs != nullptr) {
+  if (d.scale_bytes_per_page > 0 && d.hot_ks != nullptr) {
     const int32_t scale_f4 =
         d.scale_bytes_per_page / static_cast<int32_t>(sizeof(float4));
-    const int64_t ks_off = 2LL * d.data_bytes_per_page;
-    const int64_t vs_off = ks_off + d.scale_bytes_per_page;
+    const int64_t ks_off =
+        (d.hot_v != nullptr) ? (2LL * d.data_bytes_per_page) : d.data_bytes_per_page;
     const auto* src_ks = reinterpret_cast<const float4*>(src_page + ks_off);
-    const auto* src_vs = reinterpret_cast<const float4*>(src_page + vs_off);
     auto* dst_ks = reinterpret_cast<float4*>(d.hot_ks) +
                    static_cast<int64_t>(hs) * scale_f4;
-    auto* dst_vs = reinterpret_cast<float4*>(d.hot_vs) +
-                   static_cast<int64_t>(hs) * scale_f4;
-    for (int32_t i = lane; i < scale_f4; i += 32) {
-      dst_ks[i] = __ldg(src_ks + i);
-      dst_vs[i] = __ldg(src_vs + i);
+    if (d.hot_v != nullptr && d.hot_vs != nullptr) {
+      const auto* src_vs =
+          reinterpret_cast<const float4*>(src_page + ks_off + d.scale_bytes_per_page);
+      auto* dst_vs = reinterpret_cast<float4*>(d.hot_vs) +
+                     static_cast<int64_t>(hs) * scale_f4;
+      for (int32_t i = lane; i < scale_f4; i += 32) {
+        dst_ks[i] = __ldg(src_ks + i);
+        dst_vs[i] = __ldg(src_vs + i);
+      }
+    } else {
+      for (int32_t i = lane; i < scale_f4; i += 32) {
+        dst_ks[i] = __ldg(src_ks + i);
+      }
     }
   }
 }
@@ -1053,8 +1124,7 @@ __global__ __launch_bounds__(512, 2) void tiered_kv_resolve_read_fused_kernel(
           probe_and_remap_hit(src_row, dst_row, i);
         }
       } else {
-        const int32_t lp =
-            r.topk_pages[static_cast<int64_t>(row) * r.topk_num_pages + i];
+        const int32_t lp = read_topk_page(d, r, row, i);
         if (lp >= 0 && lp < limit) {
           probe_and_remap_hit(src_row, dst_row, lp);
         }
@@ -1152,7 +1222,7 @@ __global__ __launch_bounds__(512, 2) void tiered_kv_resolve_read_fused_kernel(
       const int32_t lp =
           (limit <= r.topk_num_pages)
               ? ((i < limit) ? i : -1)
-              : r.topk_pages[static_cast<int64_t>(row) * r.topk_num_pages + i];
+              : read_topk_page(d, r, row, i);
       if (lp >= 0 && lp < limit && dst_row[lp] == -2) {
         dst_row[lp] = remap_virtual_block(d, src_row[lp], dcp_mask, dcp_shift);
       }
@@ -1208,7 +1278,7 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_invalidate_kernel(
 }
 
 bool validate_layer_desc(const OnecatTieredKvLayerDesc* d) {
-  if (d == nullptr || d->hot_k == nullptr || d->hot_v == nullptr ||
+  if (d == nullptr || d->hot_k == nullptr ||
       d->host_pages_base == nullptr || d->generations == nullptr ||
       d->hot_tags == nullptr || d->hot_owners == nullptr ||
       d->hot_pin_epoch == nullptr || d->hot_write_epoch == nullptr ||
@@ -1247,7 +1317,7 @@ OnecatStatus onecat_tiered_kv_pack_blocks(const OnecatTieredKvPackDesc* desc,
   if (desc->num_blocks <= 0 || desc->num_layers <= 0) {
     return ONECAT_OK;
   }
-  if (desc->layer_k_ptrs == nullptr || desc->layer_v_ptrs == nullptr ||
+  if (desc->layer_k_ptrs == nullptr ||
       desc->phys_block_ids == nullptr || desc->packed_staging == nullptr ||
       desc->data_bytes_per_block <= 0 || (desc->data_bytes_per_block % 16) != 0 ||
       desc->scale_bytes_per_block < 0 || (desc->scale_bytes_per_block % 16) != 0) {

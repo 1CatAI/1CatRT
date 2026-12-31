@@ -38,6 +38,7 @@ pub(super) struct Hy4DflyLogitCorrectionWeights {
 
 pub(super) struct Hy4DflyLayerWeights {
     pub(super) target_kv_layer: usize,
+    pub(super) target_index_layer: usize,
     pub(super) num_local_heads: i32,
     pub(super) input_layernorm: DevicePtr,
     pub(super) post_attention_layernorm: DevicePtr,
@@ -50,6 +51,7 @@ pub(super) struct Hy4DflyLayerWeights {
 pub(super) struct Hy4DflyState {
     pub(super) steps: usize,
     pub(super) max_batch: usize,
+    pub(super) target_index_topk: usize,
     pub(super) mask_token_id: i32,
     pub(super) final_norm: DevicePtr,
     pub(super) fusion: Hy4DflyFusionWeights,
@@ -62,8 +64,16 @@ pub(super) struct Hy4DflyState {
     pub(super) d_positions: DeviceBuffer, // [max_b * max_w] i32
     pub(super) d_slot_map: DeviceBuffer,  // [max_b * max_w] i32 (0..B*W-1)
     pub(super) d_t2s: DeviceBuffer,       // [max_b * max_w] i32
-    pub(super) d_kv_lens: DeviceBuffer,   // [max_b] i32
+    pub(super) d_kv_lens: DeviceBuffer,   // [max_b * max_w] i32 (hist_last per draft tok)
+    pub(super) d_seq_lens: DeviceBuffer,  // [max_b] i32 (base_kv_len per seq for tiered KV)
+    pub(super) d_q_start: DeviceBuffer,   // [max_b + 1] i32 (query_start_loc for tiered KV)
     pub(super) d_perm_idx: DeviceBuffer,  // [max_w * max_b] i32 (slot-major gather)
+    // Per-DFly-layer sparse topk snapshots borrowed from backbone `dfly_target_index_layers`
+    pub(super) d_cand_topk: Vec<DeviceBuffer>, // [max_b * (steps + 1), target_index_topk] i32
+    pub(super) d_seq_topk: Vec<DeviceBuffer>,  // [max_b, target_index_topk] i32
+    pub(super) d_step_topk: Vec<DeviceBuffer>, // [max_b * max_w, target_index_topk] i32
+    pub(super) seq_topk_valid: Vec<bool>,      // [max_b]
+    pub(super) last_verify_captured_topk: bool,
     pub(super) d_blocks: DeviceBuffer,    // [max_b * max_w, H] FP16
     pub(super) d_norm: DeviceBuffer,      // [max_b * max_w, H] FP16
     pub(super) d_out: DeviceBuffer,       // [max_b * max_w, H] FP16
@@ -193,8 +203,14 @@ impl Hy4DflyState {
                 .get(d)
                 .copied()
                 .unwrap_or(model_cfg.num_hidden_layers.saturating_sub(1));
+            let target_index_layer = hy4
+                .dfly_target_index_layers
+                .get(d)
+                .copied()
+                .unwrap_or(target_kv_layer);
             layers.push(Hy4DflyLayerWeights {
                 target_kv_layer,
+                target_index_layer,
                 num_local_heads: (hy4.sparse_num_heads / tp) as i32,
                 input_layernorm: req_ptr(arena, &format!("{lp}.input_layernorm.weight"))?,
                 post_attention_layernorm: req_ptr(
@@ -223,9 +239,26 @@ impl Hy4DflyState {
         }
 
         let kv_dim = hy4.kv_head_dim();
+        let backbone_topk =
+            (hy4.compressed_indexer_group_topk * hy4.compressed_indexer_ratio.max(1)).max(1);
+        let target_index_topk = if hy4.dfly_target_index_topk > 0 {
+            hy4.dfly_target_index_topk.min(backbone_topk)
+        } else {
+            backbone_topk
+        };
+        let max_cand_rows = max_batch * (steps + 1);
+        let mut d_cand_topk = Vec::with_capacity(layers.len());
+        let mut d_seq_topk = Vec::with_capacity(layers.len());
+        let mut d_step_topk = Vec::with_capacity(layers.len());
+        for _ in 0..layers.len() {
+            d_cand_topk.push(sess.alloc_zeroed(max_cand_rows * target_index_topk * 4, stream)?);
+            d_seq_topk.push(sess.alloc_zeroed(max_batch * target_index_topk * 4, stream)?);
+            d_step_topk.push(sess.alloc_zeroed(max_bw * target_index_topk * 4, stream)?);
+        }
         Ok(Some(Self {
             steps,
             max_batch,
+            target_index_topk,
             mask_token_id: hy4.dfly_mask_token_id,
             final_norm: req_ptr(arena, "dfly.final_norm.weight")?,
             fusion,
@@ -237,7 +270,14 @@ impl Hy4DflyState {
             d_slot_map: sess.alloc_zeroed(max_bw * 4, stream)?,
             d_t2s: sess.alloc_zeroed(max_bw * 4, stream)?,
             d_kv_lens: sess.alloc_zeroed(max_bw * 4, stream)?,
+            d_seq_lens: sess.alloc_zeroed(max_batch * 4, stream)?,
+            d_q_start: sess.alloc_zeroed((max_batch + 1) * 4, stream)?,
             d_perm_idx: sess.alloc_zeroed(max_bw * 4, stream)?,
+            d_cand_topk,
+            d_seq_topk,
+            d_step_topk,
+            seq_topk_valid: vec![false; max_batch],
+            last_verify_captured_topk: false,
             d_blocks: sess.alloc_buffer(max_bw * h * 2)?,
             d_norm: sess.alloc_buffer(max_bw * h * 2)?,
             d_out: sess.alloc_buffer(max_bw * h * 2)?,

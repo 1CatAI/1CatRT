@@ -340,7 +340,14 @@ impl OnecatEngine {
             .min()
             .unwrap_or(usable_kv_blocks)
             .min(usable_kv_blocks);
+        let graph_max_kv_len = reports.iter().map(|r| r.graph_max_kv_len).min().unwrap_or(0);
         plan.reconcile_context(&config, usable_kv_blocks)?;
+        plan.expand_auto_context(
+            &config,
+            usable_kv_blocks,
+            model_cfg.max_position_embeddings,
+            graph_max_kv_len.max(0) as usize,
+        );
         let usable_gdn_slots = reports
             .iter()
             .map(|r| r.usable_gdn_slots)
@@ -352,11 +359,6 @@ impl OnecatEngine {
         let gdn_prefix_slot_start = reports
             .first()
             .map_or((usable_gdn_slots + 1) as i32, |r| r.gdn_prefix_slot_start);
-        let graph_max_kv_len = reports
-            .iter()
-            .map(|r| r.graph_max_kv_len)
-            .min()
-            .unwrap_or(0);
         let kv_host_bytes_per_block = min_of(|r| r.kv_host_bytes_per_block);
         let gdn_host_bytes_per_slot = min_of(|r| r.gdn_host_bytes_per_slot);
         let l2_state_slots = min_of(|r| r.l2_state_slots);

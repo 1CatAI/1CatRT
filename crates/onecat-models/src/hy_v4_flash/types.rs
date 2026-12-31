@@ -2,7 +2,16 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT — Hy4 / Hy4.1-Flash weight and scratch type definitions.
 
-use onecat_ops::{DeviceBuffer, DevicePtr, OnecatQuantLayout};
+use std::ffi::c_void;
+use std::ptr;
+
+use anyhow::Result;
+use onecat_ops::mla as ops_mla;
+use onecat_ops::{
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMlaLatentAttnDesc, OnecatMlaLatentAttnFp8DsDesc,
+    OnecatMlaLatentAttnI8Desc, OnecatQuantLayout, OnecatStream, Session,
+};
+use onecat_plan::KvCodecKind;
 
 use crate::LinearWeight;
 
@@ -62,6 +71,165 @@ pub(super) enum SparseKvStorage {
         scales: Vec<DeviceBuffer>,
     },
     Fp8DsMla(Vec<DeviceBuffer>),
+}
+
+impl SparseKvStorage {
+    #[inline]
+    pub(super) fn num_layers(&self) -> usize {
+        match self {
+            Self::Fp16(v) | Self::Fp8DsMla(v) => v.len(),
+            Self::Int8 { codes, .. } => codes.len(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn layer_data_mut_ptr(&self, layer_idx: usize) -> *mut c_void {
+        match self {
+            Self::Fp16(v) | Self::Fp8DsMla(v) => v[layer_idx].as_mut_ptr(),
+            Self::Int8 { codes, .. } => codes[layer_idx].as_mut_ptr(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn layer_scale_mut_ptr(&self, layer_idx: usize) -> *mut f32 {
+        match self {
+            Self::Int8 { scales, .. } => scales[layer_idx].as_mut_ptr().cast::<f32>(),
+            Self::Fp16(_) | Self::Fp8DsMla(_) => ptr::null_mut(),
+        }
+    }
+
+    pub(super) fn alloc(
+        sess: &Session,
+        kv_codec: KvCodecKind,
+        num_sparse: usize,
+        kv_alloc_blocks: usize,
+        data_bytes_per_page: usize,
+        scale_bytes_per_page: usize,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        match kv_codec {
+            KvCodecKind::Fp8E4m3 => {
+                let mut bufs = Vec::with_capacity(num_sparse);
+                for _ in 0..num_sparse {
+                    bufs.push(sess.alloc_zeroed(kv_alloc_blocks * data_bytes_per_page, stream)?);
+                }
+                Ok(Self::Fp8DsMla(bufs))
+            }
+            KvCodecKind::Int8PerTokenHead => {
+                let mut codes = Vec::with_capacity(num_sparse);
+                let mut scales = Vec::with_capacity(num_sparse);
+                for _ in 0..num_sparse {
+                    codes.push(sess.alloc_zeroed(kv_alloc_blocks * data_bytes_per_page, stream)?);
+                    scales.push(sess.alloc_zeroed(kv_alloc_blocks * scale_bytes_per_page, stream)?);
+                }
+                Ok(Self::Int8 { codes, scales })
+            }
+            _ => {
+                let mut bufs = Vec::with_capacity(num_sparse);
+                for _ in 0..num_sparse {
+                    bufs.push(sess.alloc_zeroed(kv_alloc_blocks * data_bytes_per_page, stream)?);
+                }
+                Ok(Self::Fp16(bufs))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_mla_attn(
+        &self,
+        s_slot: usize,
+        q_fp16: DevicePtr,
+        block_table: *const i32,
+        token_to_seq: *const i32,
+        positions: *const i32,
+        topk_indices: *const i32,
+        attn_sink_fp32: *const f32,
+        out_fp16: DeviceMutPtr,
+        workspace: &DeviceBuffer,
+        num_tokens: i32,
+        num_q_heads: i32,
+        max_blocks_per_seq: i32,
+        block_size: i32,
+        topk: i32,
+        softmax_scale: f32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        match self {
+            Self::Fp16(caches) => ops_mla::attn_mla_latent_fp16(
+                &OnecatMlaLatentAttnDesc {
+                    q_fp16: q_fp16.as_ptr(),
+                    kv_cache_fp16: caches[s_slot].as_ptr(),
+                    extra_kv_fp16: ptr::null(),
+                    block_table,
+                    token_to_seq,
+                    positions,
+                    topk_indices,
+                    attn_sink_fp32,
+                    out_fp16: out_fp16.as_mut_ptr(),
+                    workspace: workspace.as_mut_ptr(),
+                    workspace_bytes: workspace.len(),
+                    num_tokens,
+                    num_q_heads,
+                    max_blocks_per_seq,
+                    block_size,
+                    window_size: 0,
+                    topk,
+                    extra_kv_width: 0,
+                    softmax_scale,
+                },
+                stream,
+            ),
+            Self::Int8 { codes, scales } => ops_mla::attn_mla_latent_i8(
+                &OnecatMlaLatentAttnI8Desc {
+                    q_fp16: q_fp16.as_ptr(),
+                    kv_cache_i8: codes[s_slot].as_ptr().cast::<i8>(),
+                    kv_scales_fp32: scales[s_slot].as_ptr().cast::<f32>(),
+                    extra_kv_fp16: ptr::null(),
+                    block_table,
+                    token_to_seq,
+                    positions,
+                    topk_indices,
+                    attn_sink_fp32,
+                    out_fp16: out_fp16.as_mut_ptr(),
+                    workspace: workspace.as_mut_ptr(),
+                    workspace_bytes: workspace.len(),
+                    num_tokens,
+                    num_q_heads,
+                    max_blocks_per_seq,
+                    block_size,
+                    window_size: 0,
+                    topk,
+                    extra_kv_width: 0,
+                    softmax_scale,
+                },
+                stream,
+            ),
+            Self::Fp8DsMla(caches) => ops_mla::attn_mla_latent_fp8_ds(
+                &OnecatMlaLatentAttnFp8DsDesc {
+                    q_fp16: q_fp16.as_ptr(),
+                    kv_cache_fp8_ds: caches[s_slot].as_ptr().cast::<u8>(),
+                    extra_kv_fp16: ptr::null(),
+                    block_table,
+                    token_to_seq,
+                    positions,
+                    topk_indices,
+                    attn_sink_fp32,
+                    out_fp16: out_fp16.as_mut_ptr(),
+                    workspace: workspace.as_mut_ptr(),
+                    workspace_bytes: workspace.len(),
+                    num_tokens,
+                    num_q_heads,
+                    max_blocks_per_seq,
+                    block_size,
+                    window_size: 0,
+                    topk,
+                    extra_kv_width: 0,
+                    softmax_scale,
+                },
+                stream,
+            ),
+        }
+    }
 }
 
 pub(super) enum Hy4RoutedExperts {
@@ -143,45 +311,4 @@ pub(super) struct Hy4LayerWeights {
     pub(super) attn: Hy4MlaWeights,
     pub(super) mlp: Hy4MlpWeights,
     pub(super) engram: Option<Hy4EngramGpuWeights>,
-}
-
-pub(super) struct Hy4Scratch {
-    pub(super) d_streams: DeviceBuffer,    // [max_tok, 4, H] FP16
-    pub(super) d_block_in: DeviceBuffer,   // [max_tok, H] FP16
-    pub(super) d_block_out: DeviceBuffer,  // [max_tok, H] FP16
-    pub(super) d_post_gates: DeviceBuffer, // [max_tok, 4] FP32
-    // Attention scratch
-    pub(super) d_q_c: DeviceBuffer,         // [max_tok, 1024] FP16
-    pub(super) d_q_b: DeviceBuffer,         // [max_tok, max_h_loc * 256] FP16
-    pub(super) d_q_nope_t: DeviceBuffer,    // [max_h_loc, max_tok, 192] FP16
-    pub(super) d_q_pe: DeviceBuffer,        // [max_tok, max_h_loc, 64] FP16
-    pub(super) d_q_latent: DeviceBuffer,    // [max_tok, max_h_loc, 512] FP16
-    pub(super) d_q_full: DeviceBuffer,      // [max_tok, max_h_loc, 576] FP16
-    pub(super) d_kv_a: DeviceBuffer,        // [max_tok, 576] FP16
-    pub(super) d_kv_c: DeviceBuffer,        // [max_tok, 512] FP16
-    pub(super) d_k_pe: DeviceBuffer,        // [max_tok, 64] FP16
-    pub(super) d_attn_latent: DeviceBuffer, // [max_tok, max_h_loc, 512] FP16
-    pub(super) d_attn_v: DeviceBuffer,      // [max_tok, max_h_loc * 256] FP16
-    pub(super) d_attn_gate: DeviceBuffer,   // [max_tok, max_h_loc * 256] FP16
-    // Compressed indexer scratch
-    pub(super) d_idx_q: DeviceBuffer,    // [max_tok, 16 * 128] FP16
-    pub(super) d_idx_hw: DeviceBuffer,   // [max_tok, 16] FP16
-    pub(super) d_idx_ktok: DeviceBuffer, // [max_tok, 128] FP16
-    pub(super) d_idx_scores: DeviceBuffer, // [max_tok, max_groups] FP32
-    pub(super) d_topk_indices: DeviceBuffer, // [max_tok, 2048] i32
-    // MLP / LatentMoE scratch
-    pub(super) d_dense_gu: DeviceBuffer, // [max_tok, 2 * dense_inter_loc] FP16
-    pub(super) d_dense_act: DeviceBuffer, // [max_tok, dense_inter_loc] FP16
-    pub(super) d_moe_latent_in: DeviceBuffer, // [max_tok, 1536] FP16
-    pub(super) d_moe_latent_out: DeviceBuffer, // [max_tok, 1536] FP16
-    pub(super) d_topk_ids: DeviceBuffer, // [max_tok, 16] i32
-    pub(super) d_topk_weights: DeviceBuffer, // [max_tok, 16] FP32
-    // Engram staging scratch
-    pub(super) d_eng_embed: DeviceBuffer, // [max_tok, local_heads * 96] FP16
-    pub(super) d_eng_kv: DeviceBuffer,    // [max_tok, 5 * H] FP16
-    pub(super) d_eng_keys: DeviceBuffer,  // [max_tok, 4 * H] FP16
-    pub(super) d_eng_val: DeviceBuffer,   // [max_tok, H] FP16
-    // Shared general workspace (MoE WNA16 + Split-K MLA + LM head)
-    pub(super) d_moe_out_f32: Option<DeviceBuffer>,
-    pub(super) d_workspace: DeviceBuffer,
 }
