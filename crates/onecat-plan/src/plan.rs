@@ -453,6 +453,16 @@ impl SM70ExecutionPlan {
         )?;
         // A fixed-layout family reports the codec it really stores instead of echoing the flag.
         let kv_codec = model_cfg.family.resolve_kv_codec(config.kv_codec)?;
+        if kv_codec == KvCodecKind::K8V4 {
+            if model_cfg.family != ModelFamily::MuseGlimmer {
+                let fam = model_cfg.family.as_str();
+                bail!("kv_codec k8v4 is only supported for muse_glimmer (got {fam})");
+            }
+            if model_cfg.head_dim == 0 || !model_cfg.head_dim.is_multiple_of(64) {
+                let hd = model_cfg.head_dim;
+                bail!("kv_codec k8v4 requires head_dim % 64 == 0 and > 0 (got {hd})");
+            }
+        }
         // Rank init drops a requested L2 HiCache budget for a family without host offload, so
         // surface that here and plan with the budget that can actually be used.
         let (hicache_cpu_gb, hicache_note) = model_cfg

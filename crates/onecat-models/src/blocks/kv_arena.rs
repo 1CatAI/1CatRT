@@ -379,9 +379,11 @@ pub struct KvBlockSliceDesc {
     pub k_data: DevicePtr,
     pub v_data: DevicePtr,
     pub data_bytes_per_block: usize,
+    pub v_data_bytes_per_block: usize,
     pub k_scale: Option<DevicePtr>,
     pub v_scale: Option<DevicePtr>,
     pub scale_bytes_per_block: usize,
+    pub v_scale_bytes_per_block: usize,
 }
 
 /// Consolidated multi-layer paged KV cache arena with reserved CUDA-Graph dummy block accounting
@@ -551,7 +553,13 @@ impl PagedKvArena {
         sess: &Session,
         stream: OnecatStream,
     ) -> Result<KvLayerStorage> {
-        KvLayerStorage::alloc(sess, self.layer_data_bytes, self.layer_scale_bytes, stream)
+        let planes = [
+            self.phys_total_blocks * self.data_bytes_per_block,
+            self.phys_total_blocks * self.v_data_bytes_per_block,
+            self.phys_total_blocks * self.scale_bytes_per_block,
+            self.phys_total_blocks * self.v_scale_bytes_per_block,
+        ];
+        KvLayerStorage::alloc_planes(sess, planes, stream)
     }
 
     #[inline]
@@ -696,25 +704,29 @@ impl PagedKvArena {
         let Some(phys_block) = self.virtual_to_phys_block(block_id) else {
             return Ok(Vec::new());
         };
-        let data_off = phys_block * self.data_bytes_per_block;
-        let scale_off = phys_block * self.scale_bytes_per_block;
+        let k_data_off = phys_block * self.data_bytes_per_block;
+        let v_data_off = phys_block * self.v_data_bytes_per_block;
+        let ks_off = phys_block * self.scale_bytes_per_block;
+        let vs_off = phys_block * self.v_scale_bytes_per_block;
         let mut out = Vec::with_capacity(self.layers.len());
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             out.push(KvBlockSliceDesc {
                 layer_idx,
                 block_id,
-                k_data: DevicePtr::from_buf_offset(&layer.k_cache, data_off),
-                v_data: DevicePtr::from_buf_offset(&layer.v_cache, data_off),
+                k_data: DevicePtr::from_buf_offset(&layer.k_cache, k_data_off),
+                v_data: DevicePtr::from_buf_offset(&layer.v_cache, v_data_off),
                 data_bytes_per_block: self.data_bytes_per_block,
+                v_data_bytes_per_block: self.v_data_bytes_per_block,
                 k_scale: layer
                     .k_scales
                     .as_ref()
-                    .map(|b| DevicePtr::from_buf_offset(b, scale_off)),
+                    .map(|b| DevicePtr::from_buf_offset(b, ks_off)),
                 v_scale: layer
                     .v_scales
                     .as_ref()
-                    .map(|b| DevicePtr::from_buf_offset(b, scale_off)),
+                    .map(|b| DevicePtr::from_buf_offset(b, vs_off)),
                 scale_bytes_per_block: self.scale_bytes_per_block,
+                v_scale_bytes_per_block: self.v_scale_bytes_per_block,
             });
         }
         Ok(out)
@@ -737,8 +749,12 @@ impl PagedKvArena {
         let Some(phys_block) = self.virtual_to_phys_block(dst_block_id) else {
             return Ok(());
         };
-        let data_off = phys_block * self.data_bytes_per_block;
-        let scale_off = phys_block * self.scale_bytes_per_block;
+        let [k_d, v_d, k_s, v_s] = [
+            self.data_bytes_per_block,
+            self.v_data_bytes_per_block,
+            self.scale_bytes_per_block,
+            self.v_scale_bytes_per_block,
+        ];
         for slice in slices {
             let layer = self.layers.get(slice.layer_idx).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -747,34 +763,31 @@ impl PagedKvArena {
                     self.layers.len()
                 )
             })?;
-            let copy_data = slice.data_bytes_per_block.min(self.data_bytes_per_block);
             ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&layer.k_cache, data_off),
+                DeviceMutPtr::from_buf_offset(&layer.k_cache, phys_block * k_d),
                 slice.k_data,
-                copy_data,
+                slice.data_bytes_per_block.min(k_d),
                 stream,
             )?;
             ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&layer.v_cache, data_off),
+                DeviceMutPtr::from_buf_offset(&layer.v_cache, phys_block * v_d),
                 slice.v_data,
-                copy_data,
+                slice.v_data_bytes_per_block.min(v_d),
                 stream,
             )?;
             if let (Some(dst_ks), Some(src_ks)) = (layer.k_scales.as_ref(), slice.k_scale) {
-                let copy_sc = slice.scale_bytes_per_block.min(self.scale_bytes_per_block);
                 ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf_offset(dst_ks, scale_off),
+                    DeviceMutPtr::from_buf_offset(dst_ks, phys_block * k_s),
                     src_ks,
-                    copy_sc,
+                    slice.scale_bytes_per_block.min(k_s),
                     stream,
                 )?;
             }
             if let (Some(dst_vs), Some(src_vs)) = (layer.v_scales.as_ref(), slice.v_scale) {
-                let copy_sc = slice.scale_bytes_per_block.min(self.scale_bytes_per_block);
                 ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf_offset(dst_vs, scale_off),
+                    DeviceMutPtr::from_buf_offset(dst_vs, phys_block * v_s),
                     src_vs,
-                    copy_sc,
+                    slice.v_scale_bytes_per_block.min(v_s),
                     stream,
                 )?;
             }

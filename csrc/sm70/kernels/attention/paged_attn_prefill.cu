@@ -232,10 +232,12 @@ __global__ __launch_bounds__(
     const bool vld1 = (s_valid[c0 + 1] != 0u);
     const bool vld4 = (s_valid[c0 + 4] != 0u);
     const bool vld5 = (s_valid[c0 + 5] != 0u);
-    const float ks0 = (kCodec == ONECAT_KV_FP16) ? scale_log2 : s_ks[c0 + 0];
-    const float ks1 = (kCodec == ONECAT_KV_FP16) ? scale_log2 : s_ks[c0 + 1];
-    const float ks4 = (kCodec == ONECAT_KV_FP16) ? scale_log2 : s_ks[c0 + 4];
-    const float ks5 = (kCodec == ONECAT_KV_FP16) ? scale_log2 : s_ks[c0 + 5];
+    constexpr bool kPreScaled =
+        (kCodec == ONECAT_KV_FP16 || kCodec == ONECAT_KV_K8V4);
+    const float ks0 = kPreScaled ? scale_log2 : s_ks[c0 + 0];
+    const float ks1 = kPreScaled ? scale_log2 : s_ks[c0 + 1];
+    const float ks4 = kPreScaled ? scale_log2 : s_ks[c0 + 4];
+    const float ks5 = kPreScaled ? scale_log2 : s_ks[c0 + 5];
 
     float alpha_e;
     {
@@ -266,7 +268,7 @@ __global__ __launch_bounds__(
         l_e = l_e * alpha_e + tile_l_e;
         m_e = m_new_e;
       }
-      if constexpr (kCodec == ONECAT_KV_FP16) {
+      if constexpr (kPreScaled) {
         *reinterpret_cast<half2*>(&s_p[r_e][c0 + 0]) =
             __floats2half2_rn(pe0, pe1);
         *reinterpret_cast<half2*>(&s_p[r_e][c0 + 4]) =
@@ -309,7 +311,7 @@ __global__ __launch_bounds__(
         l_o = l_o * alpha_o + tile_l_o;
         m_o = m_new_o;
       }
-      if constexpr (kCodec == ONECAT_KV_FP16) {
+      if constexpr (kPreScaled) {
         *reinterpret_cast<half2*>(&s_p[r_o][c0 + 0]) =
             __floats2half2_rn(po2, po3);
         *reinterpret_cast<half2*>(&s_p[r_o][c0 + 4]) =

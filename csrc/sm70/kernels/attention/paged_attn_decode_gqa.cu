@@ -301,7 +301,7 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
       if (s_valid[pr] != 0u) {
         const int64_t k1_off =
             s_slot_head[pr] * kHeadDim + 128 + static_cast<int64_t>(tid & 3) * 32;
-        if constexpr (kCodec == ONECAT_KV_FP16 || kCodec == ONECAT_KV_K8V4) {
+        if constexpr (kCodec == ONECAT_KV_FP16) {
           attn_prefetch_l2(static_cast<const __half*>(k_cache) + k1_off);
         } else {
           attn_prefetch_l2(static_cast<const uint8_t*>(k_cache) + k1_off);
@@ -324,8 +324,11 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
         if (s_valid[pr] != 0u) {
           const int64_t v0_off =
               s_slot_head[pr] * kHeadDim + static_cast<int64_t>(tid & 3) * 32;
-          if constexpr (kCodec == ONECAT_KV_FP16 || kCodec == ONECAT_KV_K8V4) {
+          if constexpr (kCodec == ONECAT_KV_FP16) {
             attn_prefetch_l2(static_cast<const __half*>(v_cache) + v0_off);
+          } else if constexpr (kCodec == ONECAT_KV_K8V4) {
+            attn_prefetch_l2(static_cast<const uint8_t*>(v_cache) +
+                             (v0_off >> 1));
           } else {
             attn_prefetch_l2(static_cast<const uint8_t*>(v_cache) + v0_off);
           }
@@ -452,8 +455,11 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
       if (s_valid[pr] != 0u) {
         const int64_t v1_off =
             s_slot_head[pr] * kHeadDim + 128 + static_cast<int64_t>(tid & 3) * 32;
-        if constexpr (kCodec == ONECAT_KV_FP16 || kCodec == ONECAT_KV_K8V4) {
+        if constexpr (kCodec == ONECAT_KV_FP16) {
           attn_prefetch_l2(static_cast<const __half*>(v_cache) + v1_off);
+        } else if constexpr (kCodec == ONECAT_KV_K8V4) {
+          attn_prefetch_l2(static_cast<const uint8_t*>(v_cache) +
+                           (v1_off >> 1));
         } else {
           attn_prefetch_l2(static_cast<const uint8_t*>(v_cache) + v1_off);
         }
