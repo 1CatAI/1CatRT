@@ -13,9 +13,11 @@ pub mod fixtures;
 mod glimmer_budget;
 pub mod glm_loop_config;
 pub mod host_kv_budget;
+pub mod hy4_config;
 pub mod inkling2_layout;
 pub mod lane;
 mod lane_policy;
+mod layer_types;
 pub mod mistral5_config;
 pub mod model_config;
 pub mod plan;
@@ -47,6 +49,7 @@ pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
     resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,
 };
+pub use hy4_config::{Hy4EngramLayerSpec, Hy4FlashConfig};
 pub use inkling2_layout::{Inkling2CacheLayout, LoopBlendSelection};
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};

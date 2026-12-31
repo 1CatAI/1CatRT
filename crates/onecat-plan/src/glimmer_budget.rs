@@ -31,6 +31,12 @@ pub(crate) fn family_aux_headroom_bytes(
 ) -> u64 {
     let h_u64 = model_cfg.hidden_size as u64;
     let mut aux = match model_cfg.family {
+        ModelFamily::HyV4Flash => {
+            // Tiled compressed-indexer score buffer (256 rows * (ctx / 4) * 4B) + Hy4/DFly2.1 scratch headroom.
+            (ctx_tokens.max(4096) as u64)
+                .saturating_mul(256)
+                .saturating_add(1024 * MIB)
+        }
         ModelFamily::Gemma4 => {
             let gd = model_cfg.head_dim.max(512) as u64;
             (ctx_tokens.max(1024) as u64)

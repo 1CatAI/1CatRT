@@ -700,6 +700,9 @@ pub(crate) fn resolve_spec(
                 )
             }
         }
+        ModelFamily::HyV4Flash => {
+            crate::hy4_config::resolve_hy4_spec(config, model_cfg, k, n_layers)
+        }
         ModelFamily::MuseGlimmer => {
             if drafter.has_dflash2 {
                 let mode = spec_mode_label(config, model_cfg, k);

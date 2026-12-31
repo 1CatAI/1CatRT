@@ -14382,6 +14382,1187 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         Some("scale"),
         offset_of!(ffi::OnecatKdaRecurrentDesc, scale),
     ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        None,
+        size_of::<ffi::OnecatGemmFp16StridedBatchedExDesc>(),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("a"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, a),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("b"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, b),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("c"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, c),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("stride_a"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, stride_a),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("stride_b"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, stride_b),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("stride_c"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, stride_c),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("batch_count"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, batch_count),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("m"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, m),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("n"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, n),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("k"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, k),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("lda"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, lda),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("ldb"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, ldb),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("ldc"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, ldc),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("alpha"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, alpha),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("beta"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, beta),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("trans_a"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, trans_a),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("trans_b"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, trans_b),
+    ),
+    (
+        "OnecatGemmFp16StridedBatchedExDesc",
+        Some("out_fp32"),
+        offset_of!(ffi::OnecatGemmFp16StridedBatchedExDesc, out_fp32),
+    ),
+    ("OnecatIhcPreDesc", None, size_of::<ffi::OnecatIhcPreDesc>()),
+    (
+        "OnecatIhcPreDesc",
+        Some("streams_fp16"),
+        offset_of!(ffi::OnecatIhcPreDesc, streams_fp16),
+    ),
+    (
+        "OnecatIhcPreDesc",
+        Some("fn_weight_fp32"),
+        offset_of!(ffi::OnecatIhcPreDesc, fn_weight_fp32),
+    ),
+    (
+        "OnecatIhcPreDesc",
+        Some("scale_fp32"),
+        offset_of!(ffi::OnecatIhcPreDesc, scale_fp32),
+    ),
+    (
+        "OnecatIhcPreDesc",
+        Some("base_fp32"),
+        offset_of!(ffi::OnecatIhcPreDesc, base_fp32),
+    ),
+    (
+        "OnecatIhcPreDesc",
+        Some("norm_w_fp16"),
+        offset_of!(ffi::OnecatIhcPreDesc, norm_w_fp16),
+    ),
+    (
+        "OnecatIhcPreDesc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatIhcPreDesc, out_fp16),
+    ),
+    (
+        "OnecatIhcPreDesc",
+        Some("out_post_fp32"),
+        offset_of!(ffi::OnecatIhcPreDesc, out_post_fp32),
+    ),
+    (
+        "OnecatIhcPreDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatIhcPreDesc, num_tokens),
+    ),
+    (
+        "OnecatIhcPreDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatIhcPreDesc, hidden_size),
+    ),
+    (
+        "OnecatIhcPreDesc",
+        Some("hc_mult"),
+        offset_of!(ffi::OnecatIhcPreDesc, hc_mult),
+    ),
+    (
+        "OnecatIhcPreDesc",
+        Some("magnitude"),
+        offset_of!(ffi::OnecatIhcPreDesc, magnitude),
+    ),
+    (
+        "OnecatIhcPreDesc",
+        Some("hc_eps"),
+        offset_of!(ffi::OnecatIhcPreDesc, hc_eps),
+    ),
+    (
+        "OnecatIhcPreDesc",
+        Some("norm_eps"),
+        offset_of!(ffi::OnecatIhcPreDesc, norm_eps),
+    ),
+    (
+        "OnecatIhcPreDesc",
+        Some("block_norm_eps"),
+        offset_of!(ffi::OnecatIhcPreDesc, block_norm_eps),
+    ),
+    (
+        "OnecatIhcPreDesc",
+        Some("has_post"),
+        offset_of!(ffi::OnecatIhcPreDesc, has_post),
+    ),
+    (
+        "OnecatIhcPostDesc",
+        None,
+        size_of::<ffi::OnecatIhcPostDesc>(),
+    ),
+    (
+        "OnecatIhcPostDesc",
+        Some("block_out_fp16"),
+        offset_of!(ffi::OnecatIhcPostDesc, block_out_fp16),
+    ),
+    (
+        "OnecatIhcPostDesc",
+        Some("post_fp32"),
+        offset_of!(ffi::OnecatIhcPostDesc, post_fp32),
+    ),
+    (
+        "OnecatIhcPostDesc",
+        Some("streams_inout_fp16"),
+        offset_of!(ffi::OnecatIhcPostDesc, streams_inout_fp16),
+    ),
+    (
+        "OnecatIhcPostDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatIhcPostDesc, num_tokens),
+    ),
+    (
+        "OnecatIhcPostDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatIhcPostDesc, hidden_size),
+    ),
+    (
+        "OnecatIhcPostDesc",
+        Some("hc_mult"),
+        offset_of!(ffi::OnecatIhcPostDesc, hc_mult),
+    ),
+    (
+        "OnecatNgramFp8DequantNormDesc",
+        None,
+        size_of::<ffi::OnecatNgramFp8DequantNormDesc>(),
+    ),
+    (
+        "OnecatNgramFp8DequantNormDesc",
+        Some("raw_fp8"),
+        offset_of!(ffi::OnecatNgramFp8DequantNormDesc, raw_fp8),
+    ),
+    (
+        "OnecatNgramFp8DequantNormDesc",
+        Some("scales_bf16"),
+        offset_of!(ffi::OnecatNgramFp8DequantNormDesc, scales_bf16),
+    ),
+    (
+        "OnecatNgramFp8DequantNormDesc",
+        Some("owned_mask"),
+        offset_of!(ffi::OnecatNgramFp8DequantNormDesc, owned_mask),
+    ),
+    (
+        "OnecatNgramFp8DequantNormDesc",
+        Some("head_norm_w_fp16"),
+        offset_of!(ffi::OnecatNgramFp8DequantNormDesc, head_norm_w_fp16),
+    ),
+    (
+        "OnecatNgramFp8DequantNormDesc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatNgramFp8DequantNormDesc, out_fp16),
+    ),
+    (
+        "OnecatNgramFp8DequantNormDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatNgramFp8DequantNormDesc, num_tokens),
+    ),
+    (
+        "OnecatNgramFp8DequantNormDesc",
+        Some("local_heads"),
+        offset_of!(ffi::OnecatNgramFp8DequantNormDesc, local_heads),
+    ),
+    (
+        "OnecatNgramFp8DequantNormDesc",
+        Some("head_dim"),
+        offset_of!(ffi::OnecatNgramFp8DequantNormDesc, head_dim),
+    ),
+    (
+        "OnecatNgramFp8DequantNormDesc",
+        Some("eps"),
+        offset_of!(ffi::OnecatNgramFp8DequantNormDesc, eps),
+    ),
+    (
+        "OnecatNgramMultiheadGateAddDesc",
+        None,
+        size_of::<ffi::OnecatNgramMultiheadGateAddDesc>(),
+    ),
+    (
+        "OnecatNgramMultiheadGateAddDesc",
+        Some("streams_inout_fp16"),
+        offset_of!(ffi::OnecatNgramMultiheadGateAddDesc, streams_inout_fp16),
+    ),
+    (
+        "OnecatNgramMultiheadGateAddDesc",
+        Some("valid_mask"),
+        offset_of!(ffi::OnecatNgramMultiheadGateAddDesc, valid_mask),
+    ),
+    (
+        "OnecatNgramMultiheadGateAddDesc",
+        Some("keys_fp16"),
+        offset_of!(ffi::OnecatNgramMultiheadGateAddDesc, keys_fp16),
+    ),
+    (
+        "OnecatNgramMultiheadGateAddDesc",
+        Some("value_fp16"),
+        offset_of!(ffi::OnecatNgramMultiheadGateAddDesc, value_fp16),
+    ),
+    (
+        "OnecatNgramMultiheadGateAddDesc",
+        Some("norm_key_w_fp16"),
+        offset_of!(ffi::OnecatNgramMultiheadGateAddDesc, norm_key_w_fp16),
+    ),
+    (
+        "OnecatNgramMultiheadGateAddDesc",
+        Some("norm_query_w_fp16"),
+        offset_of!(ffi::OnecatNgramMultiheadGateAddDesc, norm_query_w_fp16),
+    ),
+    (
+        "OnecatNgramMultiheadGateAddDesc",
+        Some("pre_gamma_fp16"),
+        offset_of!(ffi::OnecatNgramMultiheadGateAddDesc, pre_gamma_fp16),
+    ),
+    (
+        "OnecatNgramMultiheadGateAddDesc",
+        Some("per_hc_scales_fp16"),
+        offset_of!(ffi::OnecatNgramMultiheadGateAddDesc, per_hc_scales_fp16),
+    ),
+    (
+        "OnecatNgramMultiheadGateAddDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatNgramMultiheadGateAddDesc, num_tokens),
+    ),
+    (
+        "OnecatNgramMultiheadGateAddDesc",
+        Some("hc_mult"),
+        offset_of!(ffi::OnecatNgramMultiheadGateAddDesc, hc_mult),
+    ),
+    (
+        "OnecatNgramMultiheadGateAddDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatNgramMultiheadGateAddDesc, hidden_size),
+    ),
+    (
+        "OnecatNgramMultiheadGateAddDesc",
+        Some("eps"),
+        offset_of!(ffi::OnecatNgramMultiheadGateAddDesc, eps),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        None,
+        size_of::<ffi::OnecatInterleavedRopeJoinDesc>(),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("q_latent_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, q_latent_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("q_pe_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, q_pe_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("kv_c_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, kv_c_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("k_pe_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, k_pe_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("inv_freq_fp32"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, inv_freq_fp32),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, positions),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("mrope_pos3"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, mrope_pos3),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("slot_mapping"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, slot_mapping),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("q_out_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, q_out_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("kv_cache_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, kv_cache_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, num_tokens),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("num_heads"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, num_heads),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("kv_lora_rank"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, kv_lora_rank),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("rope_dim"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, rope_dim),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("mrope_s0"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, mrope_s0),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("mrope_s1"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, mrope_s1),
+    ),
+    (
+        "OnecatInterleavedRopeJoinDesc",
+        Some("mrope_s2"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinDesc, mrope_s2),
+    ),
+    (
+        "OnecatChannelGateAddDesc",
+        None,
+        size_of::<ffi::OnecatChannelGateAddDesc>(),
+    ),
+    (
+        "OnecatChannelGateAddDesc",
+        Some("dst_inout_fp16"),
+        offset_of!(ffi::OnecatChannelGateAddDesc, dst_inout_fp16),
+    ),
+    (
+        "OnecatChannelGateAddDesc",
+        Some("src_fp16"),
+        offset_of!(ffi::OnecatChannelGateAddDesc, src_fp16),
+    ),
+    (
+        "OnecatChannelGateAddDesc",
+        Some("gate0_fp32"),
+        offset_of!(ffi::OnecatChannelGateAddDesc, gate0_fp32),
+    ),
+    (
+        "OnecatChannelGateAddDesc",
+        Some("gate1_fp32"),
+        offset_of!(ffi::OnecatChannelGateAddDesc, gate1_fp32),
+    ),
+    (
+        "OnecatChannelGateAddDesc",
+        Some("gate2_fp32"),
+        offset_of!(ffi::OnecatChannelGateAddDesc, gate2_fp32),
+    ),
+    (
+        "OnecatChannelGateAddDesc",
+        Some("batch_size"),
+        offset_of!(ffi::OnecatChannelGateAddDesc, batch_size),
+    ),
+    (
+        "OnecatChannelGateAddDesc",
+        Some("block_width"),
+        offset_of!(ffi::OnecatChannelGateAddDesc, block_width),
+    ),
+    (
+        "OnecatChannelGateAddDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatChannelGateAddDesc, hidden_size),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        None,
+        size_of::<ffi::OnecatInterleavedRopeJoinI8Desc>(),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("q_latent_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, q_latent_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("q_pe_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, q_pe_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("kv_c_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, kv_c_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("k_pe_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, k_pe_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("inv_freq_fp32"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, inv_freq_fp32),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("positions"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, positions),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("mrope_pos3"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, mrope_pos3),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("slot_mapping"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, slot_mapping),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("q_out_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, q_out_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("kv_cache_i8"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, kv_cache_i8),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("kv_scales_fp32"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, kv_scales_fp32),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, num_tokens),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("num_heads"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, num_heads),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("kv_lora_rank"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, kv_lora_rank),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("rope_dim"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, rope_dim),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("mrope_s0"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, mrope_s0),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("mrope_s1"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, mrope_s1),
+    ),
+    (
+        "OnecatInterleavedRopeJoinI8Desc",
+        Some("mrope_s2"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinI8Desc, mrope_s2),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        None,
+        size_of::<ffi::OnecatMlaLatentAttnI8Desc>(),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("q_fp16"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, q_fp16),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("kv_cache_i8"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, kv_cache_i8),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("kv_scales_fp32"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, kv_scales_fp32),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("extra_kv_fp16"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, extra_kv_fp16),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("block_table"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, block_table),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, token_to_seq),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("positions"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, positions),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("topk_indices"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, topk_indices),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("attn_sink_fp32"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, attn_sink_fp32),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, out_fp16),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, workspace),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, workspace_bytes),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, num_tokens),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("num_q_heads"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, num_q_heads),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("max_blocks_per_seq"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, max_blocks_per_seq),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("block_size"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, block_size),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("window_size"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, window_size),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("topk"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, topk),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("extra_kv_width"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, extra_kv_width),
+    ),
+    (
+        "OnecatMlaLatentAttnI8Desc",
+        Some("softmax_scale"),
+        offset_of!(ffi::OnecatMlaLatentAttnI8Desc, softmax_scale),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        None,
+        size_of::<ffi::OnecatInterleavedRopeJoinFp8DsDesc>(),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("q_latent_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, q_latent_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("q_pe_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, q_pe_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("kv_c_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, kv_c_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("k_pe_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, k_pe_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("inv_freq_fp32"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, inv_freq_fp32),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, positions),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("mrope_pos3"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, mrope_pos3),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("slot_mapping"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, slot_mapping),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("q_out_fp16"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, q_out_fp16),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("kv_cache_fp8_ds"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, kv_cache_fp8_ds),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, num_tokens),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("num_heads"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, num_heads),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("kv_lora_rank"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, kv_lora_rank),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("rope_dim"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, rope_dim),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("mrope_s0"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, mrope_s0),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("mrope_s1"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, mrope_s1),
+    ),
+    (
+        "OnecatInterleavedRopeJoinFp8DsDesc",
+        Some("mrope_s2"),
+        offset_of!(ffi::OnecatInterleavedRopeJoinFp8DsDesc, mrope_s2),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        None,
+        size_of::<ffi::OnecatMlaLatentAttnFp8DsDesc>(),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("q_fp16"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, q_fp16),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("kv_cache_fp8_ds"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, kv_cache_fp8_ds),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("extra_kv_fp16"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, extra_kv_fp16),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("block_table"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, block_table),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, token_to_seq),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, positions),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("topk_indices"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, topk_indices),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("attn_sink_fp32"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, attn_sink_fp32),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, out_fp16),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, workspace),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, workspace_bytes),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, num_tokens),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("num_q_heads"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, num_q_heads),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("max_blocks_per_seq"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, max_blocks_per_seq),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("block_size"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, block_size),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("window_size"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, window_size),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("topk"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, topk),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("extra_kv_width"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, extra_kv_width),
+    ),
+    (
+        "OnecatMlaLatentAttnFp8DsDesc",
+        Some("softmax_scale"),
+        offset_of!(ffi::OnecatMlaLatentAttnFp8DsDesc, softmax_scale),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        None,
+        size_of::<ffi::OnecatMlaLatentAttnDesc>(),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("q_fp16"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, q_fp16),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("kv_cache_fp16"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, kv_cache_fp16),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("extra_kv_fp16"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, extra_kv_fp16),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("block_table"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, block_table),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, token_to_seq),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, positions),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("topk_indices"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, topk_indices),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("attn_sink_fp32"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, attn_sink_fp32),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, out_fp16),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, workspace),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, workspace_bytes),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, num_tokens),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("num_q_heads"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, num_q_heads),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("max_blocks_per_seq"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, max_blocks_per_seq),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("block_size"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, block_size),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("window_size"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, window_size),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("topk"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, topk),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("extra_kv_width"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, extra_kv_width),
+    ),
+    (
+        "OnecatMlaLatentAttnDesc",
+        Some("softmax_scale"),
+        offset_of!(ffi::OnecatMlaLatentAttnDesc, softmax_scale),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        None,
+        size_of::<ffi::OnecatCompressedIndexPoolDesc>(),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("k_tok_fp16"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, k_tok_fp16),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("key_val_w_fp32"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, key_val_w_fp32),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("key_gate_w_fp32"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, key_gate_w_fp32),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("intra_group_ape_fp32"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, intra_group_ape_fp32),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("key_norm_w_fp32"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, key_norm_w_fp32),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("inv_freq_fp32"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, inv_freq_fp32),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("query_start_loc"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, query_start_loc),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("state_slots"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, state_slots),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, positions),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("mrope_pos3"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, mrope_pos3),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("block_table"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, block_table),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("tail_ring_fp32"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, tail_ring_fp32),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("tail_pos_ring_i32"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, tail_pos_ring_i32),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("index_cache_fp16"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, index_cache_fp16),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, num_seqs),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("max_blocks_per_seq"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, max_blocks_per_seq),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("block_size"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, block_size),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("ratio"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, ratio),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("dim"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, dim),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("rope_dim"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, rope_dim),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("eps"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, eps),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("mrope_s1"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, mrope_s1),
+    ),
+    (
+        "OnecatCompressedIndexPoolDesc",
+        Some("mrope_s2"),
+        offset_of!(ffi::OnecatCompressedIndexPoolDesc, mrope_s2),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        None,
+        size_of::<ffi::OnecatCompressedIndexTopkDesc>(),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("q_raw_fp16"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, q_raw_fp16),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("head_w_fp16"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, head_w_fp16),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("index_cache_fp16"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, index_cache_fp16),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("inv_freq_fp32"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, inv_freq_fp32),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("block_table"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, block_table),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, token_to_seq),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, positions),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("mrope_pos3"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, mrope_pos3),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("scores_scratch_fp32"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, scores_scratch_fp32),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("out_topk_indices"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, out_topk_indices),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, num_tokens),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("num_heads"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, num_heads),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("dim"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, dim),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("rope_dim"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, rope_dim),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("max_blocks_per_seq"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, max_blocks_per_seq),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("block_size"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, block_size),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("ratio"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, ratio),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("group_topk"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, group_topk),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("max_groups"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, max_groups),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("weight_scale"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, weight_scale),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("mrope_s1"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, mrope_s1),
+    ),
+    (
+        "OnecatCompressedIndexTopkDesc",
+        Some("mrope_s2"),
+        offset_of!(ffi::OnecatCompressedIndexTopkDesc, mrope_s2),
+    ),
 ];
 
 /// The `scale_format` values are ABI: the C header pins the same numbers in `test_abi_layout.cu`.

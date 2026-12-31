@@ -717,3 +717,14 @@ pub fn gemm_fp8_qpn8_strided_dp(
     check(unsafe { ffi::onecat_gemm_fp8_qpn8_strided_dp(comm.raw(), desc, stream) })?;
     Ok(())
 }
+
+/// General strided-batched FP16 GEMM (supports trans_a, trans_b, optional FP32 output).
+#[inline]
+pub fn gemm_fp16_strided_batched_ex(
+    sess: &Session,
+    desc: &ffi::OnecatGemmFp16StridedBatchedExDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_strided_batched_ex(sess.raw(), desc, stream) })?;
+    Ok(())
+}

@@ -11,7 +11,9 @@
 use anyhow::{Context, Result};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, Session};
+use onecat_ops::{
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatCommTransport, OnecatDtype, Session,
+};
 
 use crate::format::{OnecwManifest, OnecwTensorMeta};
 use crate::loader::{LoadedTensor, WeightArena};
@@ -111,8 +113,12 @@ pub(crate) fn share_embedding(
     let (Some(comm), Some(table)) = (comm, shared_table(m)) else {
         return Ok(0);
     };
-    // Over PCIe every rank keeps its table: a prompt would read three quarters of it through the bus.
-    if world <= 1 || !comm.has_nvlink_p2p() || !switched_on("ONECAT_SHARED_EMBED") {
+    // Requires full-mesh NVLink so every rank can directly read every peer page over NVLink
+    // (excludes PCIe and DGX-1 dual-island TP=8 where cross-island pairs lack direct NVLink P2P).
+    if world <= 1
+        || comm.transport() != OnecatCommTransport::ONECAT_COMM_TRANSPORT_NVLINK_MESH
+        || !switched_on("ONECAT_SHARED_EMBED")
+    {
         return Ok(0);
     }
     let stream = sess.comm_stream();

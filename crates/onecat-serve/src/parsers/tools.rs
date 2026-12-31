@@ -28,6 +28,7 @@ pub enum ToolParserKind {
     Mistral,
     MuseGlimmer,
     Glm,
+    HyV4,
 }
 
 /// Incremental tool-call or visible text event emitted while streaming.
@@ -150,6 +151,7 @@ impl ToolCallStreamParser {
                 ParserInner::MuseGlimmer(MuseGlimmerAtemStreamParser::new(true, tool_schemas))
             }
             ToolParserKind::Glm => ParserInner::Glm(GlmToolStreamParser::new(tool_schemas)),
+            ToolParserKind::HyV4 => ParserInner::Glm(GlmToolStreamParser::new_hy4(tool_schemas)),
         };
         Self { inner }
     }

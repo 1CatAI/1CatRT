@@ -599,4 +599,6 @@ OnecatStatus onecat_attn_mla_index_topk_dcp_coal(
 }
 #endif
 
+#include "onecat/ops_attention_mla_latent.h"
+
 #endif  // ONECAT_OPS_ATTENTION_MLA_H

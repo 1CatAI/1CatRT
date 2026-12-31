@@ -188,6 +188,7 @@ __global__ __launch_bounds__(128, 4) void moe_wna16_decode_w2_qpn_kernel(
     const int32_t* __restrict__ expert_ids,
     const float* __restrict__ expert_weights,
     const float* __restrict__ per_expert_scale, float* __restrict__ out_f32,
+    float* __restrict__ slot_out_f32,
     int total_slots, int num_experts, int top_k, int hidden_size,
     int inter_size, int eff_group, size_t qw_stride, size_t sc_stride,
     size_t qz_stride) {
@@ -276,12 +277,17 @@ __global__ __launch_bounds__(128, 4) void moe_wna16_decode_w2_qpn_kernel(
     if (warp == 0 && valid) {
       const float sum =
           s_out[0][lane] + s_out[1][lane] + s_out[2][lane] + s_out[3][lane];
-      const int tok = slot / top_k;
       const float e_scale =
           (per_expert_scale != nullptr) ? __ldg(per_expert_scale + e) : 1.0f;
       const float w_tok = __ldg(expert_weights + slot) * e_scale;
-      atomicAdd(out_f32 + static_cast<size_t>(tok) * hidden_size + col,
-                sum * w_tok);
+      if (slot_out_f32 != nullptr) {
+        slot_out_f32[static_cast<size_t>(slot) * hidden_size + col] =
+            sum * w_tok;
+      } else {
+        const int tok = slot / top_k;
+        atomicAdd(out_f32 + static_cast<size_t>(tok) * hidden_size + col,
+                  sum * w_tok);
+      }
     }
     if (slot + static_cast<int>(gridDim.y) < total_slots) {
       __syncthreads();
@@ -568,6 +574,7 @@ __global__ __launch_bounds__(128, 4) void moe_wna16_prefill_w2_qpn_hmma_kernel(
     const int32_t* __restrict__ sorted_slots,
     const float* __restrict__ expert_weights,
     const float* __restrict__ per_expert_scale, float* __restrict__ out_f32,
+    float* __restrict__ slot_out_f32,
     int top_k, int hidden_size, int inter_size, int kc_per_group,
     size_t qw_stride, size_t sc_stride, size_t qz_stride) {
   constexpr int kSplitK = 4;
@@ -657,11 +664,16 @@ __global__ __launch_bounds__(128, 4) void moe_wna16_prefill_w2_qpn_hmma_kernel(
         const float sum = partials[0][idx] + partials[1][idx] +
                           partials[2][idx] + partials[3][idx];
         const int dst_slot = __ldg(sorted_slots + pos + r);
-        const int tok = dst_slot / top_k;
         const float w_tok = __ldg(expert_weights + dst_slot) * e_scale;
-        atomicAdd(
-            out_f32 + static_cast<size_t>(tok) * hidden_size + tile * 32 + c,
-            sum * w_tok);
+        if (slot_out_f32 != nullptr) {
+          slot_out_f32[static_cast<size_t>(dst_slot) * hidden_size + tile * 32 + c] =
+              sum * w_tok;
+        } else {
+          const int tok = dst_slot / top_k;
+          atomicAdd(
+              out_f32 + static_cast<size_t>(tok) * hidden_size + tile * 32 + c,
+              sum * w_tok);
+        }
       }
     }
     __syncthreads();
@@ -989,6 +1001,28 @@ __global__ __launch_bounds__(128, 4) void moe_wna16_prefill_w2_rowmajor_kernel(
   }
 }
 
+__global__ __launch_bounds__(256, 4) void moe_wna16_reduce_slots_to_fp16_kernel(
+    const float* __restrict__ slot_out_f32,
+    const int32_t* __restrict__ expert_ids, half* __restrict__ output, int M,
+    int top_k, int H, int E) {
+  const size_t total = static_cast<size_t>(M) * H;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
+    const int tok = static_cast<int>(idx / static_cast<size_t>(H));
+    const int col = static_cast<int>(idx - static_cast<size_t>(tok) * H);
+    float acc = 0.0f;
+    const int slot_base = tok * top_k;
+    for (int k = 0; k < top_k; ++k) {
+      const int32_t e = __ldg(expert_ids + slot_base + k);
+      if (e >= 0 && e < E) {
+        acc += __ldg(slot_out_f32 +
+                     static_cast<size_t>(slot_base + k) * H + col);
+      }
+    }
+    output[idx] = __float2half_rn(acc);
+  }
+}
+
 __global__ __launch_bounds__(256, 2) void moe_wna16_fp32_to_fp16_kernel(
     const float* __restrict__ in_f32, half* __restrict__ out_fp16,
     size_t numel) {
@@ -1070,7 +1104,7 @@ OnecatStatus launch_moe_w2_typed(
     const uint8_t* w2_qw, const uint8_t* w2_sc, const uint8_t* w2_qz,
     const int32_t* expert_ids, const int32_t* expert_offsets,
     const int32_t* sorted_slots, const float* expert_weights,
-    const float* per_expert_scale, float* out_f32, int S, int E, int top_k,
+    const float* per_expert_scale, float* out_f32, float* slot_out_f32, int S, int E, int top_k,
     int H, int I, int eff_g2, int ng_2, size_t qw_stride, size_t sc_stride,
     size_t qz_stride, cudaStream_t cu_stream) {
   if (!use_prefill) {
@@ -1080,7 +1114,7 @@ OnecatStatus launch_moe_w2_typed(
       moe_wna16_decode_w2_qpn_kernel<Bits, ZpMode>
           <<<grid, 128, 0, cu_stream>>>(inter_slots, w2_qw, w2_sc, w2_qz,
                                         expert_ids, expert_weights,
-                                        per_expert_scale, out_f32, S, E, top_k,
+                                        per_expert_scale, out_f32, slot_out_f32, S, E, top_k,
                                         H, I, eff_g2, qw_stride, sc_stride,
                                         qz_stride);
       return check_kernel_launch("moe_wna16_decode_w2_qpn_kernel");
@@ -1102,7 +1136,7 @@ OnecatStatus launch_moe_w2_typed(
           <<<grid, 128, 0, cu_stream>>>(inter_slots, w2_qw, w2_sc, w2_qz,
                                         expert_offsets, sorted_slots,
                                         expert_weights, per_expert_scale,
-                                        out_f32, top_k, H, I, eff_g2 >> 3,
+                                        out_f32, slot_out_f32, top_k, H, I, eff_g2 >> 3,
                                         qw_stride, sc_stride, qz_stride);
       return check_kernel_launch("moe_wna16_prefill_w2_qpn_hmma_kernel");
     }
@@ -1233,7 +1267,7 @@ extern "C" OnecatStatus onecat_moe_wna16_forward(OnecatSession sess,
   }
 
   const bool use_prefill =
-      (M > 16) && (desc->workspace_bytes >= base_need + grouped_extra);
+      (M >= 6) && (desc->workspace_bytes >= base_need + grouped_extra);
 
   onecat::detail::ScopedDevice dev_guard(
       onecat::sm70::resolve_device(sess, stream));
@@ -1246,13 +1280,30 @@ extern "C" OnecatStatus onecat_moe_wna16_forward(OnecatSession sess,
   auto* ws = static_cast<uint8_t*>(desc->workspace);
   auto* inter_slots = reinterpret_cast<half*>(ws);
   auto* out_f32 = reinterpret_cast<float*>(ws + inter_bytes);
+  const bool is_qpn_early = (desc->layout == ONECAT_LAYOUT_AWQ_QPN);
+  const bool hmma_w2_early =
+      is_qpn_early && ((H & 31) == 0) && ((eff_g2 & 7) == 0) &&
+      ((reinterpret_cast<uintptr_t>(inter_slots) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(desc->w2_qweight) & 7u) == 0u) &&
+      ((w2_qw_stride & 7u) == 0u);
+  const size_t slot_out_bytes =
+      align_up_size(static_cast<size_t>(S) * H * sizeof(float), 256u);
+  const size_t slot_out_off =
+      use_prefill ? (base_need + grouped_extra) : base_need;
+  const bool det_slot_out =
+      ((use_prefill && hmma_w2_early) || (!use_prefill && is_qpn_early)) &&
+      (M <= 64) && (desc->workspace_bytes >= slot_out_off + slot_out_bytes);
+  float* slot_out_f32 =
+      det_slot_out ? reinterpret_cast<float*>(ws + slot_out_off) : nullptr;
 
-  st = onecat::detail::check_cuda(
-      cudaMemsetAsync(out_f32, 0, static_cast<size_t>(M) * H * sizeof(float),
-                      cu_stream),
-      "onecat_moe_wna16_forward cudaMemsetAsync(out_f32)");
-  if (st != ONECAT_OK) {
-    return st;
+  if (!det_slot_out) {
+    st = onecat::detail::check_cuda(
+        cudaMemsetAsync(out_f32, 0, static_cast<size_t>(M) * H * sizeof(float),
+                        cu_stream),
+        "onecat_moe_wna16_forward cudaMemsetAsync(out_f32)");
+    if (st != ONECAT_OK) {
+      return st;
+    }
   }
 
   int32_t* expert_offsets = nullptr;
@@ -1343,7 +1394,7 @@ extern "C" OnecatStatus onecat_moe_wna16_forward(OnecatSession sess,
   launch_moe_w2_typed<BITS, ZPM>(                                             \
       use_prefill, is_qpn, use_hmma_w2, inter_slots, w2_qw, w2_sc, w2_qz,     \
       desc->expert_ids, expert_offsets, sorted_slots, desc->expert_weights,   \
-      desc->per_expert_scale, out_f32, S, E, top_k, H, I, eff_g2, ng_2,       \
+      desc->per_expert_scale, out_f32, slot_out_f32, S, E, top_k, H, I, eff_g2, ng_2, \
       w2_qw_stride, w2_sc_stride, w2_qz_stride, cu_stream)
 
   if (desc->bits == 4) {
@@ -1363,6 +1414,12 @@ extern "C" OnecatStatus onecat_moe_wna16_forward(OnecatSession sess,
   const size_t out_numel = static_cast<size_t>(M) * H;
   const int cast_blocks = static_cast<int>(
       std::min<size_t>(ceil_div<size_t>(out_numel, 256u), 65535u));
+  if (det_slot_out) {
+    moe_wna16_reduce_slots_to_fp16_kernel<<<cast_blocks, 256, 0, cu_stream>>>(
+        slot_out_f32, desc->expert_ids, static_cast<half*>(desc->output), M,
+        top_k, H, E);
+    return check_kernel_launch("moe_wna16_reduce_slots_to_fp16_kernel");
+  }
   moe_wna16_fp32_to_fp16_kernel<<<cast_blocks, 256, 0, cu_stream>>>(
       out_f32, static_cast<half*>(desc->output), out_numel);
   return check_kernel_launch("moe_wna16_fp32_to_fp16_kernel");

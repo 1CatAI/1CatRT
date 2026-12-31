@@ -744,6 +744,32 @@ OnecatStatus onecat_gemm_fp8_qpn8_strided_dp(
     OnecatComm comm, const OnecatGemmFp8Qpn8StridedDpDesc* desc,
     OnecatStream stream);
 
+// ---- Strided-Batched FP16 GEMM (cuBLAS TensorCore, FP32 Accumulate) ----
+typedef struct OnecatGemmFp16StridedBatchedExDesc {
+  const void* a;
+  const void* b;
+  void* c;
+  int64_t stride_a;
+  int64_t stride_b;
+  int64_t stride_c;
+  int32_t batch_count;
+  int32_t m;
+  int32_t n;
+  int32_t k;
+  int32_t lda;
+  int32_t ldb;
+  int32_t ldc;
+  float alpha;
+  float beta;
+  bool trans_a;
+  bool trans_b;
+  bool out_fp32;
+} OnecatGemmFp16StridedBatchedExDesc;
+
+OnecatStatus onecat_gemm_fp16_strided_batched_ex(
+    OnecatSession sess, const OnecatGemmFp16StridedBatchedExDesc* desc,
+    OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif
