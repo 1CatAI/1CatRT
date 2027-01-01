@@ -77,7 +77,8 @@ bash "$SRC/tools/v2/check_v2_hygiene.sh" --check-source "$SRC"
 echo "--- [B] CMake + Ninja Build (sm_70 AOT lib1cat_sm70.so + CTests) ---"
 cmake -S "$SRC/csrc/sm70" -B "$BUILD/cpp" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES=70
+  -DCMAKE_CUDA_ARCHITECTURES=70 \
+  -DCMAKE_CUDA_COMPILER="$CUDA_BIN/nvcc"
 cmake --build "$BUILD/cpp" -j"$(nproc)"
 
 echo "--- [C] ELF Hygiene Gate (0 libtorch, 0 libpython) ---"
