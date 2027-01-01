@@ -205,6 +205,10 @@ pub struct SchedulerPolicyConfig {
     /// `--interactive-pp`). Needs `--pp > 1`.
     #[serde(default)]
     pub prefill_burst_chunks: Option<usize>,
+    /// Short prompts wait for each other while many answers are written, if that makes up for the
+    /// wait (`--no-gather-prompts` turns it off). Without a pipeline only.
+    #[serde(default = "default_gather_prompts")]
+    pub gather_prompts: bool,
 }
 
 /// Largest accepted `decode_yield_rounds`: beyond it a long prompt waits for whole answers.
@@ -229,6 +233,10 @@ fn default_prefill_lane() -> bool {
     false
 }
 
+fn default_gather_prompts() -> bool {
+    true
+}
+
 impl Default for SchedulerPolicyConfig {
     fn default() -> Self {
         Self {
@@ -246,6 +254,7 @@ impl Default for SchedulerPolicyConfig {
             short_prompt_chunking: None,
             decode_yield_rounds: None,
             prefill_burst_chunks: None,
+            gather_prompts: true,
             topology: TopologyConfig::default(),
         }
     }
