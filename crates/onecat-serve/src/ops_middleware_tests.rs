@@ -25,6 +25,10 @@ fn test_app(cfg: ServeOpsConfig) -> (Router, Arc<OpsState>) {
             }),
         )
         .route("/metrics", get(|| async { (StatusCode::OK, "metrics") }))
+        .route("/v1/telemetry", get(|| async { StatusCode::OK }))
+        .route("/props", get(|| async { StatusCode::OK }))
+        .route("/version", get(|| async { StatusCode::OK }))
+        .route("/v1/models", get(|| async { StatusCode::OK }))
         .route("/v1/1cat/status", get(|| async { StatusCode::OK }))
         .route("/v1/sm70/acceleration", get(|| async { StatusCode::OK }))
         .route(
@@ -180,24 +184,44 @@ async fn status_probes_require_auth_but_never_reserve_an_inference_slot() {
         max_queue_depth: 1,
         ..Default::default()
     });
-    for path in ["/v1/1cat/status", "/v1/sm70/acceleration"] {
-        let req = |key| {
-            Request::builder()
-                .uri(path)
-                .header("x-api-key", key)
-                .body(Body::empty())
-                .unwrap()
-        };
-        let res = app.clone().oneshot(req("wrong")).await.unwrap();
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-        let res = app.clone().oneshot(req("test-key")).await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(ops.inflight(), 0);
+    let paths = [
+        "/v1/1cat/status",
+        "/v1/sm70/acceleration",
+        "/v1/models",
+        "/v1/telemetry",
+        "/props",
+        "/version",
+    ];
+    let request = |path: &str, key: Option<&str>| {
+        let mut builder = Request::builder().uri(path);
+        if let Some(key) = key {
+            builder = builder.header("x-api-key", key);
+        }
+        builder.body(Body::empty()).unwrap()
+    };
+    for path in paths {
         let slot = ops.try_acquire_slot().unwrap();
-        let res = app.clone().oneshot(req("test-key")).await.unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
+        for key in [None, Some("wrong")] {
+            let res = app.clone().oneshot(request(path, key)).await.unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(res.headers()[header::WWW_AUTHENTICATE], "Bearer");
+            assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        }
+        let valid = || request(path, Some("test-key"));
+        let res = app.clone().oneshot(valid()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
         assert_eq!(ops.inflight(), 1);
         drop(slot);
+        let res = app.clone().oneshot(valid()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        assert_eq!(ops.inflight(), 0);
+    }
+    ops.begin_drain();
+    for path in paths {
+        let req = request(path, Some("test-key"));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(res.headers()[header::RETRY_AFTER], "5");
     }
 }
 

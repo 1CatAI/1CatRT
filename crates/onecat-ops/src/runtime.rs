@@ -6,6 +6,8 @@
 //! and stream synchronization re-exported from `onecat-sys` so upper crates never depend
 //! directly on `onecat-sys`.
 
+#[cfg(target_os = "linux")]
+pub use onecat_sys::loaded_backend_file;
 pub use onecat_sys::{
     AbortCoord, BackendInfo, Comm, CompiledBackendInfo, CompiledCreateParams, CompiledDpBatch,
     CompiledKvTransfer, CompiledRunner, CompiledStepOutcome, CompiledStepRequest, DeviceBuffer,

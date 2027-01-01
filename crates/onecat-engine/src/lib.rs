@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Continuous Batching TP Engine crate.
 
 pub mod engine;
+pub mod fingerprints;
 #[cfg(test)]
 mod gguf_tokenizer_tests;
 mod pd_decode;

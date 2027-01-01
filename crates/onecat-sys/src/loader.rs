@@ -25,6 +25,8 @@ thread_local! {
 struct BackendHandle {
     handle: *mut c_void,
     lib_label: String,
+    #[cfg(target_os = "linux")]
+    info_addr: usize,
 }
 
 // SAFETY: dlopen handles are immutable process-global library references.
@@ -246,6 +248,8 @@ fn load_backend() -> std::result::Result<BackendHandle, String> {
                 return Ok(BackendHandle {
                     handle,
                     lib_label: s,
+                    #[cfg(target_os = "linux")]
+                    info_addr: info_sym as usize,
                 });
             }
             unsafe {
@@ -278,6 +282,77 @@ fn backend() -> std::result::Result<&'static BackendHandle, &'static str> {
         .get_or_init(load_backend)
         .as_ref()
         .map_err(String::as_str)
+}
+
+/// Resolve the plugin by its actual function mapping, even when dlopen used a bare soname.
+#[cfg(target_os = "linux")]
+pub fn loaded_backend_file() -> Option<std::fs::File> {
+    let addr = BACKEND.get()?.as_ref().ok()?.info_addr;
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    mapped_file(&maps, addr)
+}
+
+#[cfg(target_os = "linux")]
+fn mapped_file(maps: &str, addr: usize) -> Option<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    for line in maps.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let (start, end) = fields.next()?.split_once('-')?;
+        let range = usize::from_str_radix(start, 16).ok()?..usize::from_str_radix(end, 16).ok()?;
+        if !range.contains(&addr) {
+            continue;
+        }
+        if !fields.next()?.contains('x') || line.ends_with(" (deleted)") {
+            return None;
+        }
+        let (major, minor) = fields.nth(1)?.split_once(':')?;
+        let inode = fields.next()?.parse::<u64>().ok()?;
+        let path = line.get(line.find('/')?..)?;
+        let file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        // The path may now refer to a different installation. Hash only the verified descriptor.
+        return (meta.is_file()
+            && meta.ino() == inode
+            && libc::major(meta.dev()) == u32::from_str_radix(major, 16).ok()?
+            && libc::minor(meta.dev()) == u32::from_str_radix(minor, 16).ok()?)
+        .then_some(file);
+    }
+    None
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn mapping_identity_must_match_the_open_file() {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let addr = mapping_identity_must_match_the_open_file as *const () as usize;
+    assert!(mapped_file(&maps, addr).is_some());
+    for path in ["/proc/self/exe (deleted)", "/proc/self/maps"] {
+        let changed = maps
+            .lines()
+            .map(|line| match line.split_once('/') {
+                Some((prefix, _)) => format!("{prefix}{path}"),
+                None => line.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(mapped_file(&changed, addr).is_none());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "set ONECAT_BACKEND_LIB to an absolute path to a built plugin"]
+fn maps_the_selected_backend_by_symbol() {
+    use std::os::unix::fs::MetadataExt;
+    let path = PathBuf::from(std::env::var_os("ONECAT_BACKEND_LIB").unwrap());
+    assert!(path.is_absolute());
+    let expected = path.metadata().unwrap();
+    backend().unwrap();
+    let actual = loaded_backend_file().unwrap().metadata().unwrap();
+    assert_eq!(
+        (actual.dev(), actual.ino()),
+        (expected.dev(), expected.ino())
+    );
 }
 
 pub(crate) fn backend_load_error() -> Option<&'static str> {
