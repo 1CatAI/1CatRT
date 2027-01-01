@@ -834,26 +834,19 @@ OnecatStatus dispatch_paged_attn_sm75(OnecatSession sess,
   }
 
   if (desc->max_q_len > 16 && is_fast_d) {
-<<<<<<< HEAD
-    // A stream bound to an SM partition has that share of the card only. The exec SM cap of a
-    // session is left out: it tells the decode kernels where their captured graphs will replay
-    // and confines nothing on this stream. Captured graphs hold at most 8 query rows, so this
-    // query never runs under capture.
-    int32_t sms = 0;
-    const OnecatStatus sms_st = onecat::comm::query_stream_sm_count(dev, cu_stream, &sms);
-    if (sms_st != ONECAT_OK) return sms_st;
-    OnecatStatus fa2_st =
-        onecat::sm75::attn_detail::launch_flash_prefill_fa2_sm75(desc, gate,
-                                                                 cu_stream, sms);
-    if (fa2_st != ONECAT_ERR_UNSUPPORTED) return fa2_st;
-=======
     if (desc->kv_codec != ONECAT_KV_K8V4) {  // FA2 fast path is legacy/FP16 only
+      // A stream bound to an SM partition has that share of the card only. The exec SM cap of a
+      // session is left out: it tells the decode kernels where their captured graphs will replay
+      // and confines nothing on this stream. Captured graphs hold at most 8 query rows, so this
+      // query never runs under capture.
+      int32_t sms = 0;
+      const OnecatStatus sms_st = onecat::comm::query_stream_sm_count(dev, cu_stream, &sms);
+      if (sms_st != ONECAT_OK) return sms_st;
       OnecatStatus fa2_st =
           onecat::sm75::attn_detail::launch_flash_prefill_fa2_sm75(desc, gate,
-                                                                   cu_stream);
+                                                                   cu_stream, sms);
       if (fa2_st != ONECAT_ERR_UNSUPPORTED) return fa2_st;
     }
->>>>>>> e2cbaa3 (feat(kv,muse_glimmer): add asymmetric K8V4 KV cache (INT8 G64 K + NVFP4 G16 V))
     if (is_std_d) {
       const dim3 grid(static_cast<unsigned>(ceil_div(desc->max_q_len, 16)),
                       static_cast<unsigned>(desc->num_q_heads),
