@@ -60,10 +60,10 @@ set -euo pipefail
 SRC="$1"
 BUILD="$2"
 BIN_OUT="$3"
-if [[ -n "$4" ]]; then
+if [[ -n "${4:-}" ]]; then
   export RUSTUP_HOME="$4"
 fi
-if [[ -n "$5" ]]; then
+if [[ -n "${5:-}" ]]; then
   export CARGO_HOME="$5"
 fi
 CUDA_BIN="$6"
