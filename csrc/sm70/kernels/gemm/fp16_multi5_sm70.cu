@@ -224,6 +224,8 @@ __global__ __launch_bounds__(128, 6) void fp16_multi5_bk128_n8_m8_kernel(
         __float2half_rn(sum);
   }
 }
+}  // namespace
+
 extern "C" OnecatStatus onecat_gemm_fp16_multi5_sm70(
     const OnecatGemmFp16MultiDesc* desc, OnecatStream stream) {
   if (desc == nullptr) {
@@ -304,5 +306,3 @@ extern "C" OnecatStatus onecat_gemm_fp16_multi5_sm70(
   }
   return ONECAT_OK;
 }
-
-}  // namespace
