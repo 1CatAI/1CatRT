@@ -1227,6 +1227,7 @@ impl ContinuousScheduler {
                     req.sampling.stop_strings.clone(),
                     req.tx.clone(),
                 )
+                .with_reasoning_stop_guard(req.sampling.reasoning_stop_guard)
                 .with_queued_at(enqueued_at)
             });
             let initial_uncached_tokens =

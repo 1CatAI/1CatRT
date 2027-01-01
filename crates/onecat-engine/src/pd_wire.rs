@@ -225,6 +225,7 @@ impl PdSamplingWire {
             max_tokens: 1,
             stop_token_ids: self.stop_token_ids.clone(),
             stop_strings: Vec::new(),
+            reasoning_stop_guard: None,
             ignore_eos: self.ignore_eos,
             seed: self.seed,
             repetition_penalty: self.repetition_penalty,

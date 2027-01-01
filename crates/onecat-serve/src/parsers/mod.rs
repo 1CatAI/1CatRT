@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use onecat_engine::FinishReason;
+use onecat_engine::request::ReasoningStopGuard;
 
 use crate::chat_template::mistral_chat::is_mistral_ident;
 use crate::chat_templates_deepseek::is_deepseek_v41_ident;
@@ -147,6 +148,16 @@ impl ParserFamily {
             Self::Mistral5 => ReasoningStyle::MistralThink,
             Self::MuseGlimmer => ReasoningStyle::MuseGlimmer,
         }
+    }
+
+    pub fn stop_guard_if(self, parse_reasoning: bool) -> Option<ReasoningStopGuard> {
+        if !parse_reasoning || self != Self::MuseGlimmer {
+            return None;
+        }
+        Some(ReasoningStopGuard {
+            start: "to=self<|message|>",
+            ends: &["<|eom|>", "<|eot|>"],
+        })
     }
 
     pub fn tool_parser_kind(self) -> ToolParserKind {

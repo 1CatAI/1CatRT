@@ -182,6 +182,7 @@ pub async fn chat_completions_handler(
         },
     );
     sampling.ignore_eos = req.ignore_eos.unwrap_or(false);
+    sampling.reasoning_stop_guard = state.parser_family.stop_guard_if(parse_reasoning);
     let seeds = derive_choice_seeds(req.seed, sampling.n);
     let active_mask_constraint =
         resolve_active_mask_constraint(&tool_choice, tool_constraint.as_ref(), constraint.as_ref());

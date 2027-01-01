@@ -522,7 +522,7 @@ pub async fn responses_handler(
     if let Err(msg) = validate_kv_capacity(&state, prompt_len) {
         return responses_bad_request(guard, msg);
     }
-    let sampling = build_sampling_params_with_defaults(
+    let mut sampling = build_sampling_params_with_defaults(
         &state.default_sampling,
         SamplingInput {
             temperature: req.temperature,
@@ -539,6 +539,7 @@ pub async fn responses_handler(
             ..Default::default()
         },
     );
+    sampling.reasoning_stop_guard = state.parser_family.stop_guard_if(parse_reasoning);
 
     let active_mask_constraint =
         resolve_active_mask_constraint(&tool_choice, tool_constraint.as_ref(), constraint.as_ref());

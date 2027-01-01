@@ -244,7 +244,8 @@ impl DpLockstepScheduler {
             cached_reported,
             spec.req.sampling.stop_strings.clone(),
             spec.req.tx.clone(),
-        );
+        )
+        .with_reasoning_stop_guard(spec.req.sampling.reasoning_stop_guard);
         self.total_prompt_tokens = self.total_prompt_tokens.saturating_add(prompt_len as u64);
         let mut seq = DpActiveSeq {
             req: spec.req,

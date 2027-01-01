@@ -588,6 +588,7 @@ impl ContinuousScheduler {
                     entry.req.sampling.stop_strings.clone(),
                     entry.req.tx.clone(),
                 )
+                .with_reasoning_stop_guard(entry.req.sampling.reasoning_stop_guard)
                 .with_queued_at(entry.enqueued_at)
             });
             let target_lane_tokens = self.target_lane_tokens_for(prompt_len, pfx.cached_tokens);

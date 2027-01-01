@@ -439,3 +439,39 @@ fn mistral5_family_fallback_defaults_and_greedy_override() {
     assert_eq!(greedy.top_p, 1.0);
     assert_eq!(greedy.min_p, 0.0);
 }
+
+#[test]
+fn muse_stop_guard_wiring_keeps_content_channel_separate() {
+    use crate::parsers::{OutputStreamParser, ParsedEvent};
+
+    let guard = ParserFamily::MuseGlimmer.stop_guard_if(true).unwrap();
+    assert_eq!(guard.start, "to=self<|message|>");
+    assert_eq!(ParserFamily::Generic.stop_guard_if(true), None);
+    let mut params = build_sampling_params(SamplingInput {
+        stop_strings: vec!["#".to_string()],
+        ..Default::default()
+    });
+    params.reasoning_stop_guard = ParserFamily::MuseGlimmer.stop_guard_if(true);
+    assert_eq!(params.reasoning_stop_guard, Some(guard));
+    assert_eq!(ParserFamily::MuseGlimmer.stop_guard_if(false), None);
+
+    let mut parser = OutputStreamParser::new(ParserFamily::MuseGlimmer, false, true, false);
+    let raw = "<|start|>assistant to=self<|message|>Reasoning # step<|eom|><|start|>assistant to=user<|message|>Answer done";
+    let events = parser.push(raw);
+    let reasoning: String = events
+        .iter()
+        .filter_map(|e| match e {
+            ParsedEvent::Reasoning(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    let content: String = events
+        .iter()
+        .filter_map(|e| match e {
+            ParsedEvent::Content(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasoning, "Reasoning # step");
+    assert_eq!(content, "Answer done");
+}
