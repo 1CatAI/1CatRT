@@ -135,7 +135,10 @@ pub fn compute_unified_prefix_state_slots(
     let kv_safe_cap = if is_small {
         ratio_cap
     } else {
-        free_vram_after_base / 4
+        // Floor of one slot: the pure /4 rule zeroes prefix slots at high
+        // --gpu-memory-util (0.98 -> 0 slots on .44); any nonzero headroom
+        // should still keep at least one slot alive (overflow serves from CPU L2).
+        (free_vram_after_base / 4).max(slot_bytes)
     };
     let ctx_safe_cap = if min_kv_bytes > 0 {
         free_vram_after_base.saturating_sub(min_kv_bytes)

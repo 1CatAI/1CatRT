@@ -43,4 +43,13 @@ mod tests {
         assert_eq!(budget(0.55, 4 * GIB - 64 * MIB), (2, 64 * MIB));
         assert_eq!(budget(0.05, 4 * GIB), (0, 0));
     }
+
+    #[test]
+    fn high_util_keeps_at_least_one_prefix_slot() {
+        // 64 MiB free headroom: the /4 rule alone would give 16 MiB (< 32 MiB/slot)
+        // and zero slots; the floor must keep one slot alive at high util.
+        let (slots, bytes) =
+            compute_dynamic_prefix_gdn_slots_plan(true, 32, 32 * MIB, 64 * MIB, 32, 0, 0.50);
+        assert!(slots >= 1, "slots={slots} bytes={bytes}");
+    }
 }
