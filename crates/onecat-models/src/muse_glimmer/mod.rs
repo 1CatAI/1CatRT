@@ -85,6 +85,14 @@ impl MuseGlimmerRank {
         let tp = plan.tp_size().max(1);
         let meta = load_or_fallback_meta(&arena, model_cfg, tp, stream)?;
 
+        let graft = plan
+            .scheduler
+            .engram_graft
+            .as_ref()
+            .or(model_cfg.sources.engram_graft.as_ref());
+        if graft.is_some() {
+            engram_graft::validate_hidden_size(model_cfg.hidden_size, meta.hidden_size)?;
+        }
         let vocab_size = meta.vocab_size as i32;
         let unpadded_vocab_size = meta.unpadded_vocab_size as i32;
         let hidden_size = meta.hidden_size as i32;
@@ -329,6 +337,21 @@ impl MuseGlimmerRank {
         {
             selector.follow_head_scale(mult);
         }
+        // All fixed device buffers must be resident when live free VRAM is sampled.
+        let mut engram_graft = graft
+            .map(|cfg| {
+                self::engram_graft::MuseGlimmerEngramGraft::load(
+                    sess,
+                    cfg,
+                    &model_cfg.sources.model_dir,
+                    arena.pack_dir(),
+                    model_cfg.bos_token_id.unwrap_or(-1),
+                    model_cfg.hidden_size,
+                    max_step_tokens,
+                    stream,
+                )
+            })
+            .transpose()?;
         ops_mem::stream_sync(stream)?;
 
         let live_budget = budget::resolve_live_kv_and_swa_budget(
@@ -410,6 +433,9 @@ impl MuseGlimmerRank {
             Some(d) => max_batch + 2 + d.max_batch() * (d.max_steps() + 1),
             None => max_batch,
         };
+        if let Some(eg) = &mut engram_graft {
+            eg.init_host_slots(usable_state_slots + 1 + num_prefix_state_slots);
+        }
         let swa_ring = match swa_layout {
             Some(l) => Some(SwaRingManager::alloc(
                 sess,
@@ -458,22 +484,12 @@ impl MuseGlimmerRank {
             }
         }
 
-        if let Some(df) = dflash2.as_mut().filter(|d| d.candidate_selector.is_some()) {
+        // Engram stages a linear UTF-8 history. Never advance it through sibling drafts.
+        if !engram_graft.as_ref().is_some_and(|e| e.is_active())
+            && let Some(df) = dflash2.as_mut().filter(|d| d.candidate_selector.is_some())
+        {
             df.tree = trees::alloc(sess, df, &layers, &kv_arena, swa_ring.as_ref(), tp, stream)?;
         }
-        let engram_graft = match model_cfg.sources.engram_graft.as_ref() {
-            Some(cfg) => Some(self::engram_graft::MuseGlimmerEngramGraft::load(
-                sess,
-                cfg,
-                &model_cfg.sources.model_dir,
-                arena.pack_dir(),
-                model_cfg.bos_token_id.unwrap_or(-1),
-                usable_state_slots + 1 + num_prefix_state_slots,
-                max_step_tokens,
-                stream,
-            )?),
-            None => None,
-        };
         ops_mem::stream_sync(stream)?;
         let use_direct_push =
             plan.accel.comm.policy == CommAccelPolicy::DirectPushArRmsNorm && tp > 1;

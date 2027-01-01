@@ -10,6 +10,7 @@ mod bench_report;
 mod cache_cmd;
 mod cli_args;
 mod doctor;
+mod engram_args;
 mod engram_cmd;
 mod image;
 mod mixed_load_args;

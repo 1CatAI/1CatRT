@@ -12,14 +12,39 @@ use anyhow::{Context, Result, anyhow, ensure};
 use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokenizers::Tokenizer;
+// Serialize seek + read on platforms without Unix positional reads. Cloning a
+// File can share the cursor, so guard both operations across Rayon workers.
+#[cfg(not(unix))]
+struct File(Mutex<std::fs::File>);
+
+#[cfg(not(unix))]
+impl File {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        Ok(Self(Mutex::new(std::fs::File::open(path)?)))
+    }
+
+    fn read_exact_at(&self, bytes: &mut [u8], offset: u64) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("Engram reader poisoned"))?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(bytes)
+    }
+}
+
 pub(super) const ENGRAM_L1_HEADS: usize = 24;
 pub(super) const ENGRAM_L1_ROW_DIM: usize = 256;
-pub(super) const ENGRAM_L1_DIM: usize = 6144;
+pub(super) const ENGRAM_L1_DIM: usize = ENGRAM_L1_HEADS * ENGRAM_L1_ROW_DIM;
+const _: () = assert!(ENGRAM_L1_DIM == onecat_plan::EngramGraftConfig::WIDTH);
 const CACHE_CAP: usize = 524_288;
 const HASH_CACHE_CAP: usize = 65_536;
 const BRIDGE_MAX_BYTES: usize = 256;
@@ -436,6 +461,10 @@ impl SharedEngramGraftHost {
         Ok(())
     }
 }
+fn committed_len(acc: i32, available: usize) -> usize {
+    (acc.max(0) as usize + 1).min(available)
+}
+
 pub(super) struct EngramGraftSlotState {
     host: Arc<SharedEngramGraftHost>,
     id2b: Arc<Vec<Option<Vec<u8>>>>,
@@ -452,24 +481,30 @@ impl EngramGraftSlotState {
         host: Arc<SharedEngramGraftHost>,
         id2b: Arc<Vec<Option<Vec<u8>>>>,
         bos_id: i32,
-        num_slots: usize,
     ) -> Self {
         Self {
             host,
             id2b,
             bos_id,
-            bridges: (0..num_slots)
-                .map(|_| CausalUtf8Bridge::new(BRIDGE_MAX_BYTES))
-                .collect(),
-            slot_base: vec![0; num_slots],
-            slot_tokens: vec![Vec::new(); num_slots],
-            verify_snaps: (0..num_slots)
-                .map(|_| CausalUtf8Bridge::new(BRIDGE_MAX_BYTES))
-                .collect(),
-            verify_toks: vec![Vec::new(); num_slots],
+            bridges: Vec::new(),
+            slot_base: Vec::new(),
+            slot_tokens: Vec::new(),
+            verify_snaps: Vec::new(),
+            verify_toks: Vec::new(),
             verify_slots: Vec::new(),
         }
     }
+    // Prefix slot count is known only after sizing the KV and SWA pools.
+    pub(super) fn init_slots(&mut self, count: usize) {
+        self.bridges
+            .resize_with(count, || CausalUtf8Bridge::new(BRIDGE_MAX_BYTES));
+        self.slot_base.resize(count, 0);
+        self.slot_tokens.resize_with(count, Vec::new);
+        self.verify_snaps
+            .resize_with(count, || CausalUtf8Bridge::new(BRIDGE_MAX_BYTES));
+        self.verify_toks.resize_with(count, Vec::new);
+    }
+
     pub(super) fn reset_slots(&mut self, slots: &[i32]) {
         for &slot in slots {
             if (0..self.bridges.len() as i32).contains(&slot) {
@@ -650,9 +685,7 @@ impl EngramGraftSlotState {
             let Some(&acc) = accept_indices.get(i) else {
                 break;
             };
-            let n = (acc as usize)
-                .saturating_add(1)
-                .min(self.verify_toks[slot].len());
+            let n = committed_len(acc, self.verify_toks[slot].len());
             for &tok in &self.verify_toks[slot][..n] {
                 self.slot_tokens[slot].push(tok);
                 if tok != self.bos_id
@@ -674,6 +707,16 @@ impl EngramGraftSlotState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_accept_index_keeps_only_the_anchor() {
+        assert_eq!(committed_len(-1, 8), 1);
+        assert_eq!(committed_len(i32::MIN, 8), 1);
+        assert_eq!(committed_len(0, 8), 1);
+        assert_eq!(committed_len(3, 8), 4);
+        assert_eq!(committed_len(i32::MAX, 8), 8);
+        assert_eq!(committed_len(-1, 0), 0);
+    }
 
     #[test]
     fn fixed_array_helper() {

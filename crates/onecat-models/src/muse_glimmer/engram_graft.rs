@@ -53,6 +53,14 @@ pub(super) struct MuseGlimmerEngramGraft {
     slots: EngramGraftSlotState,
 }
 
+pub(super) fn validate_hidden_size(configured: usize, packed: usize) -> Result<()> {
+    ensure!(
+        configured > 0 && configured == packed && i32::try_from(configured).is_ok(),
+        "--engram-graft requires a valid hidden_size matching the pack (model {configured}, pack {packed})"
+    );
+    Ok(())
+}
+
 impl MuseGlimmerEngramGraft {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn load(
@@ -61,12 +69,12 @@ impl MuseGlimmerEngramGraft {
         model_dir: &Path,
         pack_dir: &Path,
         bos_id: i32,
-        num_slots: usize,
+        hidden_size: usize,
         max_tokens: usize,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let d_engram: i32 = 6144;
-        let d_model: i32 = 6656;
+        let d_engram = EngramGraftConfig::WIDTH as i32;
+        let d_model = i32::try_from(hidden_size)?;
         let cap = max_tokens.max(1);
         let src = SafetensorsSource::open(&cfg.adapter_path).with_context(|| {
             format!(
@@ -74,6 +82,20 @@ impl MuseGlimmerEngramGraft {
                 cfg.adapter_path.display()
             )
         })?;
+        // Reject an incompatible recipient before any adapter upload.
+        for name in [
+            "layer1.engram_graft.w_key.weight",
+            "layer1.engram_graft.w_val.weight",
+        ] {
+            let meta = src
+                .meta(name)
+                .with_context(|| format!("engram graft tensor '{name}' missing"))?;
+            ensure!(
+                meta.shape == [hidden_size, EngramGraftConfig::WIDTH],
+                "engram graft tensor '{name}' shape {:?} incompatible with model hidden_size {hidden_size} and donor width {d_engram}",
+                meta.shape
+            );
+        }
         let norm_e = upload_fp16(
             sess,
             &read_fp16_tensor(
@@ -165,8 +187,12 @@ impl MuseGlimmerEngramGraft {
             d_v_proj,
             h_e_fp16: vec![0u16; cap * d_engram as usize],
             h_valid: vec![0u8; cap],
-            slots: EngramGraftSlotState::new(host, id2b, bos_id, num_slots),
+            slots: EngramGraftSlotState::new(host, id2b, bos_id),
         })
+    }
+
+    pub(super) fn init_host_slots(&mut self, count: usize) {
+        self.slots.init_slots(count);
     }
 
     pub(super) fn is_active(&self) -> bool {
@@ -320,6 +346,7 @@ impl MuseGlimmerEngramGraft {
                     beta: 0.0,
                     out_fp32: false,
                     accumulate_fp32: false,
+                    row_invariant: false,
                 },
                 stream,
             )?;

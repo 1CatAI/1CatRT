@@ -88,15 +88,8 @@ pub(crate) struct SchedulerCliArgs {
     /// Enforce pure Prefill/Decode phase separation (disable mixed chunked-prefill steps).
     #[arg(long)]
     pub(crate) phase_separated_only: bool,
-    /// Engram Graft adapter directory (requires --engram-tables).
-    #[arg(long)]
-    pub(crate) engram_graft: Option<PathBuf>,
-    /// Engram Graft tables directory (requires --engram-graft).
-    #[arg(long)]
-    pub(crate) engram_tables: Option<PathBuf>,
-    /// Engram Graft alpha (default: 1.0).
-    #[arg(long, default_value_t = 1.0)]
-    pub(crate) engram_graft_alpha: f32,
+    #[command(flatten)]
+    pub(crate) engram: crate::engram_args::EngramArgs,
 }
 
 impl SchedulerCliArgs {
@@ -117,11 +110,6 @@ impl SchedulerCliArgs {
         // Omitting `--hicache-gb` keeps lazy-pinned State-Only L2 auto-enabled; passing
         // `--hicache-gb 0` explicitly disables ALL L2 offload (both KV and prefix state).
         let auto_l2_state_pool = !matches!(hicache_gb, Some(v) if v <= 0.0);
-        let engram_graft = onecat_plan::EngramGraftConfig::from_cli_opt(
-            self.engram_graft,
-            self.engram_tables,
-            self.engram_graft_alpha,
-        )?;
         let cfg = SchedulerPolicyConfig {
             interactive_pp: self.interactive_pp,
             hybrid_suffix_draft: self.hybrid_suffix_draft,
@@ -152,7 +140,7 @@ impl SchedulerCliArgs {
                 l3_nvme_gb: self.l3_nvme_gb,
                 phase_separated_only: self.phase_separated_only,
             },
-            engram_graft,
+            engram_graft: self.engram.into_config()?,
         };
         cfg.validate()?;
         Ok(cfg)
