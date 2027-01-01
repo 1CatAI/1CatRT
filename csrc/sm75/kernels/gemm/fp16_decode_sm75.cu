@@ -688,15 +688,17 @@ OnecatStatus try_launch_fp16_strided_batched_decode(
   return ONECAT_OK;
 }
 
-// Handles decode rows (1 <= M <= 8) so M >= 9 stays 100% row-invariant via
-// cuBLASLt FP32-accum (and onecat_gemm_fp16_load_code preloads M=9 properly).
-OnecatStatus try_launch_fp16_decode(OnecatSession /*sess*/,
+// Handles decode rows (1 <= M <= 8) and, through fp16_tc_sm75.cu, the calls of
+// more rows with few output columns it takes. The other calls of more than
+// eight rows stay with cuBLASLt FP32-accum; onecat_gemm_fp16_load_code loads
+// their code.
+OnecatStatus try_launch_fp16_decode(OnecatSession sess,
                                     const OnecatGemmFp16Desc* desc,
                                     cudaStream_t cu_stream, bool* handled) {
   if (handled) *handled = false;
   if (desc) {
     bool served = false;
-    const OnecatStatus tc = onecat::sm75::fp16_tc::try_launch(desc, cu_stream, &served);
+    const OnecatStatus tc = onecat::sm75::fp16_tc::try_launch(sess, desc, cu_stream, &served);
     if (served || tc != ONECAT_OK) {
       if (handled) *handled = true;
       return tc;
@@ -1024,6 +1026,14 @@ OnecatStatus onecat_gemm_fp16_m8_packed_split(
     n_off += n_sub;
   }
   return ONECAT_OK;
+}
+
+// Not made for this architecture: short steps run on the GEMMs of longer ones.
+OnecatStatus onecat_gemm_fp16_rows(const OnecatGemmFp16RowsDesc* desc,
+                                   OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  return ONECAT_ERR_UNSUPPORTED;
 }
 
 // Not made for this architecture: the caller multiplies one weight after the other.
