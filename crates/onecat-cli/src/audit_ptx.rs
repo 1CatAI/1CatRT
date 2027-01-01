@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "nvfp4_qpn",
     "nvfp4_rows",
-    "fp16_stack",
+    "fp16_rows_verify",
     "lm_head_int4_rows",
     "fp8_qpn",
     "fp8_rows",
@@ -39,6 +39,7 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "sm75_d256_prefill_kernel",
     "fa2_prefill_d128",
     "gqa_decode_tc_d128_sm75",
+    "gqa_grouped_d256_sm75_kernel",
     "varlen_flash_sdpa",
     "vision_varlen_sdpa_tc_sm75",
     "skinny_moe",
@@ -49,6 +50,9 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     // of 32 heads.
     "mla_index_score_mode",
     "mla_index_score_int8_h4",
+    // The KDA chunk recurrence keeps the 128 x 32 state slice in registers like gdn_chunk; the prep
+    // kernel of the same file (kda_chunk_prep) stays under the default ceiling.
+    "kda_chunk_recurrent",
     // The tensor-core prefill of the latent MLA attention keeps the 16 x 64 output tile and the
     // query fragments of its 64-column slice in registers: the Volta kernel with one head group
     // per CTA needs more than 128 (one CTA per SM), the two-group Volta kernel and the Turing

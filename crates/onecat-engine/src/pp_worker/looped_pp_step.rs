@@ -28,6 +28,7 @@ use super::ib_gate::PpIbSendGateShared;
 use super::ib_ring::PpIbRecvShared;
 use super::looped_pp_async::LoopedRecvPlanBus;
 use super::stage_dispatch::{InitTraitStage, TraitStageStep};
+use super::stage_step_pack::filter_output_slot_tokens;
 use super::stage_step_spec::{
     preinit_sparse_state_tls, record_output_tokens_tls, run_standard_sample,
 };
@@ -254,6 +255,7 @@ pub(super) fn looped_stage_rank_init(
             repack_qpn2: config.repack_qpn2_on_load,
             strict_plan: config.strict_plan,
             releasable: |_| false,
+            shareable: |_| false,
         };
         let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
         let arena = WeightArena::load_rank(
@@ -267,7 +269,7 @@ pub(super) fn looped_stage_rank_init(
         drop(_evictor);
         let timings = arena.timings.clone();
 
-        let pp_loop_peer = if config.pp_stage == 2 { 1 } else { 0 };
+        let pp_loop_peer = if config.pp_stage() == 2 { 1 } else { 0 };
         let pp_cfg = LoopedPpConfig {
             pp_recv_comm: None,
             pp_send_comm,
@@ -276,8 +278,8 @@ pub(super) fn looped_stage_rank_init(
             pp_recv_peer: 0,
             pp_send_peer: 1,
             pp_loop_peer,
-            pp_stage: config.pp_stage,
-            pp_size: config.pp_size,
+            pp_stage: config.pp_stage(),
+            pp_size: config.pp_size(),
         };
         let mut runner = init_looped_pp_stage(sess, arena, model_cfg, plan, rank, Some(pp_cfg))?;
 
@@ -339,7 +341,7 @@ pub(super) fn looped_stage_rank_init(
             tp_barrier.wait();
             if let Err(ref e) = cap_res {
                 warn!(
-                    pp_stage = config.pp_stage,
+                    pp_stage = config.pp_stage(),
                     rank,
                     bucket,
                     error = %e,
@@ -386,7 +388,7 @@ pub(super) fn looped_stage_rank_init(
             tp_barrier.wait();
             if let Err(ref e) = cap_res {
                 warn!(
-                    pp_stage = config.pp_stage,
+                    pp_stage = config.pp_stage(),
                     rank,
                     verify_batch = vb,
                     verify_k = vk,
@@ -461,7 +463,7 @@ pub(super) fn looped_stage_rank_init(
                 let any_err = graph_abort.load(Ordering::Acquire);
                 if let Err(ref e) = cap_res {
                     warn!(
-                        pp_stage = config.pp_stage,
+                        pp_stage = config.pp_stage(),
                         rank,
                         vb,
                         dk,
@@ -516,7 +518,7 @@ pub(super) fn looped_stage_rank_init(
 
     if rank == 0 {
         info!(
-            pp_stage = config.pp_stage,
+            pp_stage = config.pp_stage(),
             has_spec_drafter = runner.has_mtp(),
             buckets = ?captured_buckets,
             verify_shapes = ?captured_verify_shapes,
@@ -635,7 +637,10 @@ pub(super) fn finish_looped_stage3_standard(
     };
     let tokens = sb.h_out_tokens.as_slice()[..b].to_vec();
     if step.has_penalties() {
-        record_output_tokens_tls(&step.input.state_slots, &tokens);
+        let (out_slots, out_tokens) = filter_output_slot_tokens(step, &tokens);
+        if !out_slots.is_empty() {
+            record_output_tokens_tls(&out_slots, &out_tokens);
+        }
     }
 
     if is_prefill_dspark && runner.has_mtp() {

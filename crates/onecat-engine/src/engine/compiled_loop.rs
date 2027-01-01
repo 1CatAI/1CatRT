@@ -72,7 +72,7 @@ pub(super) fn start_compiled_engine(
 ) -> Result<OnecatEngine> {
     let t_boot = Instant::now();
     let topo = plan.scheduler.topology;
-    topo.validate(plan.tp_size)?;
+    topo.validate(plan.tp_size())?;
 
     let recipe = ModelRecipe::from_model_config(&model_cfg);
     let recipe_json = recipe.to_json()?;
@@ -91,7 +91,7 @@ pub(super) fn start_compiled_engine(
     let l3_nvme_dir = (l3_nvme_kv_gib > 0).then(|| "/tmp/onecat_l3_nvme".to_owned());
     let create_params = CompiledCreateParams {
         dp_size,
-        tp_size: plan.tp_size.max(1) as u32,
+        tp_size: plan.tp_size().max(1) as u32,
         ep_size: topo.ep_size.max(1) as u32,
         kv_page_tokens: plan.block_size.max(1) as u32,
         max_concurrency_per_dp: max_conc_per_dp,
@@ -109,7 +109,7 @@ pub(super) fn start_compiled_engine(
             } else {
                 0
             },
-        device_ids: if config.devices.len() == (dp_size as usize * plan.tp_size.max(1)) {
+        device_ids: if config.devices.len() == (dp_size as usize * plan.tp_size().max(1)) {
             config.devices.clone()
         } else {
             Vec::new()
@@ -131,6 +131,9 @@ pub(super) fn start_compiled_engine(
     plan.block_size = eff_block_size;
     plan.mtp_steps = info.spec_max_k as usize;
     plan.max_concurrency = max_slots_per_dp.saturating_mul(eff_dp);
+    if info.l2_host_kv_bytes > 0 {
+        plan.hicache_cpu_gb = (info.l2_host_kv_bytes as f32) / (1024.0 * 1024.0 * 1024.0);
+    }
     if !info.decode_buckets.is_empty() {
         plan.graph_buckets = info.decode_buckets.iter().map(|&b| b as usize).collect();
     }
@@ -155,7 +158,7 @@ pub(super) fn start_compiled_engine(
 
     info!(
         dp = eff_dp,
-        tp = plan.tp_size,
+        tp = plan.tp_size(),
         ep = topo.ep_size,
         kv_page_tokens = eff_block_size,
         usable_pages_per_dp,
@@ -181,7 +184,8 @@ pub(super) fn start_compiled_engine(
     plan.prefill_chunk = eff_prefill_chunk;
     let mut sota = DpSotaPolicyConfig {
         l2_host_kv_gib: l2_host_kv_gib as usize,
-        max_prefix_anchors_per_dp: (info.l1_prefix_slots_per_dp as usize).max(1024),
+        l2_host_kv_bytes: info.l2_host_kv_bytes as usize,
+        max_prefix_anchors_per_dp: (info.l1_prefix_slots_per_dp as usize).max(64),
         ..DpSotaPolicyConfig::default()
     };
     if !info.decode_buckets.is_empty() {
@@ -225,7 +229,7 @@ pub(super) fn start_compiled_engine(
         PdOrchestrator::new_compiled_shm(
             pd_role,
             config.effective_served_name(),
-            plan.tp_size.saturating_mul(eff_dp),
+            plan.tp_size().saturating_mul(eff_dp),
             eff_block_size,
             plan.max_context,
             total_kv_blocks,
@@ -239,7 +243,7 @@ pub(super) fn start_compiled_engine(
             PdRole::Colocated,
             config.effective_served_name(),
             1,
-            plan.tp_size.saturating_mul(eff_dp),
+            plan.tp_size().saturating_mul(eff_dp),
             plan.dcp_size,
             eff_block_size,
             plan.max_context,
@@ -491,7 +495,7 @@ fn compiled_coordinator_loop(
             process_pending_vision_reqs(&runner, &mut vision, &mut scheduler, &mut pending_vision);
         }
 
-        let Some(planned) = scheduler.build_next_step() else {
+        let Some(mut planned) = scheduler.build_next_step() else {
             if scheduler.has_work()
                 || !pending_vision.is_empty()
                 || !deferred_activates.is_empty()
@@ -533,12 +537,50 @@ fn compiled_coordinator_loop(
         };
         idle_since = None;
 
-        if !planned.kv_transfers.is_empty()
-            && let Err(e) = runner.kv_transfer(&planned.kv_transfers)
-        {
-            error!(error = %e, "compiled backend kv_transfer failed");
+        const MAX_KV_MISS_RETRIES: usize = 4;
+        let mut kv_retry = 0usize;
+        let mut kv_fatal = false;
+        let mut step_ready = true;
+        while !planned.kv_transfers.is_empty() {
+            match runner.kv_transfer(&planned.kv_transfers) {
+                Ok(()) => {
+                    scheduler.confirm_kv_transfers_succeeded();
+                    break;
+                }
+                Err(e) => {
+                    let err_str = e.to_string();
+                    if kv_retry < MAX_KV_MISS_RETRIES
+                        && scheduler.recover_kv_cache_misses(&err_str, &planned)
+                    {
+                        kv_retry += 1;
+                        warn!(
+                            error = %err_str,
+                            retry = kv_retry,
+                            "compiled backend kv_transfer cache miss recovered; rebuilding step"
+                        );
+                        match scheduler.build_next_step() {
+                            Some(rebuilt) => {
+                                planned = rebuilt;
+                            }
+                            None => {
+                                step_ready = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        error!(error = %err_str, "compiled backend kv_transfer failed");
+                        kv_fatal = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if kv_fatal {
             scheduler.abort_all();
             break;
+        }
+        if !step_ready {
+            continue;
         }
 
         let t_step = Instant::now();

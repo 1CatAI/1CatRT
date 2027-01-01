@@ -40,36 +40,6 @@ pub struct VramBudget {
 /// plus concurrent scatter embeds and allocator headroom. Text-only packs reserve `0 B`.
 pub const VISION_WORKSPACE_HEADROOM_BYTES: usize = 768 * 1024 * 1024;
 
-/// Physical VRAM bytes of the FP32 RoPE cos/sin table of Qwen4's DFlash2 drafter, allocated after
-/// KV arena sizing (`(max_context.max(4096) + 16) * df_head_dim * 4`, e.g. `512 MiB` at 1M context).
-#[inline]
-fn dflash2_rope_table_bytes(max_context: usize, df_head_dim: Option<usize>) -> usize {
-    df_head_dim.map_or(0, |d| {
-        (max_context.max(4096) + 16)
-            .saturating_mul(d)
-            .saturating_mul(std::mem::size_of::<f32>())
-    })
-}
-
-/// Shared post-KV physical VRAM headroom for auxiliary runtime buffers allocated after KV sizing:
-/// - Qwen4's DFlash2 RoPE cos/sin table (when DFlash2 metadata is present)
-/// - Lazy `VisionWorkspace` scratch (`VISION_WORKSPACE_HEADROOM_BYTES` when vision weights exist)
-///
-/// Text-only models without DFlash2 reserve `0 B`.
-#[inline]
-pub fn post_kv_aux_headroom_bytes(
-    max_context: usize,
-    df_head_dim: Option<usize>,
-    has_vision_weights: bool,
-) -> usize {
-    let vision_ws = if has_vision_weights {
-        VISION_WORKSPACE_HEADROOM_BYTES
-    } else {
-        0
-    };
-    dflash2_rope_table_bytes(max_context, df_head_dim).saturating_add(vision_ws)
-}
-
 /// Additional target-equivalent KV layers reserved for speculative drafter KV caches.
 pub(crate) fn extra_mtp_kv_layers(
     model_cfg: &ModelConfig,
@@ -181,9 +151,10 @@ impl VramBudget {
             ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => {
                 let local_full_layers = model_cfg
                     .num_kv_layers()
-                    .div_ceil(config.pp_size.max(1))
+                    .div_ceil(config.pp_size().max(1))
                     .max(1) as u64;
-                let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size).max(1) as u64;
+                let local_kv_heads =
+                    (model_cfg.num_key_value_heads / config.tp_size()).max(1) as u64;
                 let blk = block_size as u64;
                 let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
                 let data_per_kv =
@@ -204,7 +175,8 @@ impl VramBudget {
                     .max(conservative)
             }
             ModelFamily::Gemma4 => {
-                let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size).max(1) as u64;
+                let local_kv_heads =
+                    (model_cfg.num_key_value_heads / config.tp_size()).max(1) as u64;
                 let blk = block_size as u64;
                 let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
                 let data_per_kv =
@@ -394,8 +366,8 @@ impl SM70ExecutionPlan {
             self.sm_version,
             self.min_observed_sm_clock_mhz,
             self.nvlink_full_mesh,
-            self.tp_size,
-            self.pp_size,
+            self.stage_layout.describe_widths(),
+            self.pp_size(),
             self.devices,
             k.gemm,
             k.attention,
@@ -538,7 +510,7 @@ mod tests {
 
         // 1. Auto context succeeds.
         let base_cfg = EngineConfig {
-            tp_size: 2,
+            stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
             max_context: 0,
             max_concurrency: 64,
             ..EngineConfig::default()
@@ -601,7 +573,7 @@ mod tests {
         let hw4 = full_mesh_v100s(4);
         let model = qwen4_moe_cfg();
         let base_cfg = EngineConfig {
-            tp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
             max_context: 0,
             max_concurrency: 64,
             ..EngineConfig::default()
@@ -663,8 +635,7 @@ mod tests {
         }))
         .unwrap();
         let cfg_1m = EngineConfig {
-            tp_size: 4,
-            pp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 4).unwrap(),
             max_context: 1_048_576,
             max_concurrency: 32,
             strict_plan: true,
@@ -678,23 +649,5 @@ mod tests {
             ..cfg_1m
         };
         assert!(SM70ExecutionPlan::resolve(&cfg_impossible, &hw4, &model).is_err());
-    }
-
-    #[test]
-    fn post_kv_aux_headroom_accounts_for_dflash2_rope_and_lazy_vision_workspace() {
-        let mib = 1024 * 1024;
-        assert_eq!(super::post_kv_aux_headroom_bytes(1_048_576, None, false), 0);
-        assert_eq!(
-            super::post_kv_aux_headroom_bytes(1_048_576, None, true),
-            super::VISION_WORKSPACE_HEADROOM_BYTES
-        );
-        let h_1m = super::post_kv_aux_headroom_bytes(1_048_576, Some(128), true);
-        let h_256k = super::post_kv_aux_headroom_bytes(262_144, Some(128), true);
-        assert_eq!(
-            h_1m,
-            (1_048_576 + 16) * 128 * 4 + super::VISION_WORKSPACE_HEADROOM_BYTES
-        );
-        assert_eq!(super::VISION_WORKSPACE_HEADROOM_BYTES, 768 * mib);
-        assert!(h_1m > h_256k + 380 * mib);
     }
 }

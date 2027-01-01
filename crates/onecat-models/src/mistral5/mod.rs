@@ -258,7 +258,7 @@ impl Mistral5Rank {
         plan: &SM70ExecutionPlan,
         rank: usize,
     ) -> Result<Self> {
-        let tp = plan.tp_size.max(1);
+        let tp = plan.tp_size().max(1);
         let blocks = validate_mistral5_config(model_cfg, tp, rank)?;
         let num_gdp_layers = blocks.iter().filter(|b| b.is_gdp).count();
         let num_dsa_layers = blocks.iter().filter(|b| !b.is_gdp).count();
@@ -374,7 +374,7 @@ impl Mistral5Rank {
             d_gdn_state_slots: alloc.d_gdn_state_slots,
             h_gdn_state_slots: alloc.h_gdn_state_slots,
             d_verify_out_gdn_slots: alloc.d_verify_out_gdn_slots,
-            split: SplitSavePlan::alloc(sess, stream)?,
+            split: SplitSavePlan::alloc(sess, alloc.max_step_tokens, alloc.max_batch, stream)?,
             pre_kv_free_bytes: alloc.pre_kv_free_bytes,
             warmup_floor_bytes: alloc.warmup_floor_bytes,
             vision,
