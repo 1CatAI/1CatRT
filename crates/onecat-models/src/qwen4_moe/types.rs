@@ -607,10 +607,7 @@ pub(super) fn df_kv_per_block_bytes(
     let df_local_kv = (df_kv_heads_total / tp_size).max(1);
     let df_data_per_block =
         (block_size * df_local_kv * df_head_dim * df_kv_codec.bytes_per_elem_x2()) / 2;
-    let df_scale_per_block = if df_kv_codec.has_scales() {
-        block_size * df_local_kv * std::mem::size_of::<f32>()
-    } else {
-        0
-    };
+    let df_scale_per_block =
+        block_size * df_local_kv * df_kv_codec.scale_bytes_per_token_head(df_head_dim);
     df_num_layers * 2 * (df_data_per_block + df_scale_per_block)
 }

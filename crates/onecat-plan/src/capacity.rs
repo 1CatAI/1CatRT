@@ -159,11 +159,12 @@ impl VramBudget {
                 let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
                 let data_per_kv =
                     (blk * local_kv_heads * (model_cfg.head_dim as u64) * kv_bpe_x2) / 2;
-                let scale_per_kv = if config.kv_codec.has_scales() {
-                    blk * local_kv_heads * 4
-                } else {
-                    0
-                };
+                let scale_per_kv = blk
+                    * local_kv_heads
+                    * config
+                        .kv_codec
+                        .scale_bytes_per_token_head(model_cfg.head_dim)
+                        as u64;
                 let min_block_bytes = ((local_full_layers * 2 * (data_per_kv + scale_per_kv))
                     / (dcp_size.max(1) as u64))
                     .max(1);
@@ -181,11 +182,12 @@ impl VramBudget {
                 let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
                 let data_per_kv =
                     (blk * local_kv_heads * (model_cfg.head_dim as u64) * kv_bpe_x2) / 2;
-                let scale_per_kv = if config.kv_codec.has_scales() {
-                    blk * local_kv_heads * 4
-                } else {
-                    0
-                };
+                let scale_per_kv = blk
+                    * local_kv_heads
+                    * config
+                        .kv_codec
+                        .scale_bytes_per_token_head(model_cfg.head_dim)
+                        as u64;
                 let min_layer_blk = (2 * (data_per_kv + scale_per_kv)).max(1);
                 let max_blocks = (self.kv_cache_bytes / min_layer_blk) as usize;
                 max_blocks

@@ -75,11 +75,7 @@ impl DraftTails {
             k.push(sess.alloc_zeroed(tail_bytes, stream)?);
             v.push(sess.alloc_zeroed(tail_bytes, stream)?);
         }
-        let blk_scale = if codec.has_scales() {
-            block_size * kv * std::mem::size_of::<f32>()
-        } else {
-            0
-        };
+        let blk_scale = block_size * kv * codec.scale_bytes_per_token_head(hd);
         Ok(Self {
             k,
             v,

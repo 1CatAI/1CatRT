@@ -245,17 +245,16 @@ impl Gemma4Buffers {
         let live = query_live_kv_budget(sess, plan, deferred, plan.vram.kv_cache_bytes as usize);
         let total_blocks = if live.used_live_query {
             let elem_x2 = plan.kv_codec.bytes_per_elem_x2();
-            let scale_b = if plan.kv_codec.has_scales() {
-                4usize
-            } else {
-                0usize
-            };
+            let sliding_scale_b = plan.kv_codec.scale_bytes_per_token_head(meta.head_dim);
+            let full_scale_b = plan
+                .kv_codec
+                .scale_bytes_per_token_head(meta.global_head_dim);
             let sliding_per_blk = 2
                 * ((block_size * sliding_kv_local * meta.head_dim * elem_x2) / 2
-                    + block_size * sliding_kv_local * scale_b);
+                    + block_size * sliding_kv_local * sliding_scale_b);
             let full_per_blk = 2
                 * ((block_size * full_kv_local * meta.global_head_dim * elem_x2) / 2
-                    + block_size * full_kv_local * scale_b);
+                    + block_size * full_kv_local * full_scale_b);
             let combined_per_blk = (schedule.num_sliding_kv_layers * sliding_per_blk
                 + schedule.num_full_kv_layers * full_per_blk)
                 .max(1);
@@ -457,17 +456,16 @@ pub(super) fn compute_shared_kv_blocks(
     live_free_kv_bytes: Option<usize>,
 ) -> usize {
     let elem_x2 = plan.kv_codec.bytes_per_elem_x2();
-    let scale_b = if plan.kv_codec.has_scales() {
-        4usize
-    } else {
-        0usize
-    };
+    let sliding_scale_b = plan.kv_codec.scale_bytes_per_token_head(meta.head_dim);
+    let full_scale_b = plan
+        .kv_codec
+        .scale_bytes_per_token_head(meta.global_head_dim);
     let sliding_per_blk = 2
         * ((block_size * sliding_kv_local * meta.head_dim * elem_x2) / 2
-            + block_size * sliding_kv_local * scale_b);
+            + block_size * sliding_kv_local * sliding_scale_b);
     let full_per_blk = 2
         * ((block_size * full_kv_local * meta.global_head_dim * elem_x2) / 2
-            + block_size * full_kv_local * scale_b);
+            + block_size * full_kv_local * full_scale_b);
     let combined_per_blk = schedule.num_sliding_kv_layers * sliding_per_blk
         + schedule.num_full_kv_layers * full_per_blk;
 

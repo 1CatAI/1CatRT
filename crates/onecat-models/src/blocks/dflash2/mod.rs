@@ -171,7 +171,10 @@ pub fn df_kv_buffer_layout(
             / 2;
     if kv_codec.has_scales() {
         let scale_offset = data_bytes.next_multiple_of(256);
-        let scale_bytes = total_kv_blocks * block_size * df_local_kv * std::mem::size_of::<f32>();
+        let scale_bytes = total_kv_blocks
+            * block_size
+            * df_local_kv
+            * kv_codec.scale_bytes_per_token_head(df_head_dim);
         (scale_offset + scale_bytes, scale_offset, scale_bytes)
     } else {
         (data_bytes, 0, 0)
@@ -191,11 +194,8 @@ pub fn df_kv_bytes_per_block(
     let df_local_kv = (df_kv_heads_total / tp_size.max(1)).max(1);
     let data_per_block =
         (block_size * df_local_kv * df_head_dim * kv_codec.bytes_per_elem_x2()) / 2;
-    let scale_per_block = if kv_codec.has_scales() {
-        block_size * df_local_kv * std::mem::size_of::<f32>()
-    } else {
-        0
-    };
+    let scale_per_block =
+        block_size * df_local_kv * kv_codec.scale_bytes_per_token_head(df_head_dim);
     df_num_layers * 2 * (data_per_block + scale_per_block)
 }
 

@@ -507,11 +507,7 @@ fn compute_mistral5_kv_block_bytes(
         dcp_size.max(1) as u64,
     );
     let data = (blk * lkv * hd * config.kv_codec.bytes_per_elem_x2() as u64) / 2;
-    let scale = if config.kv_codec.has_scales() {
-        blk * lkv * 4
-    } else {
-        0
-    };
+    let scale = blk * lkv * config.kv_codec.scale_bytes_per_token_head(c.head_dim) as u64;
     let main_b = (main_l * 2 * (data + scale)).div_ceil(dcp);
     let dsa_hd = if c.dsa_head_dim > 0 {
         c.dsa_head_dim.max(64) as u64

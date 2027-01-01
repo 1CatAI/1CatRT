@@ -182,7 +182,7 @@ pub(super) fn df_block_bytes(
 ) -> (usize, usize) {
     let codec = effective_df_kv_codec(kv_codec);
     let rows = block_size * df_local_kv;
-    let scale = usize::from(codec.has_scales()) * rows * std::mem::size_of::<f32>();
+    let scale = rows * codec.scale_bytes_per_token_head(df_head_dim);
     (rows * df_head_dim * codec.bytes_per_elem_x2() / 2, scale)
 }
 

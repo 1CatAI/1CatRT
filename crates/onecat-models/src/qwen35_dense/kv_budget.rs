@@ -194,11 +194,8 @@ pub(super) fn budget_live_kv_and_gdn(
 ) -> (usize, usize) {
     let main_data =
         (block_size * local_kv_heads * head_dim * plan.kv_codec.bytes_per_elem_x2()) / 2;
-    let main_scale = if plan.kv_codec.has_scales() {
-        block_size * local_kv_heads * std::mem::size_of::<f32>()
-    } else {
-        0
-    };
+    let main_scale =
+        block_size * local_kv_heads * plan.kv_codec.scale_bytes_per_token_head(head_dim);
     let main_kv_per_block = num_kv_layers * 2 * (main_data + main_scale);
     let (has_df, df_kv_per_block, mtp_or_main_per_block) = match df_meta {
         Some(meta) => (

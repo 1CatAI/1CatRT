@@ -52,6 +52,18 @@ impl KvCodecKind {
         )
     }
 
+    /// Scale bytes per token-head for one K or V plane.
+    /// INT8/FP8/TQ4 use one FP32 scale; NVFP4 planar uses one E4M3 byte per 16 dims.
+    /// K8V4 keeps the legacy generic estimate here; exact asymmetric K/V geometry uses
+    /// `k_scale_bytes_per_block` / `v_scale_bytes_per_block`.
+    pub const fn scale_bytes_per_token_head(self, head_dim: usize) -> usize {
+        match self {
+            Self::Fp16 => 0,
+            Self::Int8PerTokenHead | Self::Fp8E4m3 | Self::Tq4Nc | Self::K8V4 => 4,
+            Self::Nvfp4Planar => head_dim.div_ceil(16),
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Fp16 => "fp16",
@@ -119,6 +131,8 @@ impl KvCodecKind {
         let rows = block_size * local_kv_heads;
         if matches!(self, Self::K8V4) {
             rows * (head_dim / 64) * 2
+        } else if matches!(self, Self::Nvfp4Planar) {
+            rows * head_dim.div_ceil(16)
         } else if self.has_scales() {
             rows * 4
         } else {
@@ -136,6 +150,8 @@ impl KvCodecKind {
         let rows = block_size * local_kv_heads;
         if matches!(self, Self::K8V4) {
             rows * (head_dim / 16)
+        } else if matches!(self, Self::Nvfp4Planar) {
+            rows * head_dim.div_ceil(16)
         } else if self.has_scales() {
             rows * 4
         } else {
@@ -392,6 +408,15 @@ mod tests {
         assert!(KvCodecKind::Fp8E4m3.has_scales());
         assert_eq!(KvCodecKind::Nvfp4Planar.bytes_per_elem_x2(), 1);
         assert!(KvCodecKind::Nvfp4Planar.has_scales());
+        assert_eq!(KvCodecKind::Fp16.scale_bytes_per_token_head(256), 0);
+        assert_eq!(
+            KvCodecKind::Int8PerTokenHead.scale_bytes_per_token_head(256),
+            4
+        );
+        assert_eq!(KvCodecKind::Fp8E4m3.scale_bytes_per_token_head(256), 4);
+        assert_eq!(KvCodecKind::Nvfp4Planar.scale_bytes_per_token_head(256), 16);
+        assert_eq!(KvCodecKind::Nvfp4Planar.scale_bytes_per_token_head(128), 8);
+        assert_eq!(KvCodecKind::Tq4Nc.scale_bytes_per_token_head(256), 4);
         assert_eq!(
             KvCodecKind::parse_str("tq4_nc").unwrap(),
             KvCodecKind::Tq4Nc
@@ -415,6 +440,34 @@ mod tests {
             OnecatKvCodec::ONECAT_KV_NVFP4_PLANAR
         );
         assert_eq!(KvCodecKind::K8V4.to_ffi(), OnecatKvCodec::ONECAT_KV_K8V4);
+    }
+
+    #[test]
+    fn nvfp4_planar_kv_scale_plane_geometry() {
+        for (head_dim, scale_plane) in [(128usize, 128usize), (256, 256)] {
+            let data = 16 * head_dim / 2;
+            assert_eq!(
+                KvCodecKind::Nvfp4Planar.k_data_bytes_per_block(16, 1, head_dim),
+                data
+            );
+            assert_eq!(
+                KvCodecKind::Nvfp4Planar.v_data_bytes_per_block(16, 1, head_dim),
+                data
+            );
+            assert_eq!(
+                KvCodecKind::Nvfp4Planar.k_scale_bytes_per_block(16, 1, head_dim),
+                scale_plane
+            );
+            assert_eq!(
+                KvCodecKind::Nvfp4Planar.v_scale_bytes_per_block(16, 1, head_dim),
+                scale_plane
+            );
+            assert_eq!(
+                KvCodecKind::Nvfp4Planar.bytes_per_block(16, 1, head_dim),
+                2 * data + 2 * scale_plane
+            );
+        }
+        assert_eq!(KvCodecKind::Nvfp4Planar.bytes_per_block(16, 1, 256), 4608);
     }
 
     #[test]

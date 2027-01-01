@@ -403,11 +403,11 @@ fn compute_qwen4_kv_block_bytes(
     let block_size = config.block_size as u64;
     let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
     let data_per_kv = (block_size * local_kv_heads * head_dim * kv_bpe_x2) / 2;
-    let scale_per_kv = if config.kv_codec.has_scales() {
-        block_size * local_kv_heads * 4
-    } else {
-        0
-    };
+    let scale_per_kv = block_size
+        * local_kv_heads
+        * config
+            .kv_codec
+            .scale_bytes_per_token_head(model_cfg.head_dim) as u64;
     let dcp_div = dcp_size.max(1) as u64;
     let main_bytes = (qsa_layers * 2 * (data_per_kv + scale_per_kv)) / dcp_div;
     let qsa_idx_bytes = qsa_index.map_or(0, |mode| {
@@ -423,11 +423,7 @@ fn compute_qwen4_kv_block_bytes(
         let df_local_kv = (df_kv_total / config.tp_size().max(1)).max(1) as u64;
         let df_data =
             (block_size * df_local_kv * (df_hd as u64) * df_codec.bytes_per_elem_x2() as u64) / 2;
-        let df_scale = if df_codec.has_scales() {
-            block_size * df_local_kv * 4
-        } else {
-            0
-        };
+        let df_scale = block_size * df_local_kv * df_codec.scale_bytes_per_token_head(df_hd) as u64;
         let df_b = (df_layers as u64) * 2 * (df_data + df_scale);
         (df_b, df_b)
     } else if mtp_kv_layers > 0 {

@@ -27,7 +27,10 @@ pub(super) fn df_kv_buffer_layout(
             / 2;
     if kv_codec.has_scales() {
         let scale_offset = data_bytes.next_multiple_of(256);
-        let scale_bytes = total_kv_blocks * block_size * df_local_kv * std::mem::size_of::<f32>();
+        let scale_bytes = total_kv_blocks
+            * block_size
+            * df_local_kv
+            * kv_codec.scale_bytes_per_token_head(df_head_dim);
         (scale_offset + scale_bytes, scale_offset, scale_bytes)
     } else {
         (data_bytes, 0, 0)
@@ -117,11 +120,8 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
     let dcp_div = a.dcp_size.max(1);
     let main_kv_data_per_block =
         (a.block_size * a.local_kv_heads * a.head_dim * a.kv_codec.bytes_per_elem_x2()) / 2;
-    let main_kv_scale_per_block = if a.kv_codec.has_scales() {
-        a.block_size * a.local_kv_heads * std::mem::size_of::<f32>()
-    } else {
-        0
-    };
+    let main_kv_scale_per_block =
+        a.block_size * a.local_kv_heads * a.kv_codec.scale_bytes_per_token_head(a.head_dim);
     let main_kv_per_block =
         (a.num_kv_layers * 2 * (main_kv_data_per_block + main_kv_scale_per_block)) / dcp_div;
     let idx_per_block = if a.has_qsa_indexer {

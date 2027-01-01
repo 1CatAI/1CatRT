@@ -668,7 +668,11 @@ impl GlmLoopRank {
             regions.push(region(&sh.k_caches[d], 0, data_bpb));
             regions.push(region(&sh.v_caches[d], 0, data_bpb));
             if sh.host.kv_codec.has_scales() {
-                let scale_bpb = bs * sh.local_kv_heads as usize * 4;
+                let scale_bpb = bs
+                    * sh.local_kv_heads as usize
+                    * sh.host
+                        .kv_codec
+                        .scale_bytes_per_token_head(sh.head_dim as usize);
                 regions.push(region(&sh.k_caches[d], sh.df_scale_off, scale_bpb));
                 regions.push(region(&sh.v_caches[d], sh.df_scale_off, scale_bpb));
             }

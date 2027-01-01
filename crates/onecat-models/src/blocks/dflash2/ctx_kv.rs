@@ -337,11 +337,7 @@ pub fn dflash2_paged_kv_block_strides(
     kv_codec: onecat_plan::KvCodecKind,
 ) -> (usize, usize) {
     let data = (block_size * local_kv_heads * head_dim * kv_codec.bytes_per_elem_x2()) / 2;
-    let scale = if kv_codec.has_scales() {
-        block_size * local_kv_heads * std::mem::size_of::<f32>()
-    } else {
-        0
-    };
+    let scale = block_size * local_kv_heads * kv_codec.scale_bytes_per_token_head(head_dim);
     (data, scale)
 }
 
