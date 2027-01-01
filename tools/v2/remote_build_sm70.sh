@@ -54,19 +54,21 @@ rsync -az LICENSE NOTICE LICENSES rust-toolchain.toml "${host}:${REMOTE_SRC}/"
 echo "=== 2. Building lib1cat_sm70.so + CTests + Audit Gates + Rust onecat on $host ==="
 ssh "$host" bash -s -- \
   "$REMOTE_SRC" "$REMOTE_BUILD" "$REMOTE_BIN" \
-  "$REMOTE_RUSTUP_HOME" "$REMOTE_CARGO_HOME" "$CUDA_BIN" <<'EOS'
+  "${REMOTE_RUSTUP_HOME:--}" "${REMOTE_CARGO_HOME:--}" "$CUDA_BIN" <<'EOS'
 set -euo pipefail
 
 SRC="$1"
 BUILD="$2"
 BIN_OUT="$3"
-if [[ -n "$4" ]]; then
+# ssh drops empty argv words, shifting positions: empties arrive as the "-"
+# sentinel so $4/$5/$6 stay aligned.
+if [[ "${4:-}" != "-" ]]; then
   export RUSTUP_HOME="$4"
 fi
-if [[ -n "$5" ]]; then
+if [[ "${5:-}" != "-" ]]; then
   export CARGO_HOME="$5"
 fi
-CUDA_BIN="$6"
+CUDA_BIN="${6:-/usr/local/cuda/bin}"
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:${CUDA_BIN}:$PATH"
 
 mkdir -p "$BUILD/cpp" "$BUILD/cargo-target"
