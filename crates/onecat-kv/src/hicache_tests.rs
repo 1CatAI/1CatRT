@@ -49,6 +49,7 @@ fn l2_hicache_o1_lru_eviction_slot_reuse_and_metrics() {
     assert_eq!(
         pf,
         HiCachePrefetchOp {
+            disk: None,
             block_hash: 0x101,
             l2_slot_id: 0,
             dst_l1_block_id: 4,

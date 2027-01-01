@@ -404,6 +404,7 @@ pub(super) fn apply_wake_reports(
         )
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
         .with_drafter(sched_cfg.model_family, r0.accel.as_ref(), split_saves)
+        .with_prefix_disk(r0.prefix_disk.clone())
         .with_decode_frontier_checkpoints(decode_frontier)
         .with_captured_spec_ks(captured_spec_ks);
 }

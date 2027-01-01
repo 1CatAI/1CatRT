@@ -411,36 +411,6 @@ impl ContinuousScheduler {
         )
     }
 
-    pub(super) fn peek_matched_prefix_blocks(&self, resident: &[u64]) -> usize {
-        if resident.is_empty() {
-            return 0;
-        }
-        if let Some(ref hc) = self.hybrid_cache {
-            let l2_st = self.l2_state_cache.as_ref();
-            for m in (1..=resident.len()).rev() {
-                let h = resident[m - 1];
-                if hc.contains(h) || l2_st.is_some_and(|st| st.contains(h)) {
-                    return m;
-                }
-            }
-            0
-        } else {
-            resident.len()
-        }
-    }
-
-    /// The longest prefix that reaches into HiCache and has its state on the host as well:
-    /// `(blocks, hash)`. The state left the GPU either with its KV block (attached to the HiCache
-    /// entry) or before it (`L2StateCache`).
-    fn host_state_boundary(&self, m: &PrefixL2Match) -> Option<(usize, u64)> {
-        let l2 = self.kv_pool.hicache()?;
-        let states = self.l2_state_cache.as_ref();
-        (m.l1_blocks + 1..=m.total_blocks())
-            .rev()
-            .map(|blocks| (blocks, m.hashes[blocks - 1]))
-            .find(|&(_, h)| l2.has_gdn_snapshot(h) || states.is_some_and(|st| st.contains(h)))
-    }
-
     /// Returns `(l1_reusable, l2_reusable, total_kv_match)` for SGLang LPM sorting:
     /// L1 GPU hits strictly outrank L2 warm hits, and L2 warm hits strictly outrank cold prompts.
     fn waiting_lpm_score(&self, req: &GenerateRequest) -> (usize, usize, usize) {
@@ -752,12 +722,13 @@ impl ContinuousScheduler {
 
     /// Registers a newly admitted sequence in `PagedKvPool` (with L1 + L2 HiCache restore) and
     /// for hybrid/SWA models pins/restores the longest synchronized state boundary checkpoint.
-    pub(super) fn register_admitted_prefix(
+    pub(super) fn register_prefix_mode(
         &mut self,
         seq_id: u64,
         prompt_tokens: &[i32],
         images: &[VisionImageInput],
         tenant: u64,
+        allow_disk: bool,
     ) -> Result<AdmittedPrefixPlan> {
         self.prefix_cache_lookups += 1;
         self.prefix_cache_total_prompt_tokens += prompt_tokens.len() as u64;
@@ -790,6 +761,19 @@ impl ContinuousScheduler {
             };
 
             let l2_gdn_hit = self.host_state_boundary(&l2_peek);
+            if allow_disk
+                && tenant == 0
+                && images.is_empty()
+                && let Some(hit) = self.try_disk_prefix(
+                    seq_id,
+                    prompt_tokens,
+                    l2_peek.l1_blocks,
+                    l2_gdn_hit,
+                    &split_boundaries,
+                )?
+            {
+                return Ok(hit);
+            }
             let mut l2_attempted = false;
             if let Some((l2_total_blocks, boundary_hash)) = l2_gdn_hit {
                 // Which tier holds the state: HiCache restores it with the KV blocks, the state
@@ -1442,3 +1426,6 @@ mod tests;
 #[cfg(test)]
 #[path = "turn_boundary_checkpoint_tests.rs"]
 mod turn_boundary_tests;
+
+#[path = "prefix_disk.rs"]
+mod disk;

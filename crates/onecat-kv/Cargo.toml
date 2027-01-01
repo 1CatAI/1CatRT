@@ -7,3 +7,4 @@ license-file.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+ring = "=0.17.14"

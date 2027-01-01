@@ -778,3 +778,6 @@ fn adapter_slot_reuse_does_not_reuse_a_previous_generations_kv() {
         );
     }
 }
+
+#[path = "prefix_disk_tests.rs"]
+mod disk_tests;

@@ -166,6 +166,22 @@ impl KvCodecKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PrefixDiskMedium {
+    #[default]
+    Ssd,
+    Optane,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrefixDiskConfig {
+    pub directory: PathBuf,
+    pub revision: String,
+    #[serde(default)]
+    pub medium: PrefixDiskMedium,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -173,6 +189,8 @@ fn default_true() -> bool {
 /// Strongly-typed 1Cat 2.0 Engine Configuration (25 fields; strictly <= 25).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
+    #[serde(default)]
+    pub prefix_disk: Option<PrefixDiskConfig>,
     pub model_path: PathBuf,
     pub pack_dir: PathBuf,
     pub served_name: Option<String>,
@@ -209,6 +227,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            prefix_disk: None,
             model_path: PathBuf::new(),
             pack_dir: PathBuf::new(),
             served_name: None,

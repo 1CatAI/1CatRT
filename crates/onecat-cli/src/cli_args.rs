@@ -77,6 +77,8 @@ pub(crate) struct SchedulerCliArgs {
     /// L3 NVMe KV cache capacity in GiB (`0.0` disables L3 NVMe tiering).
     #[arg(long, default_value_t = 0.0)]
     pub(crate) l3_nvme_gb: f32,
+    #[command(flatten)]
+    pub(crate) prefix_disk_args: prefix_disk::DiskArgs,
     /// Disable fast intra-node cross-DP KV migration when running lockstep DP > 1.
     #[arg(long)]
     pub(crate) no_dp_kv_migrate: bool,
@@ -789,3 +791,6 @@ mod stage_tests;
 #[cfg(test)]
 #[path = "cli_args_tests.rs"]
 mod tests;
+
+#[path = "cli_prefix_disk.rs"]
+mod prefix_disk;

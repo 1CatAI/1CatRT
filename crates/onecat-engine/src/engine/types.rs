@@ -57,6 +57,7 @@ pub struct WakeReport {
 
 #[derive(Debug, Clone, Default)]
 pub struct EngineStats {
+    pub disk: onecat_kv::disk_tier::DiskMetrics,
     pub ready_secs: f64,
     pub running_reqs: usize,
     pub waiting_reqs: usize,
@@ -424,6 +425,7 @@ pub(crate) enum ControlCmd {
 }
 
 pub(super) struct RankInitReport {
+    pub(super) prefix_disk: Option<Arc<onecat_kv::disk_tier::DiskTier>>,
     pub(super) accel: Option<onecat_plan::AccelerationProfile>,
     pub(super) rank: usize,
     pub(super) timings: LoadTimings,
@@ -789,6 +791,9 @@ pub(super) fn update_stats(
     st.prefix_state_tiers = scheduler.hybrid_cache_tier_metrics();
     st.prefix_state_l2 = scheduler.l2_state_metrics();
     st.prefix_unit_eviction = scheduler.unit_eviction_stats();
+    if let Some(disk) = scheduler.disk_io() {
+        st.disk = disk;
+    }
     let hm = scheduler.hicache_metrics();
     st.hicache_l2_blocks = hm.l2_blocks_stored;
     st.hicache_l2_bytes = hm.l2_bytes_used;

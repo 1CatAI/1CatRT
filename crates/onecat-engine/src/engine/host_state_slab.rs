@@ -12,16 +12,20 @@
 // stopped generation on all four GPUs for about half a second (Muse-Glimmer TP4, 4 slots a chunk).
 
 use anyhow::{Context, Result, bail};
-use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
+use onecat_kv::{
+    StateL2DemoteOp, StateL2PromoteOp,
+    disk_tier::{CaptureCohort, DiskTier},
+    file_prefix_store::Payload,
+};
 use onecat_models::ModelRunner;
 use onecat_models::blocks::PagedKvArena;
 use onecat_ops::host::{reset_thread_numa_policy, set_thread_numa_interleave};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Event, HostMutPtr, HostPtr, OnecatStream, PinnedBuf, Session, Stream};
 use onecat_plan::{ModelConfig, PrefixStateBudget, SM70ExecutionPlan};
-use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::{Arc, Barrier};
 use tracing::{info, warn};
 
 const TARGET_CHUNK_BYTES: usize = 128 * 1024 * 1024;
@@ -204,6 +208,9 @@ pub(crate) struct HostStateSlab {
     ahead_done_ev: Event,
     /// Copies of [`Self::start_demotes_ahead`] that no pass has waited for yet.
     ahead_running: bool,
+    // Opt-in asynchronous disk snapshot metadata; never retain host pointers.
+    disk_pending: Option<(usize, Arc<DiskTier>, Vec<StateL2DemoteOp>)>,
+    disk_capture_epoch: u64,
 }
 
 impl HostStateSlab {
@@ -282,6 +289,8 @@ impl HostStateSlab {
             dma_done_ev,
             ahead_done_ev,
             ahead_running: false,
+            disk_pending: None,
+            disk_capture_epoch: 0,
         }))
     }
 
@@ -367,6 +376,8 @@ impl HostStateSlab {
             dma_done_ev,
             ahead_done_ev,
             ahead_running: false,
+            disk_pending: None,
+            disk_capture_epoch: 0,
         }))
     }
 
@@ -453,6 +464,45 @@ impl HostStateSlab {
         Ok(())
     }
 
+    /// Capture independent state demotions, not just later KV-attached snapshots.
+    pub(super) fn queue_disk_demotes(
+        &mut self,
+        rank: usize,
+        tier: Arc<DiskTier>,
+        ops: &[StateL2DemoteOp],
+    ) {
+        debug_assert!(self.disk_pending.is_none());
+        self.disk_capture_epoch = self.disk_capture_epoch.wrapping_add(1);
+        self.disk_pending = Some((rank, tier, ops.to_vec()));
+    }
+    fn flush_disk_demotes(&mut self) -> Result<()> {
+        let Some((rank, tier, ops)) = self.disk_pending.take() else {
+            return Ok(());
+        };
+        // Preserve ahead overlap, synchronize already submitted D2H only at join/reuse.
+        self.sync_stream()?;
+        let cohort = CaptureCohort::StateDemotion(self.disk_capture_epoch);
+        let mut owners = std::collections::HashMap::new();
+        for op in &ops {
+            owners.insert(op.l2_state_slot, op.block_hash);
+        }
+        let mut ordered: Vec<_> = owners.into_iter().collect();
+        ordered.sort_by_cached_key(|&(_, hash)| tier.capture_priority(hash));
+        for (slot, hash) in ordered {
+            let chunk = self.chunks[slot / self.slots_per_chunk]
+                .as_ref()
+                .context("completed state demotion lacks its host chunk")?;
+            let off = (slot % self.slots_per_chunk) * self.slot_bytes;
+            tier.capture_at(
+                rank,
+                hash,
+                Payload::Boundary,
+                &chunk.as_slice()[off..off + self.slot_bytes],
+                cohort,
+            );
+        }
+        Ok(())
+    }
     /// Executes L1 -> L2 state demotions on `dma_stream` BEFORE `tail_saves`, promotes, or
     /// `save_gdn_states` can overwrite the recycled L1 slot (zero WAR hazard).
     pub(crate) fn execute_demotes(
@@ -461,6 +511,7 @@ impl HostStateSlab {
         ops: &[StateL2DemoteOp],
         compute_stream: OnecatStream,
     ) -> Result<()> {
+        self.flush_disk_demotes()?;
         if ops.is_empty() {
             return Ok(());
         }
@@ -483,6 +534,7 @@ impl HostStateSlab {
         ops: &[StateL2DemoteOp],
         compute_stream: OnecatStream,
     ) -> Result<()> {
+        self.flush_disk_demotes()?;
         let dma_raw = self.dma_stream.raw();
         ops_mem::event_record(&self.compute_ready_ev, compute_stream)?;
         ops_mem::stream_wait_event(dma_raw, &self.compute_ready_ev)?;
@@ -502,6 +554,7 @@ impl HostStateSlab {
 
     /// Lets `compute_stream` wait until the slots of [`Self::start_demotes_ahead`] may be written.
     pub(super) fn join_ahead(&mut self, compute_stream: OnecatStream) -> Result<()> {
+        self.flush_disk_demotes()?;
         if std::mem::take(&mut self.ahead_running) {
             PagedKvArena::wait_dma_event(compute_stream, &self.ahead_done_ev)?;
         }
@@ -511,6 +564,7 @@ impl HostStateSlab {
     /// Waits on the host for the copies of [`Self::start_demotes_ahead`]: for work that no
     /// [`Self::join_ahead`] stands before, a chunk of the prefill lane or an embedding pass.
     pub(super) fn finish_ahead(&mut self) -> Result<()> {
+        self.flush_disk_demotes()?;
         if std::mem::take(&mut self.ahead_running) {
             self.dma_stream.sync()?;
         }
@@ -598,6 +652,7 @@ impl HostStateSlab {
 
 impl Drop for HostStateSlab {
     fn drop(&mut self) {
+        let _ = self.flush_disk_demotes();
         let _ = self.dma_stream.sync();
     }
 }

@@ -33,8 +33,10 @@ pub struct HiCacheEvictOp {
 }
 
 /// DMA transfer plan for restoring one warm L2 CPU KV block (+ optional GDN snapshot) into L1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HiCachePrefetchOp {
+    /// Verified, immutable bytes owned through dispatch and DMA; never an L2 slot.
+    pub disk: Option<std::sync::Arc<crate::disk_tier::VerifiedBlock>>,
     pub block_hash: u64,
     pub l2_slot_id: usize,
     pub dst_l1_block_id: usize,
@@ -538,6 +540,7 @@ impl L2HostHiCache {
         self.lru_queue.push_back((block_hash, gen_id));
         self.maybe_compact_lru();
         Some(HiCachePrefetchOp {
+            disk: None,
             block_hash,
             l2_slot_id,
             dst_l1_block_id,
@@ -549,6 +552,9 @@ impl L2HostHiCache {
     /// carrying `ops` has executed.
     pub fn unpin_prefetch_ops(&mut self, ops: &[HiCachePrefetchOp]) {
         for op in ops {
+            if op.disk.is_some() {
+                continue;
+            }
             if let Some(entry) = self.entries.get_mut(&op.block_hash) {
                 entry.in_flight_pins = entry.in_flight_pins.saturating_sub(1);
             }

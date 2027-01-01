@@ -272,6 +272,7 @@ impl Drop for NumaInterleaveGuard {
 /// Process-wide registry deduplicating identical L2 HiCache KV host slabs across TP ranks
 /// within the same `kv_replica_group` (e.g. TP4 with 1 KV head at `dcp_size == 1`).
 pub(super) struct SharedHostKvRegistry {
+    pub(super) disk: Mutex<Option<Arc<onecat_kv::disk_tier::DiskTier>>>,
     // Common hot blocks, overflow support, and the shared limit for state spill buffers.
     hot_pool: Mutex<(usize, bool, usize)>,
     groups: Mutex<HashMap<usize, Arc<PinnedBuf<u8>>>>,
@@ -280,6 +281,7 @@ pub(super) struct SharedHostKvRegistry {
 impl SharedHostKvRegistry {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
+            disk: Mutex::default(),
             hot_pool: Mutex::new((usize::MAX, true, usize::MAX)),
             groups: Mutex::default(),
         })
@@ -384,6 +386,9 @@ impl HostSlotBuf {
 
 /// Per-rank pinned CPU host slab & dedicated async DMA stream for batched `page_first` L2 HiCache.
 pub(super) struct RankHiCacheHost {
+    disk_stage: Option<PinnedBuf<u8>>,
+    disk_capture_epoch: u64,
+    pub(super) disk: Option<(usize, Arc<onecat_kv::disk_tier::DiskTier>)>,
     pub(super) budget_bytes: usize,
     kv_slab: Arc<PinnedBuf<u8>>,
     kv_block_bytes: usize,
@@ -485,6 +490,9 @@ impl RankHiCacheHost {
             "allocated unified L2 pinned CPU host HiCache slab (batched page_first DMA)"
         );
         Ok(Some(Self {
+            disk: None,
+            disk_stage: None,
+            disk_capture_epoch: 0,
             budget_bytes: kv_slab_bytes,
             kv_slab,
             kv_block_bytes,
@@ -642,9 +650,15 @@ impl RankHiCacheHost {
             }
         }
 
+        // Snapshot immutable host bytes after the D2H completion, never pointers to
+        // recycled slots. Only non-replicated, per-rank layouts are enabled.
+        self.capture_disk_evicts(evict_ops)?;
         // 3. Batch all L2 -> L1 KV prefetches into ONE coalesced H2D + GPU `page_first` scatter.
         let mut kv_prefetch_batch: Vec<(HostPtr, usize)> = Vec::with_capacity(prefetch_ops.len());
         for op in prefetch_ops {
+            if op.disk.is_some() {
+                continue;
+            }
             if op.l2_slot_id >= self.max_slots {
                 bail!(
                     "HiCache prefetch l2_slot_id {} >= max_slots {}",
@@ -671,6 +685,9 @@ impl RankHiCacheHost {
             if let Some(dst_gdn_slot) = op.dst_gdn_snapshot_slot
                 && self.gdn_slot_bytes > 0
             {
+                if op.disk.is_some() {
+                    continue;
+                }
                 let buf = self.gdn_bufs.get(&op.l2_slot_id).ok_or_else(|| {
                     anyhow::anyhow!(
                         "HiCache prefetch missing host GDN snapshot for l2_slot_id {}",
@@ -686,6 +703,7 @@ impl RankHiCacheHost {
             }
         }
 
+        self.restore_disk(runner, prefetch_ops)?;
         // If a shared replica slab received D2H evictions on the leader, ensure they complete
         // before returning past the TP barrier so follower ranks observe finished pages on future
         // prefetch steps without race conditions.
@@ -742,3 +760,6 @@ mod tests {
         assert_eq!(hicache_limits(budget, 0, 1, false), (budget, 0));
     }
 }
+
+#[path = "host_kv_disk.rs"]
+mod disk;
