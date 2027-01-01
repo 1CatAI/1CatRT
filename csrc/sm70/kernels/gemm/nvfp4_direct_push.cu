@@ -1040,7 +1040,7 @@ extern "C" OnecatStatus onecat_nvfp4_gemm_qkvz_ba_m8(
     return ONECAT_OK;
   }
   const int32_t n_tiles = n_qkvz >> 5;
-  if (m > 8 || n_qkvz <= 0 || n_ba <= 0 || (n_qkvz % 32) != 0 ||
+  if (m > 16 || n_qkvz <= 0 || n_ba <= 0 || (n_qkvz % 32) != 0 ||
       (k % 256) != 0 || n_tiles < 80 ||
       ((reinterpret_cast<uintptr_t>(a_fp16) & 15u) != 0u) ||
       ((reinterpret_cast<uintptr_t>(ba_fp16_weight) & 15u) != 0u)) {
@@ -1053,17 +1053,21 @@ extern "C" OnecatStatus onecat_nvfp4_gemm_qkvz_ba_m8(
                                       "onecat_nvfp4_gemm_qkvz_ba_m8");
   }
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  auto launch_qkvz_ba = [&]<int BaColsPerCta>() {
+  auto launch_qkvz_ba = [&]<int BaColsPerCta>(int32_t mo, int32_t mc) {
     const int32_t ba_ctas = (n_ba + BaColsPerCta - 1) / BaColsPerCta;
     const dim3 grid(static_cast<unsigned>(n_tiles + ba_ctas), 1u);
+    // M<=16 chunk loop (mirrors fp16_multi5 wrapper): ride the fused m8 kernel in
+    // 8-row chunks so conc2 MTP verify (M=10) stays on the fast path.
+    const half* a_rows = static_cast<const half*>(a_fp16) + static_cast<size_t>(mo) * k;
+    half* out_qkvz_rows = static_cast<half*>(out_qkvz) + static_cast<size_t>(mo) * n_qkvz;
+    half* out_ba_rows = static_cast<half*>(out_ba) + static_cast<size_t>(mo) * n_ba;
     if (k == 5120) {
       nvfp4_qpn2_qkvz_ba_m8_sm70_kernel<5120, BaColsPerCta>
           <<<grid, 512, 0, cu_stream>>>(
               static_cast<const uint8_t*>(qkvz_codes),
               static_cast<const uint8_t*>(qkvz_scales),
               static_cast<const half*>(ba_fp16_weight),
-              static_cast<const half*>(a_fp16), static_cast<half*>(out_qkvz),
-              static_cast<half*>(out_ba), n_qkvz, n_ba, k, m,
+              a_rows, out_qkvz_rows, out_ba_rows, n_qkvz, n_ba, k, mc,
               qkvz_global_scale);
     } else {
       nvfp4_qpn2_qkvz_ba_m8_sm70_kernel<0, BaColsPerCta>
@@ -1071,17 +1075,19 @@ extern "C" OnecatStatus onecat_nvfp4_gemm_qkvz_ba_m8(
               static_cast<const uint8_t*>(qkvz_codes),
               static_cast<const uint8_t*>(qkvz_scales),
               static_cast<const half*>(ba_fp16_weight),
-              static_cast<const half*>(a_fp16), static_cast<half*>(out_qkvz),
-              static_cast<half*>(out_ba), n_qkvz, n_ba, k, m,
+              a_rows, out_qkvz_rows, out_ba_rows, n_qkvz, n_ba, k, mc,
               qkvz_global_scale);
     }
   };
-  if (n_ba <= 32 && (n_tiles + n_ba) <= 160) {
-    launch_qkvz_ba.template operator()<1>();
-  } else if ((n_tiles + ((n_ba + 1) >> 1)) <= 160) {
-    launch_qkvz_ba.template operator()<2>();
-  } else {
-    launch_qkvz_ba.template operator()<8>();
+  for (int32_t mo = 0; mo < m; mo += 8) {
+    const int32_t mc = (m - mo) < 8 ? (m - mo) : 8;
+    if (n_ba <= 32 && (n_tiles + n_ba) <= 160) {
+      launch_qkvz_ba.template operator()<1>(mo, mc);
+    } else if ((n_tiles + ((n_ba + 1) >> 1)) <= 160) {
+      launch_qkvz_ba.template operator()<2>(mo, mc);
+    } else {
+      launch_qkvz_ba.template operator()<8>(mo, mc);
+    }
   }
   return check_kernel_launch("nvfp4_qpn2_qkvz_ba_m8_sm70_kernel");
 }
