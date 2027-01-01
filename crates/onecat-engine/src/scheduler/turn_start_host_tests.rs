@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+// Chats that go on for long against the states of other chats in the host tier.
+
+use onecat_kv::CheckpointTier;
+
+use super::tests::{BLOCK, Chat, Client, EOS, run_turn, scheduler, text};
+use crate::request::TurnStart;
+use crate::scheduler::ContinuousScheduler;
+
+/// A chat whose every prompt is the one before, the answer to it and a new message, as an agent's.
+struct Talk {
+    seed: usize,
+    turn: usize,
+    answer: usize,
+    message: usize,
+    history: Vec<i32>,
+}
+
+impl Talk {
+    fn new(seed: usize, answer: usize, message: usize) -> Self {
+        Self {
+            seed,
+            turn: 0,
+            answer,
+            message,
+            history: text(seed, 3000 + 16 * seed),
+        }
+    }
+
+    /// Sends the next prompt. Returns whether all of it was found but for the last answer and the new
+    /// message.
+    fn send(&mut self, sched: &mut ContinuousScheduler, id: &mut u64, told: bool) -> bool {
+        let start = self.history.len();
+        self.turn += 1;
+        let part = self.seed * 1000 + self.turn * 10;
+        if self.turn > 1 {
+            self.history.extend(text(part, self.message));
+        }
+        let turn = TurnStart {
+            tokens: start,
+            after_answer: true,
+        };
+        let prompt = self.history.clone();
+        let cached = run_turn(sched, id, &prompt, (told && self.turn > 1).then_some(turn));
+        self.history.extend(text(part + 5, self.answer));
+        self.history.push(EOS);
+        cached + self.answer + self.message + 2 * BLOCK > prompt.len()
+    }
+}
+
+/// States that claim to be needed, on the GPU and in the host tier.
+fn needed(sched: &ContinuousScheduler) -> usize {
+    let gpu = sched.hybrid_cache.as_ref().unwrap().entries();
+    let host = sched.l2_state_cache.as_ref().unwrap();
+    let gpu = gpu.filter(|e| e.tier != CheckpointTier::Superseded).count();
+    gpu + host
+        .entries()
+        .filter(|e| !e.outdated && !e.mirrored_in_l1)
+        .count()
+}
+
+/// Ten chats say something, an eleventh goes on for forty turns, then the ten come back. There is
+/// room for 24 states: two a chat, as long as a chat has not shown how it repeats its history.
+fn come_back(told: bool, answer: usize, message: usize) -> Vec<bool> {
+    let (mut sched, mut id) = (scheduler(4).with_l2_state_cache(20), 0);
+    let mut chats: Vec<Talk> = (1..=10).map(|c| Talk::new(c, answer, message)).collect();
+    for chat in &mut chats {
+        chat.send(&mut sched, &mut id, told);
+    }
+    let mut long = Talk::new(50, answer, message);
+    for turn in 1..=40 {
+        assert!(long.send(&mut sched, &mut id, told) || turn == 1);
+    }
+    let back = chats.iter_mut();
+    back.map(|chat| chat.send(&mut sched, &mut id, told))
+        .collect()
+}
+
+#[test]
+fn a_long_chat_does_not_push_the_others_out_of_the_host_tier() {
+    for told in [false, true] {
+        for (answer, message) in [(6, 130), (6, 30), (40, 500)] {
+            let found = come_back(told, answer, message);
+            assert!(
+                found.iter().all(|&f| f),
+                "told {told}, answers of {answer}, messages of {message}: {found:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_chat_that_repeats_its_history_needs_one_state_however_long_it_is() {
+    for (answer, message) in [(6, 130), (6, 30), (40, 500), (300, 600)] {
+        let (mut sched, mut id) = (scheduler(4).with_l2_state_cache(64), 0);
+        let mut chat = Talk::new(1, answer, message);
+        let mut count = Vec::new();
+        for _ in 0..30 {
+            chat.send(&mut sched, &mut id, true);
+            count.push(needed(&sched));
+        }
+        // The second turn can't know yet and saves the place where it began.
+        assert!(
+            count[3..].iter().all(|&n| n <= 2) && count[29] == count[3],
+            "answers of {answer}, messages of {message}: {count:?}"
+        );
+    }
+}
+
+#[test]
+fn a_chat_that_rewrites_its_messages_keeps_the_start_of_its_turn() {
+    let (mut sched, mut id) = (scheduler(4).with_l2_state_cache(64), 0);
+    let mut chat = Chat::new(1, 20_000);
+    let (mut again, mut count) = (Vec::new(), Vec::new());
+    for _ in 0..30 {
+        again.push(chat.ask(&mut sched, &mut id, Client::Wraps, 40, 700, true));
+        count.push(needed(&sched));
+    }
+    assert!(
+        again[3..].iter().all(|&n| n <= 700 + 500 + BLOCK),
+        "{again:?}"
+    );
+    // The start and the end of the open turn, and what the first turns left inside the history.
+    assert!(
+        count[3..].iter().all(|&n| n == count[3]) && count[3] <= 6,
+        "{count:?}"
+    );
+}
+
+/// Nearly as many chats as the two tiers have places, each three turns, and then each once more, the
+/// oldest first: no state of a turn that is over may stay in the way, and a chat has to be known still
+/// after hundreds of others.
+#[test]
+fn every_chat_that_fits_the_tiers_comes_back_to_its_end() {
+    let (mut sched, mut id) = (scheduler(8).with_l2_state_cache(1_000), 0);
+    let mut chats: Vec<Vec<i32>> = Vec::new();
+    for chat in 0..1_000 {
+        // With these lengths the message of the return begins where the last state lies.
+        let mut history = text(99, 93);
+        for turn in 0..3 {
+            let turn_start = TurnStart {
+                tokens: history.len(),
+                after_answer: turn > 0,
+            };
+            let part = 7000 + chat * 1000 + turn * 10;
+            history.extend(text(part, if turn == 0 { 308 } else { 97 }));
+            run_turn(&mut sched, &mut id, &history.clone(), Some(turn_start));
+            history.extend(text(part + 5, 7));
+            history.push(EOS);
+        }
+        chats.push(history);
+    }
+    let lost = chats.iter().enumerate().filter(|&(chat, history)| {
+        let mut prompt = history.clone();
+        prompt.extend(text(7777 + chat * 1000, 60));
+        let turn_start = TurnStart {
+            tokens: history.len(),
+            after_answer: true,
+        };
+        run_turn(&mut sched, &mut id, &prompt, Some(turn_start)) + 2 * BLOCK < history.len()
+    });
+    assert_eq!(lost.count(), 0);
+}
