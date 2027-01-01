@@ -413,6 +413,7 @@ pub async fn responses_handler(
         reasoning_effort.map(|e| !crate::chat_template::turns_thinking_off(e)),
         req.thinking_token_budget,
         None,
+        Some(model.as_str()),
     );
     let (enable_thinking, extra_kwargs) =
         crate::openai::openai_prompt::apply_default_kwargs_for_responses(

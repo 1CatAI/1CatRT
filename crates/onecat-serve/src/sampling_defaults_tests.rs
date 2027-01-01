@@ -317,19 +317,19 @@ fn openai_thinking_token_budget_deserializes_aliases_and_resolves_controls() {
         let req: ChatCompletionRequest = serde_json::from_str(&body).unwrap();
         assert_eq!(req.thinking_token_budget, Some(64), "field={field}");
         assert_eq!(
-            resolve_openai_thinking_controls(req.enable_thinking, req.thinking_token_budget, None),
+            resolve_openai_thinking_controls(req.enable_thinking, req.thinking_token_budget, None, None),
             (None, Some(64))
         );
     }
 
     // Zero budget without explicit enable_thinking disables thinking cleanly.
     assert_eq!(
-        resolve_openai_thinking_controls(None, Some(0), None),
+        resolve_openai_thinking_controls(None, Some(0), None, None),
         (Some(false), None)
     );
     // Explicit enable_thinking=false suppresses any budget.
     assert_eq!(
-        resolve_openai_thinking_controls(Some(false), Some(128), None),
+        resolve_openai_thinking_controls(Some(false), Some(128), None, None),
         (Some(false), None)
     );
     // Anthropic-style `thinking` object also works on OpenAI chat completions.
@@ -338,8 +338,21 @@ fn openai_thinking_token_budget_deserializes_aliases_and_resolves_controls() {
         budget_tokens: Some(48),
     };
     assert_eq!(
-        resolve_openai_thinking_controls(None, None, Some(&th)),
+        resolve_openai_thinking_controls(None, None, Some(&th), None),
         (Some(true), Some(48))
+    );
+    // Per-model default: Qwen3.5 gets a ceiling (degenerate 24–29k reasoning loops, A/B
+    // 1 ม.ค. 2027); other families keep thinking uncapped; explicit client budget wins.
+    assert_eq!(crate::thinking_budget::model_default_thinking_budget(Some("Qwen3.5-35B-A3B-NVFP4")), Some(16384));
+    assert_eq!(crate::thinking_budget::model_default_thinking_budget(Some("qwen4-35b-a3b-nvfp4")), None);
+    assert_eq!(crate::thinking_budget::model_default_thinking_budget(None), None);
+    assert_eq!(
+        resolve_openai_thinking_controls(None, None, None, Some("qwen3.5-35b-a3b-nvfp4")),
+        (None, Some(16384))
+    );
+    assert_eq!(
+        resolve_openai_thinking_controls(None, Some(512), None, Some("qwen3.5-x")),
+        (None, Some(512))
     );
     // `wrap_thinking_budget` forces close tag at the budget boundary and preserves spec verify.
     let wrapped = wrap_thinking_budget(None, Some(2), Some((9, "</think>")), None, true)
