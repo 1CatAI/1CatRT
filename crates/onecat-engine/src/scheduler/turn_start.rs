@@ -46,6 +46,8 @@ struct SeenTurn {
     after_answer: bool,
     /// Whether its prompt contains an earlier turn, which it stands for since.
     repeats: bool,
+    /// Where the first turn of its chat started, if that one was seen: other chats can start there.
+    chat_start: Option<Boundary>,
 }
 
 /// The end and the start of the open turn of the latest prompts, one entry per turn.
@@ -113,10 +115,8 @@ impl SeenTurns {
             t.turn_start.tokens == turn_start && contains(t.turn_start) && contains(t.end)
         });
         let shares_start = self.turns.iter().any(|t| {
-            !t.after_answer
-                && t.turn_start.tokens == turn_start
-                && contains(t.turn_start)
-                && !contains(t.end)
+            let start = t.chat_start.filter(|s| s.tokens == turn_start);
+            start.is_some_and(contains) && !contains(t.end)
         });
         Recognised {
             history,
@@ -149,6 +149,12 @@ impl SeenTurns {
         let mut replaced: Vec<usize> = seen.contained.clone();
         replaced.extend(seen.continues);
         replaced.sort_unstable();
+        let earlier = || replaced.iter().find_map(|&t| self.turns[t].chat_start);
+        let chat_start = if after_answer {
+            earlier()
+        } else {
+            Some(turn_start)
+        };
         for entry in replaced.into_iter().rev() {
             self.turns.remove(entry);
         }
@@ -161,6 +167,7 @@ impl SeenTurns {
             continued,
             after_answer,
             repeats,
+            chat_start,
         });
     }
 

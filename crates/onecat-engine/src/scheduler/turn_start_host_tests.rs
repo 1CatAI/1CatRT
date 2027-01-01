@@ -162,3 +162,35 @@ fn every_chat_that_fits_the_tiers_comes_back_to_its_end() {
     });
     assert_eq!(lost.count(), 0);
 }
+
+/// A user has two chats with one system prompt, and while neither goes on, others take more turns than
+/// there are places. A third chat still finds that prompt: the two that began there share its state.
+#[test]
+fn a_system_prompt_that_chats_share_outlives_their_turns() {
+    let (mut sched, mut id) = (scheduler(4).with_l2_state_cache(20), 0);
+    // A chat of some turns behind a system prompt. Returns what its first prompt found.
+    let mut chat = |system: usize, tokens: usize, seed: usize, turns: usize| {
+        let mut history = text(system, tokens);
+        let mut found = None;
+        for turn in 0..turns {
+            let turn_start = TurnStart {
+                tokens: history.len(),
+                after_answer: turn > 0,
+            };
+            let part = seed * 1000 + turn * 10;
+            history.extend(text(part, 300));
+            let cached = run_turn(&mut sched, &mut id, &history.clone(), Some(turn_start));
+            found.get_or_insert(cached);
+            history.extend(text(part + 5, 7));
+            history.push(EOS);
+        }
+        found
+    };
+    for own in 0..3 {
+        let found = chat(99, 2_000, 10 + own, 4);
+        assert_eq!(found, Some(if own == 0 { 0 } else { 2_000 }));
+        for other in 100 * (own + 1)..100 * (own + 1) + 8 {
+            chat(other, 500, other, 4);
+        }
+    }
+}
