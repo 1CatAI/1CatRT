@@ -78,6 +78,13 @@ OnecatStatus p2p_all_reduce_host_copy(OnecatComm comm, const void* send_buf,
 OnecatStatus p2p_all_reduce_peer_dma(OnecatComm comm, const void* send_buf,
                                      void* recv_buf, size_t count,
                                      OnecatDtype dtype, OnecatStream stream);
+OnecatStatus p2p_all_gather_host_copy(OnecatComm comm, const void* send_buf,
+                                      void* recv_buf, size_t slice_bytes,
+                                      OnecatStream stream);
+OnecatStatus p2p_pair_exchange_host_copy(OnecatComm comm, const void* send_buf,
+                                         void* recv_buf, void* self_dst,
+                                         size_t nbytes, int32_t peer_rank,
+                                         OnecatStream stream);
 
 // Pure-C++ host L3-cache AVX2/F16C reduction (pcie_host_reduce.cpp), bit-exact to rs_ag_order.cuh.
 // Writes the reduced stripe to `num_outputs` NUMA-local output buffers (1 on single-socket hosts,
@@ -96,6 +103,8 @@ OnecatStatus launch_pcie_host_rs_norm_ag_fp16(
     OnecatComm comm, void* hidden_inout, void* residual_inout,
     const void* norm_weight, float eps, bool gemma_style, int32_t num_tokens,
     int32_t hidden_size, OnecatStream stream);
+OnecatStatus launch_pcie_host_rs_hc_combine_rms_norm_fp16(
+    OnecatComm comm, const OnecatCommHcCombineDesc* desc, OnecatStream stream);
 void preload_comm_pcie_norm_module(int world_size);
 
 OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,

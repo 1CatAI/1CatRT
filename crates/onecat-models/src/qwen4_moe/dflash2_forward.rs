@@ -101,7 +101,8 @@ impl Qwen4MoeRank {
             kv_codec_kind,
         );
         let conv_side1_bytes = (s.conv_taps as usize) * (h as usize) * 2;
-        let can_fused_conv_prep = s.conv_taps == 2
+        let can_fused_conv_prep = num_tokens <= 16
+            && s.conv_taps == 2
             && s.conv_group_size == 16
             && (h % 128) == 0
             && (s.conv_num_groups % 4) == 0;

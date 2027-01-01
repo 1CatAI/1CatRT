@@ -321,6 +321,7 @@ struct CopyPath {
   bool failed[kMaxP2PRanks] = {};
   AgreeingBarrier barrier;
   ChunkSpinBarrier chunk_bar;
+  ChunkSpinBarrier pair_bar[kMaxP2PRanks];
 
   void release_rank(int32_t r) {
     for (int32_t st = 0; st < kMaxStreams; ++st) {

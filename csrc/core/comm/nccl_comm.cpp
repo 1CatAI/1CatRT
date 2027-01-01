@@ -820,6 +820,12 @@ OnecatStatus onecat_comm_all_reduce_rms_norm_fp16(
       gemma_style, num_tokens, hidden_size, stream);
 }
 
+OnecatStatus onecat_comm_all_reduce_hc_combine_rms_norm_fp16(
+    OnecatComm comm, const OnecatCommHcCombineDesc* desc, OnecatStream stream) {
+  return onecat::comm::launch_pcie_host_rs_hc_combine_rms_norm_fp16(
+      comm, desc, stream);
+}
+
 OnecatStatus onecat_comm_barrier(OnecatComm comm, OnecatStream stream) {
   if (!comm) {
     onecat::detail::set_last_error("onecat_comm_barrier: comm is NULL");

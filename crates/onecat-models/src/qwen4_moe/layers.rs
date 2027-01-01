@@ -76,7 +76,7 @@ impl Qwen4ExecView<'_> {
         let mtp_needs_hyper = sh.mtp.as_ref().is_some_and(|m| m.use_hc);
         let sp_hc_eligible = sh.use_hc
             && sh.tp_size == 4
-            && comm.is_some()
+            && comm.is_some_and(Comm::has_nvlink_p2p)
             && layer_start <= sp_start_layer
             && do_final_hc
             && tp4_sp_hc_dims_eligible(

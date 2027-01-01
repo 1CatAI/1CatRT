@@ -296,7 +296,7 @@ pub(super) fn qwen4_allow_skinny_single_pass_moe(
     num_tokens: i32,
     max_q_len: i32,
 ) -> bool {
-    allow_global_bss && max_q_len <= 8 && num_tokens > 0 && num_tokens <= 512
+    allow_global_bss && max_q_len <= 8 && num_tokens > 0 && num_tokens <= 128
 }
 
 /// Returns `true` when QPN8 INT8-quantized DFlash2 context KV projections (`m8_fc`,
@@ -714,13 +714,14 @@ mod tests {
         // Main Path decode/verify (`allow_global_bss == true`, `max_q_len <= 8`) keeps full 1..=512.
         assert!(!qwen4_allow_skinny_single_pass_moe(true, 0, 1));
         for q in [1, 4, 8] {
-            for m in [1, 4, 8, 9, 16, 17, 32, 64, 128, 256, 512] {
+            for m in [1, 4, 8, 9, 16, 17, 32, 64, 128] {
                 assert!(
                     qwen4_allow_skinny_single_pass_moe(true, m, q),
                     "Main Path decode/verify must allow skinny single-pass MoE at m={m}, q={q}"
                 );
             }
-            assert!(!qwen4_allow_skinny_single_pass_moe(true, 513, q));
+            assert!(!qwen4_allow_skinny_single_pass_moe(true, 129, q));
+            assert!(!qwen4_allow_skinny_single_pass_moe(true, 256, q));
         }
 
         // Prefill chunks (`max_q_len > 8`) on Main Path MUST use prefill MoE so 16/112/512

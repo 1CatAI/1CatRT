@@ -8,6 +8,7 @@
 
 #include "comm/nvlink_comm_common.cuh"
 #include "kernels/attention/paged_attn_core.cuh"
+#include "kernels/attention/dcp_prefill_sm75.cuh"
 #include "kernels/attention/tq4_nc_common.cuh"
 #include "kernels/common/sm75_mma.cuh"
 #include "runtime/internal.hpp"
@@ -1005,10 +1006,16 @@ extern "C" OnecatStatus onecat_attn_dcp_paged_lse(
     onecat::detail::set_last_error("onecat_attn_dcp_paged_lse: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dg(resolve_device(sess, stream));
+  const int target_dev = resolve_device(sess, stream);
+  onecat::detail::ScopedDevice dg(target_dev);
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "onecat_attn_dcp_paged_lse");
   }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  OnecatStatus hmma_st =
+      onecat::sm75::dcp_detail::try_launch_dcp_hmma_d256_sm75(desc, target_dev,
+                                                              cu_stream);
+  if (hmma_st != ONECAT_ERR_UNSUPPORTED) return hmma_st;
   const dim3 grid(static_cast<unsigned>(desc->num_tokens),
                   static_cast<unsigned>(desc->local_q_heads),
                   static_cast<unsigned>(desc->dcp_size));

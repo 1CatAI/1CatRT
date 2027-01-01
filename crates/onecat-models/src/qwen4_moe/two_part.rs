@@ -192,7 +192,8 @@ impl TwoPartStaging {
             self.prepared = None;
         }
         let sharded_index = shared.qsa_index.mode().is_sharded();
-        if !layout_allows_two_part(shared.use_hc, shared.tp_size, sharded_index, per_pass_kv) {
+        let sp_hc = shared.use_hc && shared.tp_size == 4 && comm.is_some_and(Comm::has_nvlink_p2p);
+        if !layout_allows_two_part(sp_hc, shared.tp_size, sharded_index, per_pass_kv) {
             return Ok(None);
         }
         let Some(plan) = self.meta.try_plan(

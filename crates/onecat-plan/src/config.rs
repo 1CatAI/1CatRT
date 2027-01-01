@@ -190,6 +190,20 @@ impl EngineConfig {
     }
 }
 
+/// Resolves `dcp_enabled` from model config JSON while honoring `ONECAT_DISABLE_DCP`
+/// (for PCIe host-mapped TP=4 setups preferring native non-DCP prefill + zero pair_exchange).
+pub(crate) fn resolve_dcp_enabled(text: &serde_json::Value, root: &serde_json::Value) -> bool {
+    let env_disabled = std::env::var("ONECAT_DISABLE_DCP")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    !env_disabled
+        && text
+            .get("dcp_enabled")
+            .or_else(|| root.get("dcp_enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

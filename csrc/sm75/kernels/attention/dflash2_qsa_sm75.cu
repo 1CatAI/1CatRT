@@ -731,11 +731,20 @@ OnecatStatus launch_qsa_sparse_common(OnecatSession sess,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
-  onecat::detail::ScopedDevice dg(resolve_device(sess, stream));
+  const int target_dev = resolve_device(sess, stream);
+  onecat::detail::ScopedDevice dg(target_dev);
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "onecat_qsa_sparse_attention");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  if (min_sparse_kv_len == 0 && desc->num_tokens >= 16 &&
+      desc->head_dim == 256 && desc->block_size == 16 &&
+      desc->topk_num_pages > 0 && desc->topk_num_pages <= 192) {
+    OnecatStatus u_st =
+        onecat::sm75::qsa_detail::launch_qsa_sparse_prefill_union_d256_sm75(
+            desc, q_gate, target_dev, cu_stream);
+    if (u_st != ONECAT_ERR_UNSUPPORTED) return u_st;
+  }
   OnecatStatus gqa_st =
       onecat::sm75::attn_detail::launch_qsa_sparse_decode_gqa_splitk_sm75(
           desc, q_gate, min_sparse_kv_len, cu_stream);

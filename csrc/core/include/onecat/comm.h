@@ -132,6 +132,27 @@ typedef struct OnecatCommRmsNormDesc {
 OnecatStatus onecat_comm_all_reduce_rms_norm_fp16(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);
 
+typedef struct OnecatCommHcCombineDesc {
+  const void* partial_in;   // [num_tokens, hidden_size] FP16 partial to all-reduce
+  const void* x_residual;   // [num_tokens, hc_count, hidden_size] FP16
+  const void* inj_logits;   // [num_tokens, hc_count] FP16
+  const void* norm_w;       // Optional [hc_count, hidden_size] or [hidden_size] FP16
+  const void* next_w_inj;   // Optional [hc_count, hc_count * hidden_size] FP16
+  void* out_hyper;          // [num_tokens, hc_count, hidden_size] FP16 (may alias x_residual)
+  void* out_normed;         // Optional [num_tokens, hc_count, hidden_size] FP16
+  void* out_next_inj;       // Optional [num_tokens, hc_count] FP16
+  int32_t num_tokens;
+  int32_t hc_count;
+  int32_t hidden_size;
+  float eps;
+  bool per_branch_weight;
+} OnecatCommHcCombineDesc;
+
+// Fused host-mapped PCIe RS+AG + HyperConnection Combine + RMSNorm (+ optional next_inj).
+// Returns ONECAT_ERR_UNSUPPORTED when topology/shape does not match so callers fall back cleanly.
+OnecatStatus onecat_comm_all_reduce_hc_combine_rms_norm_fp16(
+    OnecatComm comm, const OnecatCommHcCombineDesc* desc, OnecatStream stream);
+
 OnecatStatus onecat_comm_barrier(OnecatComm comm, OnecatStream stream);
 
 // Forgets where the peers keep their buffers. Some collectives ask for that once

@@ -776,6 +776,26 @@ OnecatStatus onecat_gemm_fp16_hmma_sm70(OnecatSession sess,
                                         const OnecatGemmFp16HmmaDesc* desc,
                                         OnecatStream stream) {
   if (!sess || !desc) return ONECAT_ERR_INVALID_ARG;
+  if (desc->m >= 5 && desc->m <= 16 && desc->n >= 64 && desc->n <= 512 &&
+      desc->k >= 2048 && (desc->k % 64) == 0 && desc->workspace != nullptr) {
+    const int n_tiles = ceil_div(desc->n, 32);
+    const int split_k = std::min(8, std::max(2, ceil_div(64, n_tiles)));
+    const size_t need =
+        static_cast<size_t>(split_k) * desc->m * desc->n * sizeof(float);
+    if (desc->workspace_bytes >= need &&
+        ((reinterpret_cast<uintptr_t>(desc->a) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(desc->b) & 15u) == 0u)) {
+      onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
+      if (dg.err != cudaSuccess) {
+        return onecat::detail::check_cuda(dg.err, "onecat_gemm_fp16_hmma_splitk");
+      }
+      return onecat::sm70::fp16_detail::launch_fp16_bk64_n32_m8_splitk(
+          static_cast<const half*>(desc->a), static_cast<const half*>(desc->b),
+          static_cast<half*>(desc->c), static_cast<float*>(desc->workspace),
+          nullptr, desc->m, desc->n, desc->k, split_k, desc->alpha, 0.0f,
+          onecat::detail::unwrap_stream(stream));
+    }
+  }
   OnecatGemmFp16Desc gd{};
   gd.a = desc->a;
   gd.b = desc->b;
