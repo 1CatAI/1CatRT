@@ -27,6 +27,9 @@ fn test_app(cfg: ServeOpsConfig) -> (Router, Arc<OpsState>) {
         .route("/metrics", get(|| async { (StatusCode::OK, "metrics") }))
         .route("/v1/1cat/status", get(|| async { StatusCode::OK }))
         .route("/v1/sm70/acceleration", get(|| async { StatusCode::OK }))
+        .route("/v1/1cat/weight_refresh", get(|| async { StatusCode::OK }))
+        .route("/v1/1cat/weight_refresh/prepare", post(|| async { StatusCode::OK }))
+        .route("/v1/1cat/weight_refresh/activate", post(|| async { StatusCode::OK }))
         .route(
             "/v1/chat/completions",
             post(|| async { (StatusCode::OK, Json(json!({"ok": true}))) }),
@@ -772,3 +775,6 @@ fn default_request_timeout_accommodates_long_context_prefill() {
     assert_eq!(DEFAULT_REQUEST_TIMEOUT_SECS, 3000);
     assert_eq!(ServeOpsConfig::default().request_timeout_secs, 3000);
 }
+
+#[path = "ops_weight_refresh_tests.rs"]
+mod weight_refresh;

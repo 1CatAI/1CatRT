@@ -4,8 +4,14 @@
 
 use std::sync::Arc;
 
-use axum::http::StatusCode;
-use axum::response::Response;
+use crate::ServeState;
+use axum::{
+    Json,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use serde_json::json;
 
 use crate::openai_types::openai_error;
 use crate::ops_middleware::OpsState;
@@ -64,4 +70,80 @@ pub(crate) fn map_lifecycle_error(err: &str, default_type: &'static str, action:
             format!("failed to {action}: {err}"),
         )
     }
+}
+
+pub(super) async fn sleep_handler(State(state): State<ServeState>) -> Response {
+    if !state.engine.is_alive() {
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine_unavailable",
+            "Inference engine is unavailable",
+        );
+    }
+    let engine = Arc::clone(&state.engine);
+    let engine_chk = Arc::clone(&state.engine);
+    let res = run_sleep_transition(
+        Arc::clone(&state.ops),
+        move || engine_chk.is_sleeping(),
+        move || {
+            engine.sleep().map(|report| {
+                let sleeping = report.sleeping;
+                (report, sleeping)
+            })
+        },
+    )
+    .await;
+    match res {
+        Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(Err(e)) => map_lifecycle_error(&e.to_string(), "sleep_error", "enter sleep mode"),
+        Err(e) => {
+            state.ops.set_sleeping(state.engine.is_sleeping());
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "sleep_error",
+                format!("sleep task failed: {e}"),
+            )
+        }
+    }
+}
+
+pub(super) async fn wake_handler(State(state): State<ServeState>) -> Response {
+    if !state.engine.is_alive() {
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine_unavailable",
+            "Inference engine is unavailable",
+        );
+    }
+    let engine = Arc::clone(&state.engine);
+    let engine_chk = Arc::clone(&state.engine);
+    let res = run_sleep_transition(
+        Arc::clone(&state.ops),
+        move || engine_chk.is_sleeping(),
+        move || {
+            engine.wake().map(|report| {
+                let sleeping = report.sleeping;
+                (report, sleeping)
+            })
+        },
+    )
+    .await;
+    match res {
+        Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(Err(e)) => map_lifecycle_error(&e.to_string(), "wake_error", "wake from sleep mode"),
+        Err(e) => {
+            state.ops.set_sleeping(state.engine.is_sleeping());
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "wake_error",
+                format!("wake task failed: {e}"),
+            )
+        }
+    }
+}
+
+pub(super) async fn sleep_status_handler(State(state): State<ServeState>) -> Response {
+    let sleeping = state.engine.is_sleeping();
+    state.ops.set_sleeping(sleeping);
+    (StatusCode::OK, Json(json!({ "sleeping": sleeping }))).into_response()
 }

@@ -20,6 +20,7 @@ use super::lane_boot::{
     CapturedGraphTracker, drain_any_lane_chunk, recreate_lane_runners_after_wake,
 };
 use super::lane_worker::LaneWorkerPool;
+use super::rank_lifecycle::{FatalWake, execute_sleep_workers, execute_wake_workers};
 use super::types::{
     ControlCmd, EmbedReplyTx, LoopMetrics, RankInitReport, SchedulerRebuildConfig, SharedState,
     SleepReport, SleepState, WakeReport, WorkerCmd, WorkerResult, intersect_captured_spec_ks,
@@ -54,6 +55,21 @@ pub(super) fn recv_rank0_tokens(
             None
         }
     }
+}
+
+// A second request can immediately restore this checkpoint on the Lane.
+// Restricted Main and Lane use separate streams. Each Standard reply follows
+// that rank's prefill and checkpoint write. Primary already drains on handoff.
+pub(super) fn finish_standard_tail(
+    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
+    pending: &mut VecDeque<PendingAck>,
+    on_primary: bool,
+    step: &crate::scheduler::ScheduledStep,
+) -> bool {
+    if worker_done_rxs.len() > 1 {
+        pending.push_back(PendingAck::StandardTail);
+    }
+    on_primary || step.pending_gdn_saves.is_empty() || drain_pending_acks(worker_done_rxs, pending)
 }
 
 pub(super) fn drain_pending_acks(
@@ -187,7 +203,7 @@ pub(super) fn fail_control_cmd(cmd: ControlCmd, msg: &str) {
         ControlCmd::Sleep { reply_tx, .. } => {
             let _ = reply_tx.send(Err(anyhow::anyhow!("{msg}")));
         }
-        ControlCmd::Wake { reply_tx } => {
+        ControlCmd::Wake { reply_tx, .. } => {
             let _ = reply_tx.send(Err(anyhow::anyhow!("{msg}")));
         }
         ControlCmd::Embed { reply_tx, .. } => {
@@ -234,7 +250,12 @@ pub(super) fn absorb_awake_controls(shared: &SharedState, pending: &mut PendingC
                     let _ = old_tx.send(Err(anyhow::anyhow!("superseded by newer sleep request")));
                 }
             }
-            ControlCmd::Wake { reply_tx } => {
+            ControlCmd::Wake { reply_tx, pack } => {
+                if pack.is_some() {
+                    let _ =
+                        reply_tx.send(Err(anyhow::anyhow!("pack wake requires a sleeping engine")));
+                    continue;
+                }
                 let _ = reply_tx.send(Ok(WakeReport {
                     sleeping: false,
                     wake_s: 0.0,
@@ -259,72 +280,6 @@ pub(super) fn absorb_awake_controls(shared: &SharedState, pending: &mut PendingC
             ControlCmd::WarmVisionCache(inputs) => pending.warm_vision = Some(inputs),
         }
     }
-}
-
-pub(super) fn execute_sleep_workers(
-    worker_txs: &[std_mpsc::Sender<WorkerCmd>],
-    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
-) -> Result<(u64, u64)> {
-    for tx in worker_txs {
-        if tx.send(WorkerCmd::Sleep).is_err() {
-            bail!("rank worker channel closed during Sleep");
-        }
-    }
-    let mut total_freed = 0u64;
-    let mut total_remaining = 0u64;
-    for (rank, rx) in worker_done_rxs.iter().enumerate() {
-        match rx.recv() {
-            Ok(Ok(WorkerResult::Slept {
-                freed_vram_bytes,
-                remaining_vram_bytes,
-            })) => {
-                total_freed = total_freed.saturating_add(freed_vram_bytes);
-                total_remaining = total_remaining.saturating_add(remaining_vram_bytes);
-            }
-            Ok(Ok(_)) => bail!("unexpected WorkerResult variant from rank {rank} during Sleep"),
-            Ok(Err(e)) => bail!("rank {rank} failed to sleep: {e}"),
-            Err(_) => bail!("rank {rank} worker channel closed during Sleep"),
-        }
-    }
-    Ok((total_freed, total_remaining))
-}
-
-pub(super) fn execute_wake_workers(
-    worker_txs: &[std_mpsc::Sender<WorkerCmd>],
-    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
-) -> Result<(f64, Vec<RankInitReport>)> {
-    let t0 = Instant::now();
-    for tx in worker_txs {
-        if tx.send(WorkerCmd::Wake).is_err() {
-            bail!("rank worker channel closed during Wake");
-        }
-    }
-    // Drain every response even after a peer error. An unread Woken reply would otherwise
-    // be consumed by the next wake attempt.
-    let mut reports = Vec::with_capacity(worker_done_rxs.len());
-    let mut failure = None;
-    for (rank, rx) in worker_done_rxs.iter().enumerate() {
-        let err = match rx.recv() {
-            Ok(Ok(WorkerResult::Woken(rep))) => {
-                reports.push(*rep);
-                continue;
-            }
-            Ok(Ok(_)) => {
-                anyhow::anyhow!("unexpected WorkerResult variant from rank {rank} during Wake")
-            }
-            Ok(Err(e)) => e.context(format!("rank {rank} failed to wake")),
-            Err(_) => bail!("rank {rank} worker channel closed during Wake"),
-        };
-        failure.get_or_insert(err);
-    }
-    if let Some(err) = failure {
-        if !reports.is_empty() {
-            execute_sleep_workers(worker_txs, worker_done_rxs)?;
-        }
-        return Err(err);
-    }
-    reports.sort_by_key(|r| r.rank);
-    Ok((t0.elapsed().as_secs_f64(), reports))
 }
 
 pub(super) fn apply_wake_reports(
@@ -571,18 +526,53 @@ pub(super) fn run_sleeping_iteration(
     reject_incoming_fast(shared);
     if let Some(cmd) = take_control_cmd(shared) {
         match cmd {
-            ControlCmd::Wake { reply_tx } => {
-                match execute_wake_workers(worker_txs, worker_done_rxs) {
+            ControlCmd::Wake { reply_tx, pack } => {
+                match execute_wake_workers(pack.clone(), worker_txs, worker_done_rxs) {
                     Ok((wake_s, reports)) => {
                         if let Some(rank) = reports.iter().find(|r| {
                             r.usable_kv_blocks.saturating_mul(sched_cfg.block_size)
                                 < sched_cfg.max_context
                         }) {
-                            let res = execute_sleep_workers(worker_txs,worker_done_rxs).and_then(|_| {
+                            let res = execute_sleep_workers(worker_txs,worker_done_rxs)
+                                .map_err(|e| anyhow::Error::new(FatalWake(format!("failed to discard incompatible rank: {e:#}"))))
+                                .and_then(|_| {
                                 bail!("rank {} can no longer fit advertised max_context={} after wake ({} KV blocks). Release device memory and retry",rank.rank,sched_cfg.max_context,rank.usable_kv_blocks)
                             });
+                            let fatal = res
+                                .as_ref()
+                                .err()
+                                .is_some_and(|e: &anyhow::Error| e.is::<FatalWake>());
+                            if fatal {
+                                shared.coordinator_exited.store(true, Ordering::SeqCst);
+                            }
                             let _ = reply_tx.send(res);
-                            return true;
+                            return !fatal;
+                        }
+                        // A same-layout candidate must preserve the advertised vision capability.
+                        // This also rejects a partial vision initialization across TP ranks.
+                        let expected_vision =
+                            shared.active_weights.lock().as_ref().and_then(|old| {
+                                pack.as_ref()
+                                    .filter(|p| old.pack.as_path() != p.as_path())
+                                    .map(|_| old.has_vision_tower)
+                            });
+                        if expected_vision.is_some_and(|expected| {
+                            reports.iter().any(|r| r.has_vision_tower != expected)
+                        }) {
+                            let res = execute_sleep_workers(worker_txs, worker_done_rxs)
+                                .map_err(|e| anyhow::Error::new(FatalWake(format!("failed to discard incompatible rank: {e:#}"))))
+                                .and_then(|_| {
+                                bail!("candidate rank vision capability differs from the current generation")
+                            });
+                            let fatal = res
+                                .as_ref()
+                                .err()
+                                .is_some_and(|e: &anyhow::Error| e.is::<FatalWake>());
+                            if fatal {
+                                shared.coordinator_exited.store(true, Ordering::SeqCst);
+                            }
+                            let _ = reply_tx.send(res);
+                            return !fatal;
                         }
                         apply_wake_reports(
                             &reports,
@@ -616,6 +606,15 @@ pub(super) fn run_sleeping_iteration(
                         } else if scheduler.prefill_lane_enabled() {
                             scheduler.disable_prefill_lane("Prefill Lane pool inactive");
                         }
+                        if let Some(pack) = pack {
+                            let mut active = shared.active_weights.lock();
+                            if let Some(old) = active.as_mut()
+                                && old.pack != *pack
+                            {
+                                old.pack = (*pack).clone();
+                                old.generation = old.generation.saturating_add(1);
+                            }
+                        }
                         *shared.sleep_state.write() = SleepState::Awake;
                         shared.last_remaining_vram_bytes.store(0, Ordering::Release);
                         shared.sleeping.store(false, Ordering::SeqCst);
@@ -628,7 +627,14 @@ pub(super) fn run_sleeping_iteration(
                         }));
                     }
                     Err(e) => {
+                        let fatal = e.is::<FatalWake>();
+                        if fatal {
+                            shared.coordinator_exited.store(true, Ordering::SeqCst);
+                        }
                         let _ = reply_tx.send(Err(e));
+                        if fatal {
+                            return false;
+                        }
                     }
                 }
             }
@@ -680,7 +686,7 @@ pub(super) fn process_awake_controls(
     mtp_steps: usize,
     is_sleeping: &mut bool,
     captured_graphs: &mut CapturedGraphTracker,
-) -> bool {
+) -> Result<bool> {
     absorb_awake_controls(shared, pending_controls);
 
     while let Some(adapter) = pending_controls.adapters.pop_front() {
@@ -753,24 +759,15 @@ pub(super) fn process_awake_controls(
                         let _ = reply_tx.send(Ok(sleep_report(freed, rem)));
                     }
                     Err(e) => {
-                        if let Some(pool) = lane_pool.as_mut()
-                            && !matches!(
-                                recreate_lane_runners_after_wake(pool, worker_txs),
-                                Ok(true)
-                            )
-                        {
-                            drop_prefill_lane(
-                                lane_pool,
-                                scheduler,
-                                "Sleep failed while lane suspended",
-                            );
-                        }
-                        shared.sleeping.store(false, Ordering::SeqCst);
-                        let _ = reply_tx.send(Err(e));
+                        shared.coordinator_exited.store(true, Ordering::SeqCst);
+                        let _ = reply_tx.send(Err(anyhow::anyhow!(
+                            "engine unavailable: rank sleep failed: {e:#}"
+                        )));
+                        return Err(e);
                     }
                 }
             }
-            return true;
+            return Ok(true);
         } else if Instant::now() >= *deadline
             && let Some((_, reply_tx)) = pending_controls.sleep.take()
         {
@@ -783,5 +780,5 @@ pub(super) fn process_awake_controls(
             )));
         }
     }
-    false
+    Ok(false)
 }

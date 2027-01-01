@@ -53,7 +53,7 @@ pub(super) fn rank_worker_main(
     cmd_rx: std_mpsc::Receiver<WorkerCmd>,
     done_tx: std_mpsc::Sender<Result<WorkerResult>>,
 ) {
-    let ctx = RankCtx {
+    let mut ctx = RankCtx {
         rank,
         world_size,
         sess,
@@ -239,7 +239,14 @@ pub(super) fn rank_worker_main(
                     break;
                 }
             }
-            WorkerCmd::Wake => {
+            WorkerCmd::Wake(pack) => {
+                if let Some(pack) = pack {
+                    ctx.config.pack_dir = (*pack).clone();
+                    ctx.model_cfg.sources = Arc::new(onecat_plan::model_config::ModelSources {
+                        model_dir: ctx.model_cfg.sources.model_dir.clone(),
+                        pack_dir: (*pack).clone(),
+                    });
+                }
                 step_io::clear_active_decode_ring();
                 active = None;
                 if ctx.rank == 0 {

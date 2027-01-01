@@ -233,7 +233,10 @@ impl Rig {
         });
         let (reply_tx, rx) = std_mpsc::channel();
         self.shared
-            .push_control_cmd(super::super::types::ControlCmd::Wake { reply_tx })
+            .push_control_cmd(super::super::types::ControlCmd::Wake {
+                pack: None,
+                reply_tx,
+            })
             .unwrap();
         rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
     }

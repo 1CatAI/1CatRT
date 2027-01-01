@@ -4,7 +4,7 @@
 // request timeout helpers, /ready graceful SIGTERM drain, X-Request-Id & structured tracing).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -47,6 +47,9 @@ pub const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 30;
 #[derive(Debug, Clone)]
 pub struct ServeOpsConfig {
     pub api_key: Option<String>,
+    /// Trusted local JSON manifest of named, immutable candidate packs and rank digests.
+    /// Disabled by default; requires an API key.
+    pub weight_refresh_manifest: Option<std::path::PathBuf>,
     pub max_body_bytes: usize,
     pub max_queue_depth: usize,
     pub request_timeout_secs: u64,
@@ -77,6 +80,7 @@ impl Default for ServeOpsConfig {
     fn default() -> Self {
         Self {
             api_key: None,
+            weight_refresh_manifest: None,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
@@ -106,7 +110,7 @@ pub struct OpsState {
     pub otel: OtelExporter,
     draining: Arc<AtomicBool>,
     sleeping: Arc<AtomicBool>,
-    sleep_in_progress: Arc<AtomicBool>,
+    sleep_in_progress: Arc<AtomicUsize>,
     engine_unavailable: Arc<AtomicBool>,
     engine_alive_probe: Option<EngineAliveProbe>,
     drain_notify: Arc<Notify>,
@@ -132,7 +136,7 @@ impl OpsState {
             otel,
             draining: Arc::new(AtomicBool::new(false)),
             sleeping: Arc::new(AtomicBool::new(false)),
-            sleep_in_progress: Arc::new(AtomicBool::new(false)),
+            sleep_in_progress: Arc::new(AtomicUsize::new(0)),
             engine_unavailable: Arc::new(AtomicBool::new(false)),
             engine_alive_probe: None,
             drain_notify: Arc::new(Notify::new()),
@@ -176,7 +180,7 @@ impl OpsState {
     }
 
     pub fn is_sleeping(&self) -> bool {
-        self.sleeping.load(Ordering::Acquire) || self.sleep_in_progress.load(Ordering::Acquire)
+        self.sleeping.load(Ordering::Acquire) || self.sleep_in_progress.load(Ordering::Acquire) > 0
     }
 
     pub fn set_sleeping(&self, sleeping: bool) {
@@ -184,7 +188,17 @@ impl OpsState {
     }
 
     pub fn set_sleep_in_progress(&self, in_progress: bool) {
-        self.sleep_in_progress.store(in_progress, Ordering::Release);
+        // Each blocking lifecycle task holds its own transition registration.
+        // Concurrent sleep, wake and weight controls must not clear one another's gate.
+        if in_progress {
+            self.sleep_in_progress.fetch_add(1, Ordering::AcqRel);
+        } else {
+            let _ = self
+                .sleep_in_progress
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    Some(n.saturating_sub(1))
+                });
+        }
     }
 
     pub fn begin_drain(&self) {
@@ -358,6 +372,15 @@ async fn wait_for_os_signal() {
 
 fn is_ops_exempt_path(path: &str) -> bool {
     matches!(path, "/health" | "/ready" | "/metrics" | "/v1/radix_digest")
+}
+
+fn is_weight_control_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/1cat/weight_refresh"
+            | "/v1/1cat/weight_refresh/prepare"
+            | "/v1/1cat/weight_refresh/activate"
+    )
 }
 
 fn is_sleep_control_path(path: &str) -> bool {
@@ -550,14 +573,14 @@ async fn ops_guard_middleware(
     let exempt = is_ops_exempt_path(&path);
 
     // 1a. Mutating sleep/wake control endpoints require a configured `--api-key` (fail-closed).
-    if matches!(path.as_str(), "/v1/sleep" | "/v1/wake")
-        && method == Method::POST
+    if (matches!(path.as_str(), "/v1/sleep" | "/v1/wake") && method == Method::POST
+        || is_weight_control_path(&path))
         && ops.config.api_key.is_none()
     {
         let mut resp = openai_error(
             StatusCode::FORBIDDEN,
             "permission_error",
-            "Sleep/wake control endpoints require a configured --api-key",
+            "Runtime lifecycle control endpoints require a configured --api-key",
         );
         attach_cors_headers(&mut resp, cors_origin);
         attach_trace_headers(&mut resp, &req_id, &trace_ctx);
@@ -629,7 +652,7 @@ async fn ops_guard_middleware(
             "http request rejected (draining)"
         );
         return resp;
-    } else if status_probe || is_sleep_control_path(&path) {
+    } else if status_probe || is_sleep_control_path(&path) || is_weight_control_path(&path) {
         None
     } else if !ops.is_engine_alive() && (is_inference_path(&path) || is_lora_control_path(&path)) {
         let mut resp = openai_error(

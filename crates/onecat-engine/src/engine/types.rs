@@ -5,6 +5,7 @@
 // counter family; splitting SharedState/EngineStats would scatter one logical surface).
 
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
@@ -200,7 +201,7 @@ pub(super) enum WorkerCmd {
     },
     WarmVisionCache(Arc<Vec<onecat_models::VisionStepInput>>),
     Sleep,
-    Wake,
+    Wake(Option<Arc<PathBuf>>),
     Shutdown,
 }
 
@@ -410,6 +411,7 @@ pub(crate) enum ControlCmd {
         reply_tx: std_mpsc::Sender<Result<SleepReport>>,
     },
     Wake {
+        pack: Option<Arc<PathBuf>>,
         reply_tx: std_mpsc::Sender<Result<WakeReport>>,
     },
     Embed {
@@ -452,6 +454,13 @@ pub(super) struct RankInitReport {
     pub(super) has_vision_tower: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeightGeneration {
+    pub pack: PathBuf,
+    pub generation: u64,
+    pub(super) has_vision_tower: bool,
+}
+
 pub(crate) struct SharedState {
     pub(super) incoming: Mutex<Vec<GenerateRequest>>,
     pub(super) has_incoming: AtomicBool,
@@ -469,6 +478,8 @@ pub(crate) struct SharedState {
     pub(super) control_cmd: Mutex<VecDeque<ControlCmd>>,
     pub(super) has_control: AtomicBool,
     pub(super) lifecycle_lock: Mutex<()>,
+    // The coordinator publishes this only after the new scheduler/ranks are ready.
+    pub(super) active_weights: Mutex<Option<WeightGeneration>>,
     pub(crate) next_req_id: AtomicU64,
     pub(crate) pd_held_prefills: AtomicUsize,
     pub(crate) pd_reserved_decodes: AtomicUsize,
@@ -507,6 +518,7 @@ impl SharedState {
             control_cmd: Mutex::new(VecDeque::new()),
             has_control: AtomicBool::new(false),
             lifecycle_lock: Mutex::new(()),
+            active_weights: Mutex::new(None),
             next_req_id: AtomicU64::new(1),
             pd_held_prefills: AtomicUsize::new(0),
             pd_reserved_decodes: AtomicUsize::new(0),

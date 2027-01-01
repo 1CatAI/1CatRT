@@ -16,10 +16,12 @@ mod pd_api;
 mod pp_loop;
 #[cfg(test)]
 mod prefix_state_reuse_tests;
+mod rank_lifecycle;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
 mod submit;
+mod weight_refresh;
 pub use lora::LoraAdapter;
 mod single_node;
 mod single_node_control;
@@ -68,13 +70,11 @@ use self::types::{
     ControlCmd, RankInitReport, SchedulerRebuildConfig, SharedState, WorkerCmd, WorkerResult,
     update_stats,
 };
-pub use self::types::{EngineStats, SleepReport, SleepState, WakeReport};
+pub use self::types::{EngineStats, SleepReport, SleepState, WakeReport, WeightGeneration};
+pub use self::weight_refresh::PreparedRefresh;
 
 #[cfg(test)]
 pub(crate) use self::submit::build_ngram_seed_step;
-
-const DEFAULT_SLEEP_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
-const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 
 pub struct OnecatEngine {
     loras: lora::Registry,
@@ -397,6 +397,12 @@ impl OnecatEngine {
             ..EngineStats::default()
         }));
 
+        *shared.active_weights.lock() = Some(WeightGeneration {
+            pack: config.pack_dir.canonicalize()?,
+            generation: 0,
+            has_vision_tower,
+        });
+
         // Enable bit-exact RadixAttention prefix caching for pure-attention models, and for
         // DeepSeek-V4.1 and hybrid GDN/SConv models only when dedicated prefix-snapshot slots exist.
         let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state();
@@ -694,90 +700,6 @@ impl OnecatEngine {
     /// Returns `true` when work is pending/running yet no GPU step has completed for `max_stall`.
     pub fn is_stalled(&self, max_stall: Duration) -> bool {
         self.shared.is_stalled(max_stall)
-    }
-
-    pub fn sleep_state(&self) -> SleepState {
-        *self.shared.sleep_state.read()
-    }
-
-    /// Rejects new incoming submissions immediately, drains active in-flight requests cleanly,
-    /// and releases GPU weights, KV cache, and CUDA Graphs across all TP ranks in lockstep.
-    pub fn sleep(&self) -> Result<SleepReport> {
-        self.sleep_with_timeout(DEFAULT_SLEEP_DRAIN_TIMEOUT)
-    }
-
-    pub fn sleep_with_timeout(&self, drain_timeout: Duration) -> Result<SleepReport> {
-        let _guard = self.shared.lifecycle_lock.lock();
-        if !self.loras.is_empty() {
-            bail!("lora_in_use: unload adapters before sleep");
-        }
-        if self.config.pp_size() > 1 {
-            bail!("sleep/wake is only supported in single-node TP mode (pp_size == 1)");
-        }
-        if !self.is_alive() {
-            bail!("engine is unavailable");
-        }
-        if let SleepState::Sleeping { freed_vram_bytes } = *self.shared.sleep_state.read() {
-            let rem = self
-                .shared
-                .last_remaining_vram_bytes
-                .load(Ordering::Acquire);
-            return Ok(SleepReport {
-                sleeping: true,
-                freed_vram_mb: freed_vram_bytes as f64 / BYTES_PER_MIB,
-                remaining_vram_mb: rem as f64 / BYTES_PER_MIB,
-            });
-        }
-
-        self.shared.sleeping.store(true, Ordering::SeqCst);
-        let (reply_tx, reply_rx) = std_mpsc::channel();
-        if let Err(e) = self.shared.push_control_cmd(ControlCmd::Sleep {
-            drain_timeout,
-            reply_tx,
-        }) {
-            self.shared.sleeping.store(false, Ordering::SeqCst);
-            return Err(e);
-        }
-
-        match reply_rx.recv() {
-            Ok(Ok(report)) => Ok(report),
-            Ok(Err(e)) => {
-                self.shared.sleeping.store(false, Ordering::SeqCst);
-                Err(e)
-            }
-            Err(_) => {
-                self.shared.sleeping.store(false, Ordering::SeqCst);
-                bail!("scheduler coordinator stopped while entering sleep")
-            }
-        }
-    }
-
-    /// Reloads `.1cw` weights from NVMe pack dir, rebuilds model runners and priority CUDA Graphs
-    /// across all TP ranks in lockstep, and resumes serving.
-    pub fn wake(&self) -> Result<WakeReport> {
-        let _guard = self.shared.lifecycle_lock.lock();
-        if self.config.pp_size() > 1 {
-            bail!("sleep/wake is only supported in single-node TP mode (pp_size == 1)");
-        }
-        if !self.is_alive() {
-            bail!("engine is unavailable");
-        }
-        if matches!(*self.shared.sleep_state.read(), SleepState::Awake)
-            && !self.shared.sleeping.load(Ordering::Acquire)
-        {
-            return Ok(WakeReport {
-                sleeping: false,
-                wake_s: 0.0,
-            });
-        }
-
-        let (reply_tx, reply_rx) = std_mpsc::channel();
-        self.shared
-            .push_control_cmd(ControlCmd::Wake { reply_tx })?;
-
-        reply_rx
-            .recv()
-            .context("scheduler coordinator stopped while waking from sleep")?
     }
 
     pub fn shutdown(&mut self) {
