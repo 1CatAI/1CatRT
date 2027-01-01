@@ -42,6 +42,7 @@ mod qsa;
 mod qsa_prefill;
 mod qsa_select;
 mod qsa_whole;
+mod ram_pool;
 mod row_stack;
 mod runner;
 mod shared;
@@ -53,9 +54,8 @@ mod weights;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
-use onecat_ops::attention as ops_attn;
-use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, Session};
+use onecat_ops::{attention as ops_attn, mem as ops_mem};
 use onecat_plan::{AccelerationProfile, ModelConfig, QsaIndexLayout, SM70ExecutionPlan};
 use onecat_vision::resolve_mrope_config;
 use onecat_weights::WeightArena;
@@ -96,10 +96,10 @@ pub struct Qwen4MoeRank {
     // Drop `tiered_scratch` BEFORE `shared` so `write_behind_stream.sync()` always completes
     // before `TieredKvShared.host_layers` pinned buffers can be freed.
     pub(super) tiered_scratch: Option<TieredKvLaneScratch>,
+    striped_history: bool,
     shared: Arc<Qwen4Shared>,
     scratch: Qwen4Scratch,
     pub(super) accel: AccelerationProfile,
-
     pub(super) dcp: Option<DcpAttentionState>,
     pub(super) step_io: StepDeviceStaging,
     pub(super) lm_head: UnifiedLmHead,
@@ -770,6 +770,7 @@ impl Qwen4MoeRank {
         });
 
         Ok(Self {
+            striped_history: false,
             shared,
             scratch,
             tiered_scratch,
