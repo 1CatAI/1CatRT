@@ -115,6 +115,7 @@ pub(super) struct PendingControls {
     pub(super) embeds: VecDeque<PendingEmbed>,
     pub(super) adapters: VecDeque<super::lora::ControlAdapterReq>,
     pub(super) warm_vision: Option<Vec<onecat_models::VisionStepInput>>,
+    pub(super) spec_modes: VecDeque<super::runtime_spec::SpecModeRequest>,
 }
 
 impl PendingControls {
@@ -123,6 +124,7 @@ impl PendingControls {
             || !self.embeds.is_empty()
             || !self.adapters.is_empty()
             || self.warm_vision.is_some()
+            || !self.spec_modes.is_empty()
     }
 }
 
@@ -135,6 +137,9 @@ impl Drop for PendingControls {
             let _ = embed
                 .reply_tx
                 .send(Err(anyhow::anyhow!("engine shut down")));
+        }
+        for req in self.spec_modes.drain(..) {
+            req.fail("engine shut down");
         }
         for adapter in self.adapters.drain(..) {
             adapter.fail("engine shut down");
@@ -196,6 +201,7 @@ pub(super) fn fail_control_cmd(cmd: ControlCmd, msg: &str) {
         ControlCmd::Adapter(req) => req.fail(msg),
         ControlCmd::Pd(pd) => pd.fail(msg),
         ControlCmd::WarmVisionCache(_) => {}
+        ControlCmd::SetSpecMode(req) => req.fail(msg),
     }
 }
 
@@ -257,6 +263,9 @@ pub(super) fn absorb_awake_controls(shared: &SharedState, pending: &mut PendingC
             ControlCmd::Adapter(req) => pending.adapters.push_back(req),
             ControlCmd::Pd(pd) => pd.fail("PD disaggregation requires PP > 1 mode"),
             ControlCmd::WarmVisionCache(inputs) => pending.warm_vision = Some(inputs),
+            ControlCmd::SetSpecMode(req) => {
+                super::runtime_spec::queue_idle_spec_mode(shared, pending, req)
+            }
         }
     }
 }
@@ -616,6 +625,7 @@ pub(super) fn run_sleeping_iteration(
                         } else if scheduler.prefill_lane_enabled() {
                             scheduler.disable_prefill_lane("Prefill Lane pool inactive");
                         }
+                        shared.spec_mode_override.store(0, Ordering::Release);
                         *shared.sleep_state.write() = SleepState::Awake;
                         shared.last_remaining_vram_bytes.store(0, Ordering::Release);
                         shared.sleeping.store(false, Ordering::SeqCst);
@@ -646,6 +656,7 @@ pub(super) fn run_sleeping_iteration(
             ControlCmd::Adapter(req) => req.fail(SLEEPING_ERR),
             ControlCmd::Pd(pd) => pd.fail(SLEEPING_ERR),
             ControlCmd::WarmVisionCache(_) => {}
+            ControlCmd::SetSpecMode(req) => req.fail(SLEEPING_ERR),
         }
         return true;
     }
@@ -682,6 +693,7 @@ pub(super) fn process_awake_controls(
     captured_graphs: &mut CapturedGraphTracker,
 ) -> bool {
     absorb_awake_controls(shared, pending_controls);
+    super::runtime_spec::apply_idle_spec_modes(shared, scheduler, pending_controls);
 
     while let Some(adapter) = pending_controls.adapters.pop_front() {
         drain_any_lane_chunk(lane_pool, scheduler, metrics, shared);

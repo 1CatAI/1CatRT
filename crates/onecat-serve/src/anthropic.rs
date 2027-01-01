@@ -378,7 +378,7 @@ pub async fn anthropic_messages_handler(
         .and_then(|m| m.get("user_id"))
         .and_then(Value::as_str);
     let mut sampling = build_sampling_params_with_defaults(
-        &state.default_sampling,
+        &state.sampling_defaults_snapshot(),
         SamplingInput {
             temperature: req.temperature,
             top_p: req.top_p,

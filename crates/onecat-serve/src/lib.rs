@@ -52,6 +52,7 @@ mod router_hash;
 pub mod router_pd;
 mod router_prompt;
 mod router_proxy;
+mod runtime_spec;
 pub mod sampling_defaults;
 mod shutdown_cut;
 mod sleep_lifecycle;
@@ -129,6 +130,7 @@ pub struct ServeState {
     pub http_client: reqwest::Client,
     pub created_unix: u64,
     pub default_sampling: DefaultSamplingConfig,
+    runtime_sampling: Arc<std::sync::RwLock<Option<DefaultSamplingConfig>>>,
     pub close_think_token: Option<(i32, &'static str)>,
     pub open_think_token: Option<i32>,
     self_recipient: Option<usize>,
@@ -255,6 +257,7 @@ impl ServeState {
             http_client,
             created_unix: unix_now(),
             default_sampling,
+            runtime_sampling: Arc::new(std::sync::RwLock::new(None)),
             close_think_token,
             open_think_token,
             self_recipient: vocab_pieces.iter().position(|s| s == "=self"),
@@ -371,6 +374,11 @@ pub fn build_router_from_state(state: ServeState) -> Router {
         .route("/v1/sleep", post(sleep_handler))
         .route("/v1/wake", post(wake_handler))
         .route("/v1/sleep_status", get(sleep_status_handler))
+        .route("/v1/1cat/speculation", post(runtime_spec::set_mode))
+        .route(
+            "/v1/1cat/sampling_defaults",
+            get(runtime_spec::sampling_defaults).post(runtime_spec::set_sampling_defaults),
+        )
         .route(
             "/v1/load_lora_adapter",
             post(lora_api::load_lora_adapter_handler),
@@ -706,7 +714,7 @@ async fn metrics_handler(State(state): State<ServeState>) -> Response {
     let spec = metrics::SpecDecodeMetricInfo {
         method: plan.accel.spec.policy.method(),
         policy: plan.accel.spec.policy.as_str(),
-        dynamic: plan.spec_dynamic,
+        dynamic: state.engine.runtime_spec_dynamic(),
         active: plan.accel.spec.active,
     };
     let moe = metrics::MoeAccelMetricInfo {

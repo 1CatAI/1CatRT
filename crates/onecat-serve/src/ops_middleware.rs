@@ -550,14 +550,16 @@ async fn ops_guard_middleware(
     let exempt = is_ops_exempt_path(&path);
 
     // 1a. Mutating sleep/wake control endpoints require a configured `--api-key` (fail-closed).
-    if matches!(path.as_str(), "/v1/sleep" | "/v1/wake")
-        && method == Method::POST
+    if matches!(
+        path.as_str(),
+        "/v1/sleep" | "/v1/wake" | "/v1/1cat/speculation" | "/v1/1cat/sampling_defaults"
+    ) && method == Method::POST
         && ops.config.api_key.is_none()
     {
         let mut resp = openai_error(
             StatusCode::FORBIDDEN,
             "permission_error",
-            "Sleep/wake control endpoints require a configured --api-key",
+            "Runtime control endpoints require a configured --api-key",
         );
         attach_cors_headers(&mut resp, cors_origin);
         attach_trace_headers(&mut resp, &req_id, &trace_ctx);

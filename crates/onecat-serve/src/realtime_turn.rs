@@ -431,7 +431,7 @@ pub(super) async fn start_realtime_response(
         Err(e) => return send_json(ws_tx, &ev_error("token_mask_error", e)).await,
     };
     let sampling = build_sampling_params_with_defaults(
-        &state.default_sampling,
+        &state.sampling_defaults_snapshot(),
         SamplingInput {
             temperature,
             top_p: None,

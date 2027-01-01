@@ -323,7 +323,7 @@ pub async fn realtime_sessions_handler(
             "tool_calling": true,
             "vision_tower_loaded": state.engine.has_vision_tower(),
             "spec_decode_steps": st.mtp_steps,
-            "spec_dynamic": plan.spec_dynamic,
+            "spec_dynamic": state.engine.runtime_spec_dynamic(),
             "max_context": plan.max_context,
         }
     }))
