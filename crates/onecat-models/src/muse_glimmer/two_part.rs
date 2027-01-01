@@ -10,6 +10,7 @@ use onecat_ops::{
     OnecatRmsNormDesc, OnecatStream, Session,
 };
 
+use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
 use crate::blocks::dflash2::DFlash2Shared;
 use crate::blocks::{
     LayerCancelPacer, OwnRows, PagedKvArena, PartSliceMeta, TwoPartDeviceMeta, TwoPartId,
@@ -40,15 +41,22 @@ impl StagedParts {
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<Option<Self>> {
-        let policy = TwoPartPolicy::PcieAndNvlink;
         let l = &sh.layers[0];
         let matrices = [
             &l.qkvg_proj,
             &l.o_proj,
             &l.mlp_gate_up_proj,
             &l.mlp_down_proj,
-        ]
-        .map(|w| (w.out_features(), w.in_features()));
+        ];
+        let packed = matrices
+            .iter()
+            .all(|w| matches!(w, LinearWeight::Nvfp4 { .. }));
+        let policy = if packed {
+            TwoPartPolicy::PcieAndNvlinkPacked
+        } else {
+            TwoPartPolicy::PcieAndNvlink
+        };
+        let matrices = matrices.map(|w| (w.out_features(), w.in_features()));
         let Some(plan) = meta.try_plan(
             comm,
             policy,
@@ -110,6 +118,8 @@ struct KeptPair<'a> {
     ws: TwoPartWsPartition,
     part: TwoPartId,
     rows: i32,
+    packed: bool,
+    hidden: i32,
     head_bytes: usize,
     tail_bytes: usize,
     stream: OnecatStream,
@@ -122,6 +132,7 @@ impl<'a> KeptPair<'a> {
         first: &LinearWeight,
         last: &LinearWeight,
         between: usize,
+        hidden: i32,
         stream: OnecatStream,
     ) -> Self {
         Self {
@@ -136,10 +147,40 @@ impl<'a> KeptPair<'a> {
             ),
             part: TwoPartId::A,
             rows: 0,
+            packed: false,
+            hidden,
             head_bytes: 0,
             tail_bytes: 0,
             stream,
         }
+    }
+
+    /// The product of a part of few rows with the packed weights, as in whole passes of that size.
+    /// `false`: it did not run.
+    fn small(
+        &self,
+        weight: &LinearWeight,
+        input: DevicePtr,
+        outputs: &[(DeviceMutPtr, i32)],
+        fuse_silu_mul: bool,
+    ) -> Result<bool> {
+        if !self.packed {
+            return Ok(false);
+        }
+        let call = DenseLinearExCall {
+            a_fp16: input,
+            a_k16: DevicePtr::null(),
+            weights: &[weight],
+            outputs,
+            out_k16: DeviceMutPtr::null(),
+            ba_tail: None,
+            dp: None,
+            num_tokens: self.rows,
+            fuse_silu_mul,
+            ws_ptr: DeviceMutPtr::from_buf(self.workspace),
+            ws_bytes: self.workspace.len(),
+        };
+        Ok(try_forward_dense_linear_ex(self.sess, &call, self.stream)?.0)
     }
 
     fn first(&mut self, weight: &LinearWeight, input: DevicePtr, out: DeviceMutPtr) -> Result<()> {
@@ -176,6 +217,9 @@ impl<'a> KeptPair<'a> {
     }
 
     fn last(&mut self, weight: &LinearWeight, input: DevicePtr, out: DeviceMutPtr) -> Result<()> {
+        if self.small(weight, input, &[(out, self.hidden)], false)? {
+            return Ok(());
+        }
         let (ws_ptr, ws_bytes, mode) = self.ws.select_proj2_ws(
             self.part,
             &mut self.head_bytes,
@@ -229,8 +273,17 @@ pub(super) fn run_layers_in_two_parts(
     let part_ptrs =
         [TwoPartId::A, TwoPartId::B].map(|p| staged.ptrs_of(p, ptrs, max_blocks_per_seq));
     let l0 = &sh.layers[0];
-    let keep =
-        |first, last, between| KeptPair::new(sess, &sc.d_workspace, first, last, between, stream);
+    let keep = |first, last, between| {
+        KeptPair::new(
+            sess,
+            &sc.d_workspace,
+            first,
+            last,
+            between,
+            sh.hidden_size,
+            stream,
+        )
+    };
     // The matrices of all layers have the same sizes, so one plan of the workspace serves them all.
     let mut attention = keep(&l0.qkvg_proj, &l0.o_proj, ATTENTION_BYTES);
     let mut mlp = keep(&l0.mlp_gate_up_proj, &l0.mlp_down_proj, 0);
@@ -271,6 +324,7 @@ pub(super) fn run_layers_in_two_parts(
     let own_rows = OwnRows::new(&norms);
     let most = (staged.plan.part_a.num_tokens).max(staged.plan.part_b.num_tokens);
     let owned = own_rows_serve(comm, sh.tp_size, most, sh.hidden_size);
+    let packed = most <= 512;
     run_two_part_layers(
         comm,
         sh.layers.len(),
@@ -283,11 +337,22 @@ pub(super) fn run_layers_in_two_parts(
         owned.then_some(&own_rows),
         |layer, part| {
             let (l, slice) = (&sh.layers[layer], staged.part(part));
-            (attention.part, attention.rows) = (part, slice.num_tokens);
+            (attention.part, attention.rows, attention.packed) = (part, slice.num_tokens, packed);
             let input = hidden(part).as_const();
-            attention.first(&l.qkvg_proj, input, DeviceMutPtr::from_buf(&sc.d_gate_up))?;
+            let qkvg = [
+                (DeviceMutPtr::from_buf(&sc.d_q), q_dim),
+                (DeviceMutPtr::from_buf(&sc.d_gate), q_dim),
+                (DeviceMutPtr::from_buf(&sc.d_k), kv_dim),
+                (DeviceMutPtr::from_buf(&sc.d_v), kv_dim),
+            ];
+            let split = attention.small(&l.qkvg_proj, input, &qkvg, false)?;
+            if !split {
+                attention.first(&l.qkvg_proj, input, DeviceMutPtr::from_buf(&sc.d_gate_up))?;
+            }
             own_rows.finish(comm, stream)?;
-            split_qkvg(sc, slice.num_tokens, q_dim, kv_dim, stream)?;
+            if !split {
+                split_qkvg(sc, slice.num_tokens, q_dim, kv_dim, stream)?;
+            }
             let (ws_ptr, ws_bytes) = attention.between(ATTENTION_BYTES);
             write_kv_and_attend(
                 sess,
@@ -311,14 +376,27 @@ pub(super) fn run_layers_in_two_parts(
         },
         |layer, part| {
             let (l, rows) = (&sh.layers[layer], staged.part(part).num_tokens);
-            (mlp.part, mlp.rows) = (part, rows);
+            (mlp.part, mlp.rows, mlp.packed) = (part, rows, packed);
             let (fused, mid) = (
                 DeviceMutPtr::from_buf(&sc.d_gate_up),
                 DeviceMutPtr::from_buf(&sc.d_mlp_mid),
             );
-            mlp.first(&l.mlp_gate_up_proj, hidden(part).as_const(), fused)?;
+            let input = hidden(part).as_const();
+            let gated = mlp.small(&l.mlp_gate_up_proj, input, &[(mid, sh.inter_local)], true)?;
+            if !gated {
+                mlp.first(&l.mlp_gate_up_proj, input, fused)?;
+            }
             own_rows.finish(comm, stream)?;
-            ops_norm::silu_and_mul_fp16(fused.as_const(), mid, rows, sh.inter_local, 0.0, stream)?;
+            if !gated {
+                ops_norm::silu_and_mul_fp16(
+                    fused.as_const(),
+                    mid,
+                    rows,
+                    sh.inter_local,
+                    0.0,
+                    stream,
+                )?;
+            }
             mlp.last(&l.mlp_down_proj, mid.as_const(), hidden(part))
         },
         |layer, sublayer, part| {
