@@ -337,15 +337,20 @@ fn run_state_l2_demotes(
     if ops.is_empty() {
         return Ok(());
     }
+    let disk = st.hicache_host.as_ref().and_then(|hc| hc.disk.clone());
     let slab = require_state_slab(st.state_slab.as_mut())?;
     let runner = st.runner.as_ref();
     let materialize = slab.needs_materialization(&ops);
     let mut run = || {
         if ahead {
-            slab.start_demotes_ahead(runner, &ops, stream)
+            slab.start_demotes_ahead(runner, &ops, stream)?;
         } else {
-            slab.execute_demotes(runner, &ops, stream)
+            slab.execute_demotes(runner, &ops, stream)?;
         }
+        if let Some((rank, tier)) = &disk {
+            slab.queue_disk_demotes(*rank, tier.clone(), &ops);
+        }
+        Ok(())
     };
     if materialize {
         run_lockstep_cuda_alloc(

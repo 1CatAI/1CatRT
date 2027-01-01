@@ -75,19 +75,32 @@ mod tests {
             src_state_slab_slot: None,
         };
         let mut load = HiCachePrefetchOp {
+            disk: None,
             block_hash: 4,
             dst_l1_block_id: 2,
             l2_slot_id: 5,
             dst_gdn_snapshot_slot: None,
         };
-        assert!(independent_kv_copy(&[save], &[load], &[]));
-        assert!(independent_kv_copy(&[], &[load], &[]));
+        assert!(independent_kv_copy(
+            &[save],
+            std::slice::from_ref(&load),
+            &[]
+        ));
+        assert!(independent_kv_copy(&[], std::slice::from_ref(&load), &[]));
         assert!(independent_kv_copy(&[save], &[], &[]));
         assert!(!independent_kv_copy(&[], &[], &[]));
-        assert!(!independent_kv_copy(&[save], &[load], &[(1, 2, 3)]));
+        assert!(!independent_kv_copy(
+            &[save],
+            std::slice::from_ref(&load),
+            &[(1, 2, 3)]
+        ));
         save.gdn_snapshot_slot = Some(7);
-        assert!(!independent_kv_copy(&[save], &[load], &[]));
+        assert!(!independent_kv_copy(
+            &[save],
+            std::slice::from_ref(&load),
+            &[]
+        ));
         load.dst_gdn_snapshot_slot = Some(8);
-        assert!(!independent_kv_copy(&[], &[load], &[]));
+        assert!(!independent_kv_copy(&[], std::slice::from_ref(&load), &[]));
     }
 }

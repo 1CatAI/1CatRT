@@ -573,6 +573,7 @@ pub fn render_prometheus_with_serve(
             m.hicache_l2_bytes(),
         )
     });
+    disk::append(&mut out, stats, &escaped);
     let hicache_l2_hits = stats.hicache_hits.max(serve_l2_hits);
     let hicache_l2_evicts = stats.hicache_evictions.max(serve_l2_evicts);
 
@@ -783,3 +784,6 @@ pub fn render_prometheus_with_serve(
 #[cfg(test)]
 #[path = "metrics_tests.rs"]
 mod tests;
+
+#[path = "metrics_disk.rs"]
+mod disk;

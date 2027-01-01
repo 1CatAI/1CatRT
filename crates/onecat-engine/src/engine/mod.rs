@@ -2,7 +2,6 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
 // and Full MTP k=1..4 Speculative Decoding.
-
 mod compiled_loop;
 mod compiled_vision;
 mod host_kv_slab;
@@ -449,6 +448,7 @@ impl OnecatEngine {
                 l2_state_slots,
             )
             .with_drafter(model_cfg.family, Some(&plan.accel), split_saves)
+            .with_prefix_disk(reports.first().and_then(|r| r.prefix_disk.clone()))
             .with_decode_frontier_checkpoints(decode_frontier)
             .with_captured_spec_ks(captured_spec_ks);
 

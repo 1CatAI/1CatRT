@@ -472,7 +472,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             runner.as_mut(),
             stream,
         )?;
-        let hicache_host = RankHiCacheHost::alloc(
+        let mut hicache_host = RankHiCacheHost::alloc(
             &ctx.sess,
             ctx.rank,
             ctx.world_size,
@@ -483,6 +483,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             state_slab.is_some(),
             stream,
         )?;
+        RankHiCacheHost::configure_disk(&mut hicache_host, ctx)?;
         // Agree on prefill splits and checkpoint capacity before graph capture.
         if ctx.plan.host_kv.active_sparse_enabled() {
             ctx.shared_host_kv.register_capacity(
@@ -703,6 +704,9 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         "measured resident capacity after eager graph capture"
     );
     let report = RankInitReport {
+        prefix_disk: hicache_host
+            .as_ref()
+            .and_then(|h| h.disk.as_ref().map(|(_, d)| d.clone())),
         accel: runner.accel_profile().cloned(),
         rank: ctx.rank,
         timings,

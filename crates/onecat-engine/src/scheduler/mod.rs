@@ -285,6 +285,7 @@ pub struct StepCommitStats {
 }
 
 pub struct ContinuousScheduler {
+    pub(super) prefix_disk: Option<std::sync::Arc<onecat_kv::disk_tier::DiskTier>>,
     pub(super) kv_pool: PagedKvPool,
     prompt_keys: prompt_keys::PromptKeys,
     pub(super) hybrid_cache: Option<HybridPrefixCache>,
@@ -397,6 +398,7 @@ impl ContinuousScheduler {
             seen_turns: turn_start::SeenTurns::default(),
             pending_decode_src_recycles: Vec::new(),
             deferred_gdn_slot_recycles: Vec::new(),
+            prefix_disk: None,
             pending_hicache_prefetch: Vec::new(),
             free_mtp_slots,
             max_concurrency: max_conc,
@@ -740,6 +742,17 @@ impl ContinuousScheduler {
     }
 
     #[inline]
+    pub(crate) fn disk_io(&self) -> Option<onecat_kv::disk_tier::DiskMetrics> {
+        self.prefix_disk.as_ref()?.telemetry()
+    }
+    pub(crate) fn with_prefix_disk(
+        mut self,
+        disk: Option<std::sync::Arc<onecat_kv::disk_tier::DiskTier>>,
+    ) -> Self {
+        self.prefix_disk = disk;
+        self
+    }
+
     pub fn hicache_metrics(&self) -> HiCacheMetrics {
         self.kv_pool.hicache_metrics()
     }
@@ -887,6 +900,19 @@ impl ContinuousScheduler {
     // =========================================================================
 
     pub fn enqueue(&mut self, req: GenerateRequest) {
+        // The normal radix key does not distinguish a custom text-position schedule.
+        // Do not let such requests poison a persistent text entry, even after eviction.
+        if self.prefix_disk.is_some()
+            && req.vision_images.is_empty()
+            && (req.mrope_positions.is_some() || req.mrope_position_delta != 0)
+        {
+            self.fail_admission_internal_error(
+                req,
+                0,
+                "custom text positions are not supported with disk prefix caching",
+            );
+            return;
+        }
         let prompt_len = req.prompt_tokens.len();
         let exceeds_context = if req.sampling.max_tokens == 0 {
             prompt_len > self.max_context
@@ -1169,11 +1195,14 @@ impl ContinuousScheduler {
             } = entry;
             let seq_id = req.id;
             let is_readmit = self.detok_states.contains_key(&seq_id);
-            let mut plan = match self.register_admitted_prefix(
+            let mut plan = match self.register_prefix_mode(
                 seq_id,
                 &req.prompt_tokens,
                 &req.vision_images,
                 req.lora_hash(),
+                req.mrope_positions.is_none()
+                    && req.mrope_position_delta == 0
+                    && req.lora_adapter.is_none(),
             ) {
                 Ok(res) => res,
                 Err(e) => {

@@ -4,7 +4,9 @@
 
 pub mod backing;
 pub mod block_pool;
+pub mod disk_tier;
 pub mod dp_radix;
+pub mod file_prefix_store;
 pub mod hicache;
 mod hicache_pool;
 pub mod l3_nvme;

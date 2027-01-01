@@ -87,6 +87,16 @@ pub struct SM70ExecutionPlan {
 }
 
 impl SM70ExecutionPlan {
+    /// Only this rank layout has a defined disk-checkpoint ABI.
+    pub fn supports_tp2_disk_prefix(&self) -> bool {
+        self.model_family == ModelFamily::Qwen4Moe
+            && self.scheduler.topology.dp_size == 1
+            && self.scheduler.topology.ep_size == 1
+            && self.tp_size() == 2
+            && self.pp_size() == 1
+            && self.dcp_size == 1
+    }
+
     /// Tensor-parallel width of the stage this plan was resolved for.
     pub fn tp_size(&self) -> usize {
         self.stage_layout.own_width()

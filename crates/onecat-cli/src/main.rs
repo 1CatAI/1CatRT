@@ -214,6 +214,7 @@ async fn main() -> Result<()> {
             json,
             scheduler,
         } => {
+            let prefix_disk = scheduler.prefix_disk(hicache_gb)?;
             let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
             let hicache_gb = hicache_gb.unwrap_or(0.0);
             let layout = stage
@@ -236,6 +237,7 @@ async fn main() -> Result<()> {
             })?;
             let defaults = EngineConfig::default();
             let cfg = EngineConfig {
+                prefix_disk,
                 stage_layout: layout,
                 devices,
                 max_context: max_context.unwrap_or(0),
@@ -299,6 +301,7 @@ async fn main() -> Result<()> {
             spec_gpu_timing,
             scheduler,
         } => {
+            let prefix_disk = scheduler.prefix_disk(hicache_gb)?;
             let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
             let hicache_gb = hicache_gb.unwrap_or(0.0);
             let resolved_max_concurrency =
@@ -355,6 +358,7 @@ async fn main() -> Result<()> {
                     overlays,
                 )?;
             let cfg = EngineConfig {
+                prefix_disk,
                 mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
                 model_path: effective_model_dir,
                 pack_dir: resolved_pack,
@@ -459,6 +463,7 @@ async fn main() -> Result<()> {
             let reserved_port = (pp_stage == 0)
                 .then(|| onecat_serve::ReservedPort::bind(&host, port))
                 .transpose()?;
+            let prefix_disk = scheduler.prefix_disk(hicache_gb)?;
             let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
             let hicache_gb = hicache_gb.unwrap_or(0.0);
             let default_chat_template_kwargs = default_chat_template_kwargs
@@ -521,6 +526,7 @@ async fn main() -> Result<()> {
                     overlays,
                 )?;
             let cfg = EngineConfig {
+                prefix_disk,
                 mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
                 model_path: effective_model_dir,
                 pack_dir: resolved_pack,

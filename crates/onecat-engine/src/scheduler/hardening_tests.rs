@@ -180,7 +180,7 @@ fn p0_1_hicache_prefetch_drains_into_mtp_round_and_unpins_on_commit() {
     let _ = l2.record_evict(0xDEAD, 0, None, None).unwrap();
     let pf = l2.plan_prefetch(0xDEAD, 15, None).unwrap();
     assert_eq!(l2.in_flight_pins(0xDEAD), 1);
-    sched.pending_hicache_prefetch.push(pf);
+    sched.pending_hicache_prefetch.push(pf.clone());
 
     // Next work is an MtpRound -> MUST drain pending_hicache_prefetch and unpin on commit!
     let ScheduledWork::MtpRound(mtp) = sched.schedule_next().unwrap() else {

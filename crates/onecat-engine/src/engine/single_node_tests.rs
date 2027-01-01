@@ -45,6 +45,7 @@ fn test_sched_cfg() -> SchedulerRebuildConfig {
 }
 fn mock_wake_report(rank: usize) -> RankInitReport {
     RankInitReport {
+        prefix_disk: None,
         accel: None,
         rank,
         timings: LoadTimings::default(),

@@ -535,11 +535,14 @@ impl ContinuousScheduler {
             };
             let seq_id = entry.req.id;
             let prompt_len = entry.req.prompt_tokens.len();
-            let mut pfx = match self.register_admitted_prefix(
+            let mut pfx = match self.register_prefix_mode(
                 seq_id,
                 &entry.req.prompt_tokens,
                 &entry.req.vision_images,
                 entry.req.lora_hash(),
+                entry.req.mrope_positions.is_none()
+                    && entry.req.mrope_position_delta == 0
+                    && entry.req.lora_adapter.is_none(),
             ) {
                 Ok(p) => p,
                 Err(e) => {

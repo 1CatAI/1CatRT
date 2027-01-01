@@ -691,3 +691,47 @@ fn invalid_short_prompt_flag_combinations_are_startup_errors() {
         }
     }
 }
+
+#[test]
+fn prefix_disk_cli_is_opt_in_and_validates_serving_configuration() {
+    let base = ["onecat", "serve", "--model", "/models/test"];
+    let parse = |rest: &[&str]| {
+        let cli = Cli::try_parse_from(base.into_iter().chain(rest.iter().copied()))?;
+        let Commands::Serve {
+            scheduler,
+            hicache_gb,
+            ..
+        } = cli.command
+        else {
+            unreachable!()
+        };
+        scheduler.prefix_disk(hicache_gb)
+    };
+    assert!(parse(&[]).unwrap().is_none());
+    assert!(parse(&["--l3-nvme-gb", "3"]).is_err());
+    let args = [
+        "--l3-nvme-dir",
+        "/operator/volume",
+        "--l3-nvme-gb",
+        "3",
+        "--l3-nvme-revision",
+        "fixture",
+    ];
+    assert!(parse(&args).is_err());
+    let mut good = Vec::from(args);
+    good.extend(["--hicache-gb", "1"]);
+    assert_eq!(parse(&good).unwrap().unwrap().revision, "fixture");
+    let media = parse(&good).unwrap().unwrap().medium;
+    assert_eq!(media, onecat_plan::config::PrefixDiskMedium::Ssd);
+    assert!(parse(&["--l3-nvme-io-profile", "optane"]).is_err());
+    let mut explicit = good.clone();
+    explicit.extend(["--l3-nvme-io-profile", "optane"]);
+    assert_eq!(
+        parse(&explicit).unwrap().unwrap().medium,
+        onecat_plan::config::PrefixDiskMedium::Optane
+    );
+    *explicit.last_mut().unwrap() = "guess-device";
+    assert!(parse(&explicit).is_err());
+    good.extend(["--dp", "2"]);
+    assert!(parse(&good).is_err());
+}
