@@ -171,7 +171,15 @@ pub(super) fn forward_backbone(
             ws_bytes,
             stream,
         )?;
-        lora.qkv(sess, &sc.d_hidden, &sc.d_q, &sc.d_gate, &sc.d_k, &sc.d_v, stream)?;
+        lora.qkv(
+            sess,
+            &sc.d_hidden,
+            &sc.d_q,
+            &sc.d_gate,
+            &sc.d_k,
+            &sc.d_v,
+            stream,
+        )?;
 
         // 2b, 2c. QK-Norm, RoPE and KV write, then the gated PagedAttention.
         write_kv_and_attend(
