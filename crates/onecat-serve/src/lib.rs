@@ -62,6 +62,7 @@ mod tool_history;
 mod tool_reference;
 mod turn_start;
 pub mod vision_input;
+mod weight_refresh;
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -94,7 +95,6 @@ use crate::openai::{
     HealthResponse, ModelCard, ModelListResponse, chat_completions_handler, completions_handler,
     tokenize_handler,
 };
-use crate::openai_types::openai_error;
 use crate::ops_middleware::{
     OpsState, apply_ops_layers, health_status, ready_response, shutdown_signal_with_drain,
 };
@@ -123,6 +123,7 @@ pub struct ServeState {
     pub parser_family: ParserFamily,
     pub metrics: Arc<ServeMetrics>,
     pub ops: Arc<OpsState>,
+    weight_refresh: Option<Arc<weight_refresh::RefreshControl>>,
     pub vision_meta: VisionModelMetadata,
     pub audio_tower: Option<audio_tower_worker::AudioTowerHandle>,
     pictures: Arc<vision_input::PictureCache>,
@@ -220,6 +221,25 @@ impl ServeState {
             .collect();
         let close_think_token = find_close_think_token_for_family(&vocab_pieces, parser_family);
         let open_think_token = find_open_think_token_for_family(&vocab_pieces, parser_family);
+        let weight_refresh = ops_cfg
+            .weight_refresh_manifest
+            .as_ref()
+            .map(|path| {
+                anyhow::ensure!(
+                    ops_cfg
+                        .api_key
+                        .as_ref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    "weight refresh requires --api-key"
+                );
+                anyhow::ensure!(
+                    audio_tower.is_none(),
+                    "weight refresh with an external audio tower is unsupported"
+                );
+                engine.validate_weight_refresh_target()?;
+                weight_refresh::RefreshControl::load(path, engine.config().tp_size()).map(Arc::new)
+            })
+            .transpose()?;
         let metrics = Arc::new(ServeMetrics::new());
         let engine_weak = Arc::downgrade(&engine);
         let alive_probe = Arc::new(move || engine_weak.upgrade().is_some_and(|e| e.is_alive()));
@@ -249,6 +269,7 @@ impl ServeState {
             parser_family,
             metrics,
             ops,
+            weight_refresh,
             vision_meta,
             audio_tower,
             pictures: Arc::default(),
@@ -371,6 +392,15 @@ pub fn build_router_from_state(state: ServeState) -> Router {
         .route("/v1/sleep", post(sleep_handler))
         .route("/v1/wake", post(wake_handler))
         .route("/v1/sleep_status", get(sleep_status_handler))
+        .route("/v1/1cat/weight_refresh", get(weight_refresh::status))
+        .route(
+            "/v1/1cat/weight_refresh/prepare",
+            post(weight_refresh::prepare),
+        )
+        .route(
+            "/v1/1cat/weight_refresh/activate",
+            post(weight_refresh::activate),
+        )
         .route(
             "/v1/load_lora_adapter",
             post(lora_api::load_lora_adapter_handler),
@@ -578,91 +608,10 @@ async fn ready_handler(State(state): State<ServeState>) -> Response {
 }
 
 pub(crate) use sleep_lifecycle::run_sleep_transition;
-
-async fn sleep_handler(State(state): State<ServeState>) -> Response {
-    if !state.engine.is_alive() {
-        return openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "engine_unavailable",
-            "Inference engine is unavailable",
-        );
-    }
-    let engine = Arc::clone(&state.engine);
-    let engine_chk = Arc::clone(&state.engine);
-    let res = run_sleep_transition(
-        Arc::clone(&state.ops),
-        move || engine_chk.is_sleeping(),
-        move || {
-            engine.sleep().map(|report| {
-                let sleeping = report.sleeping;
-                (report, sleeping)
-            })
-        },
-    )
-    .await;
-    match res {
-        Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
-        Ok(Err(e)) => {
-            sleep_lifecycle::map_lifecycle_error(&e.to_string(), "sleep_error", "enter sleep mode")
-        }
-        Err(e) => {
-            state.ops.set_sleeping(state.engine.is_sleeping());
-            openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "sleep_error",
-                format!("sleep task failed: {e}"),
-            )
-        }
-    }
-}
-
-async fn wake_handler(State(state): State<ServeState>) -> Response {
-    if !state.engine.is_alive() {
-        return openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "engine_unavailable",
-            "Inference engine is unavailable",
-        );
-    }
-    let engine = Arc::clone(&state.engine);
-    let engine_chk = Arc::clone(&state.engine);
-    let res = run_sleep_transition(
-        Arc::clone(&state.ops),
-        move || engine_chk.is_sleeping(),
-        move || {
-            engine.wake().map(|report| {
-                let sleeping = report.sleeping;
-                (report, sleeping)
-            })
-        },
-    )
-    .await;
-    match res {
-        Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
-        Ok(Err(e)) => sleep_lifecycle::map_lifecycle_error(
-            &e.to_string(),
-            "wake_error",
-            "wake from sleep mode",
-        ),
-        Err(e) => {
-            state.ops.set_sleeping(state.engine.is_sleeping());
-            openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "wake_error",
-                format!("wake task failed: {e}"),
-            )
-        }
-    }
-}
+use sleep_lifecycle::{sleep_handler, sleep_status_handler, wake_handler};
 
 async fn radix_digest_handler(State(state): State<ServeState>) -> Json<RadixDigestInfo> {
     Json(state.engine.radix_digest_info())
-}
-
-async fn sleep_status_handler(State(state): State<ServeState>) -> Response {
-    let sleeping = state.engine.is_sleeping();
-    state.ops.set_sleeping(sleeping);
-    (StatusCode::OK, Json(json!({ "sleeping": sleeping }))).into_response()
 }
 
 async fn models_handler(State(state): State<ServeState>) -> Json<ModelListResponse> {

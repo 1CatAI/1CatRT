@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum, builder::TypedValueParser};
 use onecat_plan::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
     PdRole, QsaIndexMode, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
@@ -607,6 +607,9 @@ pub(crate) enum Commands {
         /// Optional Bearer / x-api-key authentication secret (skips /health, /ready, /metrics).
         #[arg(long)]
         api_key: Option<String>,
+        /// Enable experimental local weight refresh using an administrator-managed alias/digest JSON manifest (requires --api-key).
+        #[arg(long, requires = "api_key", value_parser = clap::builder::PathBufValueParser::new().map(Box::new))]
+        weight_refresh_manifest: Option<Box<PathBuf>>,
         /// Optional OTLP/HTTP JSON trace endpoint (falls back to OTEL_EXPORTER_OTLP_ENDPOINT at startup).
         #[arg(long)]
         otel_endpoint: Option<String>,

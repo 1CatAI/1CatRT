@@ -440,6 +440,7 @@ async fn main() -> Result<()> {
             no_repack_qpn2,
             no_strict,
             api_key,
+            weight_refresh_manifest,
             otel_endpoint,
             default_max_tokens,
             allowed_local_media_path,
@@ -591,6 +592,7 @@ async fn main() -> Result<()> {
             }
             let ops_cfg = onecat_serve::ServeOpsConfig {
                 api_key: api_key.filter(|s| !s.trim().is_empty()),
+                weight_refresh_manifest: weight_refresh_manifest.map(|p| *p),
                 max_body_bytes: max_body_mb.max(1).saturating_mul(1024 * 1024),
                 max_queue_depth: max_queue_depth.max(1),
                 request_timeout_secs: request_timeout_s.max(1),

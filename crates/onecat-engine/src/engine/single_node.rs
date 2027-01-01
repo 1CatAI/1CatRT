@@ -24,7 +24,7 @@ use super::lane_boot::{
 use super::lane_worker::LaneWorkerPool;
 use super::single_node_control::{
     CoordinatorExitGuard, PendingAck, PendingControls, absorb_awake_controls, drain_pending_acks,
-    process_awake_controls, recv_rank0_tokens, run_sleeping_iteration,
+    finish_standard_tail, process_awake_controls, recv_rank0_tokens, run_sleeping_iteration,
 };
 use super::single_node_dispatch::{
     DispatchOpts, InFlightWork, LookaheadCtx, RoundWakePacer, broadcast_cmd, commit_standard_step,
@@ -36,21 +36,6 @@ use super::types::{
     BtRecyclePool, LoopMetrics, SchedulerRebuildConfig, SharedState, WorkerCmd, WorkerResult,
     drain_incoming_fast, reject_incoming_fast,
 };
-
-// A second request can immediately restore this checkpoint on the Lane.
-// Restricted Main and Lane use separate streams. Each Standard reply follows
-// that rank's prefill and checkpoint write. Primary already drains on handoff.
-fn finish_standard_tail(
-    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
-    pending: &mut VecDeque<PendingAck>,
-    on_primary: bool,
-    step: &crate::scheduler::ScheduledStep,
-) -> bool {
-    if worker_done_rxs.len() > 1 {
-        pending.push_back(PendingAck::StandardTail);
-    }
-    on_primary || step.pending_gdn_saves.is_empty() || drain_pending_acks(worker_done_rxs, pending)
-}
 
 const STATS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -255,6 +240,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     &mut metrics,
                     &mut is_sleeping,
                 ) {
+                    fatal_exit = !shared.shutdown.load(Ordering::Acquire);
                     break;
                 }
                 if !is_sleeping {
@@ -274,7 +260,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 fatal_exit = true;
                 break;
             }
-            if process_awake_controls(
+            match process_awake_controls(
                 &shared,
                 &sched_cfg,
                 &mut scheduler,
@@ -287,7 +273,13 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 &mut is_sleeping,
                 &mut captured_graphs,
             ) {
-                continue;
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::error!(error = %e, "rank sleep failed; stopping coordinator");
+                    fatal_exit = true;
+                    break;
+                }
             }
 
             if !scheduler.has_work() {

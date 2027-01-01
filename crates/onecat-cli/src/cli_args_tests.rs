@@ -691,3 +691,20 @@ fn invalid_short_prompt_flag_combinations_are_startup_errors() {
         }
     }
 }
+
+#[test]
+fn weight_refresh_manifest_requires_explicit_api_key() {
+    let args = [
+        "onecat",
+        "serve",
+        "--model",
+        "m",
+        "--weight-refresh-manifest",
+        "catalog.json",
+    ];
+    assert!(Cli::try_parse_from(args).is_err());
+    let cli = Cli::try_parse_from(args.into_iter().chain(["--api-key", "test-only-key"])).unwrap();
+    assert!(
+        matches!(cli.command, Commands::Serve { weight_refresh_manifest: Some(p), .. } if p.as_path() == std::path::Path::new("catalog.json"))
+    );
+}

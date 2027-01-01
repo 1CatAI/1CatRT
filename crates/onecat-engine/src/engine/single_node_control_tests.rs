@@ -180,7 +180,10 @@ fn coordinator_exit_guard_drains_queued_controls_and_rejects_post_exit_commands(
         })
         .unwrap();
     shared
-        .push_control_cmd(ControlCmd::Wake { reply_tx: wake_tx })
+        .push_control_cmd(ControlCmd::Wake {
+            pack: None,
+            reply_tx: wake_tx,
+        })
         .unwrap();
     shared
         .push_control_cmd(ControlCmd::Embed {
@@ -229,7 +232,10 @@ fn coordinator_exit_guard_drains_queued_controls_and_rejects_post_exit_commands(
     let (late_tx, _late_rx) = std_mpsc::channel();
     assert!(
         shared
-            .push_control_cmd(ControlCmd::Wake { reply_tx: late_tx })
+            .push_control_cmd(ControlCmd::Wake {
+                pack: None,
+                reply_tx: late_tx
+            })
             .is_err()
     );
 }
@@ -613,4 +619,13 @@ fn p0_8_overlap_lookahead_eos_requeues_released_gdn_slots_to_next_step() {
         seen_released.lock().contains(&0),
         "released GDN slot 0 from lookahead EOS must be requeued to the next WorkerCmd::Step"
     );
+}
+
+#[test]
+fn disconnected_rank_during_wake_is_not_retryable() {
+    let (tx, rx) = std_mpsc::channel::<WorkerCmd>();
+    let (_, done) = std_mpsc::channel::<Result<WorkerResult>>();
+    drop(rx);
+    let result = super::super::rank_lifecycle::execute_wake_workers(None, &[tx], &[done]);
+    assert!(matches!(result, Err(e) if e.to_string().contains("engine unavailable")));
 }

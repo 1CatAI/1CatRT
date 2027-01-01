@@ -52,6 +52,7 @@ mod pack_wna16_unpack;
 pub mod preflight;
 mod qsa_probe;
 pub mod rebalance_pp;
+pub mod refresh_preflight;
 pub mod safetensors;
 pub mod scale_planes;
 mod slice_io;

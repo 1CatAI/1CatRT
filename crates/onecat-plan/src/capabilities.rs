@@ -55,6 +55,11 @@ pub struct ModelCapabilities {
 }
 
 impl ModelFamily {
+    /// Narrow family scope qualified for same-layout native weight generation refresh.
+    pub const fn supports_local_weight_refresh(self) -> bool {
+        matches!(self, Self::Qwen4Moe)
+    }
+
     /// Returns the static declarative execution capabilities for this model family.
     #[inline]
     pub const fn capabilities(self) -> ModelCapabilities {
