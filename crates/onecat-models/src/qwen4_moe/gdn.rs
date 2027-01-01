@@ -180,7 +180,10 @@ impl Qwen4ExecView<'_> {
         }
 
         if !gdn_in_fused
-            && num_tokens <= 8
+            // M <= 16: the C-ABI multi5 wrapper chunks M in rows of 8 (the kernel
+            // guards loads/stores by m), so conc2 MTP verify (M = 10) rides the
+            // fused GDN in-projection as 8+2 chunks instead of the unfused chain.
+            && num_tokens <= 16
             && let (
                 LinearWeight::Fp16 {
                     weight: qw,

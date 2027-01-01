@@ -552,7 +552,9 @@ impl Qwen4ExecView<'_> {
             kv_fused = true;
         }
         if !kv_fused
-            && num_tokens <= 8
+            // M <= 16: the C-ABI multi5 wrapper chunks M in rows of 8, so conc2
+            // MTP verify (M = 10) rides the fused key/value projection as 8+2.
+            && num_tokens <= 16
             && let (
                 LinearWeight::Fp16 {
                     weight: kw,
