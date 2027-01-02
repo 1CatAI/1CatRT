@@ -7,6 +7,7 @@
 // buffer of one expert. Qwen4 calls this block; what depends on the model (router
 // and shared-expert packs, shapes) stays with the model.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -31,6 +32,8 @@ pub struct Nvfp4ExpertsPrepack {
     stage: Nvfp4ExpertStage,
     started: Instant,
     layers: usize,
+    /// Where the experts converted so far lie.
+    converted: HashSet<u64>,
     device_id: i32,
 }
 
@@ -42,6 +45,7 @@ impl Nvfp4ExpertsPrepack {
             stage: Nvfp4ExpertStage::new(sess, 2 * inter_size as usize * hidden_size as usize)?,
             started: Instant::now(),
             layers: 0,
+            converted: HashSet::new(),
             device_id: sess.device_id(),
         })
     }
@@ -52,7 +56,8 @@ impl Nvfp4ExpertsPrepack {
     }
 
     /// Rewrites the RAW experts of one layer in place (scales in the format `scale_format`, before and
-    /// after); queued on `stream`.
+    /// after); queued on `stream`. Layers that a pack holds once for several share their experts, which
+    /// are rewritten for the first of them only.
     pub fn prepack_layer(
         &mut self,
         experts: &Nvfp4ExpertPtrs,
@@ -62,6 +67,10 @@ impl Nvfp4ExpertsPrepack {
         scale_format: Nvfp4Scales,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.layers += 1;
+        if !self.converted.insert(experts.w13_codes.as_u64()) {
+            return Ok(());
+        }
         let as_mut = |ptr: DevicePtr| DeviceMutPtr::from_raw_u64(ptr.as_u64());
         let tensors = [
             (
@@ -94,7 +103,6 @@ impl Nvfp4ExpertsPrepack {
                 stream,
             )?;
         }
-        self.layers += 1;
         Ok(())
     }
 
@@ -184,20 +192,23 @@ mod tests {
         let want_w13 = whole(&raw[0], &raw[1], w13_n, hidden, true)?;
         let want_w2 = whole(&raw[2], &raw[3], w2_n, inter, false)?;
 
-        prepack.prepack_layer(
-            &Nvfp4ExpertPtrs {
-                w13_codes: DevicePtr::from_buf(&raw[0]),
-                w13_scales: DevicePtr::from_buf(&raw[1]),
-                w2_codes: DevicePtr::from_buf(&raw[2]),
-                w2_scales: DevicePtr::from_buf(&raw[3]),
-            },
-            experts,
-            hidden,
-            inter,
-            Nvfp4Scales::Fp8,
-            stream,
-        )?;
-        assert_eq!(prepack.finish(stream)?, 1);
+        // Twice, as for a layer that the checkpoint repeats: the second time changes nothing.
+        for _ in 0..2 {
+            prepack.prepack_layer(
+                &Nvfp4ExpertPtrs {
+                    w13_codes: DevicePtr::from_buf(&raw[0]),
+                    w13_scales: DevicePtr::from_buf(&raw[1]),
+                    w2_codes: DevicePtr::from_buf(&raw[2]),
+                    w2_scales: DevicePtr::from_buf(&raw[3]),
+                },
+                experts,
+                hidden,
+                inter,
+                Nvfp4Scales::Fp8,
+                stream,
+            )?;
+        }
+        assert_eq!(prepack.finish(stream)?, 2);
         assert_eq!((download(&raw[0])?, download(&raw[1])?), want_w13);
         assert_eq!((download(&raw[2])?, download(&raw[3])?), want_w2);
         Ok(())

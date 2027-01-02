@@ -261,6 +261,20 @@ impl RawSafetensorsStore {
         Ok(buf)
     }
 
+    /// `len` bytes of a tensor from its byte `at` on.
+    pub(crate) fn read_part(&self, key: &str, at: u64, len: usize) -> Result<Vec<u8>> {
+        let e = self
+            .entries
+            .get(key)
+            .filter(|e| at + len as u64 <= e.meta.byte_len as u64)
+            .ok_or_else(|| anyhow::anyhow!("no bytes {at}..+{len} of tensor '{key}'"))?;
+        let mut buf = vec![0u8; len];
+        self.shard_file(e.shard_idx)?
+            .read_exact_at(&mut buf, e.file_offset + at)
+            .with_context(|| format!("pread failed for '{key}'"))?;
+        Ok(buf)
+    }
+
     pub fn read_row_slice(&self, key: &str, row_start: usize, row_count: usize) -> Result<Vec<u8>> {
         let e = self
             .entries

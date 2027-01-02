@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Load-time GPU weight packing for LM head, FP8 MoE QPN8, mHC, GDN, and QSA (safe Rust).
 
+use std::collections::HashSet;
+
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
@@ -101,6 +103,8 @@ pub(super) fn prepack_moe_qpn8(
         None
     };
     let ws_buf = tmp_ws.as_ref().unwrap_or(d_workspace);
+    // Layers that the pack holds once for several share their experts: rewritten for the first only.
+    let mut converted = HashSet::new();
 
     for layer in layers {
         if let MoeOrDenseMlp::Moe(ref mut moe) = layer.mlp
@@ -124,34 +128,36 @@ pub(super) fn prepack_moe_qpn8(
             && !w13_scales.is_null()
             && !w2_scales.is_null()
         {
-            ops_moe::moe_fp8_qpn8_prepack(
-                w13_codes,
-                DeviceMutPtr::from_buf(ws_buf),
-                num_experts,
-                2 * moe_inter_local,
-                hidden_size,
-                stream,
-            )?;
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_raw_u64(w13_codes.as_u64()),
-                DevicePtr::from_buf(ws_buf),
-                w13_bytes,
-                stream,
-            )?;
-            ops_moe::moe_fp8_qpn8_prepack(
-                w2_codes,
-                DeviceMutPtr::from_buf(ws_buf),
-                num_experts,
-                hidden_size,
-                moe_inter_local,
-                stream,
-            )?;
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_raw_u64(w2_codes.as_u64()),
-                DevicePtr::from_buf(ws_buf),
-                w2_bytes,
-                stream,
-            )?;
+            if converted.insert(w13_codes.as_u64()) {
+                ops_moe::moe_fp8_qpn8_prepack(
+                    w13_codes,
+                    DeviceMutPtr::from_buf(ws_buf),
+                    num_experts,
+                    2 * moe_inter_local,
+                    hidden_size,
+                    stream,
+                )?;
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_raw_u64(w13_codes.as_u64()),
+                    DevicePtr::from_buf(ws_buf),
+                    w13_bytes,
+                    stream,
+                )?;
+                ops_moe::moe_fp8_qpn8_prepack(
+                    w2_codes,
+                    DeviceMutPtr::from_buf(ws_buf),
+                    num_experts,
+                    hidden_size,
+                    moe_inter_local,
+                    stream,
+                )?;
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_raw_u64(w2_codes.as_u64()),
+                    DevicePtr::from_buf(ws_buf),
+                    w2_bytes,
+                    stream,
+                )?;
+            }
 
             let w13_sc_count =
                 num_experts * ((2 * moe_inter_local + 127) / 128) * (hidden_size / 128);

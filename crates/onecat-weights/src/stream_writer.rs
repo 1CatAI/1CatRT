@@ -310,6 +310,33 @@ impl StreamingOnecwWriter {
         Ok(())
     }
 
+    /// Enters every sharded tensor of layer `of` for layer `layer` too, at the same place. The bytes
+    /// are checked under their first name.
+    pub(crate) fn repeat_layer(&mut self, of: usize, layer: usize) -> Result<()> {
+        if self.stream_state.is_some() {
+            bail!("cannot repeat a layer while a streamed tensor is active");
+        }
+        let head = format!("layers.{of}.");
+        let again: Vec<OnecwTensorMeta> = self
+            .tensors
+            .iter()
+            .filter(|t| !t.replicated)
+            .filter_map(|t| {
+                let name = t.name.strip_prefix(&head)?;
+                Some(OnecwTensorMeta {
+                    name: format!("layers.{layer}.{name}"),
+                    fnv64: 0,
+                    ..t.clone()
+                })
+            })
+            .collect();
+        if again.is_empty() {
+            bail!("layer {of} has no tensors that layer {layer} could repeat");
+        }
+        self.tensors.extend(again);
+        Ok(())
+    }
+
     pub(crate) fn finish_replicated_phase(&mut self) -> Result<()> {
         if self.stream_state.is_some() {
             bail!("finish_replicated_phase called inside active streamed tensor");
