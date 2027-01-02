@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::glm_tp::GlmTpDims;
+use crate::host_kv_budget::HostKvPlan;
 use crate::model_config::{ModelConfig, ModelFamily};
 use crate::scheduler_config::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, MAX_PREFIX_STATE_VRAM_RATIO, MIN_PREFIX_STATE_VRAM_RATIO,
@@ -186,20 +187,54 @@ pub fn compute_unified_prefix_state_slots(
     (slots, (slots as u64).saturating_mul(slot_bytes))
 }
 
-/// Probes container-aware (cgroup v2), `RLIMIT_MEMLOCK` (`/proc/self/limits`), and host
-/// (`/proc/meminfo`) available RAM in bytes, deducting OS headroom and weight/PLE mmap
-/// page-cache reserve so pinned L2 slabs never evict PLE tables or fail `cudaHostRegister`.
-pub fn probe_safe_host_ram_bytes(estimated_weights_bytes: u64, has_ple_mmap: bool) -> u64 {
-    let Some((total_ram, avail_ram)) = read_linux_ram_bounds() else {
-        return 0;
-    };
-    let ram_safe =
-        compute_safe_host_ram_bytes(total_ram, avail_ram, estimated_weights_bytes, has_ple_mmap);
-    match read_linux_memlock_limit_bytes() {
-        // Reserve 25% of finite `RLIMIT_MEMLOCK` for CUDA/NCCL/IB/pinned I/O buffers.
-        Some(limit) => ram_safe.min((limit / 4).saturating_mul(3)),
-        None => ram_safe,
+/// What the host says about its RAM, read once; the ceilings of the host pools follow from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostRamReading {
+    pub total_bytes: u64,
+    /// `MemAvailable`, within what a cgroup v2 limit leaves.
+    pub available_bytes: u64,
+    /// Soft `RLIMIT_MEMLOCK`; `None` when unlimited or unknown.
+    pub memlock_limit_bytes: Option<u64>,
+}
+
+impl HostRamReading {
+    pub fn probe() -> Option<Self> {
+        let (total_bytes, available_bytes) = read_linux_ram_bounds()?;
+        Some(Self {
+            total_bytes,
+            available_bytes,
+            memlock_limit_bytes: read_linux_memlock_limit_bytes(),
+        })
     }
+
+    /// Ceiling for pages that CUDA pins (`cudaHostAlloc`, `cudaHostRegister`), after OS headroom
+    /// and the page-cache reserve of weights and PLE tables. `RLIMIT_MEMLOCK` is no part of it:
+    /// the driver does not charge these pages to the limit, which binds `mlock` alone.
+    pub fn cuda_pinnable_bytes(&self, estimated_weights_bytes: u64, has_ple_mmap: bool) -> u64 {
+        compute_safe_host_ram_bytes(
+            self.total_bytes,
+            self.available_bytes,
+            estimated_weights_bytes,
+            has_ple_mmap,
+        )
+    }
+
+    /// Ceiling of the automatic state pool: additionally within 3/4 of a finite
+    /// `RLIMIT_MEMLOCK`. A pool nobody asked for stays off where that limit is small.
+    pub fn auto_state_pool_bytes(&self, estimated_weights_bytes: u64, has_ple_mmap: bool) -> u64 {
+        let ram_safe = self.cuda_pinnable_bytes(estimated_weights_bytes, has_ple_mmap);
+        match self.memlock_limit_bytes {
+            Some(limit) => ram_safe.min((limit / 4).saturating_mul(3)),
+            None => ram_safe,
+        }
+    }
+}
+
+/// [`HostRamReading::auto_state_pool_bytes`] of this host; 0 when it cannot be read.
+pub fn probe_safe_host_ram_bytes(estimated_weights_bytes: u64, has_ple_mmap: bool) -> u64 {
+    HostRamReading::probe().map_or(0, |ram| {
+        ram.auto_state_pool_bytes(estimated_weights_bytes, has_ple_mmap)
+    })
 }
 
 /// Reads the soft `RLIMIT_MEMLOCK` limit (`Max locked memory`) from `/proc/self/limits` in pure
@@ -283,6 +318,26 @@ fn parse_meminfo_kib(s: &str) -> u64 {
         .next()
         .and_then(|v| v.parse::<u64>().ok())
         .map_or(0, |kib| kib.saturating_mul(1024))
+}
+
+/// Host RAM per rank that `--hicache-gb` gives the state snapshots: the private share of a KV host
+/// tier, or all of it for a family that offloads states only.
+pub(crate) fn explicit_state_host_bytes(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    host_kv: &HostKvPlan,
+) -> u64 {
+    if host_kv.prefix_hicache_bytes_per_rank > 0 {
+        host_kv.private_state_bytes_per_rank()
+    } else if config.host_memory.hicache_cpu_gb > 0.0
+        && model_cfg.family.supports_l2_state_offload()
+        && !model_cfg.family.supports_l2_hicache()
+    {
+        ((f64::from(config.host_memory.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
+            / (config.tp_size().max(1) as f64)) as u64
+    } else {
+        0
+    }
 }
 
 /// Resolves L2 CPU pinned state pool capacity `(l2_slots, l2_bytes_per_rank, auto_enabled)`.
@@ -383,7 +438,7 @@ pub fn estimate_prefix_state_slot_bytes(
             ModelFamily::Glm5Next => {
                 // A snapshot is the KDA state of a stage's layers (the mean over the stages; the
                 // pipeline plan budgets each stage with its own count) as one rank holds it: its
-                // share of the value heads. No host tier.
+                // share of the value heads. The host tier is planned by `requested_state_pool`.
                 let local_layers = model_cfg.num_kda_layers().div_ceil(pp).max(1) as u64;
                 let rank_heads = GlmTpDims::new(model_cfg, config.tp_size())?.kda_heads;
                 let slot = local_layers
