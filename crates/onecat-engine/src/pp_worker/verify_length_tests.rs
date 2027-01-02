@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::pp_worker::adaptive_verify::PrefetchedVerifyResult;
+use crate::pp_worker::step_multi::plan_verify_micro_batches;
 use crate::pp_worker::suffix_draft::DraftOrigin;
 
 /// One sequence on two stages with a verify length of its own, adapted to what it accepts.
@@ -141,4 +142,68 @@ fn interactive_pp_calibration_only_overrides_batch_breakpoints() {
         breakpoints.coord.prices.observe(&[6], 1, 0.06);
     }
     assert_eq!(breakpoints.coord.select_verify_k(1, &[0]), 5);
+}
+
+/// Multi-stage PP2 caps DSpark verify micro-batches to `max_round_seqs` (16), so `C=48` (`3x16`)
+/// and `C=64` (`4x16`) keep speculating with continuous `pp_size`-deep prelaunch instead of
+/// falling back to plain decode, and decode identically to running each sequence alone.
+#[test]
+fn pp2_dspark_caps_verify_micro_batches_for_c48_and_c64() {
+    let idx64: Vec<usize> = (0..64).collect();
+    let planned48 = plan_verify_micro_batches(&idx64[..48], 2, false, 16);
+    let lens48: Vec<usize> = planned48.iter().map(|s| s.seq_indices.len()).collect();
+    assert_eq!(lens48, vec![16, 16, 16]);
+    let planned64 = plan_verify_micro_batches(&idx64, 2, false, 16);
+    let lens64: Vec<usize> = planned64.iter().map(|s| s.seq_indices.len()).collect();
+    assert_eq!(lens64, vec![16, 16, 16, 16]);
+    // 1-seq-per-round speculators (GLM) and PP1 are unaffected.
+    assert_eq!(
+        plan_verify_micro_batches(&idx64[..3], 2, false, 1)
+            .iter()
+            .map(|s| s.seq_indices.len())
+            .collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+    assert_eq!(
+        plan_verify_micro_batches(&idx64[..32], 1, false, 16)
+            .iter()
+            .map(|s| s.seq_indices.len())
+            .collect::<Vec<_>>(),
+        vec![32]
+    );
+
+    let dspark = dspark_spec_profile().unwrap();
+    let profile = SpecProfile::new(
+        dspark.verify_k(),
+        dspark.max_concurrency(),
+        dspark.verify_batch_buckets().to_vec(),
+        Vec::new(),
+        dspark.widths().clone(),
+    )
+    .unwrap();
+    for batch_size in [48usize, 64] {
+        let mut cluster = Cluster::with_profile(profile.clone(), 2, true, false);
+        let mut seqs: Vec<Seq> = (0..batch_size as i32)
+            .map(|i| Seq::new(i, (i % VOCAB) + 1))
+            .collect();
+        for seq in &mut seqs {
+            cluster.prefill(seq);
+        }
+        for _ in 0..4 {
+            let mut batch: Vec<(&mut Seq, Ask)> =
+                seqs.iter_mut().map(|s| (s, Ask::Plain)).collect();
+            let res = cluster.decode(&mut batch);
+            assert!(res.is_spec_round, "C={batch_size} must keep speculating");
+            assert_eq!(
+                cluster.coord.in_flight.len(),
+                2,
+                "C={batch_size} PP2 prelaunch depth must stay capped at pp_size=2"
+            );
+        }
+        let mut refs: Vec<&mut Seq> = seqs.iter_mut().collect();
+        settle(&mut cluster, &mut refs);
+        for seq in &seqs {
+            assert_as_alone(&cluster, seq, (seq.slot % VOCAB) + 1, usize::MAX);
+        }
+    }
 }

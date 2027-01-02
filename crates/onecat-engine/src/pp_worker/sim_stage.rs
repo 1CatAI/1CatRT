@@ -25,7 +25,7 @@ use crate::pp_worker::wire::{
 };
 use crate::request::TokenLogprobInfo;
 
-pub(super) const SLOTS: usize = 18;
+pub(super) const SLOTS: usize = 64;
 pub(super) const VOCAB: i32 = 17;
 
 #[derive(Default, Clone)]

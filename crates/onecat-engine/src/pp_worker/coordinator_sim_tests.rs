@@ -617,8 +617,9 @@ fn the_decode_batch_speculates_while_every_micro_batch_fits_one_round() {
         assert!(cluster.coord.rounds_fit(largest), "PP{pp_size}");
         assert!(!cluster.coord.rounds_fit(largest + 1), "PP{pp_size}");
     }
-    // DSpark verifies 16 per round and takes 64 at most.
-    for (pp_size, largest) in [(1, 16), (2, 32), (3, 48), (4, 64), (8, 64)] {
+    // DSpark verifies 16 per round and takes 64 at most: PP1 stays within one round (16), while
+    // multi-stage PP2..8 cap each verify micro-batch to 16 so the full 1..=64 range speculates.
+    for (pp_size, largest) in [(1, 16), (2, 64), (3, 64), (4, 64), (8, 64)] {
         let profile = dspark_spec_profile().unwrap();
         let cluster = Cluster::with_profile(profile, pp_size, true, false);
         assert!(

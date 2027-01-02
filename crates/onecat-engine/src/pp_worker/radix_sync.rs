@@ -30,21 +30,32 @@ fn micro_batch_count(num_seqs: usize, pp_size: usize) -> usize {
     }
 }
 
-/// Sequences of the largest micro-batch `plan_micro_batches` cuts `num_seqs` sequences into.
-pub(super) fn largest_micro_batch(num_seqs: usize, pp_size: usize) -> usize {
-    num_seqs.div_ceil(micro_batch_count(num_seqs, pp_size))
+/// Micro-batches `plan_capped_micro_batches` cuts `num_seqs` sequences into so each micro-batch
+/// stays within `max_round_seqs`. Splits beyond `pp_size.min(4)` only on multi-stage pipelines
+/// (`pp_size >= 2`) with multi-sequence speculators (`max_round_seqs > 1`).
+fn capped_micro_batch_count(num_seqs: usize, pp_size: usize, max_round_seqs: usize) -> usize {
+    let base = micro_batch_count(num_seqs, pp_size);
+    if pp_size >= 2 && max_round_seqs > 1 && num_seqs > 0 {
+        base.max(num_seqs.div_ceil(max_round_seqs))
+    } else {
+        base
+    }
 }
 
-/// Splits `indices` deterministically into balanced micro-batches when `pp_size > 1 && C >= 2`:
-/// `num_micro_batches = C.min(pp_size.min(4))` so `C=2,3` already overlap across PP stages and
-/// `C >= 4, PP=4` fills all 4 pipeline stages.
-/// Otherwise emits a single micro-batch (`micro_batch_id = 0`) containing all `indices`.
-pub(super) fn plan_micro_batches(indices: &[usize], pp_size: usize) -> Vec<MicroBatchSlice> {
+/// Sequences of the largest micro-batch `plan_capped_micro_batches` cuts `num_seqs` sequences into.
+pub(super) fn largest_capped_micro_batch(
+    num_seqs: usize,
+    pp_size: usize,
+    max_round_seqs: usize,
+) -> usize {
+    num_seqs.div_ceil(capped_micro_batch_count(num_seqs, pp_size, max_round_seqs))
+}
+
+fn split_balanced(indices: &[usize], num_mb: usize) -> Vec<MicroBatchSlice> {
     let c = indices.len();
     if c == 0 {
         return Vec::new();
     }
-    let num_mb = micro_batch_count(c, pp_size);
     let base = c / num_mb;
     let rem = c % num_mb;
     let mut slices = Vec::with_capacity(num_mb);
@@ -58,6 +69,27 @@ pub(super) fn plan_micro_batches(indices: &[usize], pp_size: usize) -> Vec<Micro
         off += len;
     }
     slices
+}
+
+/// Splits `indices` deterministically into balanced micro-batches when `pp_size > 1 && C >= 2`:
+/// `num_micro_batches = C.min(pp_size.min(4))` so `C=2,3` already overlap across PP stages and
+/// `C >= 4, PP=4` fills all 4 pipeline stages.
+/// Otherwise emits a single micro-batch (`micro_batch_id = 0`) containing all `indices`.
+pub(super) fn plan_micro_batches(indices: &[usize], pp_size: usize) -> Vec<MicroBatchSlice> {
+    split_balanced(indices, micro_batch_count(indices.len(), pp_size))
+}
+
+/// Splits `indices` into balanced micro-batches, capping each slice to `max_round_seqs` on
+/// multi-stage pipelines (`pp_size >= 2`) with multi-sequence speculators (`max_round_seqs > 1`).
+pub(super) fn plan_capped_micro_batches(
+    indices: &[usize],
+    pp_size: usize,
+    max_round_seqs: usize,
+) -> Vec<MicroBatchSlice> {
+    split_balanced(
+        indices,
+        capped_micro_batch_count(indices.len(), pp_size, max_round_seqs),
+    )
 }
 
 pub(super) type StandardMbReply = (u32, Vec<i32>, Vec<Option<TokenLogprobInfo>>);
