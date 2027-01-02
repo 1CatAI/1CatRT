@@ -15,6 +15,7 @@ use onecat_ops::{
 use onecat_plan::{GlmTpDims, ModelConfig, MoeScratchSlots};
 use onecat_weights::WeightArena;
 
+use super::row_invariant;
 use super::{Glm5Exec, Glm5GatedMlp, Glm5MlpScratch};
 use crate::blocks::Nvfp4ExpertsPrepack;
 use crate::blocks::bind::{FP16, FP32, bind_tensor};
@@ -197,6 +198,7 @@ impl Glm5MoeLayer {
                 top_k: spec.top_k,
                 swiglu_limit: spec.swiglu_limit,
                 shared_out: scratch.shared.out.ptr(),
+                row_invariant: row_invariant(num_tokens),
                 ..Default::default()
             },
             stream,
@@ -228,7 +230,7 @@ impl Glm5MoeLayer {
                 beta: 0.0,
                 out_fp32: true,
                 accumulate_fp32: true,
-                row_invariant: false,
+                row_invariant: row_invariant(num_tokens),
             },
             stream,
         )?;
