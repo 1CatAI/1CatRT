@@ -165,6 +165,9 @@ __global__ __launch_bounds__(256, 4) void lm_head_int8_qpn8_generic_stage1_kerne
         g_qpn8_lm_part_val2[bid][out_row] = reg_b2;
         g_qpn8_lm_part_id2[bid][out_row] = reg_i2;
       }
+      onecat::sm70::fp8_detail::pad_lm_part_tails<kQpn8LmGridX, kTop2, false>(
+          bid, gx, out_row, g_qpn8_lm_part_val, g_qpn8_lm_part_id,
+          g_qpn8_lm_part_val2, g_qpn8_lm_part_id2);
     }
   }
 }
@@ -412,6 +415,11 @@ void lm_head_int4_qpn4_generic_stage1_kernel(
           g_qpn4_lm_part_val4[bid][out_row] = reg_b4;
           g_qpn4_lm_part_id4[bid][out_row] = reg_i4;
         }
+        onecat::sm70::fp8_detail::pad_lm_part_tails<kQpn8LmGridX, kTop2, true>(
+            bid, gx, out_row, g_qpn8_lm_part_val, g_qpn8_lm_part_id,
+            g_qpn8_lm_part_val2, g_qpn8_lm_part_id2,
+            g_qpn4_lm_part_val3, g_qpn4_lm_part_id3,
+            g_qpn4_lm_part_val4, g_qpn4_lm_part_id4);
       }
     }
   } else {
@@ -429,19 +437,11 @@ void lm_head_int4_qpn4_generic_stage1_kernel(
           g_qpn4_lm_part_val4[bid][out_row] = s_best_v4[tid];
           g_qpn4_lm_part_id4[bid][out_row] = s_best_i4[tid];
         }
-        if (bid + gx < kQpn8LmGridX) {
-          const int pad = bid + gx;
-          g_qpn8_lm_part_val[pad][out_row] = -3.402823466e+38f;
-          g_qpn8_lm_part_id[pad][out_row] = 0x7fffffff;
-          if constexpr (kTop2) {
-            g_qpn8_lm_part_val2[pad][out_row] = -3.402823466e+38f;
-            g_qpn8_lm_part_id2[pad][out_row] = 0x7fffffff;
-            g_qpn4_lm_part_val3[pad][out_row] = -3.402823466e+38f;
-            g_qpn4_lm_part_id3[pad][out_row] = 0x7fffffff;
-            g_qpn4_lm_part_val4[pad][out_row] = -3.402823466e+38f;
-            g_qpn4_lm_part_id4[pad][out_row] = 0x7fffffff;
-          }
-        }
+        onecat::sm70::fp8_detail::pad_lm_part_tails<kQpn8LmGridX, kTop2, true>(
+            bid, gx, out_row, g_qpn8_lm_part_val, g_qpn8_lm_part_id,
+            g_qpn8_lm_part_val2, g_qpn8_lm_part_id2,
+            g_qpn4_lm_part_val3, g_qpn4_lm_part_id3,
+            g_qpn4_lm_part_val4, g_qpn4_lm_part_id4);
       }
     }
   }
@@ -1120,6 +1120,11 @@ __global__ __launch_bounds__(256, 2) void lm_head_int4_qpn4_tiled_stage1_kernel(
       g_qpn4_lm_part_val4[bid][tid] = s_best_v4[tid];
       g_qpn4_lm_part_id4[bid][tid] = s_best_i4[tid];
     }
+    onecat::sm70::fp8_detail::pad_lm_part_tails<kQpn8LmGridX, kTop2, true>(
+        bid, gx, tid, g_qpn8_lm_part_val, g_qpn8_lm_part_id,
+        g_qpn8_lm_part_val2, g_qpn8_lm_part_id2,
+        g_qpn4_lm_part_val3, g_qpn4_lm_part_id3,
+        g_qpn4_lm_part_val4, g_qpn4_lm_part_id4);
   }
 }
 

@@ -669,7 +669,8 @@ OnecatStatus launch_paged_gqa_decode_2cta(const OnecatPagedAttnDesc* desc,
 OnecatStatus launch_paged_gqa_decode(const OnecatPagedAttnDesc* desc,
                                      const __half* gate, bool& gate_applied,
                                      cudaStream_t cu_stream,
-                                     const uint32_t* row_sees = nullptr);
+                                     const uint32_t* row_sees = nullptr,
+                                     int32_t stream_sms = 80);
 
 OnecatStatus try_launch_paged_prefill_d256(OnecatSession sess,
                                            const OnecatPagedAttnDesc* desc,

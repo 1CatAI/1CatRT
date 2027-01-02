@@ -222,4 +222,29 @@ OnecatStatus launch_int8_qpn8_k2560(
     int32_t total_n, int32_t num_outs, int32_t m, float alpha, bool split_out,
     bool fused_ba, cudaStream_t cu_stream);
 
+// Zero/sentinel-pads unused persistent-grid partial slots beyond `gx` so
+// stage-2 reduction never reads stale results when `gx < kGridX` (e.g. 72 SMs).
+template <int kGridX, bool kTop2, bool kHasTop34>
+__device__ __forceinline__ void pad_lm_part_tails(
+    int bid, int gx, int row,
+    float (*v1)[64], int32_t (*i1)[64],
+    float (*v2)[64], int32_t (*i2)[64],
+    float (*v3)[64] = nullptr, int32_t (*i3)[64] = nullptr,
+    float (*v4)[64] = nullptr, int32_t (*i4)[64] = nullptr) {
+  for (int pad = bid + gx; pad < kGridX; pad += gx) {
+    v1[pad][row] = -3.402823466e+38f;
+    i1[pad][row] = 0x7fffffff;
+    if constexpr (kTop2) {
+      v2[pad][row] = -3.402823466e+38f;
+      i2[pad][row] = 0x7fffffff;
+      if constexpr (kHasTop34) {
+        v3[pad][row] = -3.402823466e+38f;
+        i3[pad][row] = 0x7fffffff;
+        v4[pad][row] = -3.402823466e+38f;
+        i4[pad][row] = 0x7fffffff;
+      }
+    }
+  }
+}
+
 }  // namespace onecat::sm70::fp8_detail
