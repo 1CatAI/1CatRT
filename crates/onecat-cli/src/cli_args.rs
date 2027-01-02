@@ -256,7 +256,7 @@ pub(crate) enum Commands {
         /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
         #[arg(long)]
         hicache_gb: Option<f32>,
-        /// Keep the first pipeline stage's token embedding in host RAM (read over UVA) instead of VRAM.
+        /// Keep the token embedding in host RAM (read over UVA) instead of VRAM: the first pipeline stage's and, with a DSpark sidecar, the last stage's draft model's, both from one shared host file; a GLM-5.3 drafter's embedding goes to a host buffer of its own. Applies to the stage process it is given to; the auto-pack keeps the first and last stage packs it changes under their own cache identity.
         #[arg(long)]
         embed_on_host: bool,
         /// User-space PLE row-cache budget in MiB via O_DIRECT io_uring (`0` disables; Linux).
@@ -484,7 +484,7 @@ pub(crate) enum Commands {
         /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
         #[arg(long)]
         hicache_gb: Option<f32>,
-        /// Keep the first pipeline stage's token embedding in host RAM (read over UVA) instead of VRAM.
+        /// Keep the token embedding in host RAM (read over UVA) instead of VRAM: the first pipeline stage's and, with a DSpark sidecar, the last stage's draft model's, both from one shared host file; a GLM-5.3 drafter's embedding goes to a host buffer of its own. Applies to the stage process it is given to; the auto-pack keeps the first and last stage packs it changes under their own cache identity.
         #[arg(long)]
         embed_on_host: bool,
         /// User-space PLE row-cache budget in MiB via O_DIRECT io_uring (`0` disables; Linux).
@@ -590,7 +590,7 @@ pub(crate) enum Commands {
         /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
         #[arg(long)]
         hicache_gb: Option<f32>,
-        /// Keep the first pipeline stage's token embedding in host RAM (read over UVA) instead of VRAM.
+        /// Keep the token embedding in host RAM (read over UVA) instead of VRAM: the first pipeline stage's and, with a DSpark sidecar, the last stage's draft model's, both from one shared host file; a GLM-5.3 drafter's embedding goes to a host buffer of its own. Applies to the stage process it is given to; the auto-pack keeps the first and last stage packs it changes under their own cache identity.
         #[arg(long)]
         embed_on_host: bool,
         /// User-space PLE row-cache budget in MiB via O_DIRECT io_uring (`0` disables; Linux).

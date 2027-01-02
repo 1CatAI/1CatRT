@@ -27,7 +27,7 @@ use onecat_ops::{Comm, Session};
 use onecat_plan::{
     GLM5_DRAFTER_EMBEDDING, GlmTpDims, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig,
 };
-use onecat_weights::SharedHostTensors;
+use onecat_weights::{LoadOptions, SharedHostTensors};
 
 use super::runner_draft::accepted_count;
 use super::runner_draft_tests::glm_drafter_cut_for;
@@ -241,8 +241,7 @@ fn load(
             sess,
             comm,
             drafter,
-            1,
-            &Arc::default()
+            &LoadOptions::default(),
         )?,
         "the last stage did not load the drafter"
     );
@@ -548,8 +547,10 @@ fn the_ranks_of_the_last_stage_share_the_drafters_host_embedding() -> Result<()>
                     sess,
                     Some(comm),
                     &drafter,
-                    1,
-                    &host_shared
+                    &LoadOptions {
+                        host_shared: Arc::clone(&host_shared),
+                        ..LoadOptions::default()
+                    },
                 )?,
                 "the last stage did not load the drafter"
             );

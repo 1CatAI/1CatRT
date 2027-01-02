@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use onecat_plan::fixtures::{deepseek_config, glm_config, pp_config, rtx8000};
 use onecat_plan::{EngineConfig, ModelConfig, StageLayout};
 
-use crate::cache_cmd::{PackOverlayArgs, bind_layout_to_pack, resolve_model_and_pack};
+use crate::cache_cmd::{bind_layout_to_pack, resolve_model_and_pack};
+use crate::pack_overlays::PackOverlayArgs;
 use crate::preflight::glm_tests::write_glm_raw;
 use crate::preflight::{PreflightModel, resolve_preflight_plan};
 

@@ -77,12 +77,16 @@ fn hash_source(path: &Path, h: &mut Fnv1a128) -> Result<()> {
 /// Include every overlay in its role, using the same cheap fingerprint as the main weights.
 pub(crate) fn pack_tag(base: &str, opts: &HfPackOptions) -> Result<String> {
     let sources = [&opts.dflash2_dir, &opts.dspark_dir, &opts.embed_from];
+    // Only a pack an embed-on-host run changes (its embedding, or the sidecar it packs, is a
+    // shared file) is another pack; every other one keeps the identity it had.
+    let shares_embedding = crate::pack_dsv41::auto_pack_embed_sharing(opts).changes_pack();
     if sources.iter().all(|p| p.is_none())
         && opts.mmproj.is_none()
         && opts.dedup_replicated
         && !opts.shard_embed_tokens
         && !opts.quant_int8_qpn8
         && opts.layer_split.is_none()
+        && !shares_embedding
     {
         // Preserve the original cache identity for ordinary packs without overlays.
         return Ok(if opts.prepack_qpn2 {
@@ -93,6 +97,9 @@ pub(crate) fn pack_tag(base: &str, opts: &HfPackOptions) -> Result<String> {
     }
     let mut h = Fnv1a128::new();
     h.update(&[u8::from(opts.prepack_qpn2), u8::from(opts.dedup_replicated)]);
+    if shares_embedding {
+        h.update(b"embed-on-host");
+    }
     h.update_lp(opts.layer_split.as_deref().unwrap_or_default().as_bytes());
     for source in sources {
         h.update(&[u8::from(source.is_some())]);
@@ -324,9 +331,15 @@ impl PackCache {
         Ok(packs)
     }
 
-    /// Skip concurrent writers instead of deleting their newly committed output.
+    /// Skip concurrent writers instead of deleting their newly committed output: a pack whose key
+    /// is locked, and, while an auto-pack that shares an embedding runs, the shared tensor files
+    /// with the sidecar and partial files that go with them. Each counts as busy. Returns the
+    /// packs removed, the bytes freed and the busy entries.
     pub fn clear(&self) -> Result<(usize, u64, usize)> {
         let (mut removed, mut freed, mut busy) = (0, 0, 0);
+        // Tried before the first pack and held to the end: a sharing auto-pack cannot finish in
+        // between and leave a pack whose shared parts this clear then removes.
+        let shared_files = self.try_lock_shared_files_exclusive()?;
         for dir in self.entries()? {
             let Some(hex) = dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -346,7 +359,32 @@ impl PackCache {
             removed += 1;
             freed += bytes;
         }
+        if shared_files.is_some() {
+            freed += crate::shared_tensor::remove_unlisted_shared_files(&self.root)?;
+        } else {
+            busy += 1;
+        }
         Ok((removed, freed, busy))
+    }
+
+    /// Taken shared by every auto-pack that shares an embedding, from before its key lock until
+    /// its pack is committed; [`PackCache::clear`] takes it exclusively for its whole run or
+    /// leaves the shared files alone, so it never removes one that a pack is about to list.
+    pub fn lock_shared_files(&self) -> Result<SharedFilesLock> {
+        fs::create_dir_all(&self.root)?;
+        let file = self.lock_file(SHARED_FILES_LOCK)?;
+        file.lock_shared()?;
+        Ok(SharedFilesLock { _file: file })
+    }
+
+    /// The shared-files lock taken exclusively, or `None` while an auto-pack holds it.
+    fn try_lock_shared_files_exclusive(&self) -> Result<Option<SharedFilesLock>> {
+        let file = self.lock_file(SHARED_FILES_LOCK)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(SharedFilesLock { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
     }
 
     /// Pre-flight free disk space check before writing a `.1cw` pack into `self.root`.
@@ -430,6 +468,12 @@ pub struct PackCacheLock {
     hex: String,
 }
 
+/// Lock guard of the shared tensor files of the cache. It is for no key, so no pack can be staged
+/// under it.
+pub struct SharedFilesLock {
+    _file: File,
+}
+
 /// The folders a pack of one key leaves in the cache root while it is written or replaces an entry.
 const TEMP_KIND: &str = "tmp";
 const BACKUP_KIND: &str = "old";
@@ -437,6 +481,16 @@ const BACKUP_KIND: &str = "old";
 /// Start of the names of those folders: `.<kind>-<cache name of the key>-`.
 fn transient_prefix(kind: &str, hex: &str) -> String {
     format!(".{kind}-{hex}-")
+}
+
+/// Whether `name` is one of those folders, of any key.
+pub(crate) fn is_transient_dir(name: &str) -> bool {
+    let of_kind = |kind| {
+        name.strip_prefix('.')
+            .and_then(|rest| rest.strip_prefix(kind))
+            .is_some_and(|rest| rest.starts_with('-'))
+    };
+    of_kind(TEMP_KIND) || of_kind(BACKUP_KIND)
 }
 
 /// Bytes of the files under `dir`, the drafter pack in its subfolder included.
@@ -452,6 +506,9 @@ pub fn tree_file_bytes(dir: &Path) -> Result<u64> {
     }
     Ok(bytes)
 }
+
+/// Name (after `.lock-`) of the lock that guards the shared tensor files of the cache.
+const SHARED_FILES_LOCK: &str = "shared-files";
 
 #[cfg(unix)]
 pub(crate) fn available_disk_bytes(path: &Path) -> Option<u64> {
@@ -567,6 +624,10 @@ impl Drop for TempPackDir<'_> {
 #[cfg(test)]
 #[path = "cache_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "cache_shared_tests.rs"]
+mod shared_tests;
 
 #[cfg(test)]
 #[path = "cache_leftover_tests.rs"]

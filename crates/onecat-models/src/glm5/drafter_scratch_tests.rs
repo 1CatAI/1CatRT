@@ -16,12 +16,13 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::{Arc, Barrier};
+use std::sync::Barrier;
 
 use anyhow::{Context, Result, ensure};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, Event, Session};
 use onecat_plan::ModelConfig;
+use onecat_weights::LoadOptions;
 
 use super::runner_draft::accepted_count;
 use super::runner_draft_tests::glm_drafter_cut_for;
@@ -137,8 +138,7 @@ fn load(
             sess,
             Some(comm),
             drafter,
-            1,
-            &Arc::default()
+            &LoadOptions::default(),
         )?,
         "the last stage did not load the drafter"
     );

@@ -217,7 +217,7 @@ impl LocalPpStagePool {
             config.pp_stage(),
         )?;
         let draft_dir = if config.mtp_steps > 0 && config.pp_stage() + 1 == config.pp_size() {
-            locate_draft_dir(model_cfg.family, &config.pack_dir)
+            locate_draft_dir(model_cfg.family, &config.pack_dir, plan.embed_on_host)
         } else {
             None
         };

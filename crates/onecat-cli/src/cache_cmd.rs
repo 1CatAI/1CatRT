@@ -17,17 +17,7 @@ use onecat_weights::{
 };
 use serde_json::Value;
 
-/// Optional drafter / embedding / vision-projector overlays for transparent auto-packing in
-/// `serve` / `bench` / `plan`.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct PackOverlayArgs {
-    pub(crate) dflash2_dir: Option<PathBuf>,
-    pub(crate) dspark_dir: Option<PathBuf>,
-    pub(crate) embed_from: Option<PathBuf>,
-    pub(crate) mmproj: Option<PathBuf>,
-    pub(crate) prepack_qpn2: bool,
-    pub(crate) shard_embed: bool,
-}
+use crate::pack_overlays::PackOverlayArgs;
 
 /// Auto-detects tensor-parallel size when `--tp` is omitted:
 /// 1. Explicit `--devices` length if provided.
@@ -152,6 +142,7 @@ pub(crate) fn resolve_model_and_pack(
         prepack_qpn2: overlays.prepack_qpn2,
         dedup_replicated: true,
         shard_embed_tokens: overlays.shard_embed,
+        embed_on_host: overlays.embed_on_host,
         quant_int8_qpn8: false,
     };
     let resolved_pack =
@@ -274,6 +265,9 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
                 dedup_replicated: args.dedup_replicated,
                 shard_embed_tokens: args.shard_embed,
                 quant_int8_qpn8: args.int8_qpn8,
+                // An explicit pack keeps the embedding in its rank files: it loads with and
+                // without `--embed-on-host`.
+                ..HfPackOptions::default()
             },
         )?,
         SourceFormat::Gguf => {

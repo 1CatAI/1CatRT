@@ -26,7 +26,7 @@ impl Drop for TempRoot {
     }
 }
 
-fn write_dummy_1cw(path: &Path, rank: u32, tp_size: u32, pp_size: u32) {
+pub(super) fn write_dummy_1cw(path: &Path, rank: u32, tp_size: u32, pp_size: u32) {
     let hdr = OnecwHeader {
         magic: ONECW_MAGIC,
         version: ONECW_VERSION,
@@ -131,6 +131,20 @@ fn overlays_and_packing_options_participate_in_cache_identity() {
     assert_ne!(tag(&opts), "hf");
     opts.shard_embed_tokens = false;
     assert_eq!(tag(&opts), "hf");
+    // Under embed-on-host the first stage shares its embedding and the last stage packs a
+    // sharing DSpark sidecar: those are other packs. A middle stage, and a last stage without
+    // a sidecar, are the same packs and keep their identity.
+    let stage = |pp_stage: usize, dspark: bool, embed_on_host: bool| HfPackOptions {
+        pp_size: 3,
+        pp_stage,
+        dspark_dir: dspark.then(|| tmp.0.clone()),
+        embed_on_host,
+        ..HfPackOptions::default()
+    };
+    assert_ne!(tag(&stage(0, false, true)), tag(&stage(0, false, false)));
+    assert_eq!(tag(&stage(1, true, true)), tag(&stage(1, true, false)));
+    assert_eq!(tag(&stage(2, false, true)), tag(&stage(2, false, false)));
+    assert_ne!(tag(&stage(2, true, true)), tag(&stage(2, true, false)));
     opts.dflash2_dir = Some(tmp.0.clone());
     let shard = tmp.0.join("model.safetensors");
     fs::write(&shard, b"v1").unwrap();

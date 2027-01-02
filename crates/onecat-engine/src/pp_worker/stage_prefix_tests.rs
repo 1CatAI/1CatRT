@@ -12,7 +12,7 @@ use std::ffi::c_void;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Barrier, Mutex};
 
 use anyhow::{Result, anyhow, bail};
 use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
@@ -27,7 +27,7 @@ use onecat_ops::{
 };
 use onecat_plan::fixtures::glm_config;
 use onecat_plan::{PdRole, PrefixStateBudget, PrefixStateKind, test_env};
-use onecat_weights::SharedHostTensors;
+use onecat_weights::LoadOptions;
 
 use super::stage_step::execute_pp_rank_step;
 use super::stage_transport::StageTransport;
@@ -288,8 +288,7 @@ impl StageSpeculator for RecordingStage {
         _: &Session,
         _: Option<&Comm>,
         _: &Path,
-        _: usize,
-        _: &Arc<SharedHostTensors>,
+        _: &LoadOptions,
     ) -> Result<bool> {
         bail!("mock stage")
     }

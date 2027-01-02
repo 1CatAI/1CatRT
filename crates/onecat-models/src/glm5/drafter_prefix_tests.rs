@@ -11,13 +11,11 @@
 //
 // Environment as in `drafter_scratch_tests.rs`; `#[ignore]`d.
 
-use std::sync::Arc;
-
 use anyhow::{Context, Result, ensure};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, Event, PinnedBuf, Session, Stream};
 use onecat_plan::{GlmTpDims, ModelConfig, kda_slot_bytes};
-use onecat_weights::SharedHostTensors;
+use onecat_weights::LoadOptions;
 
 use super::drafter_scratch_tests::{TABLE_BLOCKS, WIDTH, step};
 use super::runner_draft_tests::glm_drafter_cut_for;
@@ -219,8 +217,7 @@ pub(super) fn load(bench: &Bench<'_>, cfg: &ModelConfig, rank: usize) -> Result<
             sess,
             Some(bench.comm),
             &drafter,
-            1,
-            &Arc::new(SharedHostTensors::default()),
+            &LoadOptions::default(),
         )?,
         "the last stage did not load the drafter"
     );

@@ -15,13 +15,13 @@
 // * Taps for a drafter and the draft round belong to the last stage (`runner_draft.rs`).
 
 use std::path::Path;
-use std::sync::{Arc, Barrier};
+use std::sync::Barrier;
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{Comm, DeviceBuffer, DevicePtr, Event, OnecatStream, Session};
 use onecat_plan::{ModelFamily, VerifyLengthConfig};
-use onecat_weights::SharedHostTensors;
+use onecat_weights::LoadOptions;
 
 use super::runner_draft::{DraftSetup, Glm5Draft};
 use super::{Glm5KdaBatch, Glm5KdaReplay, Glm5LayerSpec, Glm5Runner, Glm5Stage, KdaReplayRows};
@@ -402,10 +402,9 @@ impl StageSpeculator for Glm5Runner {
         sess: &Session,
         _tp_comm: Option<&Comm>,
         dir: &Path,
-        _loader_threads: usize,
-        host_shared: &Arc<SharedHostTensors>,
+        opts: &LoadOptions,
     ) -> Result<bool> {
-        self.load_drafter(sess, dir, host_shared)
+        self.load_drafter(sess, dir, &opts.host_shared)
     }
 
     fn capture_draft_graphs(

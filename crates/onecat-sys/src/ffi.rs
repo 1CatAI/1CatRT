@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20411;
+pub const ONECAT_ABI_VERSION: u32 = 20412;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -7061,6 +7061,13 @@ crate::onecat_ffi_dispatch! {
         out_ptr: *mut *mut c_void,
         bytes: usize,
     ) -> OnecatStatus;
+    pub fn onecat_host_register_readonly(
+        sess: OnecatSession,
+        host: *const c_void,
+        nbytes: usize,
+        out_dev: *mut *mut c_void,
+    ) -> OnecatStatus;
+    pub fn onecat_host_unregister(host: *const c_void) -> OnecatStatus;
     pub fn onecat_graph_cache_create(
         sess: OnecatSession,
         out_cache: *mut OnecatGraphCache,

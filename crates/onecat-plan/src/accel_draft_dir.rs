@@ -10,11 +10,32 @@ use crate::glm_weights::GLM5_DRAFTER_SIDECAR;
 use crate::model_config::ModelFamily;
 
 /// Directory of the drafter pack a run of `family` loads next to its target pack: the flat
-/// `dflash2` sidecar for GLM-5.3, else the DSpark layouts. The PP stage loader asks it.
-pub fn locate_draft_dir(family: ModelFamily, pack_dir: &Path) -> Option<PathBuf> {
+/// `dflash2` sidecar for GLM-5.3, else the DSpark layouts, where `embed_on_host` picks the sidecar
+/// packed for it. The PP stage loader asks it.
+pub fn locate_draft_dir(
+    family: ModelFamily,
+    pack_dir: &Path,
+    embed_on_host: bool,
+) -> Option<PathBuf> {
     match family {
         ModelFamily::Glm5Next => locate_glm_draft_dir(pack_dir),
-        _ => locate_dspark_dir(pack_dir),
+        _ => locate_dspark_dir(pack_dir, embed_on_host),
+    }
+}
+
+/// Directory, next to the stage packs, of the DSpark sidecar the DeepSeek V4.1 packer writes.
+pub const DSPARK_SIDECAR_DIR: &str = "dsv41_dspark";
+
+/// The sidecar packed for an `--embed-on-host` run: its embedding is the shared host file of the
+/// first stage. It has a directory of its own, so a run without the flag keeps its own sidecar.
+pub const DSPARK_SHARED_EMBED_SIDECAR_DIR: &str = "dsv41_dspark_embed_on_host";
+
+/// The sidecar directory the packer writes for a run with or without `--embed-on-host`.
+pub const fn dspark_sidecar_dir_name(embed_on_host: bool) -> &'static str {
+    if embed_on_host {
+        DSPARK_SHARED_EMBED_SIDECAR_DIR
+    } else {
+        DSPARK_SIDECAR_DIR
     }
 }
 
@@ -58,24 +79,31 @@ fn draft_pack_in(dir: &Path) -> Option<PathBuf> {
     [
         dir.to_path_buf(),
         dir.join("stage0"),
-        dir.join("dsv41_dspark"),
+        dir.join(DSPARK_SIDECAR_DIR),
     ]
     .into_iter()
     .find(|cand| cand.join("rank0.1cw").is_file())
 }
 
 /// Directory of the DSpark drafter pack of a target pack: `ONECAT_DSPARK_DIR` when it holds one,
-/// else `dspark` or `dsv41_dspark` inside `pack_dir` or beside it. The planner and the pipeline
-/// stage loader both ask here, so they look for the sidecar in the same places.
-pub fn locate_dspark_dir(pack_dir: &Path) -> Option<PathBuf> {
+/// else `dspark` or the packer's sidecar directory, inside `pack_dir` first and then beside it. The
+/// planner and the pipeline stage loader both ask here, so they look for the sidecar in the same
+/// places. A run with `--embed-on-host` takes the sidecar packed for it first; a sidecar that holds
+/// its embedding (for example one `onecat pack` wrote) also loads then, its embedding pinned in host
+/// memory. A run without the flag never looks at the shared one, which it could not load.
+pub fn locate_dspark_dir(pack_dir: &Path, embed_on_host: bool) -> Option<PathBuf> {
     let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    locate_dspark_dir_with(pack_dir, explicit)
+    locate_dspark_dir_with(pack_dir, embed_on_host, explicit)
 }
 
 /// [`locate_dspark_dir`] with the explicit directory given instead of read from the environment.
-fn locate_dspark_dir_with(pack_dir: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
+fn locate_dspark_dir_with(
+    pack_dir: &Path,
+    embed_on_host: bool,
+    explicit: Option<PathBuf>,
+) -> Option<PathBuf> {
     if let Some(dir) = explicit {
         if let Some(found) = draft_pack_in(&dir) {
             if found != dir {
@@ -97,12 +125,15 @@ fn locate_dspark_dir_with(pack_dir: &Path, explicit: Option<PathBuf>) -> Option<
              or point ONECAT_DSPARK_DIR at the packed directory — falling back to relative DSpark paths"
         );
     }
-    let mut dirs = vec![pack_dir.join("dspark"), pack_dir.join("dsv41_dspark")];
-    if let Some(parent) = pack_dir.parent() {
-        dirs.push(parent.join("dspark"));
-        dirs.push(parent.join("dsv41_dspark"));
+    let mut names = vec!["dspark"];
+    if embed_on_host {
+        names.push(DSPARK_SHARED_EMBED_SIDECAR_DIR);
     }
-    dirs.into_iter().find_map(|d| draft_pack_in(&d))
+    names.push(DSPARK_SIDECAR_DIR);
+    std::iter::once(pack_dir)
+        .chain(pack_dir.parent())
+        .flat_map(|base| names.iter().map(move |name| base.join(name)))
+        .find_map(|dir| draft_pack_in(&dir))
 }
 
 #[cfg(test)]

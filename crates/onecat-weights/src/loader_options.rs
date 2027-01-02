@@ -37,8 +37,8 @@ pub struct LoadOptions {
     pub strict_plan: bool,
     /// Tensors the model may give back once loaded (`WeightArena::release`).
     pub releasable: fn(&str) -> bool,
-    /// Tensors (from `SM70ExecutionPlan::host_resident_tensors`) that stay in mapped host RAM
-    /// instead of the VRAM arena; `WeightArena::get` returns their device-visible address.
+    /// Tensors (from `SM70ExecutionPlan::host_resident_tensors`) read from host RAM, not the VRAM
+    /// arena (or mapped from the pack's shared file); `WeightArena::get` gives their device address.
     pub host_resident: Vec<String>,
     /// Shared by the ranks of one process: a host-resident tensor that every rank holds alike is
     /// pinned and read once for all of them. A load without other ranks can keep the default.
