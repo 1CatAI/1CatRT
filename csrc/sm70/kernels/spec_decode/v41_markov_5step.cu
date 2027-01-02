@@ -169,7 +169,7 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
     int32_t* __restrict__ ws_idx, int32_t* __restrict__ draft_out,
     MkTop1Peers peers, int32_t num_seqs, int32_t block_size,
     int32_t step, int32_t local_vocab, int32_t full_vocab, int32_t vocab_start,
-    int32_t num_ctas) {
+    int32_t num_ctas, int32_t tree_orig_b = 0, int32_t draft_stride = 0) {
   constexpr int kWarps = 16;
   __shared__ union {
     float f[(R_FIXED == 1) ? 1 : 1][32 * 9];
@@ -304,8 +304,11 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
                           int c_off, float& bv, int32_t& bi) {
         const int32_t va = v_base + c_off;
         const int32_t vb = va + 1;
+        const int logit_r =
+            (tree_orig_b > 0 && r_seq >= tree_orig_b) ? (r_seq - tree_orig_b)
+                                                      : r_seq;
         const __half* lp =
-            step_logits + static_cast<int64_t>(r_seq) * seq_logit_stride;
+            step_logits + static_cast<int64_t>(logit_r) * seq_logit_stride;
         if (vb < v1 && ((reinterpret_cast<uintptr_t>(lp + va) & 3u) == 0u)) {
           const float2 l2 = __half22float2(
               __ldg(reinterpret_cast<const half2*>(lp + va)));
@@ -529,7 +532,14 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
           s_wid[0][r] = bi;
         } else {
           const int32_t winner = (bi == INT_MAX) ? 0 : bi;
-          draft_out[r * block_size + step] = winner;
+          if (tree_orig_b > 0) {
+            const int32_t d_off = (r < tree_orig_b)
+                                      ? (r * draft_stride + step)
+                                      : ((r - tree_orig_b) * draft_stride + 5 + step);
+            draft_out[d_off] = winner;
+          } else {
+            draft_out[r * block_size + step] = winner;
+          }
           const int32_t clamped =
               (winner < 0 || winner >= full_vocab) ? 0 : winner;
           mk_st_vol_i32(prev_tok + r, clamped);
@@ -594,7 +604,14 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
           }
         }
         const int32_t winner = (gi == INT_MAX) ? 0 : gi;
-        draft_out[r * block_size + step] = winner;
+        if (tree_orig_b > 0) {
+          const int32_t d_off = (r < tree_orig_b)
+                                    ? (r * draft_stride + step)
+                                    : ((r - tree_orig_b) * draft_stride + 5 + step);
+          draft_out[d_off] = winner;
+        } else {
+          draft_out[r * block_size + step] = winner;
+        }
         const int32_t clamped =
             (winner < 0 || winner >= full_vocab) ? 0 : winner;
         mk_st_vol_i32(prev_tok + r, clamped);
@@ -603,6 +620,293 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
       if (tid == 0) {
         mk_st_vol_u32(peers.seq_ptr, tag);
       }
+    }
+  }
+}
+
+
+__device__ __forceinline__ void mk_push_top2(float v, int32_t id, float& v0,
+                                             int32_t& i0, float& v1,
+                                             int32_t& i1) {
+  if (id == INT_MAX) return;
+  if (v > v0 || (v == v0 && id < i0)) {
+    if (id != i0) {
+      v1 = v0;
+      i1 = i0;
+    }
+    v0 = v;
+    i0 = id;
+  } else if (id != i0 && (v > v1 || (v == v1 && id < i1))) {
+    v1 = v;
+    i1 = id;
+  }
+}
+
+// Step-0 exact Top-2 Markov vocab scan for 2-branch 9-node tree drafting (B <= 2).
+// Single pass over markov_head_bf16; exact global Top-2 across TP1/TP4/TP8 P2P-LL.
+// Writes draft_out[r*8 + 0] = d0_a, draft_out[r*8 + 5] = d0_b,
+// prev_tok[r] = d0_a, prev_tok[B + r] = d0_b.
+__global__ __launch_bounds__(512, 2) void v41_markov_scan_step0_top2_kernel(
+    const __half* __restrict__ base_logits_fp16,
+    const __half* __restrict__ markov_embed_fp16,
+    const uint16_t* __restrict__ markov_head_bf16,
+    const int32_t* __restrict__ anchor_tokens,
+    int32_t* __restrict__ prev_tok, float* __restrict__ ws_val,
+    int32_t* __restrict__ ws_idx, int32_t* __restrict__ draft_out,
+    MkTop1Peers peers, int32_t num_seqs, int32_t block_size,
+    int32_t local_vocab, int32_t full_vocab, int32_t vocab_start,
+    int32_t num_ctas) {
+  constexpr int kWarps = 16;
+  __shared__ float s_emb[2][32 * 9];
+  __shared__ int32_t s_tok[2];
+  __shared__ float s_wval[kWarps][4];
+  __shared__ int32_t s_wid[kWarps][4];
+  __shared__ int s_is_last;
+
+  const int cta = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int emb_store_idx = tid + (tid >> 3);
+  const int emb_base = lane * 9;
+
+  const int32_t v0 =
+      (cta == 0)
+          ? 0
+          : (static_cast<int32_t>((static_cast<int64_t>(cta) * local_vocab) /
+                                  num_ctas) &
+             ~1);
+  const int32_t v1 =
+      (cta + 1 == num_ctas)
+          ? local_vocab
+          : (static_cast<int32_t>(
+                 (static_cast<int64_t>(cta + 1) * local_vocab) / num_ctas) &
+             ~1);
+  const int64_t seq_logit_stride =
+      static_cast<int64_t>(block_size) * local_vocab;
+
+  if (tid < num_seqs) {
+    int32_t tok = __ldg(anchor_tokens + tid);
+    if (tok < 0 || tok >= full_vocab) tok = 0;
+    s_tok[tid] = tok;
+  }
+  __syncthreads();
+
+  if (tid < 256) {
+    s_emb[0][emb_store_idx] = __half2float(
+        __ldg(markov_embed_fp16 + static_cast<int64_t>(s_tok[0]) * 256 + tid));
+    if (num_seqs > 1) {
+      s_emb[1][emb_store_idx] = __half2float(__ldg(
+          markov_embed_fp16 + static_cast<int64_t>(s_tok[1]) * 256 + tid));
+    }
+  }
+  __syncthreads();
+
+  float b0_v0 = -INFINITY, b0_v1 = -INFINITY;
+  int32_t b0_i0 = INT_MAX, b0_i1 = INT_MAX;
+  float b1_v0 = -INFINITY, b1_v1 = -INFINITY;
+  int32_t b1_i0 = INT_MAX, b1_i1 = INT_MAX;
+
+  int32_t v = v0 + warp;
+  if (v < v1) {
+    uint4 w_cur = __ldcs(
+        reinterpret_cast<const uint4*>(
+            markov_head_bf16 + static_cast<int64_t>(v) * 256) +
+        lane);
+#pragma unroll 1
+    for (; v < v1; v += kWarps) {
+      uint4 w_nxt{};
+      if (v + kWarps < v1) {
+        w_nxt = __ldcs(
+            reinterpret_cast<const uint4*>(
+                markov_head_bf16 + static_cast<int64_t>(v + kWarps) * 256) +
+            lane);
+      }
+      const float w0 = __uint_as_float((w_cur.x & 0xFFFFu) << 16);
+      const float w1 = __uint_as_float(w_cur.x & 0xFFFF0000u);
+      const float w2 = __uint_as_float((w_cur.y & 0xFFFFu) << 16);
+      const float w3 = __uint_as_float(w_cur.y & 0xFFFF0000u);
+      const float w4 = __uint_as_float((w_cur.z & 0xFFFFu) << 16);
+      const float w5 = __uint_as_float(w_cur.z & 0xFFFF0000u);
+      const float w6 = __uint_as_float((w_cur.w & 0xFFFFu) << 16);
+      const float w7 = __uint_as_float(w_cur.w & 0xFFFF0000u);
+      const float dot0 =
+          mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb[0][emb_base]);
+      if (lane == 0) {
+        const int32_t gid = vocab_start + v;
+        const float sc0 = __half2float(__ldg(base_logits_fp16 + v)) + dot0;
+        mk_push_top2(sc0, gid, b0_v0, b0_i0, b0_v1, b0_i1);
+      }
+      if (num_seqs > 1) {
+        const float dot1 =
+            mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb[1][emb_base]);
+        if (lane == 0) {
+          const int32_t gid = vocab_start + v;
+          const float sc1 =
+              __half2float(__ldg(base_logits_fp16 + seq_logit_stride + v)) +
+              dot1;
+          mk_push_top2(sc1, gid, b1_v0, b1_i0, b1_v1, b1_i1);
+        }
+      }
+      w_cur = w_nxt;
+    }
+  }
+  if (lane == 0) {
+    s_wval[warp][0] = b0_v0;
+    s_wid[warp][0] = b0_i0;
+    s_wval[warp][1] = b0_v1;
+    s_wid[warp][1] = b0_i1;
+    if (num_seqs > 1) {
+      s_wval[warp][2] = b1_v0;
+      s_wid[warp][2] = b1_i0;
+      s_wval[warp][3] = b1_v1;
+      s_wid[warp][3] = b1_i1;
+    }
+  }
+  __syncthreads();
+
+  if (tid < num_seqs) {
+    const int r = tid;
+    float mv0 = -INFINITY, mv1 = -INFINITY;
+    int32_t mi0 = INT_MAX, mi1 = INT_MAX;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      mk_push_top2(s_wval[w][2 * r], s_wid[w][2 * r], mv0, mi0, mv1, mi1);
+      mk_push_top2(s_wval[w][2 * r + 1], s_wid[w][2 * r + 1], mv0, mi0, mv1,
+                   mi1);
+    }
+    ws_val[(2 * r) * kMkMaxCtas + cta] = mv0;
+    ws_idx[(2 * r) * kMkMaxCtas + cta] = mi0;
+    ws_val[(2 * r + 1) * kMkMaxCtas + cta] = mv1;
+    ws_idx[(2 * r + 1) * kMkMaxCtas + cta] = mi1;
+  }
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) {
+    const uint32_t done = atomicAdd(&g_v41_mk_step_done, 1u);
+    if (done == static_cast<uint32_t>(num_ctas - 1)) {
+      g_v41_mk_step_done = 0u;
+      s_is_last = 1;
+    } else {
+      s_is_last = 0;
+    }
+  }
+  __syncthreads();
+  if (!s_is_last) return;
+
+  uint32_t tag =
+      (peers.has_p2p != 0) ? (mk_ld_vol_u32(peers.seq_ptr) + 1u) : 0u;
+  if (peers.has_p2p != 0 && tag == 0u) tag = 4u;
+  const size_t slot_off = static_cast<size_t>(tag & 3u) * kTop1SlotStrideU4;
+
+  for (int r = warp; r < num_seqs; r += kWarps) {
+    float mv0 = -INFINITY, mv1 = -INFINITY;
+    int32_t mi0 = INT_MAX, mi1 = INT_MAX;
+    for (int c = lane; c < num_ctas; c += 32) {
+      mk_push_top2(__ldcg(ws_val + (2 * r) * kMkMaxCtas + c),
+                   __ldcg(ws_idx + (2 * r) * kMkMaxCtas + c), mv0, mi0, mv1,
+                   mi1);
+      mk_push_top2(__ldcg(ws_val + (2 * r + 1) * kMkMaxCtas + c),
+                   __ldcg(ws_idx + (2 * r + 1) * kMkMaxCtas + c), mv0, mi0,
+                   mv1, mi1);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov0 = __shfl_xor_sync(0xFFFFFFFFu, mv0, off);
+      const int32_t oi0 = __shfl_xor_sync(0xFFFFFFFFu, mi0, off);
+      const float ov1 = __shfl_xor_sync(0xFFFFFFFFu, mv1, off);
+      const int32_t oi1 = __shfl_xor_sync(0xFFFFFFFFu, mi1, off);
+      mk_push_top2(ov0, oi0, mv0, mi0, mv1, mi1);
+      mk_push_top2(ov1, oi1, mv0, mi0, mv1, mi1);
+    }
+    if (lane == 0) {
+      if (peers.has_p2p != 0) {
+        const uint4 pkt0 = make_uint4(__float_as_uint(mv0), tag,
+                                      static_cast<uint32_t>(mi0), tag);
+        const uint4 pkt1 = make_uint4(__float_as_uint(mv1), tag,
+                                      static_cast<uint32_t>(mi1), tag);
+        const size_t idx0 =
+            slot_off + static_cast<size_t>(peers.rank & 3) * kTop1MaxRows +
+            static_cast<size_t>(2 * r);
+        const size_t idx1 = idx0 + 1u;
+        mk_st_vol_u4(peers.buf_p0 + idx0, pkt0);
+        mk_st_vol_u4(peers.buf_p1 + idx0, pkt0);
+        mk_st_vol_u4(peers.buf_p2 + idx0, pkt0);
+        mk_st_vol_u4(peers.buf_p0 + idx1, pkt1);
+        mk_st_vol_u4(peers.buf_p1 + idx1, pkt1);
+        mk_st_vol_u4(peers.buf_p2 + idx1, pkt1);
+        s_wval[0][2 * r] = mv0;
+        s_wid[0][2 * r] = mi0;
+        s_wval[0][2 * r + 1] = mv1;
+        s_wid[0][2 * r + 1] = mi1;
+      } else {
+        const int32_t w0 = (mi0 == INT_MAX) ? 0 : mi0;
+        const int32_t w1 = (mi1 == INT_MAX) ? w0 : mi1;
+        draft_out[r * 8 + 0] = w0;
+        draft_out[r * 8 + 5] = w1;
+        mk_st_vol_i32(prev_tok + r, (w0 < 0 || w0 >= full_vocab) ? 0 : w0);
+        mk_st_vol_i32(prev_tok + num_seqs + r,
+                      (w1 < 0 || w1 >= full_vocab) ? 0 : w1);
+      }
+    }
+  }
+  __syncthreads();
+
+  if (peers.has_p2p != 0) {
+    if (tid < num_seqs) {
+      const int r = tid;
+      const int rk_loc = peers.rank & 3;
+      float gv0 = -INFINITY, gv1 = -INFINITY;
+      int32_t gi0 = INT_MAX, gi1 = INT_MAX;
+      for (int p = 0; p < 4; ++p) {
+        uint2 pk0, pk1;
+        if (p == rk_loc) {
+          pk0 = make_uint2(__float_as_uint(s_wval[0][2 * r]),
+                           static_cast<uint32_t>(s_wid[0][2 * r]));
+          pk1 = make_uint2(__float_as_uint(s_wval[0][2 * r + 1]),
+                           static_cast<uint32_t>(s_wid[0][2 * r + 1]));
+        } else {
+          const uint4* const bp =
+              peers.buf_self + slot_off + static_cast<size_t>(p) * kTop1MaxRows +
+              static_cast<size_t>(2 * r);
+          pk0 = mk_poll_top1_peer(bp, tag);
+          pk1 = mk_poll_top1_peer(bp + 1, tag);
+        }
+        mk_push_top2(__uint_as_float(pk0.x), static_cast<int32_t>(pk0.y), gv0,
+                     gi0, gv1, gi1);
+        mk_push_top2(__uint_as_float(pk1.x), static_cast<int32_t>(pk1.y), gv0,
+                     gi0, gv1, gi1);
+      }
+      if (peers.buf_br != nullptr) {
+        const size_t br0 =
+            slot_off + 4u * kTop1MaxRows + static_cast<size_t>(2 * r);
+        mk_st_vol_u4(peers.buf_br + br0,
+                     make_uint4(__float_as_uint(gv0), tag,
+                                static_cast<uint32_t>(gi0), tag));
+        mk_st_vol_u4(peers.buf_br + br0 + 1u,
+                     make_uint4(__float_as_uint(gv1), tag,
+                                static_cast<uint32_t>(gi1), tag));
+        const uint4* const br_self =
+            peers.buf_self + slot_off + 4u * kTop1MaxRows +
+            static_cast<size_t>(2 * r);
+        const uint2 bpk0 = mk_poll_top1_peer(br_self, tag);
+        const uint2 bpk1 = mk_poll_top1_peer(br_self + 1, tag);
+        mk_push_top2(__uint_as_float(bpk0.x), static_cast<int32_t>(bpk0.y),
+                     gv0, gi0, gv1, gi1);
+        mk_push_top2(__uint_as_float(bpk1.x), static_cast<int32_t>(bpk1.y),
+                     gv0, gi0, gv1, gi1);
+      }
+      const int32_t w0 = (gi0 == INT_MAX) ? 0 : gi0;
+      const int32_t w1 = (gi1 == INT_MAX) ? w0 : gi1;
+      draft_out[r * 8 + 0] = w0;
+      draft_out[r * 8 + 5] = w1;
+      mk_st_vol_i32(prev_tok + r, (w0 < 0 || w0 >= full_vocab) ? 0 : w0);
+      mk_st_vol_i32(prev_tok + num_seqs + r,
+                    (w1 < 0 || w1 >= full_vocab) ? 0 : w1);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      mk_st_vol_u32(peers.seq_ptr, tag);
     }
   }
 }
@@ -672,6 +976,7 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
     (void)cudaFuncGetAttributes(&attr, v41_markov_scan_step_kernel<4>);
     (void)cudaFuncGetAttributes(&attr, v41_markov_scan_step_kernel<8>);
     (void)cudaFuncGetAttributes(&attr, v41_markov_scan_step_kernel<0>);
+    (void)cudaFuncGetAttributes(&attr, v41_markov_scan_step0_top2_kernel);
     (void)cudaFuncGetAttributes(&attr, spec_greedy_pack_draft_meta_kernel);
     (void)cudaGetLastError();
     return ONECAT_OK;
@@ -734,6 +1039,44 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
   const auto* emb_h = static_cast<const __half*>(desc->markov_embed_fp16);
   const auto* head_bf16 = static_cast<const uint16_t*>(desc->markov_head_bf16);
 
+  if (desc->step == 9 && desc->block_size == 5 && (num_seqs == 1 || num_seqs == 2)) {
+    v41_markov_scan_step0_top2_kernel<<<num_ctas, 512, 0, cu_stream>>>(
+        logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens, prev_tok,
+        ws_val, ws_idx, desc->draft_out, peers, num_seqs, desc->block_size,
+        desc->local_vocab, desc->full_vocab, desc->vocab_start, num_ctas);
+    for (int32_t step = 1; step <= 2; ++step) {
+      if (num_seqs == 1) {
+        v41_markov_scan_step_kernel<2><<<num_ctas, 512, 0, cu_stream>>>(
+            logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens, prev_tok,
+            ws_val, ws_idx, desc->draft_out, peers, 2, desc->block_size,
+            step, desc->local_vocab, desc->full_vocab, desc->vocab_start,
+            num_ctas, 1, 8);
+      } else {
+        v41_markov_scan_step_kernel<4><<<num_ctas, 512, 0, cu_stream>>>(
+            logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens, prev_tok,
+            ws_val, ws_idx, desc->draft_out, peers, 4, desc->block_size,
+            step, desc->local_vocab, desc->full_vocab, desc->vocab_start,
+            num_ctas, 2, 8);
+      }
+    }
+    for (int32_t step = 3; step <= 4; ++step) {
+      if (num_seqs == 1) {
+        v41_markov_scan_step_kernel<1><<<num_ctas, 512, 0, cu_stream>>>(
+            logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens, prev_tok,
+            ws_val, ws_idx, desc->draft_out, peers, 1, desc->block_size,
+            step, desc->local_vocab, desc->full_vocab, desc->vocab_start,
+            num_ctas, 1, 8);
+      } else {
+        v41_markov_scan_step_kernel<2><<<num_ctas, 512, 0, cu_stream>>>(
+            logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens, prev_tok,
+            ws_val, ws_idx, desc->draft_out, peers, 2, desc->block_size,
+            step, desc->local_vocab, desc->full_vocab, desc->vocab_start,
+            num_ctas, 2, 8);
+      }
+    }
+    return onecat::detail::check_cuda(cudaGetLastError(),
+                                      "onecat_spec_markov_multi_step_bf16(tree9)");
+  }
   for (int32_t step = 0; step < desc->block_size; ++step) {
     if (num_seqs == 1) {
       v41_markov_scan_step_kernel<1><<<num_ctas, 512, 0, cu_stream>>>(

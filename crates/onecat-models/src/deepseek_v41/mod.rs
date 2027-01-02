@@ -32,6 +32,7 @@ mod moe;
 mod pd_kv;
 mod pp_io;
 mod stage_impl;
+pub mod tree8;
 mod types;
 mod verify;
 mod weights;
@@ -53,6 +54,10 @@ use crate::blocks::{StepDeviceStaging, UnifiedLmHead};
 
 pub use pd_kv::{PdCompCacheView, PdStageKvView};
 pub use stage_impl::dspark_spec_profile;
+pub use tree8::{
+    DSPARK_TREE8_DRAFTS, DSPARK_TREE8_K, DSPARK_TREE8_MAX_BATCH, TREE8_ANCESTOR_MASKS,
+    TREE8_PARENT, TREE8_REL_POS, tree8_match_path, tree8_path_nodes,
+};
 pub use types::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 
 use engram_host::{EngramDmaRing, EngramTicket, SharedEngramHost};
@@ -150,6 +155,16 @@ pub struct DeepseekV41Rank {
     h_kv_copy_dst: PinnedBuf<i32>, // [max_batch * 2] pinned i32
     spec_profile: SpecProfile,
     verify_save_c2: bool,
+    tree8_verify_active: bool,
+    tree8_last_first_pos: [i32; 2],
+    tree8_last_max_blocks: i32,
+    d_tree8_masks: DeviceBuffer,
+    d_tree8_qstart_b: DeviceBuffer,
+    d_tree8_t2s_zero: DeviceBuffer,
+    tree_kv_saves: Vec<DeviceBuffer>,
+    tree_c2_kv_saves: Vec<DeviceBuffer>,
+    tree_c2_sc_saves: Vec<DeviceBuffer>,
+    tree_comp1_saves: Vec<DeviceBuffer>,
     dspark: Option<DsparkDrafter>,
 
     // FP32 4-stream mHC state & coefficients

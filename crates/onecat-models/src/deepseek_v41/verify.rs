@@ -319,6 +319,7 @@ impl DeepseekV41Rank {
             )?;
         }
         self.verify_save_c2 = true;
+        self.tree8_verify_active = verify_k == super::DSPARK_TREE8_K;
         if let Some(dspark) = &mut self.dspark {
             dspark.aux_capture_count = total_toks as i32;
             dspark.aux_capture_direct = true;
@@ -328,6 +329,7 @@ impl DeepseekV41Rank {
 
     pub fn end_verify_capture(&mut self) {
         self.verify_save_c2 = false;
+        self.tree8_verify_active = false;
         if let Some(dspark) = &mut self.dspark {
             dspark.aux_capture_count = 0;
             dspark.aux_capture_direct = false;
@@ -373,6 +375,17 @@ impl DeepseekV41Rank {
         self.step_image_runs.clear();
         if let Some(dv) = self.dsv41_vision.as_mut() {
             dv.clear_prepared();
+        }
+        self.tree8_verify_active = verify_k == super::DSPARK_TREE8_K;
+        if self.tree8_verify_active {
+            for (s, first_pos) in self.tree8_last_first_pos.iter_mut().enumerate() {
+                *first_pos = input
+                    .positions
+                    .get(s * super::DSPARK_TREE8_K)
+                    .copied()
+                    .unwrap_or(0);
+            }
+            self.tree8_last_max_blocks = input.max_blocks_per_seq;
         }
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         self.prepare_engram_rows(input, total_toks, async_engram, stream)?;
@@ -438,6 +451,10 @@ impl DeepseekV41Rank {
         let n = state_slots.len().min(accept_idx.len());
         if n == 0 || verify_k <= 0 {
             return Ok(());
+        }
+        if self.tree8_verify_active && n <= 2 {
+            self.tree8_verify_active = false;
+            return self.commit_tree8_accept(&state_slots[..n], &accept_idx[..n], stream);
         }
         if !self.c2_partial_states.is_empty() {
             let max_slot = self.dummy_state_slot as usize;

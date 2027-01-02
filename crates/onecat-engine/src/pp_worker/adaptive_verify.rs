@@ -13,15 +13,49 @@ use super::wire::{PpWireFrame, STEP_MODE_BASE_MASK, STEP_MODE_VERIFY_SPEC, VERIF
 /// owns 2 staging blocks per DCP shard for zero-broadcast local copy on 16-token boundary crossings).
 pub(super) const STAGING_BLOCKS_PER_SLOT: usize = 8;
 
-/// The draft block of sequence `seq` out of the `batch * block` drafts a reply carries, or `None`
-/// when the reply carries no full block per sequence.
+/// The draft block of sequence `seq` out of the `batch * block` drafts a reply carries, or
+/// out of a Tree-8 `[batch * 8]` reply (`[d0_a..d4_a, d0_b, d1_b, 0]` per seq).
 pub(super) fn draft_block_of(
     drafts: &[i32],
     batch: usize,
     block: usize,
     seq: usize,
 ) -> Option<&[i32]> {
-    (drafts.len() == batch * block).then(|| &drafts[seq * block..(seq + 1) * block])
+    if drafts.len() == batch * block && seq < batch {
+        Some(&drafts[seq * block..(seq + 1) * block])
+    } else if batch <= 2 && seq < batch && drafts.len() == batch * 8 && block <= 5 {
+        let off = seq * 8;
+        Some(&drafts[off..off + block])
+    } else {
+        None
+    }
+}
+
+/// Optional Tree-8 Branch-B `[d0_b, d1_b]` drafts for sequence `seq` in a `[batch * 8]` reply.
+#[inline]
+pub(super) fn tree8_branch_b_of(drafts: &[i32], batch: usize, seq: usize) -> Option<[i32; 2]> {
+    (batch <= 2 && seq < batch && drafts.len() == batch * 8)
+        .then(|| [drafts[seq * 8 + 5], drafts[seq * 8 + 6]])
+}
+
+/// Computes the winning verify node index (`0..=5` Branch A, `6..=7` Branch B) for commit.
+#[inline]
+pub(super) fn tree8_commit_idx(
+    mb_vk: usize,
+    verify_k_cap: usize,
+    in_fl_d0: Option<(i32, i32)>,
+    acc_slice: &[i32],
+) -> i32 {
+    if mb_vk > verify_k_cap
+        && let Some((d0_a, d0_b)) = in_fl_d0
+        && acc_slice.len() >= 2
+        && acc_slice[0] == d0_b
+        && acc_slice[0] != d0_a
+    {
+        (5 + (acc_slice.len() - 1)) as i32
+    } else {
+        (acc_slice.len().saturating_sub(1)) as i32
+    }
 }
 
 /// Per-regime EMA controller for Track B (`spec_dynamic == true`) acceptance-aware draft-width
@@ -249,6 +283,8 @@ pub(super) struct PrefetchedVerifyResult {
 pub(super) struct SpecSlotState {
     /// Next drafted block `[d1..d_block]` anchored at `(expected_anchor_pos, expected_anchor_tok)`.
     pub(super) pending_drafts: Option<(i32, i32, Vec<i32>)>,
+    pub(super) pending_tree8_branch_b: Option<[i32; 2]>,
+    pub(super) in_flight_tree8_d0: Option<(i32, i32)>,
     pub(super) pending_draft_origin: DraftOrigin,
     pub(super) in_flight_draft_origin: DraftOrigin,
     /// Live `(logical_blk, phys_staging_blk)` mappings holding speculative KV for logical blocks
@@ -263,6 +299,8 @@ pub(super) struct SpecSlotState {
 impl SpecSlotState {
     pub(super) fn clear(&mut self) {
         self.pending_drafts = None;
+        self.pending_tree8_branch_b = None;
+        self.in_flight_tree8_d0 = None;
         self.pending_draft_origin = DraftOrigin::DsparkOnly;
         self.in_flight_draft_origin = DraftOrigin::DsparkOnly;
         self.staged_blocks.clear();

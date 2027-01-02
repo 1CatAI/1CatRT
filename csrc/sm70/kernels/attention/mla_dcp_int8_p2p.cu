@@ -75,6 +75,8 @@ __global__ __launch_bounds__(256, 3) void mla_h8_1grp_sota_kernel(
   const int32_t q_start = __ldg(&pre->q_start);
   const int32_t first_pos = __ldg(&pre->first_pos);
   const int32_t slot = __ldg(&pre->slot);
+  const int32_t lwin_hist = __ldg(&pre->lwin_hist);
+  const uint32_t tree_mask = __ldg(&pre->tree_mask);
   const __half* const slot_ring =
       (slot >= 0) ? (win_ring_fp16 + static_cast<int64_t>(slot) * win_ring_len * D)
                   : nullptr;
@@ -99,14 +101,19 @@ __global__ __launch_bounds__(256, 3) void mla_h8_1grp_sota_kernel(
       if (j < cnt_cur) {
         const int32_t ki = kb_cur + j;
         if (ki < lwin) {
-          const int32_t wp =
-              win_start + ((ki & ~15) << 2) + (dcp_rank << 4) + (ki & 15);
-          const __half* src =
-              (kv_normed_fp16 != nullptr && wp >= first_pos)
-                  ? (kv_normed_fp16 +
-                     static_cast<int64_t>(q_start + (wp - first_pos)) * D + c)
-                  : (slot_ring + static_cast<int64_t>(wp % win_ring_len) * D +
-                     c);
+          const __half* src;
+          if (ki < lwin_hist) {
+            const int32_t wp =
+                win_start + ((ki & ~15) << 2) + (dcp_rank << 4) + (ki & 15);
+            src = (kv_normed_fp16 != nullptr && wp >= first_pos)
+                      ? (kv_normed_fp16 +
+                         static_cast<int64_t>(q_start + (wp - first_pos)) * D + c)
+                      : (slot_ring + static_cast<int64_t>(wp % win_ring_len) * D +
+                         c);
+          } else {
+            const int32_t a = mla_nth_set_bit16(tree_mask, ki - lwin_hist);
+            src = kv_normed_fp16 + static_cast<int64_t>(q_start + a) * D + c;
+          }
           dst[u] = __ldg(reinterpret_cast<const uint4*>(src));
         } else {
           const int32_t row = __ldg(pre->comp_rows + (ki - lwin));
@@ -289,7 +296,9 @@ mla_dcp_int8_fused64_hmma_kernel(
     const int32_t* __restrict__ query_start_loc,
     const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ positions,
-    const int32_t* __restrict__ topk_indices, void* __restrict__ out_local_fp16,
+    const int32_t* __restrict__ topk_indices,
+    const uint32_t* __restrict__ tree_ancestor_masks,
+    void* __restrict__ out_local_fp16,
     float* __restrict__ lse_local_fp32, int64_t peer_stride_bytes,
     int32_t num_tokens, int32_t token_offset, int32_t max_blocks_per_seq,
     int32_t block_size, int32_t ratio, int32_t window_size,
@@ -328,18 +337,20 @@ mla_dcp_int8_fused64_hmma_kernel(
     const int32_t seq = __ldg(token_to_seq + tok);
     const int32_t pos = __ldg(positions + global_tok);
     const int32_t slot = (seq >= 0) ? __ldg(state_slots + seq) : -1;
+    const int32_t q_start = (seq >= 0) ? __ldg(query_start_loc + seq) : 0;
+    const int32_t first_pos = (seq >= 0 && kv_normed_fp16 != nullptr)
+                                  ? __ldg(positions + q_start)
+                                  : INT_MAX;
     mla_dcp_compact_keys(lane, seq, pos, slot, tok, window_size, ratio,
                          block_size, max_blocks_per_seq, topk, dcp_mask,
                          dcp_shift, dcp_rank, virtual_dummy_block,
                          phys_dummy_block, comp_cache_i8, comp_scales_fp32,
                          block_table, topk_indices, s_win_pos, s_comp_rows,
-                         s_local_win_n, s_local_comp_n);
+                         s_local_win_n, s_local_comp_n, tree_ancestor_masks,
+                         first_pos);
     if (lane == 0) {
-      const int32_t q_start = (seq >= 0) ? __ldg(query_start_loc + seq) : 0;
       s_q_start = q_start;
-      s_first_pos = (seq >= 0 && kv_normed_fp16 != nullptr)
-                        ? __ldg(positions + q_start)
-                        : INT_MAX;
+      s_first_pos = first_pos;
       s_slot_ring = (slot >= 0)
                         ? (win_ring_fp16 +
                            static_cast<int64_t>(slot) * win_ring_len * D)
@@ -451,10 +462,13 @@ mla_dcp_int8_fused64_hmma_kernel(
         if (ki < lwin) {
           const int32_t wp = s_win_pos[ki];
           const __half* src =
-              (kv_normed_fp16 != nullptr && wp >= fpos)
+              (wp < 0)
                   ? (kv_normed_fp16 +
-                     static_cast<int64_t>(qst + (wp - fpos)) * D + c)
-                  : (sring + static_cast<int64_t>(wp % win_ring_len) * D + c);
+                     static_cast<int64_t>(qst + (-wp - 1)) * D + c)
+                  : ((kv_normed_fp16 != nullptr && wp >= fpos)
+                         ? (kv_normed_fp16 +
+                            static_cast<int64_t>(qst + (wp - fpos)) * D + c)
+                         : (sring + static_cast<int64_t>(wp % win_ring_len) * D + c));
           dst[u] = __ldg(reinterpret_cast<const uint4*>(src));
         } else {
           const int32_t row = s_comp_rows[ki - lwin];
@@ -484,10 +498,13 @@ mla_dcp_int8_fused64_hmma_kernel(
         if (ki < lwin) {
           const int32_t wp = s_win_pos[ki];
           const __half* src =
-              (kv_normed_fp16 != nullptr && wp >= fpos)
+              (wp < 0)
                   ? (kv_normed_fp16 +
-                     static_cast<int64_t>(qst + (wp - fpos)) * D + c)
-                  : (sring + static_cast<int64_t>(wp % win_ring_len) * D + c);
+                     static_cast<int64_t>(qst + (-wp - 1)) * D + c)
+                  : ((kv_normed_fp16 != nullptr && wp >= fpos)
+                         ? (kv_normed_fp16 +
+                            static_cast<int64_t>(qst + (wp - fpos)) * D + c)
+                         : (sring + static_cast<int64_t>(wp % win_ring_len) * D + c));
           val = __ldg(reinterpret_cast<const uint4*>(src));
         } else {
           const int32_t row = s_comp_rows[ki - lwin];
@@ -874,7 +891,8 @@ OnecatStatus launch_mla_dcp_fused64_local(
       (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
   const MlaP2pPeers4 empty_peers{};
   if (desc->local_q_heads == 8) {
-    if (dcp_size == 4 && desc->head_dim == 512 && desc->num_tokens >= 64) {
+    if (dcp_size == 4 && desc->head_dim == 512 && desc->num_tokens >= 64 &&
+        desc->tree_ancestor_masks == nullptr) {
       return launch_mla_dcp_prefill_h32_2cta<false, 8>(desc, empty_peers,
                                                        dev_bit, cu_stream);
     }
@@ -889,7 +907,7 @@ OnecatStatus launch_mla_dcp_fused64_local(
             static_cast<const int8_t*>(desc->comp_cache_i8),
             desc->comp_scales_fp32, desc->block_table, desc->token_to_seq,
             desc->query_start_loc, desc->state_slots, desc->positions,
-            desc->topk_indices, desc->out_local_fp16, desc->lse_local_fp32,
+            desc->topk_indices, desc->tree_ancestor_masks, desc->out_local_fp16, desc->lse_local_fp32,
             desc->peer_stride_bytes, desc->num_tokens,
             desc->token_offset, desc->max_blocks_per_seq, desc->block_size,
             desc->ratio, desc->window_size, desc->win_ring_len, desc->topk,
@@ -900,7 +918,7 @@ OnecatStatus launch_mla_dcp_fused64_local(
                                       "onecat_attn_mla_dcp_int8(fused32)");
   }
   if (desc->local_q_heads == 16 && dcp_size == 4 && desc->head_dim == 512 &&
-      desc->num_tokens >= 64) {
+      desc->num_tokens >= 64 && desc->tree_ancestor_masks == nullptr) {
     return launch_mla_dcp_prefill_h32_2cta<false, 16>(desc, empty_peers,
                                                       dev_bit, cu_stream);
   }
@@ -915,7 +933,7 @@ OnecatStatus launch_mla_dcp_fused64_local(
           static_cast<const int8_t*>(desc->comp_cache_i8),
           desc->comp_scales_fp32, desc->block_table, desc->token_to_seq,
           desc->query_start_loc, desc->state_slots, desc->positions,
-          desc->topk_indices, desc->out_local_fp16, desc->lse_local_fp32,
+          desc->topk_indices, desc->tree_ancestor_masks, desc->out_local_fp16, desc->lse_local_fp32,
           desc->peer_stride_bytes, desc->num_tokens,
           desc->token_offset, desc->max_blocks_per_seq, desc->block_size,
           desc->ratio, desc->window_size, desc->win_ring_len, desc->topk,
@@ -986,7 +1004,8 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
     return ONECAT_OK;
   }
 
-  if (!comm || !desc->q_fp16 || !desc->win_ring_fp16 || !desc->token_to_seq ||
+  if ((desc->tree_ancestor_masks && !desc->kv_normed_fp16) ||
+      !comm || !desc->q_fp16 || !desc->win_ring_fp16 || !desc->token_to_seq ||
       !desc->query_start_loc || !desc->state_slots || !desc->positions ||
       !desc->out_local_fp16 || !desc->lse_local_fp32 ||
       (desc->local_q_heads != 16 && desc->local_q_heads != 8) ||
@@ -1090,7 +1109,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
           static_cast<const int8_t*>(desc->comp_cache_i8),
           desc->comp_scales_fp32, desc->block_table, desc->token_to_seq,
           desc->query_start_loc, desc->state_slots, desc->positions,
-          desc->topk_indices, ws_pre, m, desc->token_offset,
+          desc->topk_indices, desc->tree_ancestor_masks, ws_pre, m, desc->token_offset,
           desc->max_blocks_per_seq, desc->block_size, desc->ratio,
           desc->window_size, desc->topk, desc->dcp_rank,
           desc->virtual_dummy_block, desc->phys_dummy_block);
@@ -1160,7 +1179,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
 
   // Single-kernel persistent Push-Ring prefill fast path (LocalH=16/8, M>=256):
   // fuses pre/post 4-GPU barriers and eliminates NVLink PULL+PUSH contention.
-  if (num_splits == 1 &&
+  if (num_splits == 1 && desc->tree_ancestor_masks == nullptr &&
       desc->num_tokens >= onecat::mla_detail::kPrefillH32PushRingMinTokens) {
     bool ring_launched = false;
     OnecatStatus ring_st =
@@ -1195,7 +1214,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
               static_cast<const int8_t*>(desc->comp_cache_i8),
               desc->comp_scales_fp32, desc->block_table, desc->token_to_seq,
               desc->query_start_loc, desc->state_slots, desc->positions,
-              desc->topk_indices, split_o, split_lse,
+              desc->topk_indices, desc->tree_ancestor_masks, split_o, split_lse,
               desc->peer_stride_bytes, desc->num_tokens, desc->token_offset,
               desc->max_blocks_per_seq, desc->block_size, desc->ratio,
               desc->window_size, desc->win_ring_len, desc->topk, 4, 3, 2,
@@ -1209,7 +1228,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
               static_cast<const int8_t*>(desc->comp_cache_i8),
               desc->comp_scales_fp32, desc->block_table, desc->token_to_seq,
               desc->query_start_loc, desc->state_slots, desc->positions,
-              desc->topk_indices, split_o, split_lse,
+              desc->topk_indices, desc->tree_ancestor_masks, split_o, split_lse,
               desc->peer_stride_bytes, desc->num_tokens, desc->token_offset,
               desc->max_blocks_per_seq, desc->block_size, desc->ratio,
               desc->window_size, desc->win_ring_len, desc->topk, 4, 3, 2,
@@ -1234,7 +1253,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
                                     "onecat_attn_mla_dcp_int8_p2p(reduce)");
     if (st != ONECAT_OK) return st;
   } else {
-    if (is_h8 && desc->num_tokens >= 64) {
+    if (is_h8 && desc->num_tokens >= 64 && desc->tree_ancestor_masks == nullptr) {
       st = onecat::mla_detail::launch_mla_dcp_prefill_h32_2cta<true, 8>(
           desc, peers, dev_bit, cu_stream);
       if (st != ONECAT_OK) return st;
@@ -1247,7 +1266,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
               static_cast<const int8_t*>(desc->comp_cache_i8),
               desc->comp_scales_fp32, desc->block_table, desc->token_to_seq,
               desc->query_start_loc, desc->state_slots, desc->positions,
-              desc->topk_indices, nullptr, nullptr,
+              desc->topk_indices, desc->tree_ancestor_masks, nullptr, nullptr,
               desc->peer_stride_bytes, desc->num_tokens, desc->token_offset,
               desc->max_blocks_per_seq, desc->block_size, desc->ratio,
               desc->window_size, desc->win_ring_len, desc->topk, 4, 3, 2,
@@ -1256,7 +1275,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
       st = onecat::detail::check_cuda(cudaGetLastError(),
                                       "onecat_attn_mla_dcp_int8_p2p");
       if (st != ONECAT_OK) return st;
-    } else if (desc->num_tokens >= 64) {
+    } else if (desc->num_tokens >= 64 && desc->tree_ancestor_masks == nullptr) {
       st = onecat::mla_detail::launch_mla_dcp_prefill_h32_2cta<true>(
           desc, peers, dev_bit, cu_stream);
       if (st != ONECAT_OK) return st;
@@ -1269,7 +1288,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
               static_cast<const int8_t*>(desc->comp_cache_i8),
               desc->comp_scales_fp32, desc->block_table, desc->token_to_seq,
               desc->query_start_loc, desc->state_slots, desc->positions,
-              desc->topk_indices, nullptr, nullptr,
+              desc->topk_indices, desc->tree_ancestor_masks, nullptr, nullptr,
               desc->peer_stride_bytes, desc->num_tokens, desc->token_offset,
               desc->max_blocks_per_seq, desc->block_size, desc->ratio,
               desc->window_size, desc->win_ring_len, desc->topk, 4, 3, 2,
@@ -1322,7 +1341,8 @@ OnecatStatus onecat_attn_mla_dcp_int8_ll_fused(
     (void)cudaGetLastError();
     return ONECAT_OK;
   }
-  if (!comm || !attn_desc->q_fp16 || !attn_desc->win_ring_fp16 ||
+  if ((attn_desc->tree_ancestor_masks && !attn_desc->kv_normed_fp16) ||
+      !comm || !attn_desc->q_fp16 || !attn_desc->win_ring_fp16 ||
       !attn_desc->token_to_seq || !attn_desc->query_start_loc ||
       !attn_desc->state_slots || !attn_desc->positions ||
       !attn_desc->workspace || !combine_desc->out_fp16 ||
@@ -1377,7 +1397,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_ll_fused(
         attn_desc->comp_scales_fp32, attn_desc->block_table,
         attn_desc->token_to_seq, attn_desc->query_start_loc,
         attn_desc->state_slots, attn_desc->positions, attn_desc->topk_indices,
-        pre_buf, m, attn_desc->token_offset, attn_desc->max_blocks_per_seq,
+        attn_desc->tree_ancestor_masks, pre_buf, m, attn_desc->token_offset, attn_desc->max_blocks_per_seq,
         attn_desc->block_size, attn_desc->ratio, attn_desc->window_size,
         attn_desc->topk, attn_desc->dcp_rank, attn_desc->virtual_dummy_block,
         attn_desc->phys_dummy_block);

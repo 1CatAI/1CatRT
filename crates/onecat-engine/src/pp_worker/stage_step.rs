@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Result, bail};
+use onecat_models::deepseek_v41::{DSPARK_TREE8_K, DSPARK_TREE8_MAX_BATCH};
 use onecat_models::{PipelineStage, SpecProfile};
 use onecat_ops::{Comm, GraphCache, OnecatStream, Session, stream_sync, stream_wait_event};
 
@@ -23,7 +24,9 @@ use super::stage_spec_access::{
     has_verify_rollback_state, max_round_seqs, max_verify_k, require_speculator, verify_tokens_buf,
 };
 use super::stage_step_io::{log_pp_prof, pp_profile_enabled, read_dev_i32, read_dev_i32_event};
-use super::stage_step_pack::{filter_output_slot_tokens, forward_logit_indices};
+use super::stage_step_pack::{
+    filter_output_slot_tokens, forward_logit_indices, pack_tree8_verify_accepts,
+};
 use super::stage_step_spec::{
     record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
     run_standard_sample, run_verify6_sparse_rejection, seed_penalty_slots_tls,
@@ -160,7 +163,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                 spec.draft_set_direct_aux_capture(step.input.num_tokens);
             }
         }
-        if runner.is_last_stage() && has_draft(runner) {
+        if runner.is_last_stage() && has_draft(runner) && verify_k != DSPARK_TREE8_K {
             staged_ctx_count = require_speculator(runner)?.draft_stage_verify_ctx_meta(
                 &step.input,
                 verify_k,
@@ -225,6 +228,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     let b_seqs = step.input.num_seqs.max(0) as usize;
     let zero_sync_greedy_last = runner.is_last_stage()
         && is_verify
+        && verify_k != DSPARK_TREE8_K
         && step.is_pure_greedy()
         && has_draft(runner)
         && b_seqs > 0
@@ -555,7 +559,11 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         };
 
         let (acc_counts, acc_tokens, anc_toks, anc_pos, anc_slots, ctx_slots, ctx_pos) =
-            pack_verify_accepts(step, &raw_counts, &raw_tokens, b, verify_k);
+            if verify_k == DSPARK_TREE8_K && b <= DSPARK_TREE8_MAX_BATCH {
+                pack_tree8_verify_accepts(step, &raw_tokens, b)
+            } else {
+                pack_verify_accepts(step, &raw_counts, &raw_tokens, b, verify_k)
+            };
         let draft_ticket = if has_draft(runner) {
             if !ctx_already_launched {
                 let spec = require_speculator(runner)?;

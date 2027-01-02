@@ -9,6 +9,7 @@ use std::sync::Barrier;
 
 use anyhow::Result;
 use onecat_models::ModelRunner;
+use onecat_models::deepseek_v41::{DSPARK_TREE8_K, DSPARK_TREE8_MAX_BATCH};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::spec::{self as ops_spec, OnecatSpecRejectionTopkDesc, OnecatTpMergeSampleDesc};
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatSampleDesc, Session, stream_sync};
@@ -464,6 +465,9 @@ pub(super) fn run_verify6_sparse_rejection(
         }
         stream_sync(stream)?;
 
+        if vk == DSPARK_TREE8_K && b <= DSPARK_TREE8_MAX_BATCH {
+            return Ok((vec![1; b], st.h_tokens[..total_verify].to_vec(), Vec::new()));
+        }
         let draft_k = vk.saturating_sub(1);
         let mut compact_drafts = Vec::with_capacity(b * draft_k);
         for s in 0..b {

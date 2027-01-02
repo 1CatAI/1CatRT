@@ -70,6 +70,20 @@ static __device__ __forceinline__ uint4 dequant_i8x8_to_h2x4(uint2 raw8,
                     *reinterpret_cast<const uint32_t*>(&h3));
 }
 
+static __device__ __forceinline__ int32_t mla_nth_set_bit16(uint32_t mask,
+                                                            int32_t r) {
+  int32_t bit = 0;
+  int32_t c = __popc(mask & 0xFFu);
+  if (r >= c) { r -= c; mask >>= 8; bit += 8; }
+  c = __popc(mask & 0xFu);
+  if (r >= c) { r -= c; mask >>= 4; bit += 4; }
+  c = __popc(mask & 0x3u);
+  if (r >= c) { r -= c; mask >>= 2; bit += 2; }
+  c = static_cast<int32_t>(mask & 1u);
+  if (r >= c) { bit += 1; }
+  return bit;
+}
+
 static __device__ __forceinline__ void mla_dcp_compact_keys(
     int lane, int32_t seq, int32_t pos, int32_t slot, int32_t tok,
     int32_t window_size, int32_t ratio, int32_t block_size,
@@ -78,10 +92,18 @@ static __device__ __forceinline__ void mla_dcp_compact_keys(
     int32_t phys_dummy_block, const int8_t* comp_cache_i8,
     const float* comp_scales_fp32, const int32_t* block_table,
     const int32_t* topk_indices, int32_t* s_win_pos, int32_t* s_comp_rows,
-    int32_t& s_local_win_n, int32_t& s_local_comp_n) {
+    int32_t& s_local_win_n, int32_t& s_local_comp_n,
+    const uint32_t* tree_ancestor_masks = nullptr,
+    int32_t first_pos = INT_MAX) {
   const int32_t win_start = (pos >= window_size) ? (pos - window_size + 1) : 0;
+  const bool is_tree = (tree_ancestor_masks != nullptr);
   const int32_t win_cap =
-      min((seq >= 0 && pos >= 0 && slot >= 0) ? (pos - win_start + 1) : 0, 128);
+      is_tree
+          ? ((seq >= 0 && pos >= 0 && slot >= 0 && first_pos > win_start)
+                 ? min(first_pos - win_start, 128)
+                 : 0)
+          : min((seq >= 0 && pos >= 0 && slot >= 0) ? (pos - win_start + 1) : 0,
+                128);
   int32_t wn = 0;
   for (int32_t base = 0; base < win_cap; base += 32) {
     const int32_t ki = base + lane;
@@ -90,6 +112,14 @@ static __device__ __forceinline__ void mla_dcp_compact_keys(
     const unsigned mask = __ballot_sync(0xFFFFFFFFu, take);
     if (take) s_win_pos[wn + __popc(mask & ((1u << lane) - 1u))] = win_start + ki;
     wn += __popc(mask);
+  }
+  if (is_tree && dcp_rank == 0 && seq >= 0 && pos >= 0) {
+    const uint32_t tmask = __ldg(tree_ancestor_masks + tok) & 0xFFFFu;
+    const bool take = (lane < 16) && (((tmask >> lane) & 1u) != 0u);
+    const unsigned mask = __ballot_sync(0xFFFFFFFFu, take);
+    const int32_t idx = wn + __popc(mask & ((1u << lane) - 1u));
+    if (take && idx < 128) s_win_pos[idx] = -(lane + 1);
+    wn = min(128, wn + __popc(mask));
   }
   if (lane == 0) s_local_win_n = wn;
 

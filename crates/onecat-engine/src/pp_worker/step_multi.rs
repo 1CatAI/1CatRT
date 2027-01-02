@@ -8,7 +8,9 @@ use anyhow::{Result, bail};
 
 use crate::request::TokenLogprobInfo;
 
-use super::adaptive_verify::{PrefetchedVerifyResult, draft_block_of};
+use super::adaptive_verify::{
+    PrefetchedVerifyResult, draft_block_of, tree8_branch_b_of, tree8_commit_idx,
+};
 use super::coordinator::{InFlightMb, InFlightSeq, PpCoordinator};
 use super::pipeline::{
     VerifySeqSpec, advance_prelaunch_seed, seq_is_masked, seq_requests_logprobs,
@@ -241,7 +243,7 @@ impl PpCoordinator {
             // is a wiring error, and every later width query reuses these ids.
             let slot_ids = SpecRuntime::slot_ids(&step.input.state_slots[..b])?;
             let active_verify_k = self.select_verify_k(b, &slot_ids);
-            let active_draft_k = active_verify_k.saturating_sub(1);
+            let active_draft_k = active_verify_k.saturating_sub(1).min(draft_block);
             let mut verify_indices = Vec::with_capacity(b);
             let mut plain_indices = Vec::new();
             // Sequences without usable drafts that speculate again after one decode step.
@@ -473,14 +475,23 @@ impl PpCoordinator {
                     let (accepted_counts, accepted_tokens, new_drafts) =
                         self.read_verify_reply(mb.micro_batch_id)?;
                     let vb = mb.seqs.len();
-                    let mb_vk = mb.verify_k.clamp(1, verify_k_cap);
+                    let tree_k_cap = self
+                        .spec
+                        .as_ref()
+                        .and_then(|s| {
+                            (vb <= s.profile().tree_verify_max_batch())
+                                .then(|| s.profile().tree_verify_k())
+                                .flatten()
+                        })
+                        .unwrap_or(verify_k_cap);
+                    let mb_vk = mb.verify_k.clamp(1, tree_k_cap);
                     let mb_ids: Vec<u64> = mb
                         .seqs
                         .iter()
                         .map(|&(orig_i, _, _, _)| slot_ids[orig_i])
                         .collect();
-                    let finished = finished_rounds(&mb_ids, &accepted_counts, mb_vk);
-                    self.observe_verify_micro_batch(b, mb_vk, &finished);
+                    let finished = finished_rounds(&mb_ids, &accepted_counts, mb_vk.min(verify_k_cap));
+                    self.observe_verify_micro_batch(b, mb_vk.min(verify_k_cap), &finished);
                     let next_verify_k = self.select_verify_k(b, &slot_ids);
                     let mut tok_off = 0usize;
                     let mut next_specs = Vec::with_capacity(vb);
@@ -492,31 +503,40 @@ impl PpCoordinator {
                     let mut can_prelaunch = mb_idx < prelaunch_limit;
 
                     for (s_idx, &(orig_i, slot, pos, _)) in mb.seqs.iter().enumerate() {
-                        let acc_cnt = (accepted_counts[s_idx] as usize).clamp(1, mb_vk);
+                        let acc_cnt = (accepted_counts[s_idx] as usize).clamp(1, verify_k_cap);
                         let acc_slice = &accepted_tokens[tok_off..tok_off + acc_cnt];
                         tok_off += acc_cnt;
                         results[orig_i] = acc_slice.to_vec();
-                        verify_lens[orig_i] = mb_vk;
+                        verify_lens[orig_i] = mb_vk.min(verify_k_cap);
 
                         let next_pos = pos + (acc_cnt as i32);
                         let next_tok = acc_slice[acc_cnt - 1];
                         let known_blocks = self.known_blocks_for_seq(&step, orig_i);
 
                         let raw_drafts = draft_block_of(&new_drafts, vb, draft_block, s_idx);
-                        let refined = self
-                            .finalize_verify_seq_drafts(slot, pos, mb_vk, acc_slice, raw_drafts);
-                        {
+                        let raw_branch_b = tree8_branch_b_of(&new_drafts, vb, s_idx);
+                        let refined = self.finalize_verify_seq_drafts(
+                            slot,
+                            pos,
+                            mb_vk.min(verify_k_cap),
+                            acc_slice,
+                            raw_drafts,
+                        );
+                        let commit_idx = {
                             let st = &mut self.spec_slots[slot as usize];
+                            let in_fl_d0 = st.in_flight_tree8_d0.take();
                             st.prune_unreached((pos as usize) + acc_cnt - 1, self.block_size);
                             self.maintenance
                                 .queue_kv_copies(st.drain_ready_copies(known_blocks));
                             if let Some((d, origin)) = refined {
                                 st.pending_drafts = Some((next_pos, next_tok, d));
+                                st.pending_tree8_branch_b = raw_branch_b;
                                 st.pending_draft_origin = origin;
                             }
-                        }
+                            tree8_commit_idx(mb_vk, verify_k_cap, in_fl_d0, acc_slice)
+                        };
 
-                        self.maintenance.queue_commit(slot, (acc_cnt - 1) as i32);
+                        self.maintenance.queue_commit(slot, commit_idx);
                         self.spec_rounds += 1;
                         self.spec_accepted_tokens += acc_cnt as u64;
 

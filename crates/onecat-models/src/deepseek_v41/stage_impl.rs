@@ -14,6 +14,7 @@ use crate::{
     VerifyWidths,
 };
 
+use super::tree8::{DSPARK_TREE8_K, DSPARK_TREE8_MAX_BATCH};
 use super::types::{DSPARK_MAX_PP_CONCURRENCY, DSPARK_VERIFY_K};
 use super::{DeepseekV41Rank, PdStageKvView};
 
@@ -72,6 +73,7 @@ pub fn dspark_spec_profile() -> Result<SpecProfile> {
             capture_shapes: DSPARK_DYNAMIC_VERIFY_SHAPES.to_vec(),
         },
     )
+    .map(|p| p.with_tree_verify(DSPARK_TREE8_MAX_BATCH, DSPARK_TREE8_K))
 }
 
 impl PipelineStage for DeepseekV41Rank {

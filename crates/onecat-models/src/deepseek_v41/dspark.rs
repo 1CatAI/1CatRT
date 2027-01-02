@@ -320,6 +320,11 @@ impl DeepseekV41Rank {
                     p2p_ll_handle: p2p_raw,
                     num_seqs: b,
                     block_size: steps_i32,
+                    step: if b <= (super::DSPARK_TREE8_MAX_BATCH as i32) && steps_i32 == 5 {
+                        9
+                    } else {
+                        0
+                    },
                     local_vocab: self.lm_head.vocab_local,
                     full_vocab: self.vocab_size,
                     vocab_start: self.lm_head.vocab_offset,
@@ -458,7 +463,12 @@ impl DeepseekV41Rank {
         }
 
         if self.rank == 0 {
-            let out_n = actual_b * eff_steps;
+            let out_steps = if actual_b <= super::DSPARK_TREE8_MAX_BATCH && eff_steps == 5 {
+                super::DSPARK_TREE8_K
+            } else {
+                eff_steps
+            };
+            let out_n = actual_b * out_steps;
             let copy_stream = sess.copy_stream();
             let (lm_head, dspark_opt) = (&self.lm_head, &mut self.dspark);
             let dspark = dspark_opt
@@ -486,8 +496,8 @@ impl DeepseekV41Rank {
             Ok(Some(DraftTicket {
                 slot,
                 actual_b,
-                eff_steps,
-                block_size: DSPARK_BLOCK_SIZE,
+                eff_steps: out_steps,
+                block_size: out_steps.max(DSPARK_BLOCK_SIZE),
                 vtoks_len,
             }))
         } else {

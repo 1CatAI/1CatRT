@@ -256,6 +256,50 @@ pub(super) fn build_verify_accepted_logprobs(
     out
 }
 
+pub(super) type Tree8VerifyAccepts = (
+    Vec<i32>,
+    Vec<i32>,
+    Vec<i32>,
+    Vec<i32>,
+    Vec<i32>,
+    Vec<i32>,
+    Vec<i32>,
+);
+
+pub(super) fn pack_tree8_verify_accepts(
+    step: &PpStepWire,
+    raw_tokens: &[i32],
+    b: usize,
+) -> Tree8VerifyAccepts {
+    use onecat_models::deepseek_v41::{DSPARK_TREE8_K, tree8_match_path, tree8_path_nodes};
+    let mut counts = Vec::with_capacity(b);
+    let mut tokens = Vec::with_capacity(b * 6);
+    let mut a_toks = Vec::with_capacity(b);
+    let mut a_pos = Vec::with_capacity(b);
+    let mut a_slots = Vec::with_capacity(b);
+    let mut c_slots = vec![-1i32; b * DSPARK_TREE8_K];
+    let mut c_pos = vec![0i32; b * DSPARK_TREE8_K];
+    for s in 0..b {
+        let base = s * DSPARK_TREE8_K;
+        let (acc_cnt, win_node, matched) = tree8_match_path(
+            &step.input.token_ids[base..base + DSPARK_TREE8_K],
+            &raw_tokens[base..base + DSPARK_TREE8_K],
+        );
+        let slot = step.input.state_slots[s];
+        let pos0 = step.input.positions[base];
+        for (step_i, &node_idx) in tree8_path_nodes(win_node).iter().enumerate() {
+            c_slots[base + node_idx] = slot;
+            c_pos[base + node_idx] = pos0 + step_i as i32;
+        }
+        counts.push(acc_cnt as i32);
+        tokens.extend_from_slice(&matched[..acc_cnt]);
+        a_toks.push(matched[acc_cnt - 1]);
+        a_pos.push(pos0 + acc_cnt as i32);
+        a_slots.push(slot);
+    }
+    (counts, tokens, a_toks, a_pos, a_slots, c_slots, c_pos)
+}
+
 #[cfg(test)]
 mod tests {
     use onecat_models::StepInput;

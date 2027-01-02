@@ -11019,6 +11019,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatMlaDcpInt8AttnDesc",
+        Some("tree_ancestor_masks"),
+        offset_of!(ffi::OnecatMlaDcpInt8AttnDesc, tree_ancestor_masks),
+    ),
+    (
+        "OnecatMlaDcpInt8AttnDesc",
         Some("out_local_fp16"),
         offset_of!(ffi::OnecatMlaDcpInt8AttnDesc, out_local_fp16),
     ),

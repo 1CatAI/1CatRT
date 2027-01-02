@@ -33,6 +33,7 @@ pub struct SpecProfile {
     stop_token_ids: Vec<i32>,
     widths: VerifyWidths,
     context_of_every_step: bool,
+    tree_verify: Option<(usize, usize)>,
 }
 
 impl SpecProfile {
@@ -97,6 +98,7 @@ impl SpecProfile {
             stop_token_ids,
             widths,
             context_of_every_step: false,
+            tree_verify: None,
         })
     }
 
@@ -112,6 +114,35 @@ impl SpecProfile {
     /// verify steps.
     pub fn context_of_every_step(&self) -> bool {
         self.context_of_every_step
+    }
+
+    /// Enables 2-branch tree speculative verification (`tree_k` nodes per sequence) for
+    /// `batch <= max_batch`.
+    pub fn with_tree_verify(mut self, max_batch: usize, tree_k: usize) -> Self {
+        if max_batch >= 1 && tree_k > self.verify_k {
+            self.tree_verify = Some((max_batch, tree_k));
+        }
+        self
+    }
+
+    /// Extra `(verify_batch, verify_k)` graph shapes required by tree verification.
+    pub fn tree_capture_shapes(&self) -> Vec<(usize, usize)> {
+        match self.tree_verify {
+            Some((max_batch, tree_k)) => (1..=max_batch).map(|b| (b, tree_k)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Maximum decode batch size eligible for tree verification (`0` when unsupported).
+    #[inline]
+    pub fn tree_verify_max_batch(&self) -> usize {
+        self.tree_verify.map_or(0, |(b, _)| b)
+    }
+
+    /// Tree verify query length (`Some(tree_k)` when tree verification is supported).
+    #[inline]
+    pub fn tree_verify_k(&self) -> Option<usize> {
+        self.tree_verify.map(|(_, k)| k)
     }
 
     /// Longest verify query per sequence: the anchor token plus a full draft block.
