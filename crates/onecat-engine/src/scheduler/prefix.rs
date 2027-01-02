@@ -443,7 +443,7 @@ impl ContinuousScheduler {
 
     /// Returns `(l1_reusable, l2_reusable, total_kv_match)` for SGLang LPM sorting:
     /// L1 GPU hits strictly outrank L2 warm hits, and L2 warm hits strictly outrank cold prompts.
-    fn waiting_lpm_score(&self, req: &GenerateRequest) -> (usize, usize, usize) {
+    pub(super) fn waiting_lpm_score(&self, req: &GenerateRequest) -> (usize, usize, usize) {
         if !self.allow_prefix_reuse || req.prompt_tokens.len() <= self.kv_pool.block_size() {
             return (0, 0, 0);
         }
@@ -733,14 +733,7 @@ impl ContinuousScheduler {
             if aligned >= bs.saturating_mul(2) {
                 splits.push(aligned);
                 if has_hybrid && peer.prompt_processed < aligned && aligned < peer_prompt.len() {
-                    if let Ok(p_idx) = peer.periodic_checkpoints.binary_search(&aligned) {
-                        peer.periodic_checkpoints.remove(p_idx);
-                    }
-                    if peer.checkpoint_targets.binary_search(&aligned).is_err() {
-                        peer.checkpoint_targets.push(aligned);
-                        peer.checkpoint_targets.sort_unstable();
-                    }
-                    peer.split_checkpoints.add_fork(aligned);
+                    peer.save_fork_at(aligned);
                 }
             }
         }

@@ -314,6 +314,16 @@ impl HybridPrefixCache {
         self.evictions
     }
 
+    /// Whether an endpoint restore could allocate a slot without displacing
+    /// an in-flight copy. The endpoint allocator can reclaim any unpinned tier.
+    pub fn can_alloc_checkpoint_slot(&self) -> bool {
+        !self.free_gdn_slots.is_empty()
+            || self
+                .entries
+                .values()
+                .any(|e| e.ref_count == 0 && matches!(e.state, HybridStateKind::GdnSlot(_)))
+    }
+
     /// Allocates a free GDN checkpoint slot for an `Endpoint` checkpoint, reclaiming `Superseded`
     /// linear-parent turns first, then `Periodic` overflow above the reserve floor, then lowest
     /// `state_cost` unpinned `Endpoint` entries.

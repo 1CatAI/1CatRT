@@ -27,6 +27,7 @@ mod preempt;
 pub(crate) mod prefix;
 mod prefix_boundaries;
 mod prompt_keys;
+mod shared_start;
 mod spec_cost;
 mod tail_checkpoint;
 mod tail_snapshot;
@@ -303,6 +304,7 @@ pub struct ContinuousScheduler {
     pub(super) pending_tail_save_pins: Vec<(i32, u64, bool)>,
     /// What earlier prompts of the chats looked like, to tell which checkpoint a new one needs.
     seen_turns: turn_start::SeenTurns,
+    shared_starts: shared_start::SharedStarts,
     /// Active source slots `(src_slot, dst_prefix_slot, call_runner_release)` held until their
     /// queued `pending_tail_saves` copy executes on GPU.
     pub(super) pending_decode_src_recycles: Vec<(i32, i32, bool)>,
@@ -395,6 +397,7 @@ impl ContinuousScheduler {
             pending_tail_saves: Vec::new(),
             pending_tail_save_pins: Vec::new(),
             seen_turns: turn_start::SeenTurns::default(),
+            shared_starts: shared_start::SharedStarts::default(),
             pending_decode_src_recycles: Vec::new(),
             deferred_gdn_slot_recycles: Vec::new(),
             pending_hicache_prefetch: Vec::new(),
@@ -1002,8 +1005,12 @@ impl ContinuousScheduler {
     }
 
     /// Returns `true` when `w` is an `n > 1` sibling follower whose shared prefix `[0..replay_end)`
-    /// is not yet cached and whose leader is still queued or prefilling before `replay_end`.
+    /// is not yet cached and whose leader is still queued or prefilling before `replay_end`, or a
+    /// prompt that lets another one read their common start ([`shared_start`]).
     pub(super) fn is_waiting_on_prefix_leader(&self, w: &WaitingRequest) -> bool {
+        if self.waits_for_shared_start(w.req.id) {
+            return true;
+        }
         let Some(leader_id) = w.req.prefix_leader_id else {
             return false;
         };
@@ -1124,6 +1131,7 @@ impl ContinuousScheduler {
             && !self.free_gdn_slots.is_empty()
             && !self.waiting.is_empty()
         {
+            self.hold_for_shared_starts();
             let Some(best_idx) = self.select_next_waiting_idx() else {
                 // An idle engine takes no step that would make the copies and free their blocks.
                 if self.running.is_empty()
@@ -1169,6 +1177,7 @@ impl ContinuousScheduler {
             } = entry;
             let seq_id = req.id;
             let is_readmit = self.detok_states.contains_key(&seq_id);
+            self.shared_starts.admitted();
             let mut plan = match self.register_admitted_prefix(
                 seq_id,
                 &req.prompt_tokens,
