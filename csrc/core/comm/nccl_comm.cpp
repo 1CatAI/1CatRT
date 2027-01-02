@@ -384,6 +384,35 @@ OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
       "ncclAllReduce");
 }
 
+OnecatStatus onecat_comm_all_reduce_fp32_s16(OnecatComm comm,
+                                             const void* send_buf,
+                                             void* recv_buf, size_t count,
+                                             OnecatStream stream) {
+  if (!comm) {
+    onecat::detail::set_last_error(
+        "onecat_comm_all_reduce_fp32_s16: comm is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (count == 0) {
+    return ONECAT_OK;
+  }
+  if (!send_buf || !recv_buf) {
+    onecat::detail::set_last_error(
+        "onecat_comm_all_reduce_fp32_s16: send_buf or recv_buf is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (comm->backend == onecat::comm::CommBackend::LOCAL_P2P &&
+      comm->p2p_group != nullptr) {
+    const OnecatStatus st = onecat::comm::p2p_bridge8_all_reduce_fp32_s16(
+        comm, send_buf, recv_buf, count, stream);
+    if (st != ONECAT_ERR_UNSUPPORTED) {
+      return st;
+    }
+  }
+  return onecat_comm_all_reduce(comm, send_buf, recv_buf, count,
+                                ONECAT_DTYPE_FP32, stream);
+}
+
 OnecatStatus onecat_comm_broadcast(OnecatComm comm, void* buf, size_t nbytes,
                                    int32_t root_rank, OnecatStream stream) {
   if (!comm) {

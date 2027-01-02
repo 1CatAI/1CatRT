@@ -952,6 +952,59 @@ bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,
 
 }  // namespace onecat::comm
 
+// Probes cross-island NVLink bridge performance ranks (NV2 vs NV1) so
+// 2:2:1:1 weighting adapts automatically to arbitrary CUDA_VISIBLE_DEVICES
+// orderings (e.g., NIC-affinity GPU reorderings on dual-island 8xV100 hosts).
+static void populate_bridge8_topology(onecat::comm::P2PDevTable& host_tbl,
+                                      const int32_t* dev_ids,
+                                      int32_t world_size,
+                                      bool dual_island_p2p) {
+  uint8_t br_lut[6] = {0u, 1u, 0u, 1u, 2u, 3u};
+  if (dual_island_p2p && world_size == 8) {
+    int pr[4] = {0, 0, 0, 0};
+    bool pr_ok = true;
+    for (int b = 0; b < 4; ++b) {
+      if (cudaDeviceGetP2PAttribute(&pr[b], cudaDevP2PAttrPerformanceRank,
+                                    dev_ids[b], dev_ids[b + 4]) !=
+          cudaSuccess) {
+        (void)cudaGetLastError();
+        pr_ok = false;
+        break;
+      }
+    }
+    if (pr_ok) {
+      int min_pr = pr[0];
+      int max_pr = pr[0];
+      for (int b = 1; b < 4; ++b) {
+        if (pr[b] < min_pr) min_pr = pr[b];
+        if (pr[b] > max_pr) max_pr = pr[b];
+      }
+      if (min_pr < max_pr) {
+        uint8_t nv2[4] = {};
+        uint8_t nv1[4] = {};
+        int n2 = 0;
+        int n1 = 0;
+        for (int b = 0; b < 4; ++b) {
+          if (pr[b] == min_pr) {
+            nv2[n2++] = static_cast<uint8_t>(b);
+          } else {
+            nv1[n1++] = static_cast<uint8_t>(b);
+          }
+        }
+        if (n2 == 2 && n1 == 2) {
+          br_lut[0] = nv2[0];
+          br_lut[1] = nv2[1];
+          br_lut[2] = nv2[0];
+          br_lut[3] = nv2[1];
+          br_lut[4] = nv1[0];
+          br_lut[5] = nv1[1];
+        }
+      }
+    }
+  }
+  for (int i = 0; i < 6; ++i) host_tbl.bridge_owner_lut[i] = br_lut[i];
+}
+
 extern "C" {
 
 OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
@@ -1320,6 +1373,8 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
           cudaHostGetDevicePointer(&abort_dev, group->abort_word, 0));
       host_tbl.abort_flag = static_cast<const uint32_t*>(abort_dev);
     }
+
+    populate_bridge8_topology(host_tbl, dev_ids, world_size, dual_island_p2p);
 
     ONECAT_CUDA_CHECK(
         cudaMalloc(&group->dev_tables[r], sizeof(onecat::comm::P2PDevTable)));

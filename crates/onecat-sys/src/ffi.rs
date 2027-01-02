@@ -7121,6 +7121,13 @@ crate::onecat_ffi_dispatch! {
         dtype: OnecatDtype,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_all_reduce_fp32_s16(
+        comm: OnecatComm,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        count: usize,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_all_reduce_begin(
         comm: OnecatComm,
         send_buf: *const c_void,

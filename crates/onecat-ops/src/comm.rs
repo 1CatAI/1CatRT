@@ -20,9 +20,7 @@ pub use onecat_sys::ffi::{
     OnecatCommWideResDesc,
 };
 
-// ============================================================================
 // DirectPushMailbox (NVLink 1-stage DirectPush mailbox metadata)
-// ============================================================================
 
 /// Safe `Send + Sync` descriptor for NVLink DirectPush peer mailbox pointers.
 #[derive(Copy, Clone, Debug)]
@@ -115,9 +113,7 @@ pub fn get_direct_push_mailbox(comm: &Comm) -> Result<DirectPushMailbox> {
     })
 }
 
-// ============================================================================
 // P2pLlHandle (RAII Low-Latency NVLink P2P Handle)
-// ============================================================================
 
 /// RAII handle for SM70 low-latency NVLink P2P fused collectives (`onecat_p2p_ll_*`).
 pub struct P2pLlHandle {
@@ -164,9 +160,7 @@ impl Drop for P2pLlHandle {
     }
 }
 
-// ============================================================================
 // Standard Collectives & P2P Send/Recv
-// ============================================================================
 
 pub fn get_nccl_unique_id() -> Result<[u8; ONECAT_NCCL_ID_BYTES]> {
     let mut id = [0u8; ONECAT_NCCL_ID_BYTES];
@@ -192,8 +186,28 @@ pub fn all_reduce(
             dtype,
             stream,
         )
-    })?;
-    Ok(())
+    })
+    .map_err(Into::into)
+}
+
+#[inline]
+pub fn all_reduce_fp32_s16(
+    comm: &Comm,
+    send_buf: DevicePtr,
+    recv_buf: DeviceMutPtr,
+    count: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_all_reduce_fp32_s16(
+            comm.raw(),
+            send_buf.as_ptr(),
+            recv_buf.as_mut_ptr(),
+            count,
+            stream,
+        )
+    })
+    .map_err(Into::into)
 }
 
 /// Opaque handle returned by [`all_reduce_begin`] and consumed by [`all_reduce_end`].
@@ -407,9 +421,7 @@ pub fn abort(comm: &Comm) -> Result<()> {
     Ok(())
 }
 
-// ============================================================================
 // NVLink DirectPush & P2P-LL Fused Collectives
-// ============================================================================
 
 #[inline]
 pub fn push_1stage_rms_norm_fp16(
@@ -749,8 +761,8 @@ pub fn p2p_moe_route_sum_allreduce_fp32(
             args.top_k,
             stream,
         )
-    })?;
-    Ok(())
+    })
+    .map_err(Into::into)
 }
 
 /// Attempts the fused TP4 NVLink MoE route-sum + FP32 AllReduce; returns `Ok(true)` if executed,

@@ -135,6 +135,7 @@ struct P2PDevTable {
   // end instead of waiting for ever. Null in a group that runs its collectives
   // on the host (no kernel of it reads the table).
   const uint32_t* abort_flag;
+  uint8_t bridge_owner_lut[6];
 };
 
 struct CpuBarrier {
@@ -1208,16 +1209,11 @@ OnecatStatus launch_p2p_1stage_push_rms_norm_basic(
     __half* residual_inout, const __half* norm_weight, float eps,
     bool gemma_style, int32_t hidden_size, int self);
 
-// Eagerly force-load each split P2P comm CUDA module on the current device
-// during group init so CUDA_MODULE_LOADING=LAZY never invokes cuModuleLoadData
-// (which holds libcudart's global lock & syncs the device) while another rank's
-// P2P kernel is spin-waiting on the GPU.
-// Maps 80 CTAs (0..79) to island-local owner ranks {0, 1, 2, 3} with interleaved
-// 2:2:1:1 weighting matching dual-island NVLink bridge bandwidth (0<->4 & 1<->5
-// NV2 50 GB/s, 2<->6 & 3<->7 NV1 25 GB/s): 27, 27, 13, 13 CTAs.
-static __device__ __forceinline__ int bridge8_owner_local(int cta) {
-  const int m = cta % 6;
-  return (m < 4) ? (m & 1) : (m - 2);
+// Maps 80 CTAs (0..79) to island-local owner ranks {0..3} with dynamic
+// 2:2:1:1 NV2/NV1 bridge weighting (27, 27, 13, 13 CTAs).
+static __device__ __forceinline__ int bridge8_owner_local(
+    const P2PDevTable* tbl, int cta) {
+  return static_cast<int>(tbl->bridge_owner_lut[cta % 6]);
 }
 
 // Dual-island 4-GPU intra-island block barrier (syncs only the 4 ranks in
@@ -1276,6 +1272,10 @@ void preload_comm_bridge8_module();
 OnecatStatus p2p_bridge8_all_reduce(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t count,
                                     OnecatDtype dtype, OnecatStream stream);
+OnecatStatus p2p_bridge8_all_reduce_fp32_s16(OnecatComm comm,
+                                             const void* send_buf,
+                                             void* recv_buf, size_t count,
+                                             OnecatStream stream);
 OnecatStatus p2p_bridge8_broadcast(OnecatComm comm, void* buf, size_t nbytes,
                                    int32_t root_rank, OnecatStream stream);
 OnecatStatus p2p_bridge8_all_gather(OnecatComm comm, const void* send_buf,

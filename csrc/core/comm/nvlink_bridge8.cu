@@ -37,7 +37,8 @@ __global__ __launch_bounds__(kLlArThreads, 2) void p2p_bridge8_ll_allreduce_kern
   const int p1 = (local + 1) & 3;
   const int p2 = (local + 2) & 3;
   const int p3 = (local + 3) & 3;
-  const int owner_local = bridge8_owner_local(static_cast<int>(blockIdx.x));
+  const int owner_local =
+      bridge8_owner_local(tbl, static_cast<int>(blockIdx.x));
   const int owner_rank = ib0 | owner_local;
   const bool is_owner = (local == owner_local);
 
@@ -254,8 +255,6 @@ __global__ __launch_bounds__(256, 2) void p2p_bridge8_rs_ag_kernel(
       st_cg_v4_u32(b2 + last, src_v[sb2 + last]);
       st_cg_v4_u32(b3 + last, src_v[sb3 + last]);
     }
-    // A slice's odd last vector belongs to the block that sums it on the peer: a
-    // block waits for the same block of its peers only.
     if (last == lmin) {
       if (se1 - sb1 > lmin) st_cg_v4_u32(b1 + lmin, src_v[sb1 + lmin]);
       if (se2 - sb2 > lmin) st_cg_v4_u32(b2 + lmin, src_v[sb2 + lmin]);
@@ -277,8 +276,9 @@ __global__ __launch_bounds__(256, 2) void p2p_bridge8_rs_ag_kernel(
     // Phase 2: Local 4-rank reduce -> push across bridge into br's stage_out[slot][0].
     const uint4* my_in = reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
     uint4* br_box = reinterpret_cast<uint4*>(tbl->stage_out[slot][br]);
-    uint4* self_save = reinterpret_cast<uint4*>(tbl->stage_out[slot][self]) +
-                       static_cast<size_t>(1 + local) * kSliceMaxVec;
+    const size_t ag_off = static_cast<size_t>(1 + local) * kSliceMaxVec;
+    uint4* self_save =
+        reinterpret_cast<uint4*>(tbl->stage_out[slot][self]) + ag_off;
     for (uint32_t k = static_cast<uint32_t>(tid); k < my_len;
          k += static_cast<uint32_t>(stride)) {
       const uint4 v0 =
@@ -334,7 +334,6 @@ __global__ __launch_bounds__(256, 2) void p2p_bridge8_rs_ag_kernel(
     // Phase 3: Canonical is0 + is1 sum -> write own dst_v & push to 3 intra-island peers.
     const uint4* my_br_box =
         reinterpret_cast<const uint4*>(tbl->stage_out[slot][self]);
-    const size_t ag_off = static_cast<size_t>(1 + local) * kSliceMaxVec;
     uint4* o1 = reinterpret_cast<uint4*>(tbl->stage_out[slot][ip1]) + ag_off;
     uint4* o2 = reinterpret_cast<uint4*>(tbl->stage_out[slot][ip2]) + ag_off;
     uint4* o3 = reinterpret_cast<uint4*>(tbl->stage_out[slot][ip3]) + ag_off;
@@ -392,11 +391,11 @@ __global__ __launch_bounds__(256, 2) void p2p_bridge8_rs_ag_kernel(
     const uint4* r1 = my_br_box + static_cast<size_t>(1 + p1_loc) * kSliceMaxVec;
     const uint4* r2 = my_br_box + static_cast<size_t>(1 + p2_loc) * kSliceMaxVec;
     const uint4* r3 = my_br_box + static_cast<size_t>(1 + p3_loc) * kSliceMaxVec;
-    for (uint32_t k = static_cast<uint32_t>(tid); k < lmin;
-         k += static_cast<uint32_t>(stride)) {
-      dst_v[sb1 + k] = ld_global_cv_v4_u32(r1 + k);
-      dst_v[sb2 + k] = ld_global_cv_v4_u32(r2 + k);
-      dst_v[sb3 + k] = ld_global_cv_v4_u32(r3 + k);
+    last = static_cast<uint32_t>(tid);
+    for (; last < lmin; last += static_cast<uint32_t>(stride)) {
+      dst_v[sb1 + last] = ld_global_cv_v4_u32(r1 + last);
+      dst_v[sb2 + last] = ld_global_cv_v4_u32(r2 + last);
+      dst_v[sb3 + last] = ld_global_cv_v4_u32(r3 + last);
     }
     if (last == lmin) {
       if (se1 - sb1 > lmin) dst_v[sb1 + lmin] = ld_global_cv_v4_u32(r1 + lmin);
@@ -414,6 +413,292 @@ __global__ __launch_bounds__(256, 2) void p2p_bridge8_rs_ag_kernel(
       }
     }
     // Bridge-pair ack ensures neither island can overtake slot reuse on next chunk/call.
+    p2p_bridge_pair_barrier(tbl, tbl->gather_flags[slot], self, cur_gen);
+  }
+  p2p_commit_generation(tbl, cur_gen - 1u);
+}
+
+// ---- Kernel 2b: Block-64 Scaled FP16-Wire FP32 RS + Bridge + AG ----
+// Cuts prefill FP32 AllReduce NVLink traffic by 1.94x (132 B vs 256 B per 64
+// floats) with full FP32 dynamic range and 10-bit per-64-element precision,
+// using balanced 1:1:1:1 slicing to minimize NV1 intra-island + bridge traffic.
+static __device__ __forceinline__ void bridge8_warp_pack64_s16(
+    float2 v, uint32_t* dst_h2, float* dst_sc, int lane) {
+  float m = fmaxf(fabsf(v.x), fabsf(v.y));
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, o));
+  }
+  float sc = 0.0f;
+  float inv = 0.0f;
+  if (m >= 1e-30f && isfinite(m)) {
+    sc = m * (1.0f / 32768.0f);
+    inv = 1.0f / sc;
+  } else if (!isfinite(m)) {
+    sc = 1.0f;
+    inv = 1.0f;
+  }
+  const half2 h = __floats2half2_rn(v.x * inv, v.y * inv);
+  st_cg_u32(dst_h2 + lane, *reinterpret_cast<const uint32_t*>(&h));
+  if (lane == 0) {
+    st_cg_u32(reinterpret_cast<uint32_t*>(dst_sc), __float_as_uint(sc));
+  }
+}
+
+static __device__ __forceinline__ float2 bridge8_warp_unpack64_s16(
+    const uint32_t* src_h2, const float* src_sc, int lane) {
+  const uint32_t raw = ld_global_cv_u32(src_h2 + lane);
+  const float sc = __uint_as_float(
+      ld_global_cv_u32(reinterpret_cast<const uint32_t*>(src_sc)));
+  const float2 f = __half22float2(*reinterpret_cast<const half2*>(&raw));
+  return make_float2(f.x * sc, f.y * sc);
+}
+
+__global__ __launch_bounds__(256, 2) void p2p_bridge8_rs_ag_fp32_s16_kernel(
+    const P2PDevTable* __restrict__ tbl, const float* __restrict__ send_buf,
+    float* __restrict__ recv_buf, size_t count, int self) {
+  const int island = self >> 2;
+  const int local = self & 3;
+  const int ib0 = island << 2;
+  const int br = self ^ 4;
+  const int p1_loc = (local + 1) & 3;
+  const int p2_loc = (local + 2) & 3;
+  const int p3_loc = (local + 3) & 3;
+  const int ip1 = ib0 | p1_loc;
+  const int ip2 = ib0 | p2_loc;
+  const int ip3 = ib0 | p3_loc;
+
+  const uint32_t lane = static_cast<uint32_t>(threadIdx.x) & 31u;
+  const uint32_t warp_id =
+      (static_cast<uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const uint32_t num_warps =
+      (static_cast<uint32_t>(gridDim.x) * blockDim.x) >> 5;
+
+  // 5 x 3 MiB = 15 MiB <= 16 MiB stage_out; each 3 MiB slice holds 22,528
+  // blocks of 64 floats (2,883,584 B FP16 data + 90,112 B FP32 scales).
+  constexpr uint32_t kSliceMaxBlks = 22528u;
+  constexpr size_t kSliceBytes = 3u * 1024u * 1024u;
+  constexpr size_t kSliceDataBytes = static_cast<size_t>(kSliceMaxBlks) * 128u;
+  constexpr uint32_t kChunkMaxBlks = 4u * kSliceMaxBlks;  // 22 MiB FP32/chunk
+  constexpr size_t kChunkMaxElems = static_cast<size_t>(kChunkMaxBlks) * 64u;
+
+  uint32_t cur_gen = ld_global_cv_u32(tbl->local_gen) + 1u;
+
+  for (size_t offset = 0; offset < count; offset += kChunkMaxElems, ++cur_gen) {
+    const uint32_t slot = cur_gen & 1u;
+    const size_t chunk = (count - offset < kChunkMaxElems) ? (count - offset)
+                                                           : kChunkMaxElems;
+    const uint32_t nblks = static_cast<uint32_t>(chunk >> 6);
+    const float2* src_f2 = reinterpret_cast<const float2*>(send_buf + offset);
+    float2* dst_f2 = reinterpret_cast<float2*>(recv_buf + offset);
+
+    const uint32_t my_sb = (nblks * static_cast<uint32_t>(local)) >> 2;
+    const uint32_t my_se = (nblks * static_cast<uint32_t>(local + 1)) >> 2;
+    const uint32_t my_len = my_se - my_sb;
+    const uint32_t sb1 = (nblks * static_cast<uint32_t>(p1_loc)) >> 2;
+    const uint32_t se1 = (nblks * static_cast<uint32_t>(p1_loc + 1)) >> 2;
+    const uint32_t sb2 = (nblks * static_cast<uint32_t>(p2_loc)) >> 2;
+    const uint32_t se2 = (nblks * static_cast<uint32_t>(p2_loc + 1)) >> 2;
+    const uint32_t sb3 = (nblks * static_cast<uint32_t>(p3_loc)) >> 2;
+    const uint32_t se3 = (nblks * static_cast<uint32_t>(p3_loc + 1)) >> 2;
+    const uint32_t lmin = nblks >> 2;
+
+    // Phase 1: Pack & push slices into intra-island peers' stage_in[slot].
+    const size_t in_off = static_cast<size_t>(local) * kSliceBytes;
+    uint8_t* p1_base = static_cast<uint8_t*>(tbl->stage_in[slot][ip1]) + in_off;
+    uint8_t* p2_base = static_cast<uint8_t*>(tbl->stage_in[slot][ip2]) + in_off;
+    uint8_t* p3_base = static_cast<uint8_t*>(tbl->stage_in[slot][ip3]) + in_off;
+    uint32_t b = warp_id;
+    for (; b < lmin; b += num_warps) {
+      bridge8_warp_pack64_s16(
+          src_f2[static_cast<size_t>(sb1 + b) * 32u + lane],
+          reinterpret_cast<uint32_t*>(p1_base) + static_cast<size_t>(b) * 32u,
+          reinterpret_cast<float*>(p1_base + kSliceDataBytes) + b, lane);
+      bridge8_warp_pack64_s16(
+          src_f2[static_cast<size_t>(sb2 + b) * 32u + lane],
+          reinterpret_cast<uint32_t*>(p2_base) + static_cast<size_t>(b) * 32u,
+          reinterpret_cast<float*>(p2_base + kSliceDataBytes) + b, lane);
+      bridge8_warp_pack64_s16(
+          src_f2[static_cast<size_t>(sb3 + b) * 32u + lane],
+          reinterpret_cast<uint32_t*>(p3_base) + static_cast<size_t>(b) * 32u,
+          reinterpret_cast<float*>(p3_base + kSliceDataBytes) + b, lane);
+    }
+    if (b == lmin) {
+      if (se1 - sb1 > lmin) {
+        bridge8_warp_pack64_s16(
+            src_f2[static_cast<size_t>(sb1 + b) * 32u + lane],
+            reinterpret_cast<uint32_t*>(p1_base) + static_cast<size_t>(b) * 32u,
+            reinterpret_cast<float*>(p1_base + kSliceDataBytes) + b, lane);
+      }
+      if (se2 - sb2 > lmin) {
+        bridge8_warp_pack64_s16(
+            src_f2[static_cast<size_t>(sb2 + b) * 32u + lane],
+            reinterpret_cast<uint32_t*>(p2_base) + static_cast<size_t>(b) * 32u,
+            reinterpret_cast<float*>(p2_base + kSliceDataBytes) + b, lane);
+      }
+      if (se3 - sb3 > lmin) {
+        bridge8_warp_pack64_s16(
+            src_f2[static_cast<size_t>(sb3 + b) * 32u + lane],
+            reinterpret_cast<uint32_t*>(p3_base) + static_cast<size_t>(b) * 32u,
+            reinterpret_cast<float*>(p3_base + kSliceDataBytes) + b, lane);
+      }
+    }
+
+    p2p_island4_barrier(tbl, tbl->ready_flags[slot], self, cur_gen);
+
+    // Phase 2: Exact FP32 4-rank intra-island sum -> save exact FP32 into own
+    // dst_f2[my_sb..] & push packed S16 across bridge into br's stage_out[slot][0].
+    const uint8_t* my_in =
+        static_cast<const uint8_t*>(tbl->stage_in[slot][self]);
+    uint8_t* br_box = static_cast<uint8_t*>(tbl->stage_out[slot][br]);
+    for (uint32_t blk = warp_id; blk < my_len; blk += num_warps) {
+      const size_t idx = static_cast<size_t>(my_sb + blk) * 32u + lane;
+      const float2 own = src_f2[idx];
+      const uint8_t* s0 = my_in;
+      const uint8_t* s1 = my_in + kSliceBytes;
+      const uint8_t* s2 = my_in + 2u * kSliceBytes;
+      const uint8_t* s3 = my_in + 3u * kSliceBytes;
+      const float2 v0 =
+          (local == 0)
+              ? own
+              : bridge8_warp_unpack64_s16(
+                    reinterpret_cast<const uint32_t*>(s0) +
+                        static_cast<size_t>(blk) * 32u,
+                    reinterpret_cast<const float*>(s0 + kSliceDataBytes) + blk,
+                    lane);
+      const float2 v1 =
+          (local == 1)
+              ? own
+              : bridge8_warp_unpack64_s16(
+                    reinterpret_cast<const uint32_t*>(s1) +
+                        static_cast<size_t>(blk) * 32u,
+                    reinterpret_cast<const float*>(s1 + kSliceDataBytes) + blk,
+                    lane);
+      const float2 v2 =
+          (local == 2)
+              ? own
+              : bridge8_warp_unpack64_s16(
+                    reinterpret_cast<const uint32_t*>(s2) +
+                        static_cast<size_t>(blk) * 32u,
+                    reinterpret_cast<const float*>(s2 + kSliceDataBytes) + blk,
+                    lane);
+      const float2 v3 =
+          (local == 3)
+              ? own
+              : bridge8_warp_unpack64_s16(
+                    reinterpret_cast<const uint32_t*>(s3) +
+                        static_cast<size_t>(blk) * 32u,
+                    reinterpret_cast<const float*>(s3 + kSliceDataBytes) + blk,
+                    lane);
+      const float2 is_v = make_float2((v0.x + v2.x) + (v1.x + v3.x),
+                                      (v0.y + v2.y) + (v1.y + v3.y));
+      dst_f2[idx] = is_v;
+      bridge8_warp_pack64_s16(
+          is_v,
+          reinterpret_cast<uint32_t*>(br_box) + static_cast<size_t>(blk) * 32u,
+          reinterpret_cast<float*>(br_box + kSliceDataBytes) + blk, lane);
+    }
+
+    p2p_bridge_pair_barrier(tbl, tbl->ready_flags[slot], self, cur_gen);
+
+    // Phase 3: Exact FP32 bridge sum -> write own dst_f2 & push packed S16 to 3 peers.
+    const uint8_t* my_br =
+        static_cast<const uint8_t*>(tbl->stage_out[slot][self]);
+    const size_t ag_byte_off = static_cast<size_t>(1 + local) * kSliceBytes;
+    uint8_t* o1 =
+        static_cast<uint8_t*>(tbl->stage_out[slot][ip1]) + ag_byte_off;
+    uint8_t* o2 =
+        static_cast<uint8_t*>(tbl->stage_out[slot][ip2]) + ag_byte_off;
+    uint8_t* o3 =
+        static_cast<uint8_t*>(tbl->stage_out[slot][ip3]) + ag_byte_off;
+    for (uint32_t blk = warp_id; blk < my_len; blk += num_warps) {
+      const size_t idx = static_cast<size_t>(my_sb + blk) * 32u + lane;
+      const float2 own_is = dst_f2[idx];
+      const float2 peer_is = bridge8_warp_unpack64_s16(
+          reinterpret_cast<const uint32_t*>(my_br) +
+              static_cast<size_t>(blk) * 32u,
+          reinterpret_cast<const float*>(my_br + kSliceDataBytes) + blk, lane);
+      const float2 fv = (island == 0)
+                            ? make_float2(own_is.x + peer_is.x,
+                                          own_is.y + peer_is.y)
+                            : make_float2(peer_is.x + own_is.x,
+                                          peer_is.y + own_is.y);
+      dst_f2[idx] = fv;
+      float m = fmaxf(fabsf(fv.x), fabsf(fv.y));
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, o));
+      }
+      float sc = 0.0f;
+      float inv = 0.0f;
+      if (m >= 1e-30f && isfinite(m)) {
+        sc = m * (1.0f / 32768.0f);
+        inv = 1.0f / sc;
+      } else if (!isfinite(m)) {
+        sc = 1.0f;
+        inv = 1.0f;
+      }
+      const half2 h = __floats2half2_rn(fv.x * inv, fv.y * inv);
+      const uint32_t hr = *reinterpret_cast<const uint32_t*>(&h);
+      const size_t ho = static_cast<size_t>(blk) * 32u + lane;
+      st_cg_u32(reinterpret_cast<uint32_t*>(o1) + ho, hr);
+      st_cg_u32(reinterpret_cast<uint32_t*>(o2) + ho, hr);
+      st_cg_u32(reinterpret_cast<uint32_t*>(o3) + ho, hr);
+      if (lane == 0) {
+        const uint32_t su = __float_as_uint(sc);
+        st_cg_u32(reinterpret_cast<uint32_t*>(o1 + kSliceDataBytes) + blk, su);
+        st_cg_u32(reinterpret_cast<uint32_t*>(o2 + kSliceDataBytes) + blk, su);
+        st_cg_u32(reinterpret_cast<uint32_t*>(o3 + kSliceDataBytes) + blk, su);
+      }
+    }
+
+    p2p_island4_barrier(tbl, tbl->gather_flags[slot], self, cur_gen);
+
+    // Phase 4: Local unpack of the other 3 slices into dst_f2.
+    const uint8_t* r1 = my_br + static_cast<size_t>(1 + p1_loc) * kSliceBytes;
+    const uint8_t* r2 = my_br + static_cast<size_t>(1 + p2_loc) * kSliceBytes;
+    const uint8_t* r3 = my_br + static_cast<size_t>(1 + p3_loc) * kSliceBytes;
+    b = warp_id;
+    for (; b < lmin; b += num_warps) {
+      dst_f2[static_cast<size_t>(sb1 + b) * 32u + lane] =
+          bridge8_warp_unpack64_s16(
+              reinterpret_cast<const uint32_t*>(r1) +
+                  static_cast<size_t>(b) * 32u,
+              reinterpret_cast<const float*>(r1 + kSliceDataBytes) + b, lane);
+      dst_f2[static_cast<size_t>(sb2 + b) * 32u + lane] =
+          bridge8_warp_unpack64_s16(
+              reinterpret_cast<const uint32_t*>(r2) +
+                  static_cast<size_t>(b) * 32u,
+              reinterpret_cast<const float*>(r2 + kSliceDataBytes) + b, lane);
+      dst_f2[static_cast<size_t>(sb3 + b) * 32u + lane] =
+          bridge8_warp_unpack64_s16(
+              reinterpret_cast<const uint32_t*>(r3) +
+                  static_cast<size_t>(b) * 32u,
+              reinterpret_cast<const float*>(r3 + kSliceDataBytes) + b, lane);
+    }
+    if (b == lmin) {
+      if (se1 - sb1 > lmin) {
+        dst_f2[static_cast<size_t>(sb1 + b) * 32u + lane] =
+            bridge8_warp_unpack64_s16(
+                reinterpret_cast<const uint32_t*>(r1) +
+                    static_cast<size_t>(b) * 32u,
+                reinterpret_cast<const float*>(r1 + kSliceDataBytes) + b, lane);
+      }
+      if (se2 - sb2 > lmin) {
+        dst_f2[static_cast<size_t>(sb2 + b) * 32u + lane] =
+            bridge8_warp_unpack64_s16(
+                reinterpret_cast<const uint32_t*>(r2) +
+                    static_cast<size_t>(b) * 32u,
+                reinterpret_cast<const float*>(r2 + kSliceDataBytes) + b, lane);
+      }
+      if (se3 - sb3 > lmin) {
+        dst_f2[static_cast<size_t>(sb3 + b) * 32u + lane] =
+            bridge8_warp_unpack64_s16(
+                reinterpret_cast<const uint32_t*>(r3) +
+                    static_cast<size_t>(b) * 32u,
+                reinterpret_cast<const float*>(r3 + kSliceDataBytes) + b, lane);
+      }
+    }
     p2p_bridge_pair_barrier(tbl, tbl->gather_flags[slot], self, cur_gen);
   }
   p2p_commit_generation(tbl, cur_gen - 1u);
@@ -519,6 +804,250 @@ __global__ __launch_bounds__(256, 4) void p2p_bridge8_broadcast_kernel(
     // stage_in[slot] before any rank can reuse this 2-slot ring buffer.
     p2p_island4_barrier(tbl, tbl->gather_flags[slot], self, cur_gen);
     p2p_bridge_pair_barrier(tbl, tbl->gather_flags[slot], self, cur_gen);
+  }
+  p2p_commit_generation(tbl, cur_gen - 1u);
+}
+
+// ---- Kernel 3b: Dual-Island 8-GPU 1x-Root Scatter + 4-Bridge Striped Broadcast ----
+// Phase 1: `root` sends only 1/4 of the buffer to each of its 3 intra-island
+// peers (4x less traffic on root's NV1 intra-island link vs 3x full copies)
+// and 1/4 across its own bridge, plus its 1/4 into intra-island AG slots.
+// Phase 2: All 4 root-island ranks push their 1/4 across all 4 cross-island
+// bridges in parallel while exchanging slices intra-island; opposite-island
+// ranks forward their received 1/4 to their 3 intra-island peers.
+__global__ __launch_bounds__(256, 2) void p2p_bridge8_broadcast_striped_kernel(
+    const P2PDevTable* __restrict__ tbl, uint8_t* __restrict__ buf,
+    size_t nbytes, int self, int root_rank) {
+  constexpr size_t kSliceMaxBytes = 3u * 1024u * 1024u;
+  constexpr size_t kSliceMaxVec = kSliceMaxBytes >> 4;
+  constexpr size_t kChunkMaxVec = 4u * kSliceMaxVec;  // 12 MiB <= 16 MiB
+  constexpr size_t kChunkMaxBytes = kChunkMaxVec << 4;
+
+  uint32_t cur_gen = ld_global_cv_u32(tbl->local_gen) + 1u;
+  const int island = self >> 2;
+  const int local = self & 3;
+  const int ib0 = island << 2;
+  const int br = self ^ 4;
+  const int root_island = root_rank >> 2;
+  const int p1_loc = (local + 1) & 3;
+  const int p2_loc = (local + 2) & 3;
+  const int p3_loc = (local + 3) & 3;
+  const int ip1 = ib0 | p1_loc;
+  const int ip2 = ib0 | p2_loc;
+  const int ip3 = ib0 | p3_loc;
+  const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  const uint32_t fbase =
+      static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(kMaxP2PRanks);
+
+  for (size_t off = 0; off < nbytes; off += kChunkMaxBytes, ++cur_gen) {
+    const size_t chunk = (nbytes - off > kChunkMaxBytes) ? kChunkMaxBytes
+                                                         : (nbytes - off);
+    const uint32_t n16 = static_cast<uint32_t>(chunk >> 4);
+    const uint32_t slot = cur_gen & 1u;
+    const uint32_t my_sb = (n16 * static_cast<uint32_t>(local)) >> 2;
+    const uint32_t my_se = (n16 * static_cast<uint32_t>(local + 1)) >> 2;
+    const uint32_t my_len = my_se - my_sb;
+    const uint32_t sb1 = (n16 * static_cast<uint32_t>(p1_loc)) >> 2;
+    const uint32_t se1 = (n16 * static_cast<uint32_t>(p1_loc + 1)) >> 2;
+    const uint32_t sb2 = (n16 * static_cast<uint32_t>(p2_loc)) >> 2;
+    const uint32_t se2 = (n16 * static_cast<uint32_t>(p2_loc + 1)) >> 2;
+    const uint32_t sb3 = (n16 * static_cast<uint32_t>(p3_loc)) >> 2;
+    const uint32_t se3 = (n16 * static_cast<uint32_t>(p3_loc + 1)) >> 2;
+    const uint32_t lmin = n16 >> 2;
+    const size_t my_ag_off = static_cast<size_t>(1 + local) * kSliceMaxVec;
+
+    if (island == root_island) {
+      if (self == root_rank) {
+        const uint4* src_v = reinterpret_cast<const uint4*>(buf + off);
+        uint4* d_br = reinterpret_cast<uint4*>(tbl->stage_out[slot][br]);
+        uint4* in1 = reinterpret_cast<uint4*>(tbl->stage_in[slot][ip1]);
+        uint4* in2 = reinterpret_cast<uint4*>(tbl->stage_in[slot][ip2]);
+        uint4* in3 = reinterpret_cast<uint4*>(tbl->stage_in[slot][ip3]);
+        uint4* ag1 =
+            reinterpret_cast<uint4*>(tbl->stage_out[slot][ip1]) + my_ag_off;
+        uint4* ag2 =
+            reinterpret_cast<uint4*>(tbl->stage_out[slot][ip2]) + my_ag_off;
+        uint4* ag3 =
+            reinterpret_cast<uint4*>(tbl->stage_out[slot][ip3]) + my_ag_off;
+        // Scatter 1/4 slice to each peer (4x less NV1 bottleneck than 3x full).
+        uint32_t k = static_cast<uint32_t>(tid);
+        for (; k < lmin; k += static_cast<uint32_t>(stride)) {
+          const uint4 v0 = src_v[my_sb + k];
+          st_cg_v4_u32(d_br + k, v0);
+          st_cg_v4_u32(in1 + k, src_v[sb1 + k]);
+          st_cg_v4_u32(in2 + k, src_v[sb2 + k]);
+          st_cg_v4_u32(in3 + k, src_v[sb3 + k]);
+          st_cg_v4_u32(ag1 + k, v0);
+          st_cg_v4_u32(ag2 + k, v0);
+          st_cg_v4_u32(ag3 + k, v0);
+        }
+        if (k == lmin) {
+          if (my_len > lmin) {
+            const uint4 v0 = src_v[my_sb + lmin];
+            st_cg_v4_u32(d_br + lmin, v0);
+            st_cg_v4_u32(ag1 + lmin, v0);
+            st_cg_v4_u32(ag2 + lmin, v0);
+            st_cg_v4_u32(ag3 + lmin, v0);
+          }
+          if (se1 - sb1 > lmin) st_cg_v4_u32(in1 + lmin, src_v[sb1 + lmin]);
+          if (se2 - sb2 > lmin) st_cg_v4_u32(in2 + lmin, src_v[sb2 + lmin]);
+          if (se3 - sb3 > lmin) st_cg_v4_u32(in3 + lmin, src_v[sb3 + lmin]);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+          st_release_sys_u32(
+              &tbl->ready_flags[slot][br][fbase + static_cast<uint32_t>(self)],
+              cur_gen);
+          st_release_sys_u32(
+              &tbl->ready_flags[slot][ip1][fbase + static_cast<uint32_t>(self)],
+              cur_gen);
+          st_release_sys_u32(
+              &tbl->ready_flags[slot][ip2][fbase + static_cast<uint32_t>(self)],
+              cur_gen);
+          st_release_sys_u32(
+              &tbl->ready_flags[slot][ip3][fbase + static_cast<uint32_t>(self)],
+              cur_gen);
+        }
+      } else {
+        // Wait for root's scatter of own 1/4 slice (and root's 1/4 AG slice).
+        if (threadIdx.x == 0) {
+          const uint32_t* rf =
+              &tbl->ready_flags[slot][self]
+                               [fbase + static_cast<uint32_t>(root_rank)];
+          for (uint32_t misses = 0u;
+               static_cast<int32_t>(ld_acquire_sys_u32(rf) - cur_gen) < 0;) {
+            spin_miss(tbl, misses);
+          }
+        }
+        __syncthreads();
+        const uint4* my_in =
+            reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
+        uint4* dst_v = reinterpret_cast<uint4*>(buf + off);
+        uint4* d_br = reinterpret_cast<uint4*>(tbl->stage_out[slot][br]);
+        // Forward own 1/4 slice to opposite-island bridge AND the 2 other
+        // non-root peers on root_island (root already owns `buf`).
+        const int o_a = (ip1 == root_rank) ? ip2 : ip1;
+        const int o_b = (ip3 == root_rank) ? ip2 : ip3;
+        uint4* da =
+            reinterpret_cast<uint4*>(tbl->stage_out[slot][o_a]) + my_ag_off;
+        uint4* db =
+            reinterpret_cast<uint4*>(tbl->stage_out[slot][o_b]) + my_ag_off;
+        for (uint32_t k = static_cast<uint32_t>(tid); k < my_len;
+             k += static_cast<uint32_t>(stride)) {
+          const uint4 v = ld_global_cv_v4_u32(my_in + k);
+          dst_v[my_sb + k] = v;
+          st_cg_v4_u32(d_br + k, v);
+          st_cg_v4_u32(da + k, v);
+          st_cg_v4_u32(db + k, v);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+          st_release_sys_u32(
+              &tbl->ready_flags[slot][br][fbase + static_cast<uint32_t>(self)],
+              cur_gen);
+          st_release_sys_u32(
+              &tbl->ready_flags[slot][o_a][fbase + static_cast<uint32_t>(self)],
+              cur_gen);
+          st_release_sys_u32(
+              &tbl->ready_flags[slot][o_b][fbase + static_cast<uint32_t>(self)],
+              cur_gen);
+          const uint32_t* fa =
+              &tbl->ready_flags[slot][self][fbase + static_cast<uint32_t>(o_a)];
+          const uint32_t* fb =
+              &tbl->ready_flags[slot][self][fbase + static_cast<uint32_t>(o_b)];
+          for (uint32_t misses = 0u;
+               static_cast<int32_t>(ld_acquire_sys_u32(fa) - cur_gen) < 0 ||
+               static_cast<int32_t>(ld_acquire_sys_u32(fb) - cur_gen) < 0;) {
+            spin_miss(tbl, misses);
+          }
+        }
+        __syncthreads();
+        const uint4* my_out =
+            reinterpret_cast<const uint4*>(tbl->stage_out[slot][self]);
+        const uint4* r1 =
+            my_out + static_cast<size_t>(1 + p1_loc) * kSliceMaxVec;
+        const uint4* r2 =
+            my_out + static_cast<size_t>(1 + p2_loc) * kSliceMaxVec;
+        const uint4* r3 =
+            my_out + static_cast<size_t>(1 + p3_loc) * kSliceMaxVec;
+        uint32_t k = static_cast<uint32_t>(tid);
+        for (; k < lmin; k += static_cast<uint32_t>(stride)) {
+          dst_v[sb1 + k] = ld_global_cv_v4_u32(r1 + k);
+          dst_v[sb2 + k] = ld_global_cv_v4_u32(r2 + k);
+          dst_v[sb3 + k] = ld_global_cv_v4_u32(r3 + k);
+        }
+        if (k == lmin) {
+          if (se1 - sb1 > lmin) dst_v[sb1 + lmin] = ld_global_cv_v4_u32(r1 + lmin);
+          if (se2 - sb2 > lmin) dst_v[sb2 + lmin] = ld_global_cv_v4_u32(r2 + lmin);
+          if (se3 - sb3 > lmin) dst_v[sb3 + lmin] = ld_global_cv_v4_u32(r3 + lmin);
+        }
+      }
+      // Wait for own bridge peer to finish consuming stage_out[slot][br] and
+      // intra-island peers to finish reading stage_in/stage_out before reuse.
+      if (threadIdx.x == 0) {
+        const uint32_t* ack =
+            &tbl->gather_flags[slot][self][fbase + static_cast<uint32_t>(br)];
+        for (uint32_t misses = 0u;
+             static_cast<int32_t>(ld_acquire_sys_u32(ack) - cur_gen) < 0;) {
+          spin_miss(tbl, misses);
+        }
+      }
+      p2p_island4_barrier(tbl, tbl->gather_flags[slot], self, cur_gen);
+    } else {
+      if (threadIdx.x == 0) {
+        const uint32_t* my_flag =
+            &tbl->ready_flags[slot][self][fbase + static_cast<uint32_t>(br)];
+        for (uint32_t misses = 0u;
+             static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - cur_gen) < 0;) {
+          spin_miss(tbl, misses);
+        }
+      }
+      __syncthreads();
+      const uint4* my_br =
+          reinterpret_cast<const uint4*>(tbl->stage_out[slot][self]);
+      uint4* dst_v = reinterpret_cast<uint4*>(buf + off);
+      const size_t opp_off = static_cast<size_t>(local) * kSliceMaxVec;
+      uint4* d1 =
+          reinterpret_cast<uint4*>(tbl->stage_in[slot][ip1]) + opp_off;
+      uint4* d2 =
+          reinterpret_cast<uint4*>(tbl->stage_in[slot][ip2]) + opp_off;
+      uint4* d3 =
+          reinterpret_cast<uint4*>(tbl->stage_in[slot][ip3]) + opp_off;
+      for (uint32_t k = static_cast<uint32_t>(tid); k < my_len;
+           k += static_cast<uint32_t>(stride)) {
+        const uint4 v = ld_global_cv_v4_u32(my_br + k);
+        dst_v[my_sb + k] = v;
+        st_cg_v4_u32(d1 + k, v);
+        st_cg_v4_u32(d2 + k, v);
+        st_cg_v4_u32(d3 + k, v);
+      }
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        st_release_sys_u32(
+            &tbl->gather_flags[slot][br][fbase + static_cast<uint32_t>(self)],
+            cur_gen);
+      }
+      p2p_island4_barrier(tbl, tbl->ready_flags[slot], self, cur_gen);
+
+      const uint4* my_in =
+          reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
+      const uint4* r1 = my_in + static_cast<size_t>(p1_loc) * kSliceMaxVec;
+      const uint4* r2 = my_in + static_cast<size_t>(p2_loc) * kSliceMaxVec;
+      const uint4* r3 = my_in + static_cast<size_t>(p3_loc) * kSliceMaxVec;
+      uint32_t k = static_cast<uint32_t>(tid);
+      for (; k < lmin; k += static_cast<uint32_t>(stride)) {
+        dst_v[sb1 + k] = ld_global_cv_v4_u32(r1 + k);
+        dst_v[sb2 + k] = ld_global_cv_v4_u32(r2 + k);
+        dst_v[sb3 + k] = ld_global_cv_v4_u32(r3 + k);
+      }
+      if (k == lmin) {
+        if (se1 - sb1 > lmin) dst_v[sb1 + lmin] = ld_global_cv_v4_u32(r1 + lmin);
+        if (se2 - sb2 > lmin) dst_v[sb2 + lmin] = ld_global_cv_v4_u32(r2 + lmin);
+        if (se3 - sb3 > lmin) dst_v[sb3 + lmin] = ld_global_cv_v4_u32(r3 + lmin);
+      }
+      p2p_island4_barrier(tbl, tbl->gather_flags[slot], self, cur_gen);
+    }
   }
   p2p_commit_generation(tbl, cur_gen - 1u);
 }
@@ -648,7 +1177,9 @@ void preload_comm_bridge8_module() {
   (void)cudaFuncGetAttributes(&attr, p2p_bridge8_ll_allreduce_2hop_kernel<false>);
   (void)cudaFuncGetAttributes(&attr, p2p_bridge8_rs_ag_kernel<true>);
   (void)cudaFuncGetAttributes(&attr, p2p_bridge8_rs_ag_kernel<false>);
+  (void)cudaFuncGetAttributes(&attr, p2p_bridge8_rs_ag_fp32_s16_kernel);
   (void)cudaFuncGetAttributes(&attr, p2p_bridge8_broadcast_kernel);
+  (void)cudaFuncGetAttributes(&attr, p2p_bridge8_broadcast_striped_kernel);
   (void)cudaFuncGetAttributes(&attr, p2p_bridge8_allgather_kernel);
   (void)cudaFuncGetAttributes(&attr, p2p_bridge8_barrier_kernel);
 }
@@ -709,12 +1240,12 @@ OnecatStatus p2p_bridge8_all_reduce(OnecatComm comm, const void* send_buf,
     return ONECAT_OK;
   }
 
-  // Large aligned tensors (prefill): single-launch multi-chunk bridge RS+AG.
+  // Large aligned tensors (prefill): single-launch multi-chunk 1:1:1:1 RS+AG.
   if (ptrs_vec16) {
     const size_t max_chunk_elems =
         (12u * 1024u * 1024u) /
         ((dtype == ONECAT_DTYPE_FP16) ? sizeof(__half) : sizeof(float));
-    const size_t slice_elems = std::min<size_t>(count, max_chunk_elems) / 4u;
+    const size_t slice_elems = std::min<size_t>(count, max_chunk_elems) >> 2;
     const int blocks = choose_ar_blocks_for_sms(
         slice_elems, (dtype == ONECAT_DTYPE_FP16) ? 8 : 4, stream_sms);
     if (dtype == ONECAT_DTYPE_FP16) {
@@ -731,6 +1262,43 @@ OnecatStatus p2p_bridge8_all_reduce(OnecatComm comm, const void* send_buf,
   }
 
   return ONECAT_ERR_UNSUPPORTED;
+}
+
+OnecatStatus p2p_bridge8_all_reduce_fp32_s16(OnecatComm comm,
+                                             const void* send_buf,
+                                             void* recv_buf, size_t count,
+                                             OnecatStream stream) {
+  if (comm->p2p_group == nullptr || comm->p2p_group->has_device_comm() ||
+      !comm->p2p_group->dual_island_p2p) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  auto& g = *comm->p2p_group;
+  const bool ptrs_vec16 = (((reinterpret_cast<uintptr_t>(send_buf) |
+                             reinterpret_cast<uintptr_t>(recv_buf)) &
+                            15u) == 0u);
+  const size_t total_bytes = count * sizeof(float);
+  if (!ptrs_vec16 || (count & 63u) != 0u ||
+      (total_bytes >> 4) <= kLlArMaxPayloadU4) {
+    return p2p_bridge8_all_reduce(comm, send_buf, recv_buf, count,
+                                  ONECAT_DTYPE_FP32, stream);
+  }
+  detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  cudaStream_t cu_stream = detail::unwrap_stream(stream);
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st =
+          query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
+  const size_t max_chunk_elems = 4u * 22528u * 64u;
+  const size_t slice_elems = std::min<size_t>(count, max_chunk_elems) >> 2;
+  const int blocks = choose_ar_blocks_for_sms(slice_elems, 8, stream_sms);
+  p2p_bridge8_rs_ag_fp32_s16_kernel<<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
+      g.dev_tables[comm->rank], static_cast<const float*>(send_buf),
+      static_cast<float*>(recv_buf), count, comm->rank);
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
 }
 
 OnecatStatus p2p_bridge8_broadcast(OnecatComm comm, void* buf, size_t nbytes,
@@ -754,9 +1322,15 @@ OnecatStatus p2p_bridge8_broadcast(OnecatComm comm, void* buf, size_t nbytes,
   const int blocks = (raw_blocks > kLlArBlocks) ? kLlArBlocks : raw_blocks;
   const int threads =
       (nbytes <= 128u) ? 32 : ((nbytes <= 4096u) ? 128 : kThreadsPerBlock);
-  p2p_bridge8_broadcast_kernel<<<blocks, threads, 0, cu_stream>>>(
-      g.dev_tables[comm->rank], static_cast<uint8_t*>(buf), nbytes, comm->rank,
-      root_rank);
+  if (nbytes >= 65536u && threads == kThreadsPerBlock) {
+    p2p_bridge8_broadcast_striped_kernel<<<blocks, threads, 0, cu_stream>>>(
+        g.dev_tables[comm->rank], static_cast<uint8_t*>(buf), nbytes,
+        comm->rank, root_rank);
+  } else {
+    p2p_bridge8_broadcast_kernel<<<blocks, threads, 0, cu_stream>>>(
+        g.dev_tables[comm->rank], static_cast<uint8_t*>(buf), nbytes,
+        comm->rank, root_rank);
+  }
   ONECAT_CUDA_CHECK(cudaGetLastError());
   return ONECAT_OK;
 }

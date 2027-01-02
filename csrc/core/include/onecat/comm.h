@@ -70,6 +70,14 @@ OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t count,
                                     OnecatDtype dtype, OnecatStream stream);
 
+// Explicit opt-in bandwidth-compressed FP32 AllReduce (sum) using per-64-element
+// block-scaled FP16 wire encoding on large dual-island NVLink bridge transfers
+// (falls back to exact FP32 AllReduce on small tensors or non-bridge8 topologies).
+OnecatStatus onecat_comm_all_reduce_fp32_s16(OnecatComm comm,
+                                             const void* send_buf,
+                                             void* recv_buf, size_t count,
+                                             OnecatStream stream);
+
 // Transport-agnostic asynchronous copy-engine AllReduce (sum) in FP16 or FP32
 // for two-part prefill compute/comm overlap across NVLink full-mesh, direct PCIe
 // P2P, and host-mapped PCIe. Returns a non-zero opaque token in `*out_token` to
