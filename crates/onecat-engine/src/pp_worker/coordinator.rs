@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Stage 0 Pipeline-Parallel Coordinator Client & Cluster Handshake.
 
 use std::collections::VecDeque;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,13 +25,14 @@ use super::cluster_failure::ClusterFailure;
 use super::frame_maintenance::FrameMaintenance;
 use super::ib_gate::{PpGateInit, encode_gate_addr};
 use super::pd_ctrl::PdClusterTransport;
+use super::peer_stream::{PeerListener, PeerStream};
 use super::radix_sync::{DistributedRadixTracker, largest_micro_batch};
 use super::stage_worker::LocalPpStagePool;
 use super::suffix_draft::{HybridSuffixDrafter, HybridSuffixStats};
 use super::verify_policy::{SpecRuntime, cluster_spec_profile, spec_mtp_steps};
 use super::wire::{
     PpStepWire, PpWireFrame, StageStepReply, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT,
-    TAG_SHUTDOWN, TAG_STEP, WireReader, WireWriter, parse_master_port, read_frame, write_frame,
+    TAG_SHUTDOWN, TAG_STEP, WireReader, WireWriter, read_frame, write_frame,
 };
 
 #[derive(Debug, Clone)]
@@ -63,7 +64,7 @@ pub(crate) struct PpClusterGeometry {
 
 pub(crate) struct PpCoordinator {
     pub(super) stage0_pool: LocalPpStagePool,
-    pub(super) peer_streams: Vec<TcpStream>, // ordered [stage 1, stage 2, ..., stage pp_size - 1]
+    pub(super) peer_streams: Vec<PeerStream>, // ordered [stage 1, stage 2, ..., stage pp_size - 1]
     pub(super) pp_size: usize,
     pub(super) dcp_size: usize,
     pub(super) vocab_size: usize,
@@ -114,10 +115,7 @@ impl PpCoordinator {
         }
 
         let dma_latency_guard = CpuDmaLatencyGuard::acquire_zero_latency();
-        let bind_port = parse_master_port(config.pp_master.as_deref())?;
-        let bind_addr = format!("0.0.0.0:{bind_port}");
-        let listener = TcpListener::bind(&bind_addr)
-            .with_context(|| format!("Stage 0 failed to bind PP master TCP socket {bind_addr}"))?;
+        let (listener, bind_addr) = PeerListener::bind(config.pp_master.as_deref())?;
         let pd_listener = if plan.scheduler.pd_role.is_disaggregated() {
             Some(PdClusterTransport::bind_listener(
                 config.pp_master.as_deref(),
@@ -144,12 +142,11 @@ impl PpCoordinator {
         }
 
         let uses_looped_pp = model_cfg.family.uses_looped_pp();
-        let mut peers: Vec<Option<TcpStream>> = (0..pp_size).map(|_| None).collect();
+        let mut peers: Vec<Option<PeerStream>> = (0..pp_size).map(|_| None).collect();
         let mut peer_gate_addrs: Vec<Option<SocketAddr>> = vec![None; pp_size];
         let mut connected = 0usize;
         while connected < pp_size - 1 {
             let (mut sock, addr) = listener.accept()?;
-            let _ = sock.set_nodelay(true);
             let _ = sock.set_read_timeout(Some(Duration::from_secs(600)));
             let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
             let (tag, payload) = read_frame(&mut sock)?;
@@ -309,7 +306,9 @@ impl PpCoordinator {
             write_frame(sock, TAG_CLUSTER_READY, &ready_w.buf)?;
             let _ = sock.set_read_timeout(Some(Duration::from_secs(300)));
             let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
-            let _ = set_tcp_busy_poll(sock, 8_000);
+            if let Some(tcp) = sock.as_tcp() {
+                let _ = set_tcp_busy_poll(tcp, 8_000);
+            }
         }
 
         let pd_transport = if let Some(pd_lis) = pd_listener {

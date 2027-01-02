@@ -18,6 +18,7 @@ mod looped_pp_exec;
 mod looped_pp_step;
 pub(crate) mod pd_ctrl;
 mod pd_xfer;
+mod peer_stream;
 mod pipeline;
 #[cfg(test)]
 mod pipeline_tests;
@@ -46,7 +47,6 @@ mod wire;
 mod wire_codec;
 mod wire_ext;
 
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Flush stdout/stderr after writing a synchronous stderr marker, then `_exit(code)`.
@@ -94,8 +94,7 @@ use self::stage_worker::LocalPpStagePool;
 use self::wire::{
     PpWireFrame, STEP_LOOP_OP_FLUSH_B, STEP_LOOP_OP_INTERLEAVE, STEP_LOOP_OP_MASK,
     STEP_LOOP_OP_PASS_A_ONLY, StageStepReply, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT,
-    TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireWriter, connect_with_retry,
-    read_frame, write_frame,
+    TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireWriter, read_frame, write_frame,
 };
 
 // ============================================================================
@@ -150,11 +149,11 @@ pub fn run_pp_worker_with_scheduler_config(
         "booting multi-node PP worker"
     );
 
-    let mut master = connect_with_retry(master_str, Duration::from_secs(240))?;
-    let _ = master.set_nodelay(true);
+    let mut master =
+        peer_stream::PeerStream::connect_with_retry(master_str, Duration::from_secs(240))?;
 
     let (recv_gate_listener, gate_port) = if !model_cfg.family.uses_looped_pp() {
-        let is_ipv6 = master.local_addr().is_ok_and(|a| a.is_ipv6());
+        let is_ipv6 = master.is_ipv6();
         let (lis, port) = ib_gate::bind_recv_gate_listener(is_ipv6)?;
         (Some(lis), port)
     } else {
@@ -194,7 +193,9 @@ pub fn run_pp_worker_with_scheduler_config(
     if ctag != TAG_CLUSTER_READY {
         bail!("expected TAG_CLUSTER_READY from master, got tag {ctag}");
     }
-    let _ = set_tcp_busy_poll(&master, 500);
+    if let Some(tcp) = master.as_tcp() {
+        let _ = set_tcp_busy_poll(tcp, 500);
+    }
 
     let pd_ctrl_handle = if plan.scheduler.pd_role.is_disaggregated() {
         let xfer_pool = pool.pd_xfer_pool().ok_or_else(|| {
@@ -253,7 +254,7 @@ pub fn run_pp_worker_with_scheduler_config(
                         if is_last_stage
                             && let Some(mb_id) = mb_opt
                             && let Err(e) = write_frame(
-                                &mut reply_tx.lock(),
+                                &mut *reply_tx.lock(),
                                 TAG_TOKENS,
                                 &reply.encode_tagged(mb_id),
                             )
@@ -392,9 +393,9 @@ pub fn run_pp_worker_with_scheduler_config(
 }
 
 /// Tells the coordinator why this stage ends. When the connection is gone it already knows.
-fn report_stage_error(master: &Mutex<TcpStream>, error: &anyhow::Error) {
+fn report_stage_error(master: &Mutex<peer_stream::PeerStream>, error: &anyhow::Error) {
     let frame = StageStepReply::encode_error(&format!("{error:#}"));
-    let _ = write_frame(&mut master.lock(), TAG_TOKENS, &frame);
+    let _ = write_frame(&mut *master.lock(), TAG_TOKENS, &frame);
 }
 
 /// Prevents 62 GiB host page-cache LRU thrashing when 4 TP ranks stream ~70 GiB total:

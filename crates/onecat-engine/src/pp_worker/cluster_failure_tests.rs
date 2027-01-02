@@ -38,7 +38,7 @@ fn with_a_reply_out_of_order() -> (Cluster, JoinHandle<usize>) {
     // A coordinator that reads where it must not fails the test instead of hanging it.
     sock.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    cluster.coord.peer_streams = vec![sock];
+    cluster.coord.peer_streams = vec![crate::pp_worker::peer_stream::PeerStream::from(sock)];
     // Returns the number of frames the stage got, once the coordinator closes the connection.
     let frames = thread::spawn(move || {
         read_frame(&mut stage).unwrap();
@@ -92,7 +92,10 @@ fn with_a_middle_stage() -> (Cluster, TcpStream) {
     let (to_middle, middle) = socket_pair();
     let (to_last, mut last) = socket_pair();
     thread::spawn(move || while read_frame(&mut last).is_ok() {});
-    cluster.coord.peer_streams = vec![to_middle, to_last];
+    cluster.coord.peer_streams = vec![
+        crate::pp_worker::peer_stream::PeerStream::from(to_middle),
+        crate::pp_worker::peer_stream::PeerStream::from(to_last),
+    ];
     let failure = cluster.coord.failure.clone();
     failure
         .watch_middle_stages(&cluster.coord.peer_streams)
