@@ -832,7 +832,7 @@ inline bool latent_router_fits(const OnecatMoeMxfp4LatentDesc& d) {
   const size_t need = align_up_size(S * I * sizeof(half), 256u) +
                       align_up_size(S * H * sizeof(float), 256u) +
                       latent_pieces_bytes(static_cast<int>(S));
-  return d.router_tickets != nullptr &&
+  return d.scale_mode != 2 && d.router_tickets != nullptr &&
          latent_takes_pieces(M, static_cast<int>(S), d.num_experts, d.top_k, H,
                              I) &&
          need <= d.workspace_bytes;
@@ -1153,12 +1153,14 @@ OnecatStatus moe_latent_launch_pieces(const OnecatMoeMxfp4LatentDesc& d,
 // its rows in as many launches as that needs.
 template <bool IsNvfp4, bool OutFp32>
 OnecatStatus moe_latent_run_pieces(const OnecatMoeMxfp4LatentDesc& d,
-                                   cudaStream_t cu_stream) {
+                                   OnecatStream stream) {
   int device = 0;
   int32_t sms = 0;
   (void)cudaGetDevice(&device);
-  OnecatStatus st = onecat::comm::query_stream_sm_count(device, cu_stream, &sms);
+  OnecatStatus st =
+      onecat::comm::query_onecat_stream_sm_count(device, stream, &sms);
   if (st != ONECAT_OK) return st;
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const int most_blocks = std::max<int>(1, sms) * kPieceBlocksPerSm;
   const size_t out_row = (d.defer_route_sum ? d.top_k * sizeof(float)
                           : OutFp32         ? sizeof(float)
@@ -1182,7 +1184,7 @@ OnecatStatus moe_latent_run_pieces(const OnecatMoeMxfp4LatentDesc& d,
 
 template <bool IsNvfp4, bool OutFp32>
 OnecatStatus moe_latent_forward_dispatch(const OnecatMoeMxfp4LatentDesc* desc,
-                                         cudaStream_t cu_stream) {
+                                         OnecatStream stream) {
   const int M = desc->num_tokens;
   const int E = desc->num_experts;
   const int top_k = desc->top_k;
@@ -1192,8 +1194,9 @@ OnecatStatus moe_latent_forward_dispatch(const OnecatMoeMxfp4LatentDesc* desc,
 
   if (desc->router_logits_fp32 != nullptr && desc->router_tickets != nullptr &&
       latent_takes_pieces(M, M * top_k, E, top_k, H, I)) {
-    return moe_latent_run_pieces<IsNvfp4, OutFp32>(*desc, cu_stream);
+    return moe_latent_run_pieces<IsNvfp4, OutFp32>(*desc, stream);
   }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
   // Binary search largest chunk cm in [1..M] fitting workspace & CUDA grid.
   const size_t min_need = latent_chunk_workspace_bytes(1, E, top_k, H, I);
@@ -1377,7 +1380,6 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
     return onecat::detail::check_cuda(
         dg.err, "onecat_moe_mxfp4_qpn_latent_forward");
   }
-  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
   if (desc->scale_mode == 2) {
     if (desc->trellis_codebooks == nullptr || desc->trellis_rate_id < 0 ||
@@ -1387,17 +1389,18 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
           "onecat_moe_mxfp4_qpn_latent_forward: invalid trellis desc");
       return ONECAT_ERR_INVALID_ARG;
     }
-    return onecat_trellis_latent_forward_impl(desc, cu_stream);
+    return onecat_trellis_latent_forward_impl(
+        desc, onecat::detail::unwrap_stream(stream));
   }
 
   if (desc->scale_mode == 0) {
     if (desc->out_fp32) {
-      return moe_latent_forward_dispatch<false, true>(desc, cu_stream);
+      return moe_latent_forward_dispatch<false, true>(desc, stream);
     }
-    return moe_latent_forward_dispatch<false, false>(desc, cu_stream);
+    return moe_latent_forward_dispatch<false, false>(desc, stream);
   }
   if (desc->out_fp32) {
-    return moe_latent_forward_dispatch<true, true>(desc, cu_stream);
+    return moe_latent_forward_dispatch<true, true>(desc, stream);
   }
-  return moe_latent_forward_dispatch<true, false>(desc, cu_stream);
+  return moe_latent_forward_dispatch<true, false>(desc, stream);
 }
