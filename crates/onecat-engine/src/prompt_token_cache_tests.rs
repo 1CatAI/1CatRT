@@ -217,11 +217,65 @@ fn a_long_text_cut_at_its_lines_gives_the_same_ids() {
         assert!(cache.lines, "{pattern}");
         for len in [text.len(), 10_000, 3_000, 900] {
             let want = tok.encode_prompt(&text[..len]).unwrap();
-            let parts = parts_at_lines(&text[..len], 500);
+            let parts = parts_of(&text[..len], 500, false);
             assert!(len < 2_000 || parts.count() > 2);
             let got = cache.encode_prompt(&tok, &text[..len]).unwrap();
             assert!(got == want, "{pattern}, {len} bytes");
         }
+    }
+}
+
+/// Minified JSON and prose in one line are cut between words, wherever a pattern might take a blank along.
+#[test]
+fn a_line_without_end_is_cut_at_its_words() {
+    let bits = [
+        "hello",
+        " world",
+        "He's",
+        " or",
+        "  ",
+        " ",
+        "12",
+        " 345",
+        "-",
+        "_x",
+        ".",
+        "!",
+        " 'll",
+        "'ll ",
+        "{\"a\":",
+        " \"b c d\",",
+        "/",
+        "\u{e9}t\u{e9}",
+        " \u{4f60}\u{597d}",
+        "e\u{301} x",
+        "\u{a0}y",
+        " Z",
+    ];
+    let mut at = 11u64;
+    let text: String = (0..9_000)
+        .map(|_| {
+            at = at
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            bits[(at >> 33) as usize % bits.len()]
+        })
+        .collect();
+    assert!(parts_of(&text, 500, true).count() > 50);
+    assert_eq!(parts_of(&text, 500, false).count(), 1);
+    for (pattern, tok) in line_tokenizers() {
+        let cache = PromptTokenCache::new(&tok);
+        assert!(cache.words, "{pattern}");
+        let want = tok.encode_prompt(&text).unwrap();
+        for size in [1, 500] {
+            let parts = parts_of(&text, size, true);
+            let ids: Vec<u32> = parts.flat_map(|p| tok.encode_prompt(p).unwrap()).collect();
+            assert!(ids == want, "{pattern}, parts of {size}");
+        }
+        assert!(
+            cache.encode_prompt(&tok, &text).unwrap() == want,
+            "{pattern}"
+        );
     }
 }
 
@@ -230,7 +284,7 @@ fn a_long_text_cut_at_its_lines_gives_the_same_ids() {
 fn indented_lines_are_cut_too() {
     let text = "{\n  \"a\": [\n\t1,\n    -2.5\n  ],\n\n  \"b\": {}\n}\n# c\n/ d\n  / e\n \n 'll\n"
         .repeat(60);
-    let parts: Vec<&str> = parts_at_lines(&text, 200).collect();
+    let parts: Vec<&str> = parts_of(&text, 200, false).collect();
     assert!(parts.len() > 15, "{} parts", parts.len());
     assert_eq!(parts.concat(), text);
     for (pattern, tok) in line_tokenizers() {
@@ -247,8 +301,16 @@ fn indented_lines_are_cut_too() {
 #[test]
 fn no_cut_where_a_match_may_go_on() {
     for text in ["ab}\n/x", "ab\n  \n", "ab\n\r\n", "ab\n\u{a0}x", "ab\n  "] {
-        assert_eq!(parts_at_lines(text, 1).next(), Some(text), "{text:?}");
+        assert_eq!(parts_of(text, 1, false).next(), Some(text), "{text:?}");
     }
+}
+
+/// A match that goes on behind a blank may hold the start of the next word.
+#[test]
+fn a_pattern_that_takes_two_words_is_cut_at_lines_only() {
+    let tok = split_by(r"\p{L}+ \p{L}+|\p{L}+|\s*[\r\n]+|\s+(?!\S)|\s+");
+    assert!(tok.splits_at_lines());
+    assert!(!tok.splits_at_words());
 }
 
 #[test]

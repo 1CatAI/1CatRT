@@ -68,6 +68,8 @@ pub struct PromptTokenCache {
     specials: Option<Specials>,
     /// Whether a piece may be cut at the start of a line.
     lines: bool,
+    /// And between two words.
+    words: bool,
     kept: Mutex<Generations>,
     generation_bytes: usize,
 }
@@ -82,6 +84,7 @@ impl PromptTokenCache {
         Self {
             specials,
             lines: tokenizer.splits_at_lines(),
+            words: tokenizer.splits_at_words(),
             kept: Mutex::new(Generations::default()),
             generation_bytes,
         }
@@ -110,7 +113,7 @@ impl PromptTokenCache {
                 _ => None,
             })
             .unzip();
-        let fresh = encode_pieces(tokenizer, &missing, self.lines)?;
+        let fresh = encode_pieces(tokenizer, &missing, (self.lines, self.words))?;
         let mut kept = self.kept.lock();
         for ((i, t), ids) in at.into_iter().zip(missing).zip(fresh) {
             kept.insert(Arc::from(t), Arc::clone(&ids), self.generation_bytes);
@@ -249,16 +252,26 @@ fn starts_a_line(rest: &[u8]) -> bool {
     first.is_some_and(|c| c.is_ascii_graphic() && (blanks > 0 || *c != b'/'))
 }
 
-/// The parts of `text` of at least `size` bytes, each but the first starting with a line.
-fn parts_at_lines(text: &str, size: usize) -> impl Iterator<Item = &str> {
+/// Whether a word starts at `i` with the single blank before it, behind another word or a number. Text
+/// without line breaks, as a tool's JSON often is, can only be cut there.
+fn starts_a_word(bytes: &[u8], i: usize) -> bool {
+    bytes[i] == b' '
+        && bytes[i - 1].is_ascii_alphanumeric()
+        && bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic)
+}
+
+/// The parts of `text` of at least `size` bytes, each but the first starting with a line, or with a word if
+/// `words` is set.
+fn parts_of(text: &str, size: usize, words: bool) -> impl Iterator<Item = &str> {
     let mut rest = text;
     std::iter::from_fn(move || {
         if rest.is_empty() {
             return None;
         }
         let bytes = rest.as_bytes();
-        let end = (size.max(1)..bytes.len())
-            .find(|&i| bytes[i - 1] == b'\n' && starts_a_line(&bytes[i..]));
+        let end = (size.max(1)..bytes.len()).find(|&i| {
+            bytes[i - 1] == b'\n' && starts_a_line(&bytes[i..]) || words && starts_a_word(bytes, i)
+        });
         let (part, left) = rest.split_at(end.unwrap_or(rest.len()));
         rest = left;
         Some(part)
@@ -268,7 +281,7 @@ fn parts_at_lines(text: &str, size: usize) -> impl Iterator<Item = &str> {
 fn encode_pieces(
     tokenizer: &OnecatTokenizer,
     missing: &[&str],
-    lines: bool,
+    (lines, words): (bool, bool),
 ) -> Result<Vec<Arc<[u32]>>> {
     let bytes: usize = missing.iter().map(|t| t.len()).sum();
     let threads = std::thread::available_parallelism()
@@ -283,7 +296,7 @@ fn encode_pieces(
     let parts: Vec<(usize, &str)> = missing
         .iter()
         .enumerate()
-        .flat_map(|(i, t)| parts_at_lines(t, size).map(move |p| (i, p)))
+        .flat_map(|(i, t)| parts_of(t, size, words).map(move |p| (i, p)))
         .collect();
     let threads = threads.min(parts.len());
     if threads < 2 {
