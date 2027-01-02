@@ -9,6 +9,7 @@ use onecat_models::{StepInput, VERIFY_REJECTED};
 
 use crate::engine::sampler::SEED_STEP_MIX;
 
+pub(super) use super::adaptive_verify::VerifySeqSpec;
 use super::adaptive_verify::{PrefetchedVerifyResult, draft_block_of};
 use super::coordinator::PpCoordinator;
 use super::radix_sync::{
@@ -24,18 +25,8 @@ use super::wire::{
 /// Accepted counts, accepted tokens and new drafts of a verify micro-batch.
 pub(super) type VerifyReplyTuple = (Vec<i32>, Vec<i32>, Vec<i32>);
 
-pub(super) struct VerifySeqSpec<'a> {
-    pub(super) orig_i: usize,
-    pub(super) slot: i32,
-    pub(super) pos: i32,
-    pub(super) tok: i32,
-    pub(super) seed: u64,
-    pub(super) known_blocks: &'a [i32],
-}
-
-/// Returns `true` if sequence `idx` has either an active single-step bitmask or a deferred/latent
-/// `TokenMaskProvider` (such as `LlGuidanceConstraint` during `<think>`, `ThinkingBudgetMask`, or
-/// `SingleToolStopMask`) that must be evaluated per token and never skipped by DSpark5 verify.
+/// Returns `true` if sequence `idx` has an active bitmask or deferred `TokenMaskProvider`
+/// that must be evaluated per token and never skipped by speculative verification.
 #[inline]
 pub(super) fn seq_is_masked(step: &PpStepWire, has_mask_provider: &[bool], i: usize) -> bool {
     has_mask_provider.get(i).copied().unwrap_or(false)
@@ -595,8 +586,15 @@ impl PpCoordinator {
         is_prelaunch: bool,
     ) -> Result<PpStepWire> {
         let vb = specs.len();
-        let vk = verify_k.clamp(1, self.spec_verify_k());
-        let draft_k = vk - 1;
+        let spec_vk = self.spec_verify_k();
+        let (use_tree8, vk, draft_k) = super::adaptive_verify::resolve_verify_tree8_shape(
+            self.spec.as_ref(),
+            &self.spec_slots,
+            spec_vk,
+            verify_k,
+            base,
+            specs,
+        );
         let total_toks = vb * vk;
         let pure_greedy = base.is_pure_greedy();
         let mut verify_stride = 1usize;
@@ -640,13 +638,18 @@ impl PpCoordinator {
                 anyhow::anyhow!("missing pending_drafts for PP verify spec slot {slot}")
             })?;
             st.in_flight_draft_origin = std::mem::take(&mut st.pending_draft_origin);
-            token_ids.push(tok);
-            positions.push(pos);
-            for (j, &draft) in drafts.iter().enumerate().take(draft_k) {
-                token_ids.push(draft);
-                positions.push(pos + (j as i32) + 1);
-            }
-            let sl = pos + (vk as i32);
+            let sl = super::adaptive_verify::pack_verify_seq_tokens(
+                use_tree8,
+                st,
+                tok,
+                &drafts,
+                draft_k,
+                pos,
+                vk,
+                spec_vk,
+                &mut token_ids,
+                &mut positions,
+            );
             seq_lens.push(sl);
             if sl > max_kv_len {
                 max_kv_len = sl;

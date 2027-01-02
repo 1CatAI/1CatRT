@@ -105,36 +105,121 @@ impl DeepseekV41Rank {
             let c2_slot = comp
                 .c2_state_slot
                 .ok_or_else(|| anyhow::anyhow!("ratio-2 compressor requires C2 state"))?;
-            if self.verify_save_c2 {
-                ops_mla::attn_c2_save_verify_fp32(
-                    DevicePtr::from_buf(&self.d_c2_kv_fp32),
-                    DevicePtr::from_buf(&self.d_c2_score_fp32),
-                    DeviceMutPtr::from_buf(&self.c2_verify_hists[c2_slot]),
-                    num_tokens,
+            let is_tree8_comp =
+                self.tree8_verify_active && num_seqs <= 2 && num_tokens == num_seqs * 8;
+            if is_tree8_comp {
+                for s in 0..(num_seqs as usize) {
+                    let src_b_off = (s * 8 + 6) * 512 * 4;
+                    let dst_b_off = s * 2 * 512 * 4;
+                    if let (Some(kv_s), Some(sc_s)) = (
+                        self.tree_c2_kv_saves.get(c2_slot),
+                        self.tree_c2_sc_saves.get(c2_slot),
+                    ) {
+                        ops_mem::memcpy_d2d_async(
+                            DeviceMutPtr::from_buf_offset(kv_s, dst_b_off),
+                            DevicePtr::from_buf_offset(&self.d_c2_kv_fp32, src_b_off),
+                            2 * 512 * 4,
+                            stream,
+                        )?;
+                        ops_mem::memcpy_d2d_async(
+                            DeviceMutPtr::from_buf_offset(sc_s, dst_b_off),
+                            DevicePtr::from_buf_offset(&self.d_c2_score_fp32, src_b_off),
+                            2 * 512 * 4,
+                            stream,
+                        )?;
+                    }
+                    let tok_off = s * 8;
+                    if self.verify_save_c2 {
+                        ops_mla::attn_c2_save_verify_fp32(
+                            DevicePtr::from_buf_offset(&self.d_c2_kv_fp32, tok_off * 512 * 4),
+                            DevicePtr::from_buf_offset(&self.d_c2_score_fp32, tok_off * 512 * 4),
+                            DeviceMutPtr::from_buf_offset(
+                                &self.c2_verify_hists[c2_slot],
+                                tok_off * 2 * 512 * 4,
+                            ),
+                            6,
+                            stream,
+                        )?;
+                    }
+                    ops_mla::attn_c2_pool_norm_fp16(
+                        &OnecatC2PoolNormDesc {
+                            kv_fp32: DevicePtr::from_buf_offset(
+                                &self.d_c2_kv_fp32,
+                                tok_off * 512 * 4,
+                            )
+                            .as_typed_ptr::<f32>(),
+                            score_fp32: DevicePtr::from_buf_offset(
+                                &self.d_c2_score_fp32,
+                                tok_off * 512 * 4,
+                            )
+                            .as_typed_ptr::<f32>(),
+                            norm_w_fp16: comp.norm_weight.as_ptr(),
+                            positions: DevicePtr::from_buf_offset(
+                                &self.step_io.d_positions,
+                                tok_off * 4,
+                            )
+                            .as_typed_ptr::<i32>(),
+                            token_to_seq: DevicePtr::from_buf(&self.d_tree8_t2s_zero)
+                                .as_typed_ptr::<i32>(),
+                            query_start_loc: DevicePtr::from_buf_offset(&self.d_tree8_qstart_b, 16)
+                                .as_typed_ptr::<i32>(),
+                            state_slots: DevicePtr::from_buf_offset(
+                                &self.step_io.d_state_slots,
+                                s * 4,
+                            )
+                            .as_typed_ptr::<i32>(),
+                            partial_state_fp32: DeviceMutPtr::from_buf(
+                                &self.c2_partial_states[c2_slot],
+                            )
+                            .as_typed_mut_ptr::<f32>(),
+                            out_fp16: DeviceMutPtr::from_buf_offset(
+                                &self.d_comp_latent,
+                                tok_off * 512 * 2,
+                            )
+                            .as_mut_ptr(),
+                            num_seqs: 1,
+                            num_tokens: 6,
+                            eps: DSV41_RMS_EPS,
+                        },
+                        stream,
+                    )?;
+                }
+            } else {
+                if self.verify_save_c2 {
+                    ops_mla::attn_c2_save_verify_fp32(
+                        DevicePtr::from_buf(&self.d_c2_kv_fp32),
+                        DevicePtr::from_buf(&self.d_c2_score_fp32),
+                        DeviceMutPtr::from_buf(&self.c2_verify_hists[c2_slot]),
+                        num_tokens,
+                        stream,
+                    )?;
+                }
+                ops_mla::attn_c2_pool_norm_fp16(
+                    &OnecatC2PoolNormDesc {
+                        kv_fp32: DevicePtr::from_buf(&self.d_c2_kv_fp32).as_typed_ptr::<f32>(),
+                        score_fp32: DevicePtr::from_buf(&self.d_c2_score_fp32)
+                            .as_typed_ptr::<f32>(),
+                        norm_w_fp16: comp.norm_weight.as_ptr(),
+                        positions: DevicePtr::from_buf(&self.step_io.d_positions)
+                            .as_typed_ptr::<i32>(),
+                        token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
+                            .as_typed_ptr::<i32>(),
+                        query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
+                            .as_typed_ptr::<i32>(),
+                        state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots)
+                            .as_typed_ptr::<i32>(),
+                        partial_state_fp32: DeviceMutPtr::from_buf(
+                            &self.c2_partial_states[c2_slot],
+                        )
+                        .as_typed_mut_ptr::<f32>(),
+                        out_fp16: self.d_comp_latent.as_mut_ptr(),
+                        num_seqs,
+                        num_tokens,
+                        eps: DSV41_RMS_EPS,
+                    },
                     stream,
                 )?;
             }
-            ops_mla::attn_c2_pool_norm_fp16(
-                &OnecatC2PoolNormDesc {
-                    kv_fp32: DevicePtr::from_buf(&self.d_c2_kv_fp32).as_typed_ptr::<f32>(),
-                    score_fp32: DevicePtr::from_buf(&self.d_c2_score_fp32).as_typed_ptr::<f32>(),
-                    norm_w_fp16: comp.norm_weight.as_ptr(),
-                    positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
-                    token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
-                        .as_typed_ptr::<i32>(),
-                    query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
-                        .as_typed_ptr::<i32>(),
-                    state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots)
-                        .as_typed_ptr::<i32>(),
-                    partial_state_fp32: DeviceMutPtr::from_buf(&self.c2_partial_states[c2_slot])
-                        .as_typed_mut_ptr::<f32>(),
-                    out_fp16: self.d_comp_latent.as_mut_ptr(),
-                    num_seqs,
-                    num_tokens,
-                    eps: DSV41_RMS_EPS,
-                },
-                stream,
-            )?;
         } else {
             let wkv_desc = OnecatGemmFp16Desc {
                 a: self.d_block_in.as_ptr(),
@@ -166,46 +251,108 @@ impl DeepseekV41Rank {
             )?;
         }
 
-        // Indexer K projection uses unrotated `d_comp_latent` -> k_norm -> RoPE(pos - (ratio-1))
-        // -> DCP-filtered per-64-group symmetric INT8 write.
-        let pos_off = -(layer.ratio - 1);
-        if let Some(idx) = &layer.indexer
-            && let Some(wk) = &idx.wk
+        let is_tree8_write =
+            self.tree8_verify_active && num_seqs <= 2 && num_tokens == num_seqs * 8;
+        if is_tree8_write
+            && layer.ratio != 2
+            && let Some(c1_save) = self.tree_comp1_saves.get(comp.comp_cache_slot)
         {
-            linear_forward_fast(
-                wk,
-                sess,
-                DevicePtr::from_buf(&self.d_comp_latent),
-                DeviceMutPtr::from_buf(&self.d_idx_k),
-                num_tokens,
-                ws_ptr,
-                ws_bytes,
-                stream,
-            )?;
-            if !idx.k_norm.is_null() {
-                ops_norm::rms_norm_fp16(
-                    &OnecatRmsNormDesc {
-                        input: self.d_idx_k.as_ptr(),
-                        weight: idx.k_norm.as_ptr(),
-                        output: self.d_idx_k.as_mut_ptr(),
-                        num_tokens,
-                        hidden_size: self.idx_dim,
-                        eps: DSV41_RMS_EPS,
-                        gemma_style: false,
-                        ..Default::default()
+            for s in 0..(num_seqs as usize) {
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf_offset(c1_save, s * 2 * 512 * 2),
+                    DevicePtr::from_buf_offset(&self.d_comp_latent, (s * 8 + 6) * 512 * 2),
+                    2 * 512 * 2,
+                    stream,
+                )?;
+            }
+        }
+        let pos_off = -(layer.ratio - 1);
+        let write_spans: [(usize, i32); 2] = if is_tree8_write {
+            [(0, 6), (8, 6)]
+        } else {
+            [(0, num_tokens), (0, 0)]
+        };
+        let span_cnt = if is_tree8_write { num_seqs as usize } else { 1 };
+        for &(tok_off, span_toks) in &write_spans[..span_cnt] {
+            let lat_in = DevicePtr::from_buf_offset(&self.d_comp_latent, tok_off * 512 * 2);
+            let lat_mut = DeviceMutPtr::from_buf_offset(&self.d_comp_latent, tok_off * 512 * 2);
+            let pos_ptr = DevicePtr::from_buf_offset(&self.step_io.d_positions, tok_off * 4)
+                .as_typed_ptr::<i32>();
+            let t2s_ptr = DevicePtr::from_buf_offset(&self.step_io.d_token_to_seq, tok_off * 4)
+                .as_typed_ptr::<i32>();
+            if let Some(idx) = &layer.indexer
+                && let Some(wk) = &idx.wk
+            {
+                let idx_bytes = (self.idx_dim as usize) * 2;
+                let idx_in = DevicePtr::from_buf_offset(&self.d_idx_k, tok_off * idx_bytes);
+                let idx_mut = DeviceMutPtr::from_buf_offset(&self.d_idx_k, tok_off * idx_bytes);
+                linear_forward_fast(
+                    wk, sess, lat_in, idx_mut, span_toks, ws_ptr, ws_bytes, stream,
+                )?;
+                if !idx.k_norm.is_null() {
+                    ops_norm::rms_norm_fp16(
+                        &OnecatRmsNormDesc {
+                            input: idx_in.as_ptr(),
+                            weight: idx.k_norm.as_ptr(),
+                            output: idx_mut.as_mut_ptr(),
+                            num_tokens: span_toks,
+                            hidden_size: self.idx_dim,
+                            eps: DSV41_RMS_EPS,
+                            gemma_style: false,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                }
+                ops_mla::rope_apply_tail64_fp16(
+                    &OnecatRopeTailDesc {
+                        x_inout: idx_mut.as_mut_ptr(),
+                        cos_sin_cache: DevicePtr::from_buf(&self.compressed_rope_cache)
+                            .as_typed_ptr::<f32>(),
+                        positions: pos_ptr,
+                        num_tokens: span_toks,
+                        num_heads: 1,
+                        head_dim: self.idx_dim,
+                        max_position: self.max_rope_pos,
+                        pos_offset: pos_off,
+                        inverse: false,
+                    },
+                    stream,
+                )?;
+                ops_mla::attn_paged_latent_write_int8(
+                    &OnecatPagedLatentInt8WriteDesc {
+                        src_fp16: idx_in.as_ptr(),
+                        kv_cache_i8: self.k_idx_i8[idx.idx_cache_slot].as_mut_ptr(),
+                        kv_scales_fp32: DeviceMutPtr::from_buf(
+                            &self.k_idx_scales[idx.idx_cache_slot],
+                        )
+                        .as_typed_mut_ptr::<f32>(),
+                        block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
+                            .as_typed_ptr::<i32>(),
+                        token_to_seq: t2s_ptr,
+                        positions: pos_ptr,
+                        num_tokens: span_toks,
+                        max_blocks_per_seq,
+                        block_size: self.block_size,
+                        ratio: layer.ratio,
+                        dim: self.idx_dim,
+                        dcp_size: self.dcp_size as i32,
+                        dcp_rank: self.dcp_rank as i32,
+                        virtual_dummy_block: self.dummy_kv_block,
+                        phys_dummy_block: self.phys_dummy_kv_block,
                     },
                     stream,
                 )?;
             }
             ops_mla::rope_apply_tail64_fp16(
                 &OnecatRopeTailDesc {
-                    x_inout: self.d_idx_k.as_mut_ptr(),
+                    x_inout: lat_mut.as_mut_ptr(),
                     cos_sin_cache: DevicePtr::from_buf(&self.compressed_rope_cache)
                         .as_typed_ptr::<f32>(),
-                    positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
-                    num_tokens,
+                    positions: pos_ptr,
+                    num_tokens: span_toks,
                     num_heads: 1,
-                    head_dim: self.idx_dim,
+                    head_dim: 512,
                     max_position: self.max_rope_pos,
                     pos_offset: pos_off,
                     inverse: false,
@@ -214,20 +361,21 @@ impl DeepseekV41Rank {
             )?;
             ops_mla::attn_paged_latent_write_int8(
                 &OnecatPagedLatentInt8WriteDesc {
-                    src_fp16: self.d_idx_k.as_ptr(),
-                    kv_cache_i8: self.k_idx_i8[idx.idx_cache_slot].as_mut_ptr(),
-                    kv_scales_fp32: DeviceMutPtr::from_buf(&self.k_idx_scales[idx.idx_cache_slot])
-                        .as_typed_mut_ptr::<f32>(),
+                    src_fp16: lat_in.as_ptr(),
+                    kv_cache_i8: self.comp_kv_i8[comp.comp_cache_slot].as_mut_ptr(),
+                    kv_scales_fp32: DeviceMutPtr::from_buf(
+                        &self.comp_kv_scales[comp.comp_cache_slot],
+                    )
+                    .as_typed_mut_ptr::<f32>(),
                     block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
                         .as_typed_ptr::<i32>(),
-                    token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
-                        .as_typed_ptr::<i32>(),
-                    positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
-                    num_tokens,
+                    token_to_seq: t2s_ptr,
+                    positions: pos_ptr,
+                    num_tokens: span_toks,
                     max_blocks_per_seq,
                     block_size: self.block_size,
                     ratio: layer.ratio,
-                    dim: self.idx_dim,
+                    dim: 512,
                     dcp_size: self.dcp_size as i32,
                     dcp_rank: self.dcp_rank as i32,
                     virtual_dummy_block: self.dummy_kv_block,
@@ -236,45 +384,6 @@ impl DeepseekV41Rank {
                 stream,
             )?;
         }
-
-        // Rotate compressed latent at `pos - (ratio-1)` and write per-64-group INT8 into DCP cache.
-        ops_mla::rope_apply_tail64_fp16(
-            &OnecatRopeTailDesc {
-                x_inout: self.d_comp_latent.as_mut_ptr(),
-                cos_sin_cache: DevicePtr::from_buf(&self.compressed_rope_cache)
-                    .as_typed_ptr::<f32>(),
-                positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
-                num_tokens,
-                num_heads: 1,
-                head_dim: 512,
-                max_position: self.max_rope_pos,
-                pos_offset: pos_off,
-                inverse: false,
-            },
-            stream,
-        )?;
-        ops_mla::attn_paged_latent_write_int8(
-            &OnecatPagedLatentInt8WriteDesc {
-                src_fp16: self.d_comp_latent.as_ptr(),
-                kv_cache_i8: self.comp_kv_i8[comp.comp_cache_slot].as_mut_ptr(),
-                kv_scales_fp32: DeviceMutPtr::from_buf(&self.comp_kv_scales[comp.comp_cache_slot])
-                    .as_typed_mut_ptr::<f32>(),
-                block_table: DevicePtr::from_buf(&self.step_io.d_block_table).as_typed_ptr::<i32>(),
-                token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
-                    .as_typed_ptr::<i32>(),
-                positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
-                num_tokens,
-                max_blocks_per_seq,
-                block_size: self.block_size,
-                ratio: layer.ratio,
-                dim: 512,
-                dcp_size: self.dcp_size as i32,
-                dcp_rank: self.dcp_rank as i32,
-                virtual_dummy_block: self.dummy_kv_block,
-                phys_dummy_block: self.phys_dummy_kv_block,
-            },
-            stream,
-        )?;
 
         // Save exported KV/index rows if the next PP stage mirrors this source.
         if let Some((exp_layer, _)) = self.export_kv_source
@@ -321,7 +430,7 @@ impl DeepseekV41Rank {
         } else {
             DevicePtr::from_buf(&self.window_rope_cache)
         };
-        let direct_ring_write = max_q_len <= 16;
+        let direct_ring_write = !self.tree8_verify_active && max_q_len <= 16;
 
         // ---- MLA Q & Window KV Projections (fused wq_a+wkv & fused q_norm+wq_b[+idx.wq_b]) ----
         let idx_q_precomputed = self.run_mla_qkv_proj(
@@ -344,7 +453,7 @@ impl DeepseekV41Rank {
         };
         let dcp_ll_max_m = if self.local_q_heads == 16 { 32 } else { 64 };
         let use_ll_fused_dcp = (layer.ratio == 0 || comp_slot.is_some())
-            && direct_ring_write
+            && (direct_ring_write || self.tree8_verify_active)
             && self.dcp_size == 4
             && matches!(self.local_q_heads, 8 | 16)
             && self.head_dim == 512
@@ -392,6 +501,17 @@ impl DeepseekV41Rank {
         } else {
             ops_mla::attn_mla_ring_prep_fp16(&ring_prep_desc, stream)?;
         }
+        if self.tree8_verify_active
+            && let Some(save_buf) = self.tree_kv_saves.get(layer.win_cache_slot)
+        {
+            let copy_bytes = ((num_tokens as usize) * 512 * 2).min(save_buf.len());
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_buf(save_buf),
+                DevicePtr::from_buf(&self.d_kv_latent),
+                copy_bytes,
+                stream,
+            )?;
+        }
 
         if let Some(comp) = &layer.compressor {
             self.run_mla_compressor(
@@ -430,7 +550,11 @@ impl DeepseekV41Rank {
             let attn_desc = OnecatMlaDcpInt8AttnDesc {
                 q_fp16: self.d_dcp_q_ag.as_ptr(),
                 win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_ptr(),
-                kv_normed_fp16: ptr::null(),
+                kv_normed_fp16: if self.tree8_verify_active {
+                    self.d_kv_latent.as_ptr()
+                } else {
+                    ptr::null()
+                },
                 comp_cache_i8: comp_slot.map_or(ptr::null(), |s| self.comp_kv_i8[s].as_ptr()),
                 comp_scales_fp32: comp_slot.map_or(ptr::null(), |s| {
                     DevicePtr::from_buf(&self.comp_kv_scales[s]).as_typed_ptr::<f32>()
@@ -444,6 +568,11 @@ impl DeepseekV41Rank {
                 positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
                 topk_indices: if comp_slot.is_some() {
                     DevicePtr::from_buf(&self.d_idx_topk).as_typed_ptr::<i32>()
+                } else {
+                    ptr::null()
+                },
+                tree_ancestor_masks: if self.tree8_verify_active {
+                    DevicePtr::from_buf(&self.d_tree8_masks).as_typed_ptr::<u32>()
                 } else {
                     ptr::null()
                 },
@@ -515,7 +644,7 @@ impl DeepseekV41Rank {
         }
 
         // Commit last min(q_len, 128) prefill tokens into the 144-entry FP16 Window Ring.
-        if !direct_ring_write {
+        if !direct_ring_write && !self.tree8_verify_active {
             ops_mla::attn_mla_ring_commit_fp16(
                 &OnecatMlaRingCommitDesc {
                     kv_normed_fp16: self.d_kv_latent.as_ptr(),

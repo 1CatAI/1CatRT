@@ -13,15 +13,49 @@ use super::wire::{PpWireFrame, STEP_MODE_BASE_MASK, STEP_MODE_VERIFY_SPEC, VERIF
 /// owns 2 staging blocks per DCP shard for zero-broadcast local copy on 16-token boundary crossings).
 pub(super) const STAGING_BLOCKS_PER_SLOT: usize = 8;
 
-/// The draft block of sequence `seq` out of the `batch * block` drafts a reply carries, or `None`
-/// when the reply carries no full block per sequence.
+/// The draft block of sequence `seq` out of the `batch * block` drafts a reply carries, or
+/// out of a Tree-8 `[batch * 8]` reply (`[d0_a..d4_a, d0_b, d1_b, 0]` per seq).
 pub(super) fn draft_block_of(
     drafts: &[i32],
     batch: usize,
     block: usize,
     seq: usize,
 ) -> Option<&[i32]> {
-    (drafts.len() == batch * block).then(|| &drafts[seq * block..(seq + 1) * block])
+    if drafts.len() == batch * block && seq < batch {
+        Some(&drafts[seq * block..(seq + 1) * block])
+    } else if batch <= 2 && seq < batch && drafts.len() == batch * 8 && block <= 5 {
+        let off = seq * 8;
+        Some(&drafts[off..off + block])
+    } else {
+        None
+    }
+}
+
+/// Optional Tree-8 Branch-B `[d0_b, d1_b]` drafts for sequence `seq` in a `[batch * 8]` reply.
+#[inline]
+pub(super) fn tree8_branch_b_of(drafts: &[i32], batch: usize, seq: usize) -> Option<[i32; 2]> {
+    (batch <= 2 && seq < batch && drafts.len() == batch * 8)
+        .then(|| [drafts[seq * 8 + 5], drafts[seq * 8 + 6]])
+}
+
+/// Computes the winning verify node index (`0..=5` Branch A, `6..=7` Branch B) for commit.
+#[inline]
+pub(super) fn tree8_commit_idx(
+    mb_vk: usize,
+    verify_k_cap: usize,
+    in_fl_d0: Option<(i32, i32)>,
+    acc_slice: &[i32],
+) -> i32 {
+    if mb_vk > verify_k_cap
+        && let Some((d0_a, d0_b)) = in_fl_d0
+        && acc_slice.len() >= 2
+        && acc_slice[0] == d0_b
+        && acc_slice[0] != d0_a
+    {
+        (5 + (acc_slice.len() - 1)) as i32
+    } else {
+        (acc_slice.len().saturating_sub(1)) as i32
+    }
 }
 
 /// Per-regime EMA controller for Track B (`spec_dynamic == true`) acceptance-aware draft-width
@@ -249,6 +283,8 @@ pub(super) struct PrefetchedVerifyResult {
 pub(super) struct SpecSlotState {
     /// Next drafted block `[d1..d_block]` anchored at `(expected_anchor_pos, expected_anchor_tok)`.
     pub(super) pending_drafts: Option<(i32, i32, Vec<i32>)>,
+    pub(super) pending_tree8_branch_b: Option<[i32; 2]>,
+    pub(super) in_flight_tree8_d0: Option<(i32, i32)>,
     pub(super) pending_draft_origin: DraftOrigin,
     pub(super) in_flight_draft_origin: DraftOrigin,
     /// Live `(logical_blk, phys_staging_blk)` mappings holding speculative KV for logical blocks
@@ -263,6 +299,8 @@ pub(super) struct SpecSlotState {
 impl SpecSlotState {
     pub(super) fn clear(&mut self) {
         self.pending_drafts = None;
+        self.pending_tree8_branch_b = None;
+        self.in_flight_tree8_d0 = None;
         self.pending_draft_origin = DraftOrigin::DsparkOnly;
         self.in_flight_draft_origin = DraftOrigin::DsparkOnly;
         self.staged_blocks.clear();
@@ -390,5 +428,83 @@ impl SpecSlotState {
             needed += 1;
         }
         self.free_staging_blocks(cap) >= needed
+    }
+}
+
+pub(super) struct VerifySeqSpec<'a> {
+    pub(super) orig_i: usize,
+    pub(super) slot: i32,
+    pub(super) pos: i32,
+    pub(super) tok: i32,
+    pub(super) seed: u64,
+    pub(super) known_blocks: &'a [i32],
+}
+
+/// Resolves `(use_tree8, vk, draft_k)` for a PP verify micro-batch.
+pub(super) fn resolve_verify_tree8_shape(
+    spec: Option<&super::verify_policy::SpecRuntime>,
+    spec_slots: &[SpecSlotState],
+    spec_verify_k: usize,
+    verify_k: usize,
+    base: &super::wire::PpStepWire,
+    specs: &[VerifySeqSpec<'_>],
+) -> (bool, usize, usize) {
+    let vb = specs.len();
+    let (tree_k, tree_max_batch) = spec.map_or((None, 0), |s| {
+        (
+            s.profile().tree_verify_k(),
+            s.profile().tree_verify_max_batch(),
+        )
+    });
+    let allow_tree8 = !base.has_token_masks() && !base.requests_logprobs();
+    let all_have_branch_b = specs.iter().all(|sp| {
+        spec_slots[sp.slot as usize]
+            .pending_tree8_branch_b
+            .is_some()
+    });
+    let use_tree8 = allow_tree8
+        && all_have_branch_b
+        && tree_k == Some(verify_k)
+        && vb >= 1
+        && vb <= tree_max_batch;
+    if use_tree8 {
+        (true, verify_k, spec_verify_k.saturating_sub(1))
+    } else {
+        let vk = verify_k.clamp(1, spec_verify_k);
+        (false, vk, vk - 1)
+    }
+}
+
+/// Packs one sequence's verify tokens/positions (including Tree-8 Branch B) and returns seq_len.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pack_verify_seq_tokens(
+    use_tree8: bool,
+    st: &mut SpecSlotState,
+    tok: i32,
+    drafts: &[i32],
+    draft_k: usize,
+    pos: i32,
+    vk: usize,
+    spec_verify_k: usize,
+    token_ids: &mut Vec<i32>,
+    positions: &mut Vec<i32>,
+) -> i32 {
+    token_ids.push(tok);
+    positions.push(pos);
+    for (j, &draft) in drafts.iter().enumerate().take(draft_k) {
+        token_ids.push(draft);
+        positions.push(pos + (j as i32) + 1);
+    }
+    let branch_b = st.pending_tree8_branch_b.take();
+    if use_tree8 && let Some([d0_b, d1_b]) = branch_b {
+        token_ids.push(d0_b);
+        positions.push(pos + 1);
+        token_ids.push(d1_b);
+        positions.push(pos + 2);
+        st.in_flight_tree8_d0 = Some((drafts[0], d0_b));
+        pos + (spec_verify_k as i32)
+    } else {
+        st.in_flight_tree8_d0 = None;
+        pos + (vk as i32)
     }
 }

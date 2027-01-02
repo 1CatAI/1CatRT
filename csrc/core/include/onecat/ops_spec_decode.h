@@ -303,6 +303,16 @@ OnecatStatus onecat_spec_greedy_pack_draft_meta(
     int32_t verify_k, int32_t draft_block_size, int32_t max_draft_batch,
     int32_t dummy_state_slot, int32_t noise_token_id, OnecatStream stream);
 
+// Zero-CPU-sync greedy Tree-8 verify accept + winning-path ctx_commit metadata +
+// coalesced draft-metadata packer (1-CTA, lmem == 0, CUDA-Graph safe).
+OnecatStatus onecat_spec_tree8_greedy_pack_meta(
+    const int32_t* verify_tokens, const int32_t* input_tokens,
+    const int32_t* positions, const int32_t* state_slots,
+    int32_t* out_ctx_slots, int32_t* out_ctx_positions,
+    int32_t* out_draft_meta, int32_t actual_b, int32_t run_b,
+    int32_t draft_block_size, int32_t max_draft_batch,
+    int32_t dummy_state_slot, int32_t noise_token_id, OnecatStream stream);
+
 // ============================================================================
 // GPU-Fused Penalties, Bitmask, Sparse Top-K & Speculative Rejection Sampling
 // (Pure AOT SM70, zero libtorch, zero getenv(), lmem == 0, CUDA-Graph safe)

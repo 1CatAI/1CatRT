@@ -346,9 +346,16 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         // here, none is left waiting on a barrier that another rank never reaches.
         require_speculator(&mut runner)?;
         reset_graph_abort(graph_abort, tp_barrier);
-        let verify_shapes = require_speculator(&mut runner)?
+        let mut verify_shapes = require_speculator(&mut runner)?
             .spec_profile()
             .capture_shapes(config.spec_dynamic);
+        if config.spec_dynamic {
+            verify_shapes.extend(
+                require_speculator(&mut runner)?
+                    .spec_profile()
+                    .tree_capture_shapes(),
+            );
+        }
         for &(vb, vk) in &verify_shapes {
             if vb > require_speculator(&mut runner)?.verify_max_batch() {
                 continue;

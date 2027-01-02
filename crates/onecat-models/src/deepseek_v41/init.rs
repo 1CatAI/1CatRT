@@ -23,10 +23,9 @@ use super::c2_rounds::C2Rounds;
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::stage_impl::dspark_spec_profile;
 use super::types::{
-    DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
-    DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK,
-    DSV41_PREFIX_SNAPSHOT_SLOTS_MAX, DSV41_WIN_RING_LEN, dsv41_engram_channel,
-    resolve_dsv41_prefix_snapshot_slots,
+    DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSV41_CAND_TOPK_BLOCKS, DSV41_DCP_CHUNK_ROWS,
+    DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK, DSV41_PREFIX_SNAPSHOT_SLOTS_MAX,
+    DSV41_WIN_RING_LEN, dsv41_engram_channel, resolve_dsv41_prefix_snapshot_slots,
 };
 use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
 use super::{DeepseekV41Rank, EngramChannel};
@@ -279,7 +278,9 @@ impl DeepseekV41Rank {
             sess.alloc_buffer(0)?
         };
         let max_verify_tokens =
-            (max_batch * DSPARK_VERIFY_K).max(DSPARK_MAX_DRAFT_BATCH * DSPARK_BLOCK_SIZE);
+            (max_batch * super::DSPARK_TREE8_K).max(DSPARK_MAX_DRAFT_BATCH * DSPARK_BLOCK_SIZE);
+        let t8 =
+            super::tree8::alloc_tree8_buffers(sess, layers.len(), num_c2_states, true, stream)?;
         let mut c2_verify_hists = Vec::with_capacity(num_c2_states);
         let mut c2_slot_hists = Vec::with_capacity(num_c2_states);
         for _ in 0..num_c2_states {
@@ -720,6 +721,16 @@ impl DeepseekV41Rank {
             h_kv_copy_dst,
             spec_profile: dspark_spec_profile()?,
             verify_save_c2: false,
+            tree8_verify_active: false,
+            tree8_last_first_pos: [0; 2],
+            tree8_last_max_blocks: 0,
+            d_tree8_masks: t8.d_tree8_masks,
+            d_tree8_qstart_b: t8.d_tree8_qstart_b,
+            d_tree8_t2s_zero: t8.d_tree8_t2s_zero,
+            tree_kv_saves: t8.tree_kv_saves,
+            tree_c2_kv_saves: t8.tree_c2_kv_saves,
+            tree_c2_sc_saves: t8.tree_c2_sc_saves,
+            tree_comp1_saves: t8.tree_comp1_saves,
             dspark: None,
             d_hidden_fp32,
             d_pre_a,

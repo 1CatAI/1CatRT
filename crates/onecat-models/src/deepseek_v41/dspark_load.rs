@@ -774,6 +774,9 @@ impl DeepseekV41Rank {
                     break;
                 }
             }
+            self.capture_tree8_greedy_tail_graphs(
+                sess, tp_comm, tp_barrier, &captured, max_slots, max_tokens, stream,
+            )?;
         }
         Ok(captured)
     }

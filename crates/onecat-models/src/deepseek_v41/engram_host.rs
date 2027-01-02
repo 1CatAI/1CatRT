@@ -418,17 +418,33 @@ impl SharedEngramHost {
                     guard.verify_comp[su][..seq_n].copy_from_slice(&comp[..seq_n]);
                 }
 
+                let is_tree8_seq = seq_n == super::DSPARK_TREE8_K;
                 for i in 0..seq_n {
                     let mut blocked = false;
                     let mut prods = [0i64; 4];
+                    let mut cur_node = i as isize;
+                    let mut hist_back = 0isize;
                     for lag in 0..4usize {
-                        let at = (i as isize) - (lag as isize);
-                        let cur = if at >= 0 {
-                            comp[at as usize]
-                        } else if at >= -3 {
-                            hist[(at + 3) as usize]
+                        let cur = if !is_tree8_seq {
+                            let at = (i as isize) - (lag as isize);
+                            if at >= 0 {
+                                comp[at as usize]
+                            } else if at >= -3 {
+                                hist[(at + 3) as usize]
+                            } else {
+                                -1
+                            }
+                        } else if cur_node >= 0 {
+                            let v = comp[cur_node as usize];
+                            cur_node = super::TREE8_PARENT[cur_node as usize] as isize;
+                            v
                         } else {
-                            -1
+                            hist_back += 1;
+                            if hist_back <= 3 {
+                                hist[(3 - hist_back) as usize]
+                            } else {
+                                -1
+                            }
                         };
                         if cur == -1 {
                             blocked = true;
@@ -607,6 +623,46 @@ impl SharedEngramHost {
                 let at = (eff as isize) - 3 + (col as isize);
                 if at >= 0 {
                     guard.verify_comp[su][at as usize]
+                } else if at >= -3 {
+                    prev[(at + 3) as usize]
+                } else {
+                    -1
+                }
+            });
+            guard.histories[su] = new_hist;
+        }
+    }
+
+    pub(super) fn commit_verify_accept_tree8(
+        &self,
+        rank: usize,
+        state_slots: &[i32],
+        win_nodes: &[usize],
+    ) {
+        let Ok(mut guard) = self.cache.lock() else {
+            return;
+        };
+        if rank >= guard.rank_commit_seq.len() {
+            return;
+        }
+        let seq = guard.rank_commit_seq[rank];
+        guard.rank_commit_seq[rank] = seq + 1;
+        if seq < guard.commit_seq {
+            return;
+        }
+        guard.commit_seq = seq + 1;
+        for (&slot, &win_node) in state_slots.iter().zip(win_nodes.iter()) {
+            if slot < 0 || (slot as usize) >= guard.histories.len() {
+                continue;
+            }
+            let su = slot as usize;
+            let prev = guard.verify_prev_hist[su];
+            let path = super::tree8_path_nodes(win_node);
+            let plen = path.len();
+            let new_hist: [i64; 3] = std::array::from_fn(|col| {
+                let at = (plen as isize) - 3 + (col as isize);
+                if at >= 0 {
+                    guard.verify_comp[su][path[at as usize]]
                 } else if at >= -3 {
                     prev[(at + 3) as usize]
                 } else {

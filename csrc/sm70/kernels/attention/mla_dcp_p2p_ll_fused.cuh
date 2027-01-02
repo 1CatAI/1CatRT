@@ -713,7 +713,8 @@ struct alignas(16) MlaH8PreCompact {
   int32_t q_start;
   int32_t first_pos;
   int32_t slot;
-  int32_t pad[2];
+  int32_t lwin_hist;
+  uint32_t tree_mask;
   int32_t comp_rows[512];
 };
 
@@ -779,6 +780,8 @@ __global__ __launch_bounds__(512, 1) void mla_h8_4grp_sota_kernel(
   const int32_t q_start = __ldg(&pre->q_start);
   const int32_t first_pos = __ldg(&pre->first_pos);
   const int32_t slot = __ldg(&pre->slot);
+  const int32_t lwin_hist = __ldg(&pre->lwin_hist);
+  const uint32_t tree_mask = __ldg(&pre->tree_mask);
   const __half* const slot_ring =
       (slot >= 0) ? (win_ring_fp16 + static_cast<int64_t>(slot) * win_ring_len * D)
                   : nullptr;
@@ -805,13 +808,18 @@ __global__ __launch_bounds__(512, 1) void mla_h8_4grp_sota_kernel(
       if (j < cnt_cur) {
         const int32_t ki = kb_cur + j;
         if (ki < lwin) {
-          const int32_t wp =
-              win_start + ((ki & ~15) << 2) + (dcp_rank << 4) + (ki & 15);
-          const __half* src =
-              (kv_normed_fp16 != nullptr && wp >= first_pos)
-                  ? (kv_normed_fp16 +
-                     static_cast<int64_t>(q_start + (wp - first_pos)) * D + c)
-                  : (slot_ring + static_cast<int64_t>(wp % win_ring_len) * D + c);
+          const __half* src;
+          if (ki < lwin_hist) {
+            const int32_t wp =
+                win_start + ((ki & ~15) << 2) + (dcp_rank << 4) + (ki & 15);
+            src = (kv_normed_fp16 != nullptr && wp >= first_pos)
+                      ? (kv_normed_fp16 +
+                         static_cast<int64_t>(q_start + (wp - first_pos)) * D + c)
+                      : (slot_ring + static_cast<int64_t>(wp % win_ring_len) * D + c);
+          } else {
+            const int32_t a = mla_nth_set_bit16(tree_mask, ki - lwin_hist);
+            src = kv_normed_fp16 + static_cast<int64_t>(q_start + a) * D + c;
+          }
           dst[u] = __ldg(reinterpret_cast<const uint4*>(src));
         } else {
           const int32_t row = __ldg(pre->comp_rows + (ki - lwin));
@@ -1293,6 +1301,7 @@ __global__ __launch_bounds__(256, 4) void mla_precompact_256t_kernel(
     const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ positions,
     const int32_t* __restrict__ topk_indices,
+    const uint32_t* __restrict__ tree_ancestor_masks,
     MlaH8PreCompact* __restrict__ out_pre, int32_t num_tokens,
     int32_t token_offset, int32_t max_blocks_per_seq, int32_t block_size,
     int32_t ratio, int32_t window_size, int32_t topk, int32_t dcp_rank,
@@ -1371,19 +1380,38 @@ __global__ __launch_bounds__(256, 4) void mla_precompact_256t_kernel(
   if (r1 >= 0) dst->comp_rows[s_wcnt[8 + warp] + off1] = r1;
   if (tid == 0) {
     const int32_t win_start = (pos >= window_size) ? (pos - window_size + 1) : 0;
-    const int32_t win_cap =
-        min((seq >= 0 && pos >= 0 && slot >= 0) ? (pos - win_start + 1) : 0,
-            128);
-    const int32_t lwin = ((win_cap >> 6) << 4) +
-                         max(0, min(16, (win_cap & 63) - (dcp_rank << 4)));
     const int32_t q_start = (seq >= 0) ? __ldg(query_start_loc + seq) : 0;
-    dst->win_start = win_start;
-    dst->lwin = lwin;
+    const int32_t fpos = (seq >= 0 && kv_normed_fp16 != nullptr)
+                             ? __ldg(positions + q_start)
+                             : INT_MAX;
+    if (tree_ancestor_masks != nullptr) {
+      const int32_t hist_cap =
+          (seq >= 0 && pos >= 0 && slot >= 0 && fpos > win_start)
+              ? min(fpos - win_start, 128)
+              : 0;
+      const int32_t lwin_hist = ((hist_cap >> 6) << 4) +
+                                max(0, min(16, (hist_cap & 63) - (dcp_rank << 4)));
+      const uint32_t tmask = (dcp_rank == 0 && seq >= 0 && pos >= 0)
+                                 ? (__ldg(tree_ancestor_masks + tok) & 0xFFFFu)
+                                 : 0u;
+      dst->win_start = win_start;
+      dst->lwin = lwin_hist + __popc(tmask);
+      dst->lwin_hist = lwin_hist;
+      dst->tree_mask = tmask;
+    } else {
+      const int32_t win_cap =
+          min((seq >= 0 && pos >= 0 && slot >= 0) ? (pos - win_start + 1) : 0,
+              128);
+      const int32_t lwin = ((win_cap >> 6) << 4) +
+                           max(0, min(16, (win_cap & 63) - (dcp_rank << 4)));
+      dst->win_start = win_start;
+      dst->lwin = lwin;
+      dst->lwin_hist = lwin;
+      dst->tree_mask = 0u;
+    }
     dst->lcomp = s_total;
     dst->q_start = q_start;
-    dst->first_pos = (seq >= 0 && kv_normed_fp16 != nullptr)
-                         ? __ldg(positions + q_start)
-                         : INT_MAX;
+    dst->first_pos = fpos;
     dst->slot = slot;
   }
 }

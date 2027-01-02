@@ -122,14 +122,27 @@ impl StageReplyCollector {
                 let b = vtoks.len() / vk;
                 let mut accepted_counts = Vec::with_capacity(b);
                 let mut accepted_tokens = Vec::with_capacity(vtoks.len());
-                for s in 0..b {
-                    let base = s * vk;
-                    let mut acc = 1usize;
-                    while acc < vk && vtoks[base + acc - 1] == input_token_ids[base + acc] {
-                        acc += 1;
+                if vk == onecat_models::deepseek_v41::DSPARK_TREE8_K {
+                    for s in 0..b {
+                        let base = s * vk;
+                        let (acc, _win_node, matched) =
+                            onecat_models::deepseek_v41::tree8_match_path(
+                                &input_token_ids[base..base + vk],
+                                &vtoks[base..base + vk],
+                            );
+                        accepted_counts.push(acc as i32);
+                        accepted_tokens.extend_from_slice(&matched[..acc]);
                     }
-                    accepted_counts.push(acc as i32);
-                    accepted_tokens.extend_from_slice(&vtoks[base..base + acc]);
+                } else {
+                    for s in 0..b {
+                        let base = s * vk;
+                        let mut acc = 1usize;
+                        while acc < vk && vtoks[base + acc - 1] == input_token_ids[base + acc] {
+                            acc += 1;
+                        }
+                        accepted_counts.push(acc as i32);
+                        accepted_tokens.extend_from_slice(&vtoks[base..base + acc]);
+                    }
                 }
                 Ok(StageStepReply::VerifySpec {
                     accepted_counts,

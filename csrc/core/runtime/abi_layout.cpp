@@ -1251,7 +1251,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, comp_scales_fp32), ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, block_table),
     ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, token_to_seq), ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, query_start_loc),
     ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, state_slots), ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, positions),
-    ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, topk_indices), ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, out_local_fp16),
+    ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, topk_indices), ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, tree_ancestor_masks), ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, out_local_fp16),
     ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, lse_local_fp32), ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, workspace),
     ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, workspace_bytes), ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, peer_stride_bytes),
     ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, num_tokens), ONECAT_ABI_FIELD(OnecatMlaDcpInt8AttnDesc, token_offset),

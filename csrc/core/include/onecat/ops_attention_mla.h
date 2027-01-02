@@ -212,6 +212,7 @@ typedef struct OnecatMlaDcpInt8AttnDesc {
   const int32_t* state_slots;      // [num_seqs]
   const int32_t* positions;        // [total_step_tokens] (full step; chunk begins at token_offset)
   const int32_t* topk_indices;     // Optional [num_tokens, topk] global comp indices
+  const uint32_t* tree_ancestor_masks; // Optional [num_tokens] tree verify ancestor bitmask (bits 0..15)
   void* out_local_fp16;            // [dcp_size] slots @ peer_stride_bytes: [num_tokens, local_q_heads, 512]
   float* lse_local_fp32;           // [dcp_size] slots @ peer_stride_bytes: [num_tokens, local_q_heads]
   void* workspace;                 // Split-K scratch

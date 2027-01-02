@@ -591,6 +591,11 @@ impl DeepseekV41Rank {
             state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots).as_typed_ptr::<i32>(),
             positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
             topk_indices: ptr::null(),
+            tree_ancestor_masks: if self.tree8_verify_active {
+                DevicePtr::from_buf(&self.d_tree8_masks).as_typed_ptr::<u32>()
+            } else {
+                ptr::null()
+            },
             out_local_fp16: ptr::null_mut(),
             lse_local_fp32: ptr::null_mut(),
             workspace: ws_ptr.as_mut_ptr(),

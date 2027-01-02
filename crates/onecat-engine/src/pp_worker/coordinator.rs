@@ -462,11 +462,15 @@ impl PpCoordinator {
     }
 
     /// Verify query length of the next speculative round over the sequences `seq_ids` (1 without
-    /// speculation).
+    /// speculation). Uses Tree-8 for `seq_ids.len() <= tree_verify_max_batch` in dynamic PP.
     pub(super) fn resolve_verify_k(&self, seq_ids: &[u64]) -> usize {
-        self.spec
-            .as_ref()
-            .map_or(1, |spec| spec.verify_k_for(seq_ids))
+        self.spec.as_ref().map_or(1, |spec| {
+            if self.spec_dynamic && !self.uses_looped_pp {
+                spec.verify_k_or_tree_for(seq_ids)
+            } else {
+                spec.verify_k_for(seq_ids)
+            }
+        })
     }
 
     /// Folds a finished verify round of the sequence in `slot` into the width policy.
@@ -560,7 +564,12 @@ impl PpCoordinator {
         token: i32,
         raw: &[i32],
     ) {
-        let mut d = raw.to_vec();
+        let (branch_a, branch_b) = if raw.len() == 8 {
+            (&raw[..5], Some([raw[5], raw[6]]))
+        } else {
+            (raw, None)
+        };
+        let mut d = branch_a.to_vec();
         if last_pos >= 0 {
             self.suffix_drafter
                 .append_at(slot, (last_pos as usize) + 1, &[token]);
@@ -568,6 +577,7 @@ impl PpCoordinator {
         let origin = self.suffix_drafter.refine_draft_slice(slot, &mut d);
         let st = &mut self.spec_slots[slot as usize];
         st.pending_drafts = Some((last_pos + 1, token, d));
+        st.pending_tree8_branch_b = branch_b;
         st.pending_draft_origin = origin;
     }
 

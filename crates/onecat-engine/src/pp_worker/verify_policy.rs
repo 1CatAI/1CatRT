@@ -114,6 +114,19 @@ impl SpecRuntime {
             + 1
     }
 
+    /// Returns the tree verify length (`tree_k`) when `ids.len()` is within the profile's tree
+    /// verify range, otherwise falls back to the linear `verify_k_for(ids)`.
+    pub(super) fn verify_k_or_tree_for(&self, ids: &[u64]) -> usize {
+        let batch = ids.len();
+        if let Some(tree_k) = self.profile.tree_verify_k()
+            && batch >= 1
+            && batch <= self.profile.tree_verify_max_batch()
+        {
+            return tree_k;
+        }
+        self.verify_k_for(ids)
+    }
+
     /// Folds a finished verify round: `accepted_tokens` tokens were committed (the target token
     /// plus accepted drafts) out of a verify query of `verify_k`.
     pub(super) fn observe(&mut self, slot: i32, accepted_tokens: usize, verify_k: usize) {

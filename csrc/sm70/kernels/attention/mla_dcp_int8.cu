@@ -243,9 +243,11 @@ __device__ __forceinline__ void mla_dcp_load_kv_tile(
         if (ki < local_win_n) {
           const int32_t wp = s_win_pos[ki];
           const __half* src =
-              (kv_normed_fp16 != nullptr && wp >= first_pos)
-                  ? (kv_normed_fp16 + static_cast<int64_t>(q_start + (wp - first_pos)) * D + c)
-                  : (slot_ring + static_cast<int64_t>(wp % win_ring_len) * D + c);
+              (wp < 0)
+                  ? (kv_normed_fp16 + static_cast<int64_t>(q_start + (-wp - 1)) * D + c)
+                  : ((kv_normed_fp16 != nullptr && wp >= first_pos)
+                         ? (kv_normed_fp16 + static_cast<int64_t>(q_start + (wp - first_pos)) * D + c)
+                         : (slot_ring + static_cast<int64_t>(wp % win_ring_len) * D + c));
           v[u] = __ldg(reinterpret_cast<const uint4*>(src));
         } else {
           const int32_t row = s_comp_rows[ki - local_win_n];
@@ -277,7 +279,9 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
     const int32_t* __restrict__ query_start_loc,
     const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ positions,
-    const int32_t* __restrict__ topk_indices, void* __restrict__ out_local_fp16,
+    const int32_t* __restrict__ topk_indices,
+    const uint32_t* __restrict__ tree_ancestor_masks,
+    void* __restrict__ out_local_fp16,
     float* __restrict__ lse_local_fp32, __half* __restrict__ split_o_fp16,
     float* __restrict__ split_lse_fp32, MlaP2pPeers4 peers,
     int64_t peer_stride_bytes,
@@ -335,7 +339,8 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
                          dcp_shift, dcp_rank, virtual_dummy_block,
                          phys_dummy_block, comp_cache_i8, comp_scales_fp32,
                          block_table, topk_indices, s_win_pos, s_comp_rows,
-                         s_local_win_n, s_local_comp_n);
+                         s_local_win_n, s_local_comp_n, tree_ancestor_masks,
+                         first_pos);
   }
 
   // Stage Q[OUT_H, 512] for head-group `grp` (zero-padding rows OUT_H..15) and
@@ -1168,7 +1173,7 @@ OnecatStatus launch_mla_dcp_hmma_p2p_out(
             static_cast<const int8_t*>(desc->comp_cache_i8),
             desc->comp_scales_fp32, desc->block_table, desc->token_to_seq,
             desc->query_start_loc, desc->state_slots, desc->positions,
-            desc->topk_indices, nullptr, nullptr, split_o, split_lse,
+            desc->topk_indices, desc->tree_ancestor_masks, nullptr, nullptr, split_o, split_lse,
             empty_peers, desc->peer_stride_bytes, desc->num_tokens,
             desc->token_offset, desc->max_blocks_per_seq, desc->block_size,
             desc->ratio, desc->window_size, desc->win_ring_len, desc->topk, 4,
@@ -1195,7 +1200,7 @@ OnecatStatus launch_mla_dcp_hmma_p2p_out(
           static_cast<const int8_t*>(desc->comp_cache_i8),
           desc->comp_scales_fp32, desc->block_table, desc->token_to_seq,
           desc->query_start_loc, desc->state_slots, desc->positions,
-          desc->topk_indices, nullptr, nullptr, nullptr, nullptr, peers,
+          desc->topk_indices, desc->tree_ancestor_masks, nullptr, nullptr, nullptr, nullptr, peers,
           desc->peer_stride_bytes, desc->num_tokens, desc->token_offset,
           desc->max_blocks_per_seq, desc->block_size, desc->ratio,
           desc->window_size, desc->win_ring_len, desc->topk, 4, 3, 2,
@@ -1342,7 +1347,8 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
   if (!desc) { onecat::detail::set_last_error("onecat_attn_mla_dcp_int8: null desc"); return ONECAT_ERR_INVALID_ARG; }
   if (desc->num_tokens <= 0) return ONECAT_OK;
   const int32_t dcp_size = (desc->dcp_size > 0) ? desc->dcp_size : 1;
-  if (!desc->q_fp16 || !desc->win_ring_fp16 || !desc->token_to_seq ||
+  if ((desc->tree_ancestor_masks && !desc->kv_normed_fp16) ||
+      !desc->q_fp16 || !desc->win_ring_fp16 || !desc->token_to_seq ||
       !desc->query_start_loc || !desc->state_slots || !desc->positions ||
       !desc->out_local_fp16 || !desc->lse_local_fp32 ||
       (desc->local_q_heads != 16 && desc->local_q_heads != 8) ||
@@ -1393,8 +1399,8 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
           static_cast<const __half*>(desc->q_fp16), static_cast<const __half*>(desc->win_ring_fp16),
           static_cast<const __half*>(desc->kv_normed_fp16), static_cast<const int8_t*>(desc->comp_cache_i8),
           desc->comp_scales_fp32, desc->block_table, desc->token_to_seq, desc->query_start_loc,
-          desc->state_slots, desc->positions, desc->topk_indices, desc->out_local_fp16,
-          desc->lse_local_fp32, split_o, split_lse, empty_peers, desc->peer_stride_bytes,
+          desc->state_slots, desc->positions, desc->topk_indices, desc->tree_ancestor_masks,
+          desc->out_local_fp16, desc->lse_local_fp32, split_o, split_lse, empty_peers, desc->peer_stride_bytes,
           desc->num_tokens, desc->token_offset, desc->max_blocks_per_seq, desc->block_size,
           desc->ratio, desc->window_size, desc->win_ring_len, desc->topk, dcp_size, dcp_mask,
           dcp_shift, desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
@@ -1412,8 +1418,8 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
         static_cast<const __half*>(desc->q_fp16), static_cast<const __half*>(desc->win_ring_fp16),
         static_cast<const __half*>(desc->kv_normed_fp16), static_cast<const int8_t*>(desc->comp_cache_i8),
         desc->comp_scales_fp32, desc->block_table, desc->token_to_seq, desc->query_start_loc,
-        desc->state_slots, desc->positions, desc->topk_indices, desc->out_local_fp16,
-        desc->lse_local_fp32, nullptr, nullptr, empty_peers, desc->peer_stride_bytes,
+        desc->state_slots, desc->positions, desc->topk_indices, desc->tree_ancestor_masks,
+        desc->out_local_fp16, desc->lse_local_fp32, nullptr, nullptr, empty_peers, desc->peer_stride_bytes,
         desc->num_tokens, desc->token_offset, desc->max_blocks_per_seq, desc->block_size,
         desc->ratio, desc->window_size, desc->win_ring_len, desc->topk, dcp_size, dcp_mask,
         dcp_shift, desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
