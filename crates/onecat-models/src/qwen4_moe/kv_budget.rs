@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — Qwen4-MoE KV/GDN budgeting math (safe Rust).
 
-use onecat_plan::KvCodecKind;
+use onecat_plan::{HostKvPlan, KvCodecKind};
 
 use crate::blocks::gdn_pool::prefix_slots_with_ratio;
 use crate::blocks::{DcpAttentionState, verify_replay_dims_eligible};
@@ -109,6 +109,34 @@ pub(super) fn compute_qwen4_gdn_slots(
         usable
     };
     (usable, phys)
+}
+
+/// Returns the KV floor needed before allocating prefix snapshots. When active-sparse host
+/// tiering covers the full context, the GPU pool only needs the boot minimum; otherwise the
+/// full context floor applies.
+#[inline]
+pub(super) fn tier_covers_ctx(host_kv: &HostKvPlan, max_context: usize) -> bool {
+    host_kv.active_sparse_enabled() && host_kv.total_capacity_tokens >= max_context
+}
+
+pub(super) fn min_kv_floor_bytes(
+    tier_covers_ctx: bool,
+    max_context: usize,
+    block_size: usize,
+    total_per_block: usize,
+) -> usize {
+    if max_context == 0 || block_size == 0 {
+        return 0;
+    }
+    let full = max_context
+        .div_ceil(block_size)
+        .saturating_add(1)
+        .saturating_mul(total_per_block);
+    if tier_covers_ctx {
+        64usize.saturating_mul(total_per_block).min(full)
+    } else {
+        full
+    }
 }
 
 /// Computes deterministic per-rank Qwen4-MoE KV/GDN budget (fallback when live GPU query is
