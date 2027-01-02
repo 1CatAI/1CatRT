@@ -344,6 +344,8 @@ fn openai_thinking_token_budget_deserializes_aliases_and_resolves_controls() {
     // Per-model default: Qwen3.5 gets a ceiling (degenerate 24–29k reasoning loops, A/B
     // 1 ม.ค. 2027); other families keep thinking uncapped; explicit client budget wins.
     assert_eq!(crate::thinking_budget::model_default_thinking_budget(Some("Qwen3.5-35B-A3B-NVFP4")), Some(16384));
+    assert_eq!(crate::thinking_budget::model_default_thinking_budget(Some("Qwen3.6-35B-A3B-NVFP4")), Some(4096));
+    assert_eq!(crate::thinking_budget::model_default_thinking_budget(Some("qwen3.6-x")), Some(4096));
     assert_eq!(crate::thinking_budget::model_default_thinking_budget(Some("qwen4-35b-a3b-nvfp4")), None);
     assert_eq!(crate::thinking_budget::model_default_thinking_budget(None), None);
     assert_eq!(

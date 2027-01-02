@@ -346,6 +346,11 @@ pub fn model_default_thinking_budget(model: Option<&str>) -> Option<usize> {
     let m = model?.to_ascii_lowercase();
     if m.starts_with("qwen3.5") {
         Some(16384)
+    } else if m.starts_with("qwen3.6") {
+        // Qwen3.6 meta-check loops ("ตอบเลขสุดท้ายอย่างเดียว → …") exhaust max_tokens
+        // on multi-step arithmetic (cost_5y finish=length @8k/@12k). Measured on .44:
+        // budget 4096 → hardtest 8/8 ×2 (cost_5y passes at 2048/4096/6144; uncapped = length).
+        Some(4096)
     } else {
         None
     }
