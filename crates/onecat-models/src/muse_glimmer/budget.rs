@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! Live post-fixed-allocation KV + SWA ring + prefix-tail budgeter for Muse-Glimmer 1.5.
 //!
-//! Invoked AFTER weights, vision sidecar, `lm_head` (+ optional QPN), scratch, RoPE tables, and
+//! Invoked AFTER weights, any resident vision sidecar, `lm_head` (+ optional QPN), scratch, RoPE tables, and
 //! DFlash-2 Phase-1 (`init_without_kv`) are all allocated and synced on the GPU. Sizes active SWA
 //! rings, dynamic prefix state slots, and paged global KV directly from live `free_now` via
 //! `blocks::kv_budget::query_live_kv_budget` — eliminating `#2228`'s phantom QPN/DFlash2/graph
@@ -21,6 +21,14 @@ use crate::blocks::kv_budget::{
 };
 
 use super::draft_ring;
+
+fn vision_reserve(on_demand: bool, weights: usize, scratch: usize) -> usize {
+    if on_demand {
+        scratch.saturating_add(weights)
+    } else {
+        scratch
+    }
+}
 
 pub(super) struct MuseGlimmerLiveBudget {
     pub(super) total_kv_blocks: usize,
@@ -95,8 +103,14 @@ pub(super) fn resolve_live_kv_and_swa_budget(
     let step_io_est = (max_step_tokens * 8 + max_batch * (max_bt_est + 6) * 4 + 4 * 1024 * 1024)
         .next_multiple_of(1024 * 1024);
 
+    // The planner already counts the sidecar for the fallback. Live free memory
+    // reflects its weights only in eager mode, so reserve them once when deferred.
     let deferred = PostKvDeferredReserve {
-        vision_workspace_bytes: vision_scratch,
+        vision_workspace_bytes: vision_reserve(
+            plan.scheduler.vision_on_demand,
+            vision_weights,
+            vision_scratch,
+        ),
         graph_headroom_bytes: default_graph_headroom_bytes(plan.enable_cudagraph, df_steps),
         prefill_lane_bytes: 0,
         deferred_runtime_bytes: DEFAULT_DEFERRED_RUNTIME_BYTES,
@@ -199,6 +213,7 @@ pub(super) fn resolve_live_kv_and_swa_budget(
             target_free_mib = live.target_free_bytes >> 20,
             deferred_mib = live.deferred_bytes >> 20,
             vision_ws_mib = vision_scratch >> 20,
+            vision_reserve_mib = deferred.vision_workspace_bytes >> 20,
             prefix_slots = num_prefix_state_slots,
             prefix_fixed_mib = prefix_fixed_bytes >> 20,
             kv_avail_mib = kv_bytes >> 20,
@@ -237,4 +252,38 @@ fn target_live_min_kv_bytes(
         return c128k;
     }
     ctx_bytes(32_768).min(avail_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocks::kv_budget::compute_live_kv_budget;
+
+    #[test]
+    fn on_demand_and_resident_towers_leave_the_same_kv_budget() {
+        let mib = 1 << 20;
+        let (weights, scratch) = (1900 * mib, 647 * mib);
+        let budget = |on_demand, free| {
+            compute_live_kv_budget(
+                32 << 30,
+                0,
+                0.90,
+                free,
+                PostKvDeferredReserve {
+                    vision_workspace_bytes: vision_reserve(on_demand, weights, scratch),
+                    ..Default::default()
+                },
+                8 << 30,
+            )
+            .avail_bytes
+        };
+        assert_eq!(vision_reserve(true, weights, scratch), 2547 * mib);
+        assert_eq!(vision_reserve(false, weights, scratch), scratch);
+        assert_eq!(vision_reserve(true, 0, 0), 0);
+        assert_eq!(
+            budget(true, Some(16 << 30)),
+            budget(false, Some((16 << 30) - weights))
+        );
+        assert_eq!(budget(true, None), 8 << 30);
+    }
 }

@@ -288,10 +288,10 @@ impl MuseGlimmerRank {
         // Load vision + DFlash-2 Phase-1 before measuring live VRAM for KV.
         let (vision, vision_scratch, vision_weights) = match vision::MuseGlimmerVisionState::load(
             sess,
-            None,
             arena.pack_dir(),
             rank,
             tp,
+            plan.scheduler.vision_on_demand,
             stream,
         )? {
             Some((v, scratch_bytes, weight_bytes)) => (Some(v), scratch_bytes, weight_bytes),

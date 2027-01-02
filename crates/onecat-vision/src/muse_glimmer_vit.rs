@@ -122,8 +122,16 @@ impl MuseGlimmerVisionWorkspace {
 
     /// Bytes the workspace needs for a picture of `rows` patches (largest buffers only).
     pub fn bytes_for(tower: &MuseGlimmerVisionTower, rows: usize) -> usize {
-        let m = &tower.meta;
-        let (h, lh, li) = (m.hidden_size, tower.local_hidden, tower.local_inter);
+        Self::bytes_for_meta(&tower.meta, rows)
+    }
+
+    /// Size the same workspace from the packed metadata before uploading a tower.
+    pub fn bytes_for_meta(m: &MuseGlimmerVisionMeta, rows: usize) -> usize {
+        let (h, lh, li) = (
+            m.hidden_size,
+            m.hidden_size / m.tp_size,
+            m.intermediate_size / m.tp_size,
+        );
         let merged = rows / (m.merge_size * m.merge_size);
         let pd = 3 * m.patch_size * m.patch_size;
         let mc = merged.min(ADAPTER_CHUNK_ROWS);

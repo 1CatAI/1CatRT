@@ -119,6 +119,12 @@ impl SM70ExecutionPlan {
         scheduler: SchedulerPolicyConfig,
         backend: &BackendInfo,
     ) -> Result<Self> {
+        if scheduler.vision_on_demand && model_cfg.family != ModelFamily::MuseGlimmer {
+            bail!(
+                "--vision-on-demand requires MuseGlimmer, got {}",
+                model_cfg.family.as_str()
+            );
+        }
         scheduler.validate_for_stages(config.pp_size())?;
         // Preflight and startup must price the same optional weights and scratch.
         let mut configured;

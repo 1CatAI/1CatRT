@@ -183,6 +183,9 @@ pub struct SchedulerPolicyConfig {
     /// Cap private lane scratch while keeping the main prefill chunk unchanged.
     #[serde(default)]
     pub compact_prefill_lane: bool,
+    /// Defer Muse-Glimmer vision tower residency until an image cache miss.
+    #[serde(default)]
+    pub vision_on_demand: bool,
     /// Storage of the QSA page index across tensor-parallel ranks.
     #[serde(default)]
     pub qsa_index: QsaIndexMode,
@@ -259,6 +262,7 @@ impl Default for SchedulerPolicyConfig {
             prefix_state_vram_ratio: DEFAULT_PREFIX_STATE_VRAM_RATIO,
             pd_role: PdRole::Colocated,
             compact_prefill_lane: false,
+            vision_on_demand: false,
             qsa_index: QsaIndexMode::ReplicatedFp16,
             auto_l2_state_pool: true,
             prefill_lane: false,

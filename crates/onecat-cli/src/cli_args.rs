@@ -83,6 +83,9 @@ pub(crate) struct SchedulerCliArgs {
     /// Global Expert-Parallel shard count spanning lockstep ranks (`1` = disabled, `8` = EP8).
     #[arg(long, default_value_t = 1)]
     pub(crate) ep: usize,
+    /// Load Muse-Glimmer vision weights only on image cache misses. Reserves peak VRAM at startup.
+    #[arg(long)]
+    pub(crate) vision_on_demand: bool,
     /// L3 NVMe KV cache capacity in GiB (`0.0` disables L3 NVMe tiering).
     #[arg(long, default_value_t = 0.0)]
     pub(crate) l3_nvme_gb: f32,
@@ -122,6 +125,7 @@ impl SchedulerCliArgs {
             prefix_state_vram_ratio: self.prefix_state_vram_ratio,
             pd_role: PdRole::parse_str(&self.pd_role)?,
             compact_prefill_lane: self.compact_prefill_lane,
+            vision_on_demand: self.vision_on_demand,
             qsa_index: QsaIndexMode::parse_str(&self.qsa_index)?,
             auto_l2_state_pool,
             prefill_lane: (self.prefill_lane || self.compact_prefill_lane) && !self.no_prefill_lane,
