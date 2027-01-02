@@ -6,7 +6,8 @@
 use anyhow::{Result, bail};
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatKvCodec, OnecatStream, P2pLlHandle, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, KernelWorkspace, OnecatKvCodec, OnecatStream,
+    P2pLlHandle, Session,
 };
 
 use crate::blocks::{UnifiedLmHead, VocabParallelEmbed};
@@ -61,13 +62,14 @@ impl SharedDFlash2Engine {
         comm: Option<&'a Comm>,
         p2p_ll: Option<&'a P2pLlHandle>,
         d_block_table: &'a DeviceBuffer,
-        d_workspace: &DeviceBuffer,
+        workspace: impl Into<KernelWorkspace>,
         eff_b: usize,
         active_k: usize,
         max_kv_len: i32,
         max_blocks_per_seq: i32,
         stream: OnecatStream,
     ) -> DraftPass<'a> {
+        let workspace = workspace.into();
         let sh = &self.shared;
         let k1 = active_k + 1;
         let num_seqs = eff_b as i32;
@@ -97,8 +99,8 @@ impl SharedDFlash2Engine {
             sess,
             comm,
             d_block_table,
-            ws_ptr: DeviceMutPtr::from_buf(d_workspace),
-            ws_bytes: d_workspace.len(),
+            ws_ptr: workspace.ptr,
+            ws_bytes: workspace.bytes,
             num_seqs,
             num_tokens: (eff_b * k1) as i32,
             k1,
@@ -244,5 +246,50 @@ impl SharedDFlash2Engine {
             }
         }
         Ok(())
+    }
+
+    /// The drafts the head picks from given mask rows (`[steps, hidden]` FP16 bits) of one sequence
+    /// after `anchor`, without the layers before it.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_head_over(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        lm_head: &UnifiedLmHead,
+        d_block_table: &DeviceBuffer,
+        workspace: impl Into<KernelWorkspace>,
+        anchor: i32,
+        mask_hidden: &[u16],
+        stream: OnecatStream,
+    ) -> Result<Vec<i32>> {
+        let hidden = self.shared.hidden_size as usize;
+        let steps = mask_hidden.len() / hidden;
+        onecat_ops::mem::memcpy_h2d_slice_async(
+            DeviceMutPtr::from_buf_offset(&self.d_draft_hidden, hidden * 2),
+            mask_hidden,
+            stream,
+        )?;
+        self.d_df_meta_slab
+            .copy_from_host_slice(&[anchor], stream)?;
+        let pass = self.draft_pass(
+            sess,
+            comm,
+            None,
+            d_block_table,
+            workspace,
+            1,
+            steps,
+            0,
+            0,
+            stream,
+        );
+        let mask_rows = self.draft_mask_rows(&pass)?;
+        self.draft_head(&pass, lm_head, mask_rows)?;
+        let mut drafts = vec![0i32; steps];
+        self.d_draft_out_ids
+            .copy_to_host_slice(&mut drafts, stream)?;
+        onecat_ops::mem::stream_sync(stream)?;
+        Ok(drafts)
     }
 }

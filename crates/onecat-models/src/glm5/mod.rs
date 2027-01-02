@@ -11,6 +11,8 @@ use onecat_ops::{DeviceMutPtr, DeviceView, OnecatStream, Session};
 mod budget_on_card_tests;
 #[cfg(test)]
 mod budget_tp_tests;
+#[cfg(test)]
+mod drafter_scratch_tests;
 mod feed_forward;
 #[cfg(test)]
 mod feed_forward_tests;
@@ -68,11 +70,17 @@ mod moe_tests;
 mod runner;
 #[cfg(test)]
 mod runner_batch_tests;
+mod runner_draft;
+#[cfg(test)]
+mod runner_draft_tests;
 #[cfg(test)]
 mod runner_graph_tests;
 mod runner_model;
 #[cfg(test)]
 mod runner_plan_tests;
+mod runner_spec;
+#[cfg(test)]
+mod runner_spec_tests;
 mod runner_stage;
 #[cfg(test)]
 mod runner_tests;
@@ -85,13 +93,23 @@ mod single_stream_tests;
 #[cfg(test)]
 mod spec_rollback_tests;
 mod spec_state;
+#[cfg(test)]
+mod spec_tp_tests;
 mod stage;
 #[cfg(test)]
 mod stage_tests;
 #[cfg(test)]
 mod tap_tests;
 #[cfg(test)]
+mod test_child;
+#[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod verify_graph_tests;
+#[cfg(test)]
+mod verify_mixed_tests;
+#[cfg(test)]
+mod verify_rows_tests;
 #[cfg(test)]
 mod workspace_tests;
 
@@ -107,6 +125,7 @@ pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaS
 pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
 pub use runner::{Glm5Runner, Glm5RunnerConfig};
+pub use runner_spec::glm_spec_profile;
 pub use spec_state::{
     Glm5KdaReplay, KdaReplayLayer, KdaReplayPlan, KdaReplayRows, KdaReplayTracker,
 };
@@ -118,6 +137,17 @@ pub struct Glm5Exec<'a> {
     pub sess: &'a Session,
     pub workspace: &'a Glm5Workspace,
     pub stream: OnecatStream,
+}
+
+/// Most rows of a step whose FP16 and FP8 GEMMs and expert kernels take one route for every row count
+/// (the `row_invariant` field of their descriptors): a plain step of one request and its verify rounds lie
+/// within it, so a row has the same bytes in both (MTP=0 == MTP_K).
+const ROW_INVARIANT_MAX_ROWS: i32 = 8;
+
+/// Whether the GEMMs and expert kernels of a step of `rows` rows are row invariant. A longer prompt chunk keeps
+/// the batched kernels, which are far faster there.
+fn row_invariant(rows: i32) -> bool {
+    rows <= ROW_INVARIANT_MAX_ROWS
 }
 
 /// Block ids that mean "no DCP dummy block" to the KV kernels (GLM runs without DCP).

@@ -20,6 +20,7 @@ use onecat_plan::{
 };
 use onecat_weights::{LinearWeight, WeightArena};
 
+use super::row_invariant;
 use super::spec_state::{KdaReplayLayer, KdaReplayRows};
 use super::{Glm5Exec, Glm5Workspace};
 use crate::blocks::bind::{FP16, FP32, bind_fp16_linear, bind_linear, bind_tensor};
@@ -317,13 +318,14 @@ impl Glm5KdaLayer {
             spec.rms_eps,
             stream,
         )?;
-        self.o_proj.forward(
+        self.o_proj.forward_rows(
             sess,
             scratch.normed.as_ptr(),
             out.as_mut_ptr(),
             num_tokens,
             workspace.ptr().as_mut_ptr(),
             workspace.bytes(),
+            row_invariant(num_tokens),
             stream,
         )
     }
@@ -340,22 +342,24 @@ impl Glm5KdaLayer {
         stream: OnecatStream,
     ) -> Result<()> {
         let spec = &self.spec;
-        self.in_proj_qkv.forward(
+        self.in_proj_qkv.forward_rows(
             sess,
             x.as_ptr(),
             scratch.qkv.as_mut_ptr(),
             num_tokens,
             workspace.ptr().as_mut_ptr(),
             workspace.bytes(),
+            row_invariant(num_tokens),
             stream,
         )?;
-        self.in_proj_bfg_a.forward(
+        self.in_proj_bfg_a.forward_rows(
             sess,
             x.as_ptr(),
             scratch.bfg.as_mut_ptr(),
             num_tokens,
             workspace.ptr().as_mut_ptr(),
             workspace.bytes(),
+            row_invariant(num_tokens),
             stream,
         )?;
         // The two low-rank branches feed GEMMs, so they need contiguous rows.
@@ -377,13 +381,14 @@ impl Glm5KdaLayer {
                 stream,
             )?;
         }
-        self.f_b.forward(
+        self.f_b.forward_rows(
             sess,
             scratch.f_a.as_ptr(),
             scratch.g_raw.as_mut_ptr(),
             num_tokens,
             workspace.ptr().as_mut_ptr(),
             workspace.bytes(),
+            row_invariant(num_tokens),
             stream,
         )
     }
@@ -398,13 +403,14 @@ impl Glm5KdaLayer {
         workspace: &Glm5Workspace,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.g_b.forward(
+        self.g_b.forward_rows(
             sess,
             scratch.g_a.as_ptr(),
             scratch.gate.as_mut_ptr(),
             num_tokens,
             workspace.ptr().as_mut_ptr(),
             workspace.bytes(),
+            row_invariant(num_tokens),
             stream,
         )
     }

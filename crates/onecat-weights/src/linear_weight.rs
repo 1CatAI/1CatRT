@@ -16,6 +16,8 @@ use onecat_ops::{
 
 #[path = "linear_weight_int8.rs"]
 mod int8;
+#[path = "linear_weight_variants.rs"]
+mod variants;
 
 /// Polymorphic quantized/FP16/BF16 linear projection bound directly into the WeightArena.
 #[derive(Debug, Clone, Copy)]
@@ -465,31 +467,6 @@ impl LinearWeight {
             workspace,
             workspace_bytes,
             false,
-            stream,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub fn forward_bias(
-        &self,
-        sess: &Session,
-        input: *const c_void,
-        bias: *const c_void,
-        output: *mut c_void,
-        m: i32,
-        workspace: *mut c_void,
-        workspace_bytes: usize,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        self.forward_impl(
-            sess,
-            input,
-            bias,
-            output,
-            m,
-            workspace,
-            workspace_bytes,
             false,
             stream,
         )
@@ -527,6 +504,7 @@ impl LinearWeight {
                 workspace,
                 workspace_bytes,
                 true,
+                false,
                 stream,
             )?;
             return Ok(true);
@@ -579,6 +557,7 @@ impl LinearWeight {
         workspace: *mut c_void,
         workspace_bytes: usize,
         fuse_silu_mul: bool,
+        row_invariant: bool,
         stream: OnecatStream,
     ) -> Result<()> {
         match *self {
@@ -596,7 +575,7 @@ impl LinearWeight {
                     beta: 0.0,
                     out_fp32: false,
                     accumulate_fp32: true,
-                    row_invariant: false,
+                    row_invariant,
                 },
                 stream,
             )?,
@@ -670,7 +649,10 @@ impl LinearWeight {
                     block_n,
                     block_k,
                     layout,
-                    row_invariant: false,
+                    // The field serves FP8_QPN8 only; the MX32 kernels give one row the bytes
+                    // of the same row in a longer call without it.
+                    row_invariant: row_invariant
+                        && layout != OnecatQuantLayout::ONECAT_LAYOUT_FP8_MX32,
                 },
                 stream,
             )?,
