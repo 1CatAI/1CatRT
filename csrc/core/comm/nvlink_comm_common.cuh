@@ -94,8 +94,8 @@ inline constexpr int kAgLlBlocks = 32;
 inline constexpr int kAgLlThreads = 256;
 // Dedicated 4-slot NVLink P2P-LL ring for TP4/TP8-sharded dense GEMM & Router
 // Top-K (QKV P1, Router Top-K, DSpark5 main_proj, Compressor):
-// 4 slots x 16,384 uint4s (256 KiB/slot) = 1 MiB/GPU, zero escaping!
-inline constexpr size_t kShLlSlotU4 = 16384u;
+// 4 slots x 32,768 uint4s (512 KiB/slot) = 2 MiB/GPU, zero escaping!
+inline constexpr size_t kShLlSlotU4 = 32768u;
 inline constexpr size_t kShLlTotalBytes = 4u * kShLlSlotU4 * sizeof(uint4);
 // Histograms of the one-launch global top-k (kernels/attention/mla_indexer_topk_direct.cuh).
 // Peers write the buffer: [2 tags][2 phases][ranks][rows][64 packets]. The state stays on the

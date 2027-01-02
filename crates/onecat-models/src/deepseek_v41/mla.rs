@@ -49,8 +49,8 @@ impl DeepseekV41Rank {
                 && comm
                     .filter(|c| {
                         c.has_nvlink_p2p()
-                            && ((c.world_size() == 8 && (1..=8).contains(&num_tokens))
-                                || (c.world_size() == 4 && (1..=16).contains(&num_tokens)))
+                            && matches!(c.world_size(), 4 | 8)
+                            && (1..=16).contains(&num_tokens)
                     })
                     .is_some_and(|c| {
                         ops_linear::dense_fp16_compressor_tp8_m8(

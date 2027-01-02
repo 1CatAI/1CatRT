@@ -286,14 +286,10 @@ impl DeepseekV41Rank {
             && skip_output_ar
             && self.can_fuse_ll_ar_mhc(comm, num_tokens);
 
-        // Wave-10b/10d Balanced Fusion (`M <= 16` TP4 / `M <= 8` TP8): Shared_GU + Router +
-        // fused TopK/SwiGLU followed by MXFP4 W13 + W2 with inline FP8 shared_down.
+        // Wave-10b/10d Balanced Fusion (`M <= 24, S <= 144` on both TP4 I=576 and TP8 I=288):
+        // Shared_GU + Router + fused TopK/SwiGLU followed by MXFP4 W13 + W2 with inline shared_down.
         let sh_inter = self.shared_inter_local;
-        let max_fused_m = if self.tp_size == 4 {
-            if num_tokens * top_k <= 96 { 24 } else { 16 }
-        } else {
-            8
-        };
+        let max_fused_m = if num_tokens * top_k <= 144 { 24 } else { 16 };
         if can_planned_moe
             && num_tokens <= max_fused_m
             && sh_inter == self.moe_inter_local

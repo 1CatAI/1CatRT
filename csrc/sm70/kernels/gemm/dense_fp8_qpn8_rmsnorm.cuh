@@ -361,7 +361,7 @@ inline OnecatStatus launch_dense_linear_ex_rmsnorm_impl(
         "onecat_dense_linear_ex_rmsnorm: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (desc->m > 8 || (desc->k != 1280 && desc->k != 5120) ||
+  if (desc->m > 24 || (desc->k != 1280 && desc->k != 5120) ||
       desc->weight_dtype != ONECAT_DTYPE_FP8_E4M3 ||
       desc->layout != ONECAT_LAYOUT_FP8_QPN8 || desc->fuse_silu_mul ||
       desc->block_n <= 0 || (desc->block_n & 31) != 0 || desc->block_k <= 0 ||
@@ -419,36 +419,46 @@ inline OnecatStatus launch_dense_linear_ex_rmsnorm_impl(
                                       "onecat_dense_linear_ex_rmsnorm");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  if (desc->k == 5120) {
-    const unsigned gx16 = static_cast<unsigned>(w_acc >> 4);
-    if (desc->num_outs > 1) {
-      fp8_qpn8_rmsnorm_k5120_m8_sm70_kernel<true><<<gx16, 256, 0, cu_stream>>>(
-          static_cast<const half*>(desc->a_fp16),
-          static_cast<const half*>(norm_weight_fp16), mw, mo, w_acc, desc->m,
-          norm_eps);
-    } else {
-      fp8_qpn8_rmsnorm_k5120_m8_sm70_kernel<false><<<gx16, 256, 0, cu_stream>>>(
-          static_cast<const half*>(desc->a_fp16),
-          static_cast<const half*>(norm_weight_fp16), mw, mo, w_acc, desc->m,
-          norm_eps);
+  const auto* a_base = static_cast<const half*>(desc->a_fp16);
+  const auto* nw_h = static_cast<const half*>(norm_weight_fp16);
+  for (int32_t m0 = 0; m0 < desc->m; m0 += 8) {
+    const int32_t mc = (desc->m - m0 > 8) ? 8 : (desc->m - m0);
+    MultiOutPod mo_cur = mo;
+    for (int i = 0; i < mo.num_outs; ++i) {
+      mo_cur.outs[i] = mo.outs[i] + static_cast<size_t>(m0) * mo.out_n[i];
     }
-    return onecat::detail::check_cuda(cudaGetLastError(),
-                                      "onecat_dense_linear_ex_rmsnorm(k5120)");
+    const half* const a_cur = a_base + static_cast<size_t>(m0) * desc->k;
+    if (desc->k == 5120) {
+      const unsigned gx16 = static_cast<unsigned>(w_acc >> 4);
+      if (desc->num_outs > 1) {
+        fp8_qpn8_rmsnorm_k5120_m8_sm70_kernel<true>
+            <<<gx16, 256, 0, cu_stream>>>(a_cur, nw_h, mw, mo_cur, w_acc, mc,
+                                          norm_eps);
+      } else {
+        fp8_qpn8_rmsnorm_k5120_m8_sm70_kernel<false>
+            <<<gx16, 256, 0, cu_stream>>>(a_cur, nw_h, mw, mo_cur, w_acc, mc,
+                                          norm_eps);
+      }
+      OnecatStatus st = onecat::detail::check_cuda(
+          cudaGetLastError(), "onecat_dense_linear_ex_rmsnorm(k5120)");
+      if (st != ONECAT_OK) return st;
+    } else {
+      const unsigned gx = static_cast<unsigned>(w_acc >> 5);
+      if (desc->num_outs > 1) {
+        fp8_qpn8_rmsnorm_k1280_m8_sm70_kernel<true>
+            <<<gx, 256, 0, cu_stream>>>(a_cur, nw_h, mw, mo_cur, w_acc, mc,
+                                        norm_eps);
+      } else {
+        fp8_qpn8_rmsnorm_k1280_m8_sm70_kernel<false>
+            <<<gx, 256, 0, cu_stream>>>(a_cur, nw_h, mw, mo_cur, w_acc, mc,
+                                        norm_eps);
+      }
+      OnecatStatus st = onecat::detail::check_cuda(
+          cudaGetLastError(), "onecat_dense_linear_ex_rmsnorm");
+      if (st != ONECAT_OK) return st;
+    }
   }
-  const unsigned gx = static_cast<unsigned>(w_acc >> 5);
-  if (desc->num_outs > 1) {
-    fp8_qpn8_rmsnorm_k1280_m8_sm70_kernel<true><<<gx, 256, 0, cu_stream>>>(
-        static_cast<const half*>(desc->a_fp16),
-        static_cast<const half*>(norm_weight_fp16), mw, mo, w_acc, desc->m,
-        norm_eps);
-  } else {
-    fp8_qpn8_rmsnorm_k1280_m8_sm70_kernel<false><<<gx, 256, 0, cu_stream>>>(
-        static_cast<const half*>(desc->a_fp16),
-        static_cast<const half*>(norm_weight_fp16), mw, mo, w_acc, desc->m,
-        norm_eps);
-  }
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_dense_linear_ex_rmsnorm");
+  return ONECAT_OK;
 }
 
 }  // namespace onecat::sm70::dense_detail

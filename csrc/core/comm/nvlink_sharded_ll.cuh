@@ -123,9 +123,10 @@ __device__ __forceinline__ uint2 sh_ll_poll_u2(const uint4* ptr, uint32_t tag) {
 }
 
 // Performs 1-thread-per-uint2 2-hop dual-island AllGather of `n_u2` uint2s
-// (8B each, `n_u2 <= 64`) inside a dedicated tile region of size `64 + 3*128 = 448`
-// uint4s starting at `tile_off`, invoking `write_fn(src_rank, val_u2)` for all 8 ranks.
-template <typename WriteFn>
+// (8B each, `n_u2 <= MAX_U2`) inside a dedicated tile region of size
+// `7 * MAX_U2` uint4s starting at `tile_off`, invoking `write_fn(src_rank, val_u2)`
+// for all 8 ranks.
+template <size_t MAX_U2 = 64u, typename WriteFn>
 __device__ __forceinline__ void sh_ll_ag8_u2_tile(
     const ShLlPeers& peers, size_t tile_off, int tid, int n_u2, uint2 own_u2,
     uint32_t tag, WriteFn write_fn) {
@@ -133,6 +134,7 @@ __device__ __forceinline__ void sh_ll_ag8_u2_tile(
   const int32_t br_rk = peers.rank ^ 4;
   const int32_t isl = peers.island;
   const int32_t opp_isl = isl ^ 4;
+  constexpr size_t kPairU4 = 2u * MAX_U2;
 
   // Store own slice locally & send Hop-1 bridge packet (`self -> self ^ 4`).
   write_fn(peers.rank, own_u2);
@@ -145,27 +147,30 @@ __device__ __forceinline__ void sh_ll_ag8_u2_tile(
   const uint4 pkt_br = sh_ll_pack_u2(br_u2, tag);
 
   // Hop-2: Push `(own, br)` pair to all 3 intra-island peers in disjoint slots.
-  const size_t s0 = tile_off + 64u + static_cast<size_t>(peers.p0_slot) * 128u;
-  const size_t s1 = tile_off + 64u + static_cast<size_t>(peers.p1_slot) * 128u;
-  const size_t s2 = tile_off + 64u + static_cast<size_t>(peers.p2_slot) * 128u;
+  const size_t s0 =
+      tile_off + MAX_U2 + static_cast<size_t>(peers.p0_slot) * kPairU4;
+  const size_t s1 =
+      tile_off + MAX_U2 + static_cast<size_t>(peers.p1_slot) * kPairU4;
+  const size_t s2 =
+      tile_off + MAX_U2 + static_cast<size_t>(peers.p2_slot) * kPairU4;
   sh_ll_st_vol_u4(peers.buf_p0 + s0 + tid, pkt_own);
-  sh_ll_st_vol_u4(peers.buf_p0 + s0 + 64u + tid, pkt_br);
+  sh_ll_st_vol_u4(peers.buf_p0 + s0 + MAX_U2 + tid, pkt_br);
   sh_ll_st_vol_u4(peers.buf_p1 + s1 + tid, pkt_own);
-  sh_ll_st_vol_u4(peers.buf_p1 + s1 + 64u + tid, pkt_br);
+  sh_ll_st_vol_u4(peers.buf_p1 + s1 + MAX_U2 + tid, pkt_br);
   sh_ll_st_vol_u4(peers.buf_p2 + s2 + tid, pkt_own);
-  sh_ll_st_vol_u4(peers.buf_p2 + s2 + 64u + tid, pkt_br);
+  sh_ll_st_vol_u4(peers.buf_p2 + s2 + MAX_U2 + tid, pkt_br);
 
   // Receive all 3 intra-island peers' `(same_island, opp_island)` pairs.
-  const uint4* const my_h2 = peers.buf_self + tile_off + 64u;
-  write_fn(isl | peers.p0_loc, sh_ll_poll_u2(my_h2 + 0u * 128u + tid, tag));
+  const uint4* const my_h2 = peers.buf_self + tile_off + MAX_U2;
+  write_fn(isl | peers.p0_loc, sh_ll_poll_u2(my_h2 + 0u * kPairU4 + tid, tag));
   write_fn(opp_isl | peers.p0_loc,
-           sh_ll_poll_u2(my_h2 + 0u * 128u + 64u + tid, tag));
-  write_fn(isl | peers.p1_loc, sh_ll_poll_u2(my_h2 + 1u * 128u + tid, tag));
+           sh_ll_poll_u2(my_h2 + 0u * kPairU4 + MAX_U2 + tid, tag));
+  write_fn(isl | peers.p1_loc, sh_ll_poll_u2(my_h2 + 1u * kPairU4 + tid, tag));
   write_fn(opp_isl | peers.p1_loc,
-           sh_ll_poll_u2(my_h2 + 1u * 128u + 64u + tid, tag));
-  write_fn(isl | peers.p2_loc, sh_ll_poll_u2(my_h2 + 2u * 128u + tid, tag));
+           sh_ll_poll_u2(my_h2 + 1u * kPairU4 + MAX_U2 + tid, tag));
+  write_fn(isl | peers.p2_loc, sh_ll_poll_u2(my_h2 + 2u * kPairU4 + tid, tag));
   write_fn(opp_isl | peers.p2_loc,
-           sh_ll_poll_u2(my_h2 + 2u * 128u + 64u + tid, tag));
+           sh_ll_poll_u2(my_h2 + 2u * kPairU4 + MAX_U2 + tid, tag));
 }
 
 // Performs 1-thread-per-uint2 1-hop full-mesh 4-GPU AllGather of `n_u2` uint2s
