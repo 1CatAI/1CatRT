@@ -254,8 +254,17 @@ mod tests {
         assert_eq!(b_int8, exp(KvCodecKind::Int8PerTokenHead));
         assert_eq!(b_fp8, exp(KvCodecKind::Fp8E4m3));
         assert_eq!(b_tq4, exp(KvCodecKind::Tq4Nc));
-        assert_eq!(b_tq4, b_int8, "Tq4Nc draft KV must resolve to Int8PerTokenHead");
-        assert!(b_int8 < b_fp16, "INT8 must not silently inflate to FP16 ({b_int8} vs {b_fp16})");
-        assert!(b_fp8 < b_fp16, "FP8 must not silently inflate to FP16 ({b_fp8} vs {b_fp16})");
+        assert_eq!(
+            b_tq4, b_int8,
+            "Tq4Nc draft KV must resolve to Int8PerTokenHead"
+        );
+        assert!(
+            b_int8 < b_fp16,
+            "INT8 must not silently inflate to FP16 ({b_int8} vs {b_fp16})"
+        );
+        assert!(
+            b_fp8 < b_fp16,
+            "FP8 must not silently inflate to FP16 ({b_fp8} vs {b_fp16})"
+        );
     }
 }

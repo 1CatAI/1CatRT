@@ -99,15 +99,51 @@ mod tests {
     #[test]
     fn qsa_union_sparse_decode_enforces_bss_and_batch_guards() {
         use OnecatKvCodec::*;
-        for codec in [ONECAT_KV_FP16, ONECAT_KV_INT8_PER_TOKEN_HEAD, ONECAT_KV_FP8_E4M3] {
-            assert!(qsa_union_sparse_decode_ok(true, 1, 8, 8, 256, 16, codec, 8, 1, 192));
-            assert!(qsa_union_sparse_decode_ok(true, 64, 64, 1, 256, 16, codec, 8, 1, 64));
-            assert!(!qsa_union_sparse_decode_ok(false, 1, 8, 8, 256, 16, codec, 8, 1, 64));
-            assert!(!qsa_union_sparse_decode_ok(true, 65, 65, 1, 256, 16, codec, 8, 1, 64));
-            assert!(!qsa_union_sparse_decode_ok(true, 1, 8, 8, 256, 16, codec, 8, 1, 193));
+        for codec in [
+            ONECAT_KV_FP16,
+            ONECAT_KV_INT8_PER_TOKEN_HEAD,
+            ONECAT_KV_FP8_E4M3,
+        ] {
+            assert!(qsa_union_sparse_decode_ok(
+                true, 1, 8, 8, 256, 16, codec, 8, 1, 192
+            ));
+            assert!(qsa_union_sparse_decode_ok(
+                true, 64, 64, 1, 256, 16, codec, 8, 1, 64
+            ));
+            assert!(!qsa_union_sparse_decode_ok(
+                false, 1, 8, 8, 256, 16, codec, 8, 1, 64
+            ));
+            assert!(!qsa_union_sparse_decode_ok(
+                true, 65, 65, 1, 256, 16, codec, 8, 1, 64
+            ));
+            assert!(!qsa_union_sparse_decode_ok(
+                true, 1, 8, 8, 256, 16, codec, 8, 1, 193
+            ));
         }
-        assert!(!qsa_union_sparse_decode_ok(true, 1, 8, 8, 256, 16, ONECAT_KV_TQ4_NC, 8, 1, 64));
-        assert!(!qsa_union_sparse_decode_ok(true, 1, 8, 8, 256, 16, ONECAT_KV_K8V4, 8, 1, 64));
+        assert!(!qsa_union_sparse_decode_ok(
+            true,
+            1,
+            8,
+            8,
+            256,
+            16,
+            ONECAT_KV_TQ4_NC,
+            8,
+            1,
+            64
+        ));
+        assert!(!qsa_union_sparse_decode_ok(
+            true,
+            1,
+            8,
+            8,
+            256,
+            16,
+            ONECAT_KV_K8V4,
+            8,
+            1,
+            64
+        ));
     }
 
     #[test]
