@@ -30,6 +30,8 @@ pub use vision_bridge_cache::{
     VisionEmbedCache,
 };
 
+#[path = "vision_bridge_lent.rs"]
+mod lent;
 #[path = "vision_bridge_staged.rs"]
 mod staged;
 use staged::{IDLE_VISION_BYTES, should_retire_scratch};
@@ -100,6 +102,10 @@ fn resolve_cache_key(vi: &VisionStepInput, cfg: &VisionTowerConfig) -> VisionCac
 pub struct VisionBridge {
     tower: Option<VisionTower>,
     workspace: Option<VisionWorkspace>,
+    /// Buffers in memory that the KV pool lends, for the steps that `takes_lent` names.
+    lent: Option<VisionWorkspace>,
+    /// The prepared step works in `lent`.
+    in_lent: bool,
     inkling2: Option<Inkling2BridgeState>,
     embed_cache: VisionEmbedCache,
     expected_text_hidden: i32,
@@ -139,6 +145,8 @@ impl VisionBridge {
         Ok(Self {
             tower,
             workspace,
+            lent: None,
+            in_lent: false,
             inkling2,
             embed_cache: VisionEmbedCache::default(),
             expected_text_hidden,
@@ -169,13 +177,6 @@ impl VisionBridge {
     #[inline]
     pub fn has_vision(&self) -> bool {
         self.tower.is_some() || self.inkling2.is_some()
-    }
-
-    #[inline]
-    pub fn workspace_retained_bytes(&self) -> usize {
-        self.workspace
-            .as_ref()
-            .map_or(0, VisionWorkspace::retained_bytes)
     }
 
     #[inline]
@@ -259,7 +260,13 @@ impl VisionBridge {
             self.pending_vision_tokens = n;
             return Ok(n);
         }
-        let (Some(vt), Some(ws)) = (self.tower.as_ref(), self.workspace.as_mut()) else {
+        self.in_lent = self.takes_lent(is_pure_decode, vision_inputs);
+        let ws = if self.in_lent {
+            self.lent.as_mut()
+        } else {
+            self.workspace.as_mut()
+        };
+        let (Some(vt), Some(ws)) = (self.tower.as_ref(), ws) else {
             bail!(
                 "received {} multimodal item(s) in prefill, but loaded .1cw pack has no VisionTower weights",
                 vision_inputs.len()
@@ -567,7 +574,12 @@ impl VisionBridge {
                     stream,
                 );
             }
-            if let Some(ref ws) = self.workspace {
+            let ws = if self.in_lent {
+                &self.lent
+            } else {
+                &self.workspace
+            };
+            if let Some(ws) = ws {
                 ops_vision::scatter_embed_fp16(
                     ws.step_embeds_ptr(),
                     ws.vision_positions_ptr(),

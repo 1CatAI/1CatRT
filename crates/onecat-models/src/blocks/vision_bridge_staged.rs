@@ -65,7 +65,13 @@ impl VisionBridge {
         stream: OnecatStream,
     ) -> Result<()> {
         self.clear_pending();
-        let (Some(vt), Some(ws)) = (self.tower.as_ref(), self.workspace.as_mut()) else {
+        self.in_lent = self.takes_lent(is_pure_decode, vision_inputs);
+        let ws = if self.in_lent {
+            self.lent.as_mut()
+        } else {
+            self.workspace.as_mut()
+        };
+        let (Some(vt), Some(ws)) = (self.tower.as_ref(), ws) else {
             self.prepare_prefill(sess, is_pure_decode, vision_inputs, stream)?;
             return Ok(());
         };
