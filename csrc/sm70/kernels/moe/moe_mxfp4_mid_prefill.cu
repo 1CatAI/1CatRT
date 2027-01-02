@@ -779,11 +779,14 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
   const int ngroups_max = std::min(S, E);
   OnecatStatus st = ONECAT_OK;
   const auto finish_ar = [&]() -> OnecatStatus {
-    return (comm != nullptr)
-               ? onecat_comm_all_reduce(comm, out_f32, out_f32,
-                                        static_cast<size_t>(M) * H,
-                                        ONECAT_DTYPE_FP32, stream)
-               : ONECAT_OK;
+    if (comm == nullptr) return ONECAT_OK;
+    const size_t elems = static_cast<size_t>(M) * H;
+    if (M > 96 && (elems & 63u) == 0u) {
+      return onecat_comm_all_reduce_fp32_s16(comm, out_f32, out_f32, elems,
+                                            stream);
+    }
+    return onecat_comm_all_reduce(comm, out_f32, out_f32, elems,
+                                  ONECAT_DTYPE_FP32, stream);
   };
 
   // Fast 3-launch decode & mid-batch verify path (M <= 64, S <= 384):

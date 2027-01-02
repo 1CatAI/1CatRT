@@ -130,7 +130,7 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_zb_proj80_h5120_kernel(
   const int ib0 = island << 2;
   const int br = self ^ 4;
   const int owner_local =
-      (WORLD_SIZE == 8) ? bridge8_owner_local(h_split) : 0;
+      (WORLD_SIZE == 8) ? bridge8_owner_local(tbl, h_split) : 0;
   const int owner_rank = ib0 | owner_local;
   const bool is_owner = (local == owner_local);
 
@@ -773,7 +773,7 @@ void v41_ll_ar_mhc_expand_only_h5120_kernel(
   const int ib0 = island << 2;
   const int br = self ^ 4;
   const int owner_local =
-      (WORLD_SIZE == 8) ? bridge8_owner_local(h_split) : 0;
+      (WORLD_SIZE == 8) ? bridge8_owner_local(tbl, h_split) : 0;
   const int owner_rank = ib0 | owner_local;
   const bool is_owner = (local == owner_local);
   const int p1 = (WORLD_SIZE == 2) ? (self ^ 1)

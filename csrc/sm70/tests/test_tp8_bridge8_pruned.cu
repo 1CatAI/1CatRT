@@ -1147,6 +1147,141 @@ bool test_tp8_dual_island_and_i288_suite(int32_t dev_count) {
       }
     }
 
+    // 6c-1b: Large multi-chunk 2:2:1:1 FP32 AllReduce (exact vs block-64 S16) +
+    // 4-bridge 2:2:1:1 striped Broadcast (multi-chunk tail sizes x 4 roots, bit-exact).
+    {
+      const size_t cnt = 4096u * 5120u;  // 80 MiB FP32 (7 chunks exact, 4 chunks S16)
+      void *din[W8] = {}, *dout_ex[W8] = {}, *dout_s16[W8] = {};
+      std::vector<double> ref(cnt, 0.0);
+      for (int r = 0; r < W8; ++r) {
+        CHECK_OK(onecat_vram_alloc(sess8[r], cnt * sizeof(float), &din[r]));
+        CHECK_OK(onecat_vram_alloc(sess8[r], cnt * sizeof(float), &dout_ex[r]));
+        CHECK_OK(onecat_vram_alloc(sess8[r], cnt * sizeof(float), &dout_s16[r]));
+        std::vector<float> hv(cnt);
+        for (size_t i = 0; i < cnt; ++i) {
+          hv[i] = 0.25f * std::sin(static_cast<float>(i % 701) * 0.017f + r * 0.6f);
+          ref[i] += hv[i];
+        }
+        CHECK_OK(copy_h2d(din[r], hv, st8[r]));
+        CHECK_OK(onecat_stream_sync(st8[r]));
+      }
+      CHECK_COND(run8([&](int r) {
+        return onecat_comm_all_reduce(comm8[r], din[r], dout_ex[r], cnt,
+                                      ONECAT_DTYPE_FP32, st8[r]) == ONECAT_OK &&
+               onecat_comm_all_reduce_fp32_s16(comm8[r], din[r], dout_s16[r],
+                                               cnt, st8[r]) == ONECAT_OK &&
+               onecat_stream_sync(st8[r]) == ONECAT_OK;
+      }), "8-GPU bridge large FP32 exact & S16 AllReduce succeeded");
+      double err_ex = 0.0, err_s16 = 0.0;
+      for (int r = 0; r < W8; ++r) {
+        std::vector<float> h_ex(cnt), h_s16(cnt);
+        CHECK_OK(copy_d2h(h_ex, dout_ex[r], st8[r]));
+        CHECK_OK(copy_d2h(h_s16, dout_s16[r], st8[r]));
+        for (size_t i = 0; i < cnt; ++i) {
+          err_ex = std::max(err_ex, std::abs(h_ex[i] - ref[i]));
+          err_s16 = std::max(err_s16, std::abs(h_s16[i] - ref[i]));
+        }
+      }
+      CHECK_COND(err_ex <= 1e-5, "8-GPU bridge large exact FP32 AllReduce parity");
+      CHECK_COND(err_s16 <= 3e-3, "8-GPU bridge large S16 FP32 AllReduce parity");
+      OnecatEvent ev0 = nullptr, ev1 = nullptr, ev1b = nullptr, ev2 = nullptr;
+      CHECK_OK(onecat_event_create(sess8[0], true, &ev0));
+      CHECK_OK(onecat_event_create(sess8[0], true, &ev1));
+      CHECK_OK(onecat_event_create(sess8[0], true, &ev1b));
+      CHECK_OK(onecat_event_create(sess8[0], true, &ev2));
+      constexpr int kWarm = 5, kIt = 20;
+      CHECK_COND(run8([&](int r) {
+        for (int it = 0; it < kWarm; ++it) {
+          if (onecat_comm_all_reduce(comm8[r], din[r], dout_ex[r], cnt, ONECAT_DTYPE_FP32, st8[r]) != ONECAT_OK) return false;
+        }
+        if (r == 0 && onecat_event_record(ev0, st8[0]) != ONECAT_OK) return false;
+        for (int it = 0; it < kIt; ++it) {
+          if (onecat_comm_all_reduce(comm8[r], din[r], dout_ex[r], cnt, ONECAT_DTYPE_FP32, st8[r]) != ONECAT_OK) return false;
+        }
+        if (r == 0 && onecat_event_record(ev1, st8[0]) != ONECAT_OK) return false;
+        for (int it = 0; it < kWarm; ++it) {
+          if (onecat_comm_all_reduce_fp32_s16(comm8[r], din[r], dout_s16[r], cnt, st8[r]) != ONECAT_OK) return false;
+        }
+        if (r == 0 && onecat_event_record(ev1b, st8[0]) != ONECAT_OK) return false;
+        for (int it = 0; it < kIt; ++it) {
+          if (onecat_comm_all_reduce_fp32_s16(comm8[r], din[r], dout_s16[r], cnt, st8[r]) != ONECAT_OK) return false;
+        }
+        if (r == 0 && onecat_event_record(ev2, st8[0]) != ONECAT_OK) return false;
+        return onecat_stream_sync(st8[r]) == ONECAT_OK;
+      }), "8-GPU bridge large FP32 AR bench succeeded");
+      float us_ex = 0.0f, us_s16 = 0.0f;
+      CHECK_OK(onecat_event_elapsed_us(ev0, ev1, &us_ex));
+      CHECK_OK(onecat_event_elapsed_us(ev1b, ev2, &us_s16));
+      onecat_event_destroy(ev0);
+      onecat_event_destroy(ev1);
+      onecat_event_destroy(ev1b);
+      onecat_event_destroy(ev2);
+      std::printf("[PERF] bridge8_all_reduce 80MiB exact=%.1f us (err=%.2e) vs s16=%.1f us (err=%.2e)\n",
+                  us_ex / kIt, err_ex, us_s16 / kIt, err_s16);
+      for (int r = 0; r < W8; ++r) {
+        onecat_vram_free(sess8[r], din[r]);
+        onecat_vram_free(sess8[r], dout_ex[r]);
+        onecat_vram_free(sess8[r], dout_s16[r]);
+      }
+
+      // 4-bridge 2:2:1:1 striped broadcast: 6 sizes (incl. partial multi-chunk tail) x 4 roots.
+      const size_t kMaxBcast = 40u * 1024u * 1024u;
+      void* dbuf[W8] = {};
+      for (int r = 0; r < W8; ++r) {
+        CHECK_OK(onecat_vram_alloc(sess8[r], kMaxBcast, &dbuf[r]));
+      }
+      const size_t bcast_sizes[] = {
+          65536u, 524288u, 11904u * 1024u, 27u * 1024u * 1024u + 307200u,
+          40u * 1024u * 1024u};
+      for (size_t nb : bcast_sizes) {
+        const size_t nu32 = nb / sizeof(uint32_t);
+        std::vector<uint32_t> expected(nu32), zeros(nu32, 0xDEADBEEFu);
+        for (int root : {0, 2, 4, 7}) {
+          for (size_t i = 0; i < nu32; ++i) {
+            expected[i] = static_cast<uint32_t>((i * 2654435761u) ^ (root * 0x9E3779B9u) ^ nb);
+          }
+          for (int r = 0; r < W8; ++r) {
+            CHECK_OK(copy_h2d(dbuf[r], r == root ? expected : zeros, st8[r]));
+            CHECK_OK(onecat_stream_sync(st8[r]));
+          }
+          CHECK_COND(run8([&](int r) {
+            return onecat_comm_broadcast(comm8[r], dbuf[r], nb, root, st8[r]) == ONECAT_OK &&
+                   onecat_stream_sync(st8[r]) == ONECAT_OK;
+          }), "8-GPU bridge striped broadcast succeeded");
+          size_t mismatches = 0;
+          for (int r = 0; r < W8; ++r) {
+            std::vector<uint32_t> got(nu32);
+            CHECK_OK(copy_d2h(got, dbuf[r], st8[r]));
+            for (size_t i = 0; i < nu32; ++i) {
+              if (got[i] != expected[i]) ++mismatches;
+            }
+          }
+          CHECK_COND(mismatches == 0, "8-GPU bridge striped broadcast bit-exact");
+        }
+      }
+      OnecatEvent bev0 = nullptr, bev1 = nullptr;
+      CHECK_OK(onecat_event_create(sess8[0], true, &bev0));
+      CHECK_OK(onecat_event_create(sess8[0], true, &bev1));
+      CHECK_COND(run8([&](int r) {
+        for (int it = 0; it < 5; ++it) {
+          if (onecat_comm_broadcast(comm8[r], dbuf[r], kMaxBcast, 0, st8[r]) != ONECAT_OK) return false;
+        }
+        if (r == 0 && onecat_event_record(bev0, st8[0]) != ONECAT_OK) return false;
+        for (int it = 0; it < 20; ++it) {
+          if (onecat_comm_broadcast(comm8[r], dbuf[r], kMaxBcast, 0, st8[r]) != ONECAT_OK) return false;
+        }
+        if (r == 0 && onecat_event_record(bev1, st8[0]) != ONECAT_OK) return false;
+        return onecat_stream_sync(st8[r]) == ONECAT_OK;
+      }), "8-GPU bridge striped broadcast bench succeeded");
+      float bus = 0.0f;
+      CHECK_OK(onecat_event_elapsed_us(bev0, bev1, &bus));
+      onecat_event_destroy(bev0);
+      onecat_event_destroy(bev1);
+      std::printf("[PERF] bridge8_broadcast_striped 40MiB: %.1f us (bit-exact x5 sizes x4 roots)\n",
+                  bus / 20.0f);
+      for (int r = 0; r < W8; ++r) onecat_vram_free(sess8[r], dbuf[r]);
+    }
+
     // 6c-2: 8-GPU Fused LL AR + mHC Transition + W2-SG4 + FinalOnly (M=6, M=24)!
     for (int M : {6, 24}) {
       constexpr int H = 5120;

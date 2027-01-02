@@ -767,14 +767,25 @@ impl DeepseekV41Rank {
         }
 
         if self.tp_size > 1 && !skip_output_ar {
-            ops_comm::all_reduce(
-                require_comm(comm, "DeepSeek-V4.1 MoE all_reduce")?,
-                DevicePtr::from_buf(&self.d_block_out_fp32),
-                DeviceMutPtr::from_buf(&self.d_block_out_fp32),
-                hidden_elems,
-                OnecatDtype::ONECAT_DTYPE_FP32,
-                stream,
-            )?;
+            let c = require_comm(comm, "DeepSeek-V4.1 MoE all_reduce")?;
+            if self.tp_size == 8 && num_tokens > 96 {
+                ops_comm::all_reduce_fp32_s16(
+                    c,
+                    DevicePtr::from_buf(&self.d_block_out_fp32),
+                    DeviceMutPtr::from_buf(&self.d_block_out_fp32),
+                    hidden_elems,
+                    stream,
+                )?;
+            } else {
+                ops_comm::all_reduce(
+                    c,
+                    DevicePtr::from_buf(&self.d_block_out_fp32),
+                    DeviceMutPtr::from_buf(&self.d_block_out_fp32),
+                    hidden_elems,
+                    OnecatDtype::ONECAT_DTYPE_FP32,
+                    stream,
+                )?;
+            }
         }
         Ok(MoeDeferMode::None)
     }
