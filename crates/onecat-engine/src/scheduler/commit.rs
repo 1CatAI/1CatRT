@@ -280,6 +280,16 @@ impl ContinuousScheduler {
         })
     }
 
+    /// The adapter slots of a round's sequences, empty if none has an adapter.
+    pub(super) fn round_adapter_ids(&self, rows: &[usize]) -> Vec<i32> {
+        let adapter = |&row: &usize| self.running[row].req.lora_adapter.as_ref();
+        let slot = |row: &usize| adapter(row).map_or(-1, |a| a.slot_id());
+        if rows.iter().all(|row| adapter(row).is_none()) {
+            return Vec::new();
+        }
+        rows.iter().map(slot).collect()
+    }
+
     /// Cleanly rolls back a prefill step that cooperatively aborted mid-layer because every
     /// scheduled sequence was cancelled.
     pub fn commit_aborted_step(&mut self, scheduled: &ScheduledStep) -> Vec<u64> {
