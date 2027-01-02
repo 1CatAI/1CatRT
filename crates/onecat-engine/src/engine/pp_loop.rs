@@ -465,7 +465,14 @@ pub(super) fn pp_coordinator_loop(
                 mtp_accepted_tokens,
                 &spec_telemetry,
             );
-            pp_coord.execute_step_multi(wire, allow_spec, &has_mask_provider, &req_base_seeds)
+            pp_coord.execute_step_multi_masked(
+                wire,
+                allow_spec,
+                &has_mask_provider,
+                &req_base_seeds,
+                &scheduled.seqs,
+                vocab_size,
+            )
         };
         let PpStepResult {
             accepted_per_seq,

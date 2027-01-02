@@ -109,10 +109,13 @@ pub(super) struct PackedBitmaskBatch {
     pub(super) bitmask_words: usize,
 }
 
-/// Packs active per-sequence compact `u32` grammar bitmasks with an indirection table
-/// `row_indices` (`-1` = unconstrained, `0..num_masked_rows` = row into `words`).
-/// For speculative verify (`verify_k > 1`), constrains row `s * verify_k + 0` so defensive
-/// 1-token fallback (`clamp_masked_verify_counts`) always enforces the exact mask.
+/// Packs active compact `u32` grammar bitmasks with an indirection table `row_indices`
+/// (`-1` = unconstrained, `0..num_masked_rows` = row into `words`).
+/// For speculative verify (`verify_k > 1`), accepts either:
+/// - per-verify-row bitmasks (`bitmasks.len() == num_seqs * verify_k`), constraining every row
+///   individually; or
+/// - legacy single-step bitmasks (`bitmasks.len() == num_seqs`), constraining row `s * verify_k`
+///   so defensive 1-token fallback (`clamp_masked_verify_counts`) enforces the exact step-0 mask.
 pub(super) fn pack_pp_bitmask_batch(
     bitmasks: &[Option<Vec<u32>>],
     num_seqs: usize,
@@ -133,15 +136,30 @@ pub(super) fn pack_pp_bitmask_batch(
     let mut row_indices = vec![-1i32; total_rows];
     let mut words = Vec::new();
     let mut num_masked_rows = 0usize;
-    for s in 0..num_seqs {
-        if let Some(Some(bits)) = bitmasks.get(s) {
-            let mask_idx = num_masked_rows as i32;
-            let base = words.len();
-            words.resize(base + bitmask_words, 0u32);
-            let copy_n = bits.len().min(bitmask_words);
-            words[base..base + copy_n].copy_from_slice(&bits[..copy_n]);
-            row_indices[s * vk] = mask_idx;
-            num_masked_rows += 1;
+    let per_verify_row = vk > 1 && bitmasks.len() == total_rows;
+    if per_verify_row {
+        for (r, opt) in bitmasks.iter().enumerate() {
+            if let Some(bits) = opt {
+                let mask_idx = num_masked_rows as i32;
+                let base = words.len();
+                words.resize(base + bitmask_words, 0u32);
+                let copy_n = bits.len().min(bitmask_words);
+                words[base..base + copy_n].copy_from_slice(&bits[..copy_n]);
+                row_indices[r] = mask_idx;
+                num_masked_rows += 1;
+            }
+        }
+    } else {
+        for s in 0..num_seqs {
+            if let Some(Some(bits)) = bitmasks.get(s) {
+                let mask_idx = num_masked_rows as i32;
+                let base = words.len();
+                words.resize(base + bitmask_words, 0u32);
+                let copy_n = bits.len().min(bitmask_words);
+                words[base..base + copy_n].copy_from_slice(&bits[..copy_n]);
+                row_indices[s * vk] = mask_idx;
+                num_masked_rows += 1;
+            }
         }
     }
     PackedBitmaskBatch {
@@ -153,11 +171,28 @@ pub(super) fn pack_pp_bitmask_batch(
 }
 
 /// Defensive fallback: if any sequence carrying an active single-step `token_mask_bitmasks`
-/// entry reaches speculative verify, clamp its accepted count to 1 (masked position 0 only).
-pub(super) fn clamp_masked_verify_counts(step: &PpStepWire, counts: &mut [i32]) {
-    for (s, cnt) in counts.iter_mut().enumerate() {
-        if step.token_mask_bitmasks.get(s).is_some_and(Option::is_some) {
-            *cnt = 1;
+/// entry (or an incomplete per-verify-row mask slice) reaches speculative verify, clamp its
+/// accepted count to 1 (masked position 0 only). Sequences with complete non-empty per-verify-row
+/// masks (`len == num_seqs * verify_k`) retain their full speculative accept count.
+pub(super) fn clamp_masked_verify_counts(step: &PpStepWire, verify_k: usize, counts: &mut [i32]) {
+    let vk = verify_k.max(1);
+    let per_verify_row = vk > 1 && step.token_mask_bitmasks.len() == counts.len() * vk;
+    if per_verify_row {
+        for (s, cnt) in counts.iter_mut().enumerate() {
+            let slice = &step.token_mask_bitmasks[s * vk..(s + 1) * vk];
+            let has_any = slice.iter().any(Option::is_some);
+            let all_non_empty = slice
+                .iter()
+                .all(|row| row.as_ref().is_some_and(|w| w.iter().any(|&x| x != 0)));
+            if has_any && !all_non_empty {
+                *cnt = 1;
+            }
+        }
+    } else {
+        for (s, cnt) in counts.iter_mut().enumerate() {
+            if step.token_mask_bitmasks.get(s).is_some_and(Option::is_some) {
+                *cnt = 1;
+            }
         }
     }
 }
@@ -337,8 +372,31 @@ mod tests {
         step.top_logprobs = vec![2, 0, 1];
 
         let mut counts = vec![4, 5, 3];
-        clamp_masked_verify_counts(&step, &mut counts);
+        clamp_masked_verify_counts(&step, 3, &mut counts);
         assert_eq!(counts, vec![1, 5, 1]);
+
+        // Per-verify-row bitmasks (b = 2, vk = 3): seq 0 has complete masks, seq 1 is unconstrained.
+        let per_row_masks = vec![
+            Some(vec![0b0001]),
+            Some(vec![0b0010]),
+            Some(vec![0b0100]),
+            None,
+            None,
+            None,
+        ];
+        let per_row_bm = pack_pp_bitmask_batch(&per_row_masks, 2, 3, 64);
+        assert_eq!(per_row_bm.num_masked_rows, 3);
+        assert_eq!(per_row_bm.row_indices, vec![0, 1, 2, -1, -1, -1]);
+        let mut per_row_step = dummy_step_for_pack(2);
+        per_row_step.token_mask_bitmasks = per_row_masks;
+        let mut per_row_counts = vec![3, 2];
+        clamp_masked_verify_counts(&per_row_step, 3, &mut per_row_counts);
+        assert_eq!(per_row_counts, vec![3, 2]);
+
+        // Partial per-verify-row masks still defensively clamp to 1.
+        per_row_step.token_mask_bitmasks[2] = None;
+        clamp_masked_verify_counts(&per_row_step, 3, &mut per_row_counts);
+        assert_eq!(per_row_counts, vec![1, 2]);
 
         assert_eq!(
             expand_row_temperatures(&[0.5, 0.0], 3),

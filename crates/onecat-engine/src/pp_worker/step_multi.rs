@@ -7,9 +7,11 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 
 use crate::request::TokenLogprobInfo;
+use crate::scheduler::ScheduledSeqMeta;
 
 use super::adaptive_verify::{PrefetchedVerifyResult, draft_block_of};
 use super::coordinator::{InFlightMb, InFlightSeq, PpCoordinator};
+use super::grammar_verify::GrammarVerifyMasks;
 use super::pipeline::{
     VerifySeqSpec, advance_prelaunch_seed, seq_is_masked, seq_requests_logprobs,
 };
@@ -70,6 +72,7 @@ impl PpCoordinator {
     /// Steps with active grammar masks or logprobs requests safely fall back to standard 1-token
     /// decode so bitmask enforcement and per-token logprobs stay exact.
     /// An error is final for the cluster (`failure()`).
+    #[cfg(test)]
     pub(crate) fn execute_step_multi(
         &mut self,
         step: Arc<PpStepWire>,
@@ -77,8 +80,27 @@ impl PpCoordinator {
         has_mask_provider: &[bool],
         req_base_seeds: &[u64],
     ) -> Result<PpStepResult> {
+        self.execute_step_multi_masked(step, allow_spec, has_mask_provider, req_base_seeds, &[], 0)
+    }
+
+    pub(crate) fn execute_step_multi_masked(
+        &mut self,
+        step: Arc<PpStepWire>,
+        allow_spec: bool,
+        has_mask_provider: &[bool],
+        req_base_seeds: &[u64],
+        seq_metas: &[ScheduledSeqMeta],
+        vocab_size: usize,
+    ) -> Result<PpStepResult> {
         self.run_unless_failed(|coord| {
-            coord.run_step_multi(step, allow_spec, has_mask_provider, req_base_seeds)
+            coord.run_step_multi(
+                step,
+                allow_spec,
+                has_mask_provider,
+                req_base_seeds,
+                seq_metas,
+                vocab_size,
+            )
         })
     }
 
@@ -88,6 +110,8 @@ impl PpCoordinator {
         allow_spec: bool,
         has_mask_provider: &[bool],
         req_base_seeds: &[u64],
+        seq_metas: &[ScheduledSeqMeta],
+        vocab_size: usize,
     ) -> Result<PpStepResult> {
         // Observe KV/MLA block allocations, prefix hits, and evictions on Stage 0 (piggybacked
         // onto outgoing `PpWireFrame` with ZERO extra network RTT).
@@ -244,9 +268,8 @@ impl PpCoordinator {
             let active_draft_k = active_verify_k.saturating_sub(1);
             let mut verify_indices = Vec::with_capacity(b);
             let mut plain_indices = Vec::new();
-            // Sequences without usable drafts that speculate again after one decode step.
             let mut drafting_indices = Vec::new();
-            // Drafts of a batch too large to verify would only be thrown away.
+            let mut grammar_masks = GrammarVerifyMasks::default();
             let may_draft = self.rounds_fit(b);
             let mut ran_spec = false;
 
@@ -258,7 +281,6 @@ impl PpCoordinator {
                 let seq_wants_lp = seq_requests_logprobs(&step, i);
                 let slot = step.input.state_slots[i];
                 let pos = step.input.positions[i];
-                let tok = step.input.token_ids[i];
 
                 // A round taken over from a drain answers this sequence; no step runs for it.
                 if let Some(round) = taken[i].take() {
@@ -275,31 +297,24 @@ impl PpCoordinator {
                     continue;
                 }
 
-                let known_blocks = self.known_blocks_for_seq(&step, i);
-                let can_verify = !seq_has_mask
-                    && !seq_wants_lp
-                    && slot >= 0
-                    && (slot as usize) < self.spec_slots.len()
-                    && pos + (active_draft_k as i32) < self.graph_max_kv_len
-                    && matches!(
-                        self.spec_slots[slot as usize].pending_drafts,
-                        Some((ep, et, _)) if ep == pos && et == tok
-                    )
-                    && self.spec_slots[slot as usize].can_prelaunch_blocks(
-                        pos as usize,
-                        active_draft_k,
-                        self.block_size,
-                        self.staging_per_slot,
-                        known_blocks,
-                    );
+                let can_verify = if seq_wants_lp {
+                    false
+                } else if let Some(d) = self.matching_verify_drafts(&step, i, active_draft_k) {
+                    !seq_has_mask
+                        || grammar_masks.resolve(&step, seq_metas.get(i), i, d, vocab_size)
+                } else {
+                    false
+                };
                 if can_verify {
                     verify_indices.push(i);
                 } else {
                     if slot >= 0 && (slot as usize) < self.spec_slots.len() {
                         self.spec_slots[slot as usize].pending_drafts = None;
                     }
+                    let mask_ok_for_draft = !seq_has_mask
+                        || GrammarVerifyMasks::supports_masked_spec(&step, seq_metas.get(i), i);
                     if may_draft
-                        && !seq_has_mask
+                        && mask_ok_for_draft
                         && !seq_wants_lp
                         && self.can_draft_again(slot, pos)
                     {
@@ -386,7 +401,7 @@ impl PpCoordinator {
                     } else {
                         Vec::new()
                     };
-                    let verify_step = self.build_verify_from_specs(
+                    let mut verify_step = self.build_verify_from_specs(
                         &step,
                         &specs,
                         active_verify_k,
@@ -394,6 +409,8 @@ impl PpCoordinator {
                         step.step_offset,
                         false,
                     )?;
+                    verify_step.token_mask_bitmasks =
+                        grammar_masks.take_rows(slice, active_verify_k);
                     let use_loop_interleave = self.uses_looped_pp
                         && self.pp_size == 4
                         && (total_mbs_planned >= 3 || self.loop_b_pending);
