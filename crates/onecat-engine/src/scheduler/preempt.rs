@@ -40,6 +40,7 @@ impl ContinuousScheduler {
             enqueued_at: Instant::now(),
             wait_steps: self.lpm_max_wait_steps,
             bypassed_by_long: false,
+            prefix_share_target_blocks: None,
             preempted_generated_tokens: victim.generated_tokens,
         });
     }
