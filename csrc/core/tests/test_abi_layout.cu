@@ -19,8 +19,8 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20409u,
-                "expected 1CatRT 2.0.0 ABI 20409");
+  static_assert(ONECAT_ABI_VERSION == 20410u,
+                "expected 1CatRT 2.0.0 ABI 20410");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 160);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 184);
   static_assert(ONECAT_NVFP4_SCALES_FP8 == 0 && ONECAT_NVFP4_SCALES_S6_PLANES == 1,
@@ -118,8 +118,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 192u) {
-    std::fprintf(stderr, "[FAIL] expected 192 guarded ABI structs, got %zu\n",
+  if (num_structs != 193u) {
+    std::fprintf(stderr, "[FAIL] expected 193 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -171,6 +171,7 @@ int main() {
       "OnecatTieredKvLayerDesc",
       "OnecatTieredKvWriteDesc",
       "OnecatTieredKvResolveDesc",
+      "OnecatAuxCaptureDesc",
       "OnecatTemporalGnSiluDesc",
       "OnecatPad3dIm2colDesc",
       "OnecatAudioConv1dDesc",
