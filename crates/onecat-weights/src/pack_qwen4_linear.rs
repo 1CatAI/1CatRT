@@ -4,7 +4,9 @@
 
 use anyhow::{Result, bail};
 
-use crate::pack_ops::{concat_rows, dequant_fp8_block_to_fp16, rescale_fp8_e4m3_inplace};
+use crate::pack_ops::{
+    concat_rows, dequant_fp8_block_to_fp16, dequant_nvfp4_to_fp16, rescale_fp8_e4m3_inplace,
+};
 use crate::pack_qwen4_aux::{
     packer_threads, parallel_bytes_to_fp16_with_threads, row_slice_bytes, split_cols_tp,
     write_ranks_parallel,
@@ -149,10 +151,25 @@ pub(crate) fn prepare_sharded_fp16(
     if meta.shape.len() != 2 {
         bail!("expected 2D tensor for '{src_key}', got {:?}", meta.shape);
     }
-    let (rows, cols) = (meta.shape[0], meta.shape[1]);
-    let (dtype, raw) = read_tensor_fp16_if_fp8(store, src_key)?;
+    let (dtype0, raw0) = read_tensor_fp16_if_fp8(store, src_key)?;
+    // NVFP4 codes (Qwen3.6 modelopt: U8 lm_head/experts) -> dequant to FP16
+    // (width doubles) before the sharded FP16 phase consumes them.
+    let (dtype, raw, cols) = if matches!(dtype0, RawStDtype::U8) {
+        let prefix = src_key.strip_suffix(".weight").unwrap_or(src_key);
+        let scales = store.read_tensor(&format!("{prefix}.weight_scale"))?;
+        let s2 = store.read_tensor(&format!("{prefix}.weight_scale_2"))?;
+        let eff = f32::from_le_bytes(s2[..4].try_into()?);
+        let fp16 = dequant_nvfp4_to_fp16(&raw0, &scales, meta.shape[0], meta.shape[1] * 2, eff)?;
+        (RawStDtype::F16, fp16, meta.shape[1] * 2)
+    } else {
+        (dtype0, raw0, meta.shape[1])
+    };
+    let rows = meta.shape[0];
     let eb = dtype.elem_bytes();
     let budget = max_threads.max(1);
+    // Dequantized buffers have `cols`-wide rows (U8 NVFP4 heads expand to 2x width);
+    // row slicing must use the post-dequant shape, not the source shape.
+    let slice_shape: Vec<usize> = vec![rows, cols];
 
     if axis == 0 {
         if !rows.is_multiple_of(tp) {
@@ -164,7 +181,7 @@ pub(crate) fn prepare_sharded_fp16(
             std::thread::scope(|s| -> Result<Vec<Vec<u8>>> {
                 let mut handles = Vec::with_capacity(tp);
                 for r in 0..tp {
-                    let slice = row_slice_bytes(&raw, &meta.shape, eb, r * chunk, chunk)?;
+                    let slice = row_slice_bytes(&raw, &slice_shape, eb, r * chunk, chunk)?;
                     handles.push(s.spawn(move || {
                         parallel_bytes_to_fp16_with_threads(dtype, slice, sub_threads)
                     }));
@@ -181,7 +198,7 @@ pub(crate) fn prepare_sharded_fp16(
         } else {
             (0..tp)
                 .map(|r| {
-                    let sl = row_slice_bytes(&raw, &meta.shape, eb, r * chunk, chunk)?;
+                    let sl = row_slice_bytes(&raw, &slice_shape, eb, r * chunk, chunk)?;
                     parallel_bytes_to_fp16_with_threads(dtype, sl, budget)
                 })
                 .collect::<Result<Vec<_>>>()?
