@@ -731,86 +731,133 @@ static void test_compressed_indexer_pool_parallel(OnecatStream stream) {
 
 
 static void test_compressed_indexer_topk(OnecatStream stream) {
-  // Verify 64-group/CTA compressed_indexer_score_fp16 + 4-pass 8-bit radix select_expand
-  // against exact CPU score + top-k reference across 260 groups (group_topk=64 -> 63 history + cur).
-  const int T = 4, H = 16, D = 128, rope_dim = 64, ratio = 4, block_size = 16;
-  const int max_groups = 260, group_topk = 64, max_blocks = (max_groups * ratio + block_size - 1) / block_size;
+  // Verify SM70 WMMA compressed_indexer_score (both T=1 and T=10 multi-seq) + 4-pass 8-bit radix
+  // select_expand against exact CPU FP32 scores across 260 groups (group_topk=64).
+  const int H = 16, D = 128, rope_dim = 64, ratio = 4, block_size = 16;
+  const int max_groups = 260, group_topk = 64;
+  const int max_blocks = (max_groups * ratio + block_size - 1) / block_size;
+  const int groups_per_block = block_size / ratio;
   const float w_scale = 1.0f / std::sqrt(static_cast<float>(H * D));
 
-  std::vector<__half> h_q(T * H * D), h_hw(T * H), h_ic(max_blocks * (block_size / ratio) * D);
-  std::vector<float> h_inv(rope_dim / 2);
-  for (int i = 0; i < (int)h_q.size(); ++i) h_q[i] = __float2half(det_val(i + 19) * 0.35f);
-  for (int i = 0; i < (int)h_hw.size(); ++i) h_hw[i] = __float2half(det_val(i + 73) * 0.5f + 0.25f);
-  for (int i = 0; i < (int)h_ic.size(); ++i) h_ic[i] = __float2half(det_val(i + 131) * 0.35f);
-  for (int i = 0; i < rope_dim / 2; ++i) h_inv[i] = std::pow(10000.0f, -2.0f * i / rope_dim);
+  for (int T : {1, 10}) {
+    const int num_seqs = (T > 1) ? 2 : 1;
+    std::vector<__half> h_q(T * H * D), h_hw(T * H), h_ic(num_seqs * max_blocks * groups_per_block * D);
+    std::vector<float> h_inv(rope_dim / 2);
+    for (int i = 0; i < (int)h_q.size(); ++i) h_q[i] = __float2half(det_val(i + 19 + T) * 0.35f);
+    for (int i = 0; i < (int)h_hw.size(); ++i) h_hw[i] = __float2half(det_val(i + 73 + T) * 0.5f + 0.25f);
+    for (int i = 0; i < (int)h_ic.size(); ++i) h_ic[i] = __float2half(det_val(i + 131 + T) * 0.35f);
+    for (int i = 0; i < rope_dim / 2; ++i) h_inv[i] = std::pow(10000.0f, -2.0f * i / rope_dim);
 
-  std::vector<int32_t> h_bt(max_blocks);
-  for (int b = 0; b < max_blocks; ++b) h_bt[b] = b;
-  std::vector<int32_t> h_t2s(T, 0), h_pos = {1000, 1001, 1002, 1003};
-
-  void *d_q, *d_hw, *d_ic;
-  float *d_inv, *d_sc;
-  int32_t *d_bt, *d_t2s, *d_pos, *d_out;
-  CHECK_CUDA(cudaMalloc(&d_q, h_q.size() * 2));
-  CHECK_CUDA(cudaMalloc(&d_hw, h_hw.size() * 2));
-  CHECK_CUDA(cudaMalloc(&d_ic, h_ic.size() * 2));
-  CHECK_CUDA(cudaMalloc(&d_inv, h_inv.size() * 4));
-  CHECK_CUDA(cudaMalloc(&d_sc, T * max_groups * 4));
-  CHECK_CUDA(cudaMalloc(&d_bt, h_bt.size() * 4));
-  CHECK_CUDA(cudaMalloc(&d_t2s, T * 4));
-  CHECK_CUDA(cudaMalloc(&d_pos, T * 4));
-  CHECK_CUDA(cudaMalloc(&d_out, T * group_topk * ratio * 4));
-
-  CHECK_CUDA(cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice));
-  CHECK_CUDA(cudaMemcpy(d_hw, h_hw.data(), h_hw.size() * 2, cudaMemcpyHostToDevice));
-  CHECK_CUDA(cudaMemcpy(d_ic, h_ic.data(), h_ic.size() * 2, cudaMemcpyHostToDevice));
-  CHECK_CUDA(cudaMemcpy(d_inv, h_inv.data(), h_inv.size() * 4, cudaMemcpyHostToDevice));
-  CHECK_CUDA(cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * 4, cudaMemcpyHostToDevice));
-  CHECK_CUDA(cudaMemcpy(d_t2s, h_t2s.data(), T * 4, cudaMemcpyHostToDevice));
-  CHECK_CUDA(cudaMemcpy(d_pos, h_pos.data(), T * 4, cudaMemcpyHostToDevice));
-
-  OnecatCompressedIndexTopkDesc td{};
-  td.q_raw_fp16 = d_q; td.head_w_fp16 = d_hw; td.index_cache_fp16 = d_ic;
-  td.inv_freq_fp32 = d_inv; td.block_table = d_bt; td.token_to_seq = d_t2s;
-  td.positions = d_pos; td.scores_scratch_fp32 = d_sc; td.out_topk_indices = d_out;
-  td.num_tokens = T; td.num_heads = H; td.dim = D; td.rope_dim = rope_dim;
-  td.max_blocks_per_seq = max_blocks; td.block_size = block_size; td.ratio = ratio;
-  td.group_topk = group_topk; td.max_groups = max_groups; td.weight_scale = w_scale;
-  CHECK(onecat_compressed_indexer_topk_fp16(&td, stream));
-  CHECK_CUDA(cudaDeviceSynchronize());
-
-  std::vector<float> h_sc(T * max_groups);
-  std::vector<int32_t> h_out(T * group_topk * ratio);
-  CHECK_CUDA(cudaMemcpy(h_sc.data(), d_sc, h_sc.size() * 4, cudaMemcpyDeviceToHost));
-  CHECK_CUDA(cudaMemcpy(h_out.data(), d_out, h_out.size() * 4, cudaMemcpyDeviceToHost));
-
-  // Verify radix select picked the exact top-(group_topk-1) groups by score + current group tokens.
-  const int history = group_topk - 1;
-  for (int t = 0; t < T; ++t) {
-    const int cur_g = h_pos[t] / ratio;
-    std::vector<std::pair<float, int>> ranked;
-    for (int g = 0; g < cur_g; ++g) ranked.push_back({h_sc[t * max_groups + g], g});
-    std::sort(ranked.begin(), ranked.end(), [](auto a, auto b) { return a.first > b.first; });
-    const float kth_score = ranked[history - 1].first;
-    int hist_groups = 0;
-    for (int i = 0; i < history; ++i) {
-      int p0 = h_out[t * group_topk * ratio + i * ratio];
-      int g = p0 / ratio;
-      if (g < 0 || g >= cur_g || h_sc[t * max_groups + g] < kth_score - 1e-6f) {
-        std::fprintf(stderr, "FAIL topk radix tok=%d slot=%d g=%d sc=%g kth=%g\n",
-                     t, i, g, (g >= 0 ? h_sc[t * max_groups + g] : -999.0f), kth_score);
-        std::exit(1);
-      }
-      ++hist_groups;
+    std::vector<int32_t> h_bt(num_seqs * max_blocks);
+    for (int s = 0; s < num_seqs; ++s) {
+      for (int b = 0; b < max_blocks; ++b) h_bt[s * max_blocks + b] = s * max_blocks + b;
     }
-    if (hist_groups != history) {
-      std::fprintf(stderr, "FAIL topk hist_groups=%d\n", hist_groups);
+    std::vector<int32_t> h_t2s(T), h_pos(T);
+    for (int t = 0; t < T; ++t) {
+      h_t2s[t] = (T > 1 && t >= 6) ? 1 : 0;
+      h_pos[t] = (h_t2s[t] == 0) ? (1000 + t) : (300 + (t - 6));
+    }
+
+    void *d_q, *d_hw, *d_ic;
+    float *d_inv, *d_sc;
+    int32_t *d_bt, *d_t2s, *d_pos, *d_out;
+    CHECK_CUDA(cudaMalloc(&d_q, h_q.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_hw, h_hw.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_ic, h_ic.size() * 2));
+    CHECK_CUDA(cudaMalloc(&d_inv, h_inv.size() * 4));
+    CHECK_CUDA(cudaMalloc(&d_sc, T * max_groups * 4));
+    CHECK_CUDA(cudaMalloc(&d_bt, h_bt.size() * 4));
+    CHECK_CUDA(cudaMalloc(&d_t2s, T * 4));
+    CHECK_CUDA(cudaMalloc(&d_pos, T * 4));
+    CHECK_CUDA(cudaMalloc(&d_out, T * group_topk * ratio * 4));
+
+    CHECK_CUDA(cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_hw, h_hw.data(), h_hw.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_ic, h_ic.data(), h_ic.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_inv, h_inv.data(), h_inv.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_t2s, h_t2s.data(), T * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_pos, h_pos.data(), T * 4, cudaMemcpyHostToDevice));
+
+    OnecatCompressedIndexTopkDesc td{};
+    td.q_raw_fp16 = d_q; td.head_w_fp16 = d_hw; td.index_cache_fp16 = d_ic;
+    td.inv_freq_fp32 = d_inv; td.block_table = d_bt; td.token_to_seq = d_t2s;
+    td.positions = d_pos; td.scores_scratch_fp32 = d_sc; td.out_topk_indices = d_out;
+    td.num_tokens = T; td.num_heads = H; td.dim = D; td.rope_dim = rope_dim;
+    td.max_blocks_per_seq = max_blocks; td.block_size = block_size; td.ratio = ratio;
+    td.group_topk = group_topk; td.max_groups = max_groups; td.weight_scale = w_scale;
+    CHECK(onecat_compressed_indexer_topk_fp16(&td, stream));
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<float> h_sc(T * max_groups);
+    std::vector<int32_t> h_out(T * group_topk * ratio);
+    CHECK_CUDA(cudaMemcpy(h_sc.data(), d_sc, h_sc.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_out.data(), d_out, h_out.size() * 4, cudaMemcpyDeviceToHost));
+
+    // Exact CPU FP32 reference check for WMMA scores + causal masking + radix Top-K
+    float max_sc_err = 0.0f;
+    const int history = group_topk - 1;
+    for (int t = 0; t < T; ++t) {
+      const int sq = h_t2s[t];
+      const int pos = h_pos[t];
+      const int cur_g = pos / ratio;
+      std::vector<float> q_rot(H * D);
+      for (int h = 0; h < H; ++h) {
+        for (int d = 0; d < 64; ++d) {
+          q_rot[h * D + d] = __half2float(h_q[(t * H + h) * D + d]);
+        }
+        for (int p = 0; p < 32; ++p) {
+          float ang = static_cast<float>(pos) * h_inv[p];
+          float c = std::cos(ang), s = std::sin(ang);
+          float x = __half2float(h_q[(t * H + h) * D + 64 + p * 2]);
+          float y = __half2float(h_q[(t * H + h) * D + 64 + p * 2 + 1]);
+          q_rot[h * D + 64 + p * 2] = __half2float(__float2half(x * c - y * s));
+          q_rot[h * D + 64 + p * 2 + 1] = __half2float(__float2half(y * c + x * s));
+        }
+      }
+      for (int g = 0; g < max_groups; ++g) {
+        const float got = h_sc[t * max_groups + g];
+        if (g >= cur_g) {
+          if (got > -1e29f) {
+            std::fprintf(stderr, "FAIL wmma causal mask T=%d tok=%d g=%d got=%g\n", T, t, g, got);
+            std::exit(1);
+          }
+          continue;
+        }
+        const int pb = h_bt[sq * max_blocks + (g / groups_per_block)];
+        const int off = g % groups_per_block;
+        const __half* kptr = h_ic.data() + (pb * groups_per_block + off) * D;
+        float ref = 0.0f;
+        for (int h = 0; h < H; ++h) {
+          float dot = 0.0f;
+          for (int d = 0; d < D; ++d) dot += q_rot[h * D + d] * __half2float(kptr[d]);
+          if (dot > 0.0f) ref += (__half2float(h_hw[t * H + h]) * w_scale) * dot;
+        }
+        max_sc_err = std::max(max_sc_err, std::fabs(got - ref));
+      }
+      std::vector<std::pair<float, int>> ranked;
+      for (int g = 0; g < cur_g; ++g) ranked.push_back({h_sc[t * max_groups + g], g});
+      std::sort(ranked.begin(), ranked.end(), [](auto a, auto b) { return a.first > b.first; });
+      const float kth_score = ranked[history - 1].first;
+      for (int i = 0; i < history; ++i) {
+        int p0 = h_out[t * group_topk * ratio + i * ratio];
+        int g = p0 / ratio;
+        if (g < 0 || g >= cur_g || h_sc[t * max_groups + g] < kth_score - 1e-6f) {
+          std::fprintf(stderr, "FAIL topk radix T=%d tok=%d slot=%d g=%d sc=%g kth=%g\n",
+                       T, t, i, g, (g >= 0 ? h_sc[t * max_groups + g] : -999.0f), kth_score);
+          std::exit(1);
+        }
+      }
+    }
+    if (max_sc_err > 2e-3f) {
+      std::fprintf(stderr, "FAIL wmma indexer score T=%d max_err=%g\n", T, max_sc_err);
       std::exit(1);
     }
+    cudaFree(d_q); cudaFree(d_hw); cudaFree(d_ic); cudaFree(d_inv);
+    cudaFree(d_sc); cudaFree(d_bt); cudaFree(d_t2s); cudaFree(d_pos); cudaFree(d_out);
+    std::printf("[PASS] compressed_indexer_wmma_topk (T=%d, groups=%d, topk=%d, max_err=%.2e)\n",
+                T, max_groups, group_topk, max_sc_err);
   }
-  cudaFree(d_q); cudaFree(d_hw); cudaFree(d_ic); cudaFree(d_inv);
-  cudaFree(d_sc); cudaFree(d_bt); cudaFree(d_t2s); cudaFree(d_pos); cudaFree(d_out);
-  std::printf("[PASS] compressed_indexer_topk_radix (groups=%d, topk=%d)\n", max_groups, group_topk);
 }
 
 int main() {

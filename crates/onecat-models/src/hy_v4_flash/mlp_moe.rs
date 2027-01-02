@@ -42,15 +42,15 @@ impl HyV4FlashRank {
                 gate_up.forward(
                     sess,
                     self.scratch.d_block_in.as_ptr(),
-                    self.scratch.d_dense_gu.as_mut_ptr(),
+                    self.scratch.dense_gu_mut().as_mut_ptr(),
                     num_tokens,
                     ws_ptr,
                     ws_len,
                     stream,
                 )?;
                 ops_norm::silu_and_mul_fp16(
-                    DevicePtr::from_buf(&self.scratch.d_dense_gu),
-                    DeviceMutPtr::from_buf(&self.scratch.d_dense_act),
+                    self.scratch.dense_gu(),
+                    self.scratch.dense_act_mut(),
                     num_tokens,
                     *inter_local,
                     0.0,
@@ -58,7 +58,7 @@ impl HyV4FlashRank {
                 )?;
                 down.forward(
                     sess,
-                    self.scratch.d_dense_act.as_ptr(),
+                    self.scratch.dense_act().as_ptr(),
                     self.scratch.d_block_out.as_mut_ptr(),
                     num_tokens,
                     ws_ptr,
@@ -99,8 +99,8 @@ impl HyV4FlashRank {
                         logits_fp32: ptr::null(),
                         router_biases: moe.router_bias.as_typed_ptr::<f32>(),
                         logits_scratch: ws_ptr.cast::<f32>(),
-                        out_topk_ids: self.scratch.d_topk_ids.as_mut_ptr().cast::<i32>(),
-                        out_topk_weights: self.scratch.d_topk_weights.as_mut_ptr().cast::<f32>(),
+                        out_topk_ids: self.scratch.topk_ids_mut().as_typed_mut_ptr::<i32>(),
+                        out_topk_weights: self.scratch.topk_weights_mut().as_typed_mut_ptr::<f32>(),
                         num_tokens,
                         hidden_size: h,
                         num_experts: self.num_experts,
@@ -114,7 +114,7 @@ impl HyV4FlashRank {
                 moe.down_proj.forward(
                     sess,
                     self.scratch.d_block_in.as_ptr(),
-                    self.scratch.d_moe_latent_in.as_mut_ptr(),
+                    self.scratch.moe_latent_in_mut().as_mut_ptr(),
                     num_tokens,
                     ws_ptr,
                     ws_len,
@@ -138,16 +138,16 @@ impl HyV4FlashRank {
                         ops_moe::moe_wna16_forward(
                             sess,
                             &OnecatMoeWna16Desc {
-                                hidden_states: self.scratch.d_moe_latent_in.as_ptr(),
+                                hidden_states: self.scratch.moe_latent_in().as_ptr(),
                                 w13_qweight: w13_qweight.as_ptr(),
                                 w13_scales: w13_scales.as_ptr(),
                                 w13_qzeros: w13_qzeros.map_or(ptr::null(), DevicePtr::as_ptr),
                                 w2_qweight: w2_qweight.as_ptr(),
                                 w2_scales: w2_scales.as_ptr(),
                                 w2_qzeros: w2_qzeros.map_or(ptr::null(), DevicePtr::as_ptr),
-                                expert_ids: self.scratch.d_topk_ids.as_ptr().cast::<i32>(),
-                                expert_weights: self.scratch.d_topk_weights.as_ptr().cast::<f32>(),
-                                output: self.scratch.d_moe_latent_out.as_mut_ptr(),
+                                expert_ids: self.scratch.topk_ids().as_typed_ptr::<i32>(),
+                                expert_weights: self.scratch.topk_weights().as_typed_ptr::<f32>(),
+                                output: self.scratch.moe_latent_out_mut().as_mut_ptr(),
                                 workspace: ws_ptr,
                                 workspace_bytes: ws_len,
                                 num_tokens,
@@ -179,7 +179,7 @@ impl HyV4FlashRank {
                         ops_moe::moe_nvfp4_grouped_forward(
                             sess,
                             &OnecatMoeNvfp4GroupedDesc {
-                                hidden_states: self.scratch.d_moe_latent_in.as_ptr(),
+                                hidden_states: self.scratch.moe_latent_in().as_ptr(),
                                 w13_codes: w13_codes.as_ptr(),
                                 w13_scales: w13_scales.as_ptr(),
                                 w13_gscales: w13_gscales.as_typed_ptr::<f32>(),
@@ -188,11 +188,11 @@ impl HyV4FlashRank {
                                 w2_scales: w2_scales.as_ptr(),
                                 w2_gscales: w2_gscales.as_typed_ptr::<f32>(),
                                 w2_global_scale_host: 1.0,
-                                expert_ids: self.scratch.d_topk_ids.as_ptr().cast::<i32>(),
-                                expert_weights: self.scratch.d_topk_weights.as_ptr().cast::<f32>(),
+                                expert_ids: self.scratch.topk_ids().as_typed_ptr::<i32>(),
+                                expert_weights: self.scratch.topk_weights().as_typed_ptr::<f32>(),
                                 shared_out: ptr::null(),
                                 shared_gate_logits: ptr::null(),
-                                output: self.scratch.d_moe_latent_out.as_mut_ptr(),
+                                output: self.scratch.moe_latent_out_mut().as_mut_ptr(),
                                 workspace: ws_ptr,
                                 workspace_bytes: ws_len,
                                 num_tokens,
@@ -232,9 +232,9 @@ impl HyV4FlashRank {
                                 w2_qcodes_qpn: w2_codes.as_ptr(),
                                 w2_qscales_qpn: w2_scales.as_ptr(),
                                 w2_gscales: w2_gscales.as_ptr().cast::<f32>(),
-                                hidden_fp16: self.scratch.d_moe_latent_in.as_ptr(),
-                                expert_ids: self.scratch.d_topk_ids.as_ptr().cast::<i32>(),
-                                expert_weights: self.scratch.d_topk_weights.as_ptr().cast::<f32>(),
+                                hidden_fp16: self.scratch.moe_latent_in().as_ptr(),
+                                expert_ids: self.scratch.topk_ids().as_typed_ptr::<i32>(),
+                                expert_weights: self.scratch.topk_weights().as_typed_ptr::<f32>(),
                                 perm: ptr::null(),
                                 gids: ptr::null(),
                                 goff: ptr::null(),
@@ -253,7 +253,7 @@ impl HyV4FlashRank {
                         )?;
                         ops_moe::moe_f32_to_f16_zero(
                             DeviceMutPtr::from_buf(out_f32),
-                            DeviceMutPtr::from_buf(&self.scratch.d_moe_latent_out),
+                            self.scratch.moe_latent_out_mut(),
                             num_tokens * latent,
                             stream,
                         )?;
@@ -262,7 +262,7 @@ impl HyV4FlashRank {
 
                 moe.up_proj.forward(
                     sess,
-                    self.scratch.d_moe_latent_out.as_ptr(),
+                    self.scratch.moe_latent_out().as_ptr(),
                     self.scratch.d_block_out.as_mut_ptr(),
                     num_tokens,
                     ws_ptr,
@@ -275,15 +275,15 @@ impl HyV4FlashRank {
                         gate_up.forward(
                             sess,
                             self.scratch.d_block_in.as_ptr(),
-                            self.scratch.d_dense_gu.as_mut_ptr(),
+                            self.scratch.dense_gu_mut().as_mut_ptr(),
                             num_tokens,
                             ws_ptr,
                             ws_len,
                             stream,
                         )?;
                         ops_norm::silu_and_mul_fp16(
-                            DevicePtr::from_buf(&self.scratch.d_dense_gu),
-                            DeviceMutPtr::from_buf(&self.scratch.d_dense_act),
+                            self.scratch.dense_gu(),
+                            self.scratch.dense_act_mut(),
                             num_tokens,
                             moe.inter_local,
                             0.0,
@@ -291,7 +291,7 @@ impl HyV4FlashRank {
                         )?;
                         down.forward(
                             sess,
-                            self.scratch.d_dense_act.as_ptr(),
+                            self.scratch.dense_act().as_ptr(),
                             self.scratch.d_block_in.as_mut_ptr(),
                             num_tokens,
                             ws_ptr,
@@ -324,7 +324,7 @@ impl HyV4FlashRank {
                                 scales: gate_up_scales.as_ptr(),
                                 qzeros: ptr::null(),
                                 bias: ptr::null(),
-                                output: self.scratch.d_dense_act.as_mut_ptr(),
+                                output: self.scratch.dense_act_mut().as_mut_ptr(),
                                 workspace: ws_ptr,
                                 workspace_bytes: ws_len,
                                 m: num_tokens,
@@ -342,7 +342,7 @@ impl HyV4FlashRank {
                         ops_linear::gemm_wna16(
                             sess,
                             &OnecatGemmWna16Desc {
-                                input: self.scratch.d_dense_act.as_ptr(),
+                                input: self.scratch.dense_act().as_ptr(),
                                 qweight: down_qweight.as_ptr(),
                                 scales: down_scales.as_ptr(),
                                 qzeros: ptr::null(),

@@ -1190,7 +1190,8 @@ extern "C" OnecatStatus onecat_attn_mla_latent_fp16(
   }
 
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  if (desc->extra_kv_fp16 == nullptr && desc->extra_kv_width == 0 && desc->num_tokens >= 128) {
+  if (desc->extra_kv_fp16 == nullptr && desc->extra_kv_width == 0 &&
+      (desc->num_tokens >= 128 || (desc->topk > 0 && desc->num_tokens >= 16))) {
     return onecat::mla_hmma::launch_prefill_hmma<false>(
         static_cast<const __half*>(desc->q_fp16), desc->kv_cache_fp16, desc->block_table,
         desc->token_to_seq, desc->positions, desc->topk_indices, desc->attn_sink_fp32,
@@ -1430,7 +1431,8 @@ extern "C" OnecatStatus onecat_attn_mla_latent_fp8_ds(
   }
 
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  if (desc->extra_kv_fp16 == nullptr && desc->extra_kv_width == 0 && desc->num_tokens >= 128) {
+  if (desc->extra_kv_fp16 == nullptr && desc->extra_kv_width == 0 &&
+      (desc->num_tokens >= 128 || (desc->topk > 0 && desc->num_tokens >= 16))) {
     return onecat::mla_hmma::launch_prefill_hmma<true>(
         static_cast<const __half*>(desc->q_fp16), desc->kv_cache_fp8_ds, desc->block_table,
         desc->token_to_seq, desc->positions, desc->topk_indices, desc->attn_sink_fp32,

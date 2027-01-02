@@ -10,6 +10,8 @@ mod dfly_weights;
 mod engram;
 mod forward;
 mod mlp_moe;
+mod scratch;
+mod tiered_kv;
 mod types;
 mod weights;
 
@@ -38,7 +40,9 @@ use crate::{
 
 use self::dfly_weights::Hy4DflyState;
 use self::engram::{Hy4EngramChannel, stage_engram_step_parallel};
-use self::types::{Hy4IhcWeights, Hy4LayerWeights, Hy4Scratch, SparseKvStorage};
+use self::scratch::{Hy4Scratch, Hy4ScratchDims, compute_inv_freq};
+use self::tiered_kv::{Hy4TieredKv, compute_hy4_tiered_kv_geometry};
+use self::types::{Hy4IhcWeights, Hy4LayerWeights, SparseKvStorage};
 use self::weights::resolve_hy4_weights;
 
 pub(super) const IDX_SCORE_TILE: usize = 256;
@@ -90,13 +94,7 @@ pub struct HyV4FlashRank {
     pub(super) lm_head: UnifiedLmHead,
     pub(self) scratch: Hy4Scratch,
     pub(self) dfly: Option<Hy4DflyState>,
-}
-
-fn compute_inv_freq(rope_dim: usize, theta: f64) -> Vec<f32> {
-    let half = rope_dim / 2;
-    (0..half)
-        .map(|i| (1.0f64 / theta.powf((2 * i) as f64 / (rope_dim as f64))) as f32)
-        .collect()
+    pub(self) tiered_kv: Option<Hy4TieredKv>,
 }
 
 impl HyV4FlashRank {
@@ -130,33 +128,19 @@ impl HyV4FlashRank {
 
         let max_batch = resolve_max_batch(plan);
         let max_step_tokens = plan.prefill_chunk.max(max_batch * 8).max(64);
-        let usable_state_slots = (max_batch * (plan.mtp_steps + 2)).max(64);
+        let usable_state_slots = (max_batch * (plan.mtp_steps + 2)).max(16);
         let dummy_state_slot = usable_state_slots as i32;
         let total_state_slots = usable_state_slots + 1;
 
-        let num_swa = hy4.num_swa_layers();
-        let swa_paired = hy4.swa_paired_layers();
-        let swa_window = hy4.sliding_window.max(512);
+        let (num_swa, swa_paired, swa_window) =
+            (hy4.num_swa_layers(), hy4.swa_paired_layers(), hy4.sliding_window.max(512));
         let num_prefix_state_slots = if num_swa > 0 && plan.enable_prefix_cache {
             plan.prefix_state.l1_gpu_slots
         } else {
             0
         };
         let swa_layout = (num_swa > 0).then(|| {
-            onecat_plan::Inkling2CacheLayout::resolve(
-                num_sparse,
-                swa_paired,
-                0,
-                0,
-                onecat_plan::KvCodecKind::Fp16,
-                block_size as usize,
-                1,
-                kv_dim,
-                swa_window,
-                max_step_tokens,
-                max_batch,
-                num_prefix_state_slots,
-            )
+            hy4.swa_ring_layout(block_size as usize, max_step_tokens, max_batch, num_prefix_state_slots)
         });
 
         // All-Fixed-First, Size-KV-Last (#2239): allocate all fixed buffers (RoPE, Engram,
@@ -181,13 +165,12 @@ impl HyV4FlashRank {
             let lt_ptr = resolved
                 .engram_lookup_tables
                 .iter()
-                .find(|(ci, _)| *ci == ch_idx)
-                .map(|(_, p)| *p)
+                .find_map(|&(ci, p)| (ci == ch_idx).then_some(p))
                 .ok_or_else(|| anyhow::anyhow!("missing engram lookup_table for ch {ch_idx}"))?;
             let mut h_map = vec![0i32; model_cfg.vocab_size];
             ops_mem::memcpy_d2h_slice_async(&mut h_map, lt_ptr, stream)?;
             ops_mem::stream_sync(stream)?;
-            let ch = Hy4EngramChannel::load(
+            engram_channels.push(Hy4EngramChannel::load(
                 &model_cfg.sources.pack_dir,
                 &model_cfg.sources.model_dir,
                 spec,
@@ -197,39 +180,43 @@ impl HyV4FlashRank {
                 tp_size,
                 max_step_tokens,
                 total_state_slots,
-            )?;
+            )?);
             let rows = max_step_tokens * local_eng_heads;
             engram_d_raw.push(sess.alloc_buffer(rows * hy4.engram_head_dim)?);
             engram_d_scales.push(sess.alloc_buffer(rows * 2)?);
             engram_d_owned.push(sess.alloc_buffer(rows)?);
             engram_d_valid.push(sess.alloc_buffer(max_step_tokens)?);
-            engram_channels.push(ch);
         }
 
-        let max_blocks_per_seq_cap = plan.max_context.div_ceil(block_size as usize).max(1);
-        let swa_ring = match swa_layout {
-            Some(l) => Some(SwaRingManager::alloc(
-                sess,
-                swa_paired,
-                l.num_active_rings,
-                l.ring_blocks,
-                l.tail_blocks,
-                swa_window,
-                block_size as usize,
-                1,
-                kv_dim,
-                onecat_plan::KvCodecKind::Fp16,
-                usable_state_slots + 1 + num_prefix_state_slots,
-                dummy_state_slot,
-                (usable_state_slots + 1) as i32,
-                num_prefix_state_slots,
-                max_batch,
-                max_step_tokens,
-                max_blocks_per_seq_cap,
-                stream,
-            )?),
-            None => None,
-        };
+        let max_ctx_cap = plan
+            .max_context
+            .max(model_cfg.max_position_embeddings)
+            .min(1_048_576);
+        let swa_bt_cap = max_ctx_cap.div_ceil(block_size as usize).max(1);
+        let swa_ring = swa_layout
+            .map(|l| {
+                SwaRingManager::alloc(
+                    sess,
+                    swa_paired,
+                    l.num_active_rings,
+                    l.ring_blocks,
+                    l.tail_blocks,
+                    swa_window,
+                    block_size as usize,
+                    1,
+                    kv_dim,
+                    KvCodecKind::Fp16,
+                    usable_state_slots + 1 + num_prefix_state_slots,
+                    dummy_state_slot,
+                    (usable_state_slots + 1) as i32,
+                    num_prefix_state_slots,
+                    max_batch,
+                    max_step_tokens,
+                    swa_bt_cap,
+                    stream,
+                )
+            })
+            .transpose()?;
 
         let mut idx_tail_rings = Vec::with_capacity(num_sparse);
         let mut idx_tail_pos_rings = Vec::with_capacity(num_sparse);
@@ -266,87 +253,57 @@ impl HyV4FlashRank {
             stream,
         )?;
         if plan.mtp_steps > 0 {
-            lm_head.init_qpn8_qpn4_heads(sess, true, stream)?;
+            lm_head.init_qpn8_qpn4_heads(sess, false, stream)?;
         }
 
-        let h_u = hidden_size as usize;
-        let hc_u = hy4.hc_mult;
-        let max_idx_groups = (plan.max_context / (ratio as usize)).max(1) as i32;
         let moe_inter_loc = model_cfg.moe_intermediate_size / tp_size;
         let dense_inter_loc = (resolved.dense_inter_local as usize).max(moe_inter_loc);
-
-        let splitk_ws = 32usize * max_h_loc * 16 * (512 + 2) * 4;
-        let moe_ws = max_step_tokens * model_cfg.num_experts_per_tok * (moe_inter_loc * 2 + 4)
-            + max_step_tokens * model_cfg.moe_latent_dim * 4
-            + max_step_tokens * model_cfg.num_experts * 4
-            + 8 * 1024 * 1024;
-        let nvfp4_ws = if resolved.has_nvfp4_moe {
-            onecat_ops::moe::moe_nvfp4_grouped_workspace_bytes(
-                max_step_tokens as i32,
-                model_cfg.num_experts as i32,
-                model_cfg.num_experts_per_tok as i32,
-                model_cfg.moe_latent_dim as i32,
-                moe_inter_loc as i32,
+        let ws_bytes = (32usize * max_h_loc * 16 * 514 * 4)
+            .max(
+                max_step_tokens * model_cfg.num_experts_per_tok * (moe_inter_loc * 2 + 4)
+                    + max_step_tokens * (model_cfg.moe_latent_dim + model_cfg.num_experts) * 4
+                    + 8 * 1024 * 1024,
             )
-        } else {
-            0
-        };
-        let ws_bytes = splitk_ws
-            .max(moe_ws)
-            .max(nvfp4_ws)
+            .max(if resolved.has_nvfp4_moe {
+                onecat_ops::moe::moe_nvfp4_grouped_workspace_bytes(
+                    max_step_tokens as i32,
+                    model_cfg.num_experts as i32,
+                    model_cfg.num_experts_per_tok as i32,
+                    model_cfg.moe_latent_dim as i32,
+                    moe_inter_loc as i32,
+                )
+            } else {
+                0
+            })
             .max(resolved.max_linear_ws_bytes)
             .max(64 * 1024 * 1024);
-        let d_moe_out_f32 = if resolved.has_mxfp4_moe {
-            Some(sess.alloc_zeroed(max_step_tokens * model_cfg.moe_latent_dim * 4, stream)?)
-        } else {
-            None
-        };
 
-        let scratch = Hy4Scratch {
-            d_streams: sess.alloc_buffer(max_step_tokens * hc_u * h_u * 2)?,
-            d_block_in: sess.alloc_buffer(max_step_tokens * h_u * 2)?,
-            d_block_out: sess.alloc_buffer(max_step_tokens * h_u * 2)?,
-            d_post_gates: sess.alloc_buffer(max_step_tokens * hc_u * 4)?,
-            d_q_c: sess.alloc_buffer(max_step_tokens * hy4.q_lora_rank * 2)?,
-            d_q_b: sess.alloc_buffer(
-                max_step_tokens * max_h_loc * (hy4.qk_nope_head_dim + hy4.qk_rope_head_dim) * 2,
-            )?,
-            d_q_nope_t: sess
-                .alloc_buffer(max_step_tokens * max_h_loc * hy4.qk_nope_head_dim * 2)?,
-            d_q_pe: sess.alloc_buffer(max_step_tokens * max_h_loc * hy4.qk_rope_head_dim * 2)?,
-            d_q_latent: sess.alloc_buffer(max_step_tokens * max_h_loc * hy4.kv_lora_rank * 2)?,
-            d_q_full: sess.alloc_buffer(max_step_tokens * max_h_loc * kv_dim * 2)?,
-            d_kv_a: sess.alloc_buffer(max_step_tokens * kv_dim * 2)?,
-            d_kv_c: sess.alloc_buffer(max_step_tokens * hy4.kv_lora_rank * 2)?,
-            d_k_pe: sess.alloc_buffer(max_step_tokens * hy4.qk_rope_head_dim * 2)?,
-            d_attn_latent: sess.alloc_buffer(max_step_tokens * max_h_loc * hy4.kv_lora_rank * 2)?,
-            d_attn_v: sess.alloc_buffer(max_step_tokens * max_h_loc * hy4.v_head_dim * 2)?,
-            d_attn_gate: sess.alloc_buffer(max_step_tokens * max_h_loc * hy4.v_head_dim * 2)?,
-            d_idx_q: sess
-                .alloc_buffer(max_step_tokens * hy4.compressed_indexer_num_heads * idx_dim * 2)?,
-            d_idx_hw: sess.alloc_buffer(max_step_tokens * hy4.compressed_indexer_num_heads * 2)?,
-            d_idx_ktok: sess.alloc_buffer(max_step_tokens * idx_dim * 2)?,
-            d_idx_scores: sess.alloc_buffer(
-                max_step_tokens.min(IDX_SCORE_TILE) * (max_idx_groups as usize) * 4,
-            )?,
-            d_topk_indices: sess.alloc_buffer(
-                max_step_tokens * hy4.compressed_indexer_group_topk * (ratio as usize) * 4,
-            )?,
-            d_dense_gu: sess.alloc_buffer(max_step_tokens * 2 * dense_inter_loc * 2)?,
-            d_dense_act: sess.alloc_buffer(max_step_tokens * dense_inter_loc * 2)?,
-            d_moe_latent_in: sess.alloc_buffer(max_step_tokens * model_cfg.moe_latent_dim * 2)?,
-            d_moe_latent_out: sess.alloc_buffer(max_step_tokens * model_cfg.moe_latent_dim * 2)?,
-            d_topk_ids: sess.alloc_buffer(max_step_tokens * model_cfg.num_experts_per_tok * 4)?,
-            d_topk_weights: sess
-                .alloc_buffer(max_step_tokens * model_cfg.num_experts_per_tok * 4)?,
-            d_eng_embed: sess
-                .alloc_buffer(max_step_tokens * local_eng_heads * hy4.engram_head_dim * 2)?,
-            d_eng_kv: sess.alloc_buffer(max_step_tokens * (hc_u + 1) * h_u * 2)?,
-            d_eng_keys: sess.alloc_buffer(max_step_tokens * hc_u * h_u * 2)?,
-            d_eng_val: sess.alloc_buffer(max_step_tokens * h_u * 2)?,
-            d_moe_out_f32,
-            d_workspace: sess.alloc_buffer(ws_bytes)?,
-        };
+        let scratch = Hy4Scratch::alloc(
+            sess,
+            Hy4ScratchDims {
+                max_step_tokens,
+                hidden_size: hidden_size as usize,
+                hc_mult: hy4.hc_mult,
+                q_lora_rank: hy4.q_lora_rank,
+                kv_lora_rank: hy4.kv_lora_rank,
+                qk_nope_head_dim: hy4.qk_nope_head_dim,
+                qk_rope_head_dim: hy4.qk_rope_head_dim,
+                v_head_dim: hy4.v_head_dim,
+                max_h_loc,
+                idx_num_heads: hy4.compressed_indexer_num_heads,
+                idx_head_dim: idx_dim,
+                idx_topk_width: hy4.compressed_indexer_group_topk * (ratio as usize),
+                max_idx_groups: (max_ctx_cap / (ratio as usize)).max(1),
+                dense_inter_loc,
+                moe_latent_dim: model_cfg.moe_latent_dim,
+                num_experts_per_tok: model_cfg.num_experts_per_tok,
+                local_eng_heads,
+                eng_head_dim: hy4.engram_head_dim,
+            },
+            ws_bytes,
+            resolved.has_mxfp4_moe,
+            stream,
+        )?;
 
         let dfly = Hy4DflyState::try_load(
             sess,
@@ -362,7 +319,7 @@ impl HyV4FlashRank {
         let kv_codec = plan.kv_codec;
         let kv_bytes_per_block =
             hy4.kv_bytes_per_block(num_layers, block_size as u64, kv_codec) as usize;
-        let step_io_reserve = max_batch * max_blocks_per_seq_cap * 4 + 32 * 1024 * 1024;
+        let step_io_reserve = max_batch * swa_bt_cap * 4 + 32 * 1024 * 1024;
         let live_budget = query_live_kv_budget(
             sess,
             plan,
@@ -378,56 +335,82 @@ impl HyV4FlashRank {
             },
             plan.vram.num_kv_blocks.saturating_mul(kv_bytes_per_block),
         );
-        let live_blocks = live_budget.avail_bytes / kv_bytes_per_block.max(1);
-        let usable_kv_blocks = live_blocks.saturating_sub(1).max(64);
-        let total_kv_blocks = usable_kv_blocks + 1;
+        let live_usable = (live_budget.avail_bytes / kv_bytes_per_block.max(1))
+            .saturating_sub(1)
+            .max(64);
+        let bs_u = block_size as usize;
+        let (data_bytes_per_page, scale_bytes_per_page) = match kv_codec {
+            KvCodecKind::Fp8E4m3 => (bs_u * hy4.sparse_kv_bytes_per_token(kv_codec) as usize, 0),
+            KvCodecKind::Int8PerTokenHead => (bs_u * kv_dim, bs_u * 4),
+            _ => (bs_u * kv_dim * 2, 0),
+        };
+        let idx_bytes_per_block = num_sparse * ((block_size / ratio) as usize) * idx_dim * 2;
+        let tiered_geom = compute_hy4_tiered_kv_geometry(
+            &plan.host_kv,
+            live_budget.avail_bytes,
+            live_usable,
+            num_sparse,
+            bs_u,
+            data_bytes_per_page,
+            scale_bytes_per_page,
+            idx_bytes_per_block,
+        );
+        let (usable_kv_blocks, kv_alloc_blocks, idx_alloc_blocks) = match tiered_geom {
+            Some((total_virt, l1_hot)) => (total_virt, l1_hot + 1, total_virt + 1),
+            None => (live_usable, live_usable + 1, live_usable + 1),
+        };
         let dummy_kv_block = usable_kv_blocks as i32;
 
-        let sparse_kv = match kv_codec {
-            KvCodecKind::Fp8E4m3 => {
-                let row_bytes = hy4.sparse_kv_bytes_per_token(KvCodecKind::Fp8E4m3) as usize;
-                let layer_bytes = total_kv_blocks * (block_size as usize) * row_bytes;
-                let mut bufs = Vec::with_capacity(num_sparse);
-                for _ in 0..num_sparse {
-                    bufs.push(sess.alloc_zeroed(layer_bytes, stream)?);
-                }
-                SparseKvStorage::Fp8DsMla(bufs)
-            }
-            KvCodecKind::Int8PerTokenHead => {
-                let mut codes = Vec::with_capacity(num_sparse);
-                let mut scales = Vec::with_capacity(num_sparse);
-                let layer_kv_i8_bytes = total_kv_blocks * (block_size as usize) * kv_dim;
-                let layer_kv_scale_bytes = total_kv_blocks * (block_size as usize) * 4;
-                for _ in 0..num_sparse {
-                    codes.push(sess.alloc_zeroed(layer_kv_i8_bytes, stream)?);
-                    scales.push(sess.alloc_zeroed(layer_kv_scale_bytes, stream)?);
-                }
-                SparseKvStorage::Int8 { codes, scales }
-            }
-            _ => {
-                let layer_bytes = total_kv_blocks * (block_size as usize) * kv_dim * 2;
-                let mut bufs = Vec::with_capacity(num_sparse);
-                for _ in 0..num_sparse {
-                    bufs.push(sess.alloc_zeroed(layer_bytes, stream)?);
-                }
-                SparseKvStorage::Fp16(bufs)
-            }
-        };
+        let sparse_kv = SparseKvStorage::alloc(
+            sess,
+            kv_codec,
+            num_sparse,
+            kv_alloc_blocks,
+            data_bytes_per_page,
+            scale_bytes_per_page,
+            stream,
+        )?;
 
         let mut idx_caches = Vec::with_capacity(num_sparse);
-        let idx_cache_bytes = total_kv_blocks * ((block_size / ratio) as usize) * idx_dim * 2;
+        let idx_cache_bytes = idx_alloc_blocks * ((block_size / ratio) as usize) * idx_dim * 2;
         for _ in 0..num_sparse {
             idx_caches.push(sess.alloc_zeroed(idx_cache_bytes, stream)?);
         }
 
+        let graph_max_kv_len = (usable_kv_blocks * bs_u)
+            .min(max_ctx_cap)
+            .max(plan.max_context.min(max_ctx_cap)) as i32;
+        let step_bt_cap = (graph_max_kv_len as usize).div_ceil(bs_u).max(1);
+        let max_idx_groups = ((graph_max_kv_len as usize) / (ratio as usize)).max(1) as i32;
+        let tiered_kv = match tiered_geom {
+            Some((total_virt, l1_hot)) => Some(Hy4TieredKv::alloc(
+                sess,
+                &sparse_kv,
+                total_virt,
+                l1_hot,
+                bs_u,
+                data_bytes_per_page,
+                scale_bytes_per_page,
+                max_step_tokens,
+                max_batch,
+                step_bt_cap,
+                rank,
+                stream,
+            )?),
+            None => None,
+        };
+
+        let init_dummy_kv = tiered_kv
+            .as_ref()
+            .map_or(dummy_kv_block, |t| t.l1_hot_blocks() as i32);
         let step_io = StepDeviceStaging::alloc(
             sess,
             &StepStagingConfig {
                 max_step_tokens,
                 max_batch,
                 max_pad_tokens: (max_batch * (plan.mtp_steps + 1)).max(32),
-                max_blocks_per_seq_cap,
-                dummy_kv_block,
+                max_blocks_per_seq_cap: step_bt_cap,
+                dummy_kv_block: init_dummy_kv,
                 dummy_state_slot,
                 has_slot_mapping: true,
                 has_state_slots: true,
@@ -442,6 +425,8 @@ impl HyV4FlashRank {
             layers = num_layers,
             sparse_layers = num_sparse,
             usable_kv_blocks,
+            l1_hot_blocks = tiered_kv.as_ref().map_or(usable_kv_blocks, Hy4TieredKv::l1_hot_blocks),
+            graph_max_kv_len,
             kv_codec = %plan.kernels.kv_codec,
             kv_bytes_per_block,
             w8_shared_layers = resolved.w8_shared_layers,
@@ -470,7 +455,7 @@ impl HyV4FlashRank {
             dummy_state_slot,
             num_prefix_state_slots,
             max_idx_groups,
-            graph_max_kv_len: plan.max_context as i32,
+            graph_max_kv_len,
             enable_cudagraph: plan.enable_cudagraph,
             embed_tokens: resolved.embed_tokens,
             final_norm: resolved.final_norm,
@@ -492,7 +477,16 @@ impl HyV4FlashRank {
             lm_head,
             scratch,
             dfly,
+            tiered_kv,
         })
+    }
+
+    #[inline]
+    pub(super) fn active_dummy_kv_block(&self) -> i32 {
+        self.tiered_kv
+            .as_ref()
+            .filter(|t| !t.is_overflow_active())
+            .map_or(self.dummy_kv_block, |t| t.l1_hot_blocks() as i32)
     }
 }
 
@@ -504,6 +498,9 @@ impl ModelRunner for HyV4FlashRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
+        if let Some(ref mut tkv) = self.tiered_kv {
+            tkv.stage_sequences(input);
+        }
         if let Some(ref mut swa) = self.swa_ring {
             swa.reset_slots(&input.reset_state_slots);
             swa.stage_step(input, stream)?;
@@ -539,7 +536,7 @@ impl ModelRunner for HyV4FlashRank {
         }
         let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
-            self.dummy_kv_block,
+            self.active_dummy_kv_block(),
             self.block_size,
             self.dummy_state_slot,
             self.graph_max_kv_len,
@@ -572,7 +569,7 @@ impl ModelRunner for HyV4FlashRank {
         self.step_io.prepare_decode_graph_replay(
             input,
             bucket_size,
-            self.dummy_kv_block,
+            self.active_dummy_kv_block(),
             self.block_size,
             self.dummy_state_slot,
             |s| s,
@@ -682,6 +679,30 @@ impl ModelRunner for HyV4FlashRank {
     #[inline]
     fn usable_kv_blocks(&self) -> usize {
         self.usable_kv_blocks
+    }
+
+    #[inline]
+    fn l1_hot_kv_blocks(&self) -> usize {
+        self.tiered_kv.as_ref().map_or(self.usable_kv_blocks, Hy4TieredKv::l1_hot_blocks)
+    }
+    fn limit_tiered_prefill(&mut self, blocks: usize) {
+        if let Some(ref mut tkv) = self.tiered_kv { tkv.limit_prefill(blocks); }
+    }
+    fn sync_tiered_kv_state(
+        &mut self,
+        _sess: &Session,
+        dirty_generations: &[(i32, u64)],
+        overflow_active: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if let Some(ref mut tkv) = self.tiered_kv {
+            tkv.sync_state(&self.sparse_kv, dirty_generations, overflow_active, stream)?;
+        }
+        Ok(())
+    }
+    #[inline]
+    fn tiered_kv_overflow_active(&self) -> bool {
+        self.tiered_kv.as_ref().is_some_and(Hy4TieredKv::is_overflow_active)
     }
 
     #[inline]
