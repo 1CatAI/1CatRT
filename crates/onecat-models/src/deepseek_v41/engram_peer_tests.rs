@@ -212,3 +212,66 @@ fn full_peer_split_row_zero_retries_connect_failures_with_bounded_backoff() {
         "expected bounded backoff (~700ms across 3 retries), got {elapsed:?}"
     );
 }
+
+#[test]
+fn full_remote_peer_prefill_fast_path_bypasses_ram_cache_and_scatters_duplicates() {
+    use super::super::engram_io::{EngramPreadPool, EngramRowRamCache, fill_engram_rows_cached};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let (mut sock, _) = listener.accept().unwrap();
+            handles.push(thread::spawn(move || {
+                let mut hdr = [0u8; 8];
+                sock.read_exact(&mut hdr).unwrap();
+                let count = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                let mut id_bytes = vec![0u8; count * 8];
+                sock.read_exact(&mut id_bytes).unwrap();
+                let mut resp = Vec::with_capacity(12 + count * DSV41_ENGRAM_ROW_BYTES);
+                resp.extend_from_slice(&ENGRAM_PEER_MAGIC.to_le_bytes());
+                resp.extend_from_slice(&(count as u32).to_le_bytes());
+                resp.extend_from_slice(&ENGRAM_RESP_ALL_HIT.to_le_bytes());
+                for &chunk in id_bytes.as_chunks::<8>().0 {
+                    let rid = u64::from_le_bytes(chunk);
+                    resp.extend_from_slice(&synth_row(rid));
+                }
+                sock.write_all(&resp).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+
+    // Pre-seed one hot decode row in `ram_cache`, plus 4096 cold unique rows + duplicates:
+    // the hot row must be served from `ram_cache` without peer traffic while the 4096 cold
+    // misses take the bulk remote fast path without polluting `ram_cache`.
+    let hot_rid = 999_999u64;
+    let hot_row = synth_row(hot_rid ^ 0x55AA);
+    let mut row_ids: Vec<u64> = Vec::with_capacity(4101);
+    row_ids.push(hot_rid);
+    row_ids.extend((0..4096u64).map(|i| i * 3 + 1));
+    row_ids.extend_from_slice(&[1, 4, 7, 10]);
+    let mut dst = vec![0u8; row_ids.len() * DSV41_ENGRAM_ROW_BYTES];
+    let pool = EngramPreadPool::new(4).unwrap();
+    let ram_cache_mu = Mutex::new(EngramRowRamCache::new());
+    ram_cache_mu.lock().unwrap().put(hot_rid, &hot_row);
+    let ram_pool = EngramRamPool {
+        local_slab: None,
+        peer: Some(Arc::new(EngramPeerClient::new(addr.to_string(), 0))),
+        total_rows: 100_000,
+    };
+
+    fill_engram_rows_cached(&pool, &ram_cache_mu, &ram_pool, None, &row_ids, &mut dst).unwrap();
+    server.join().unwrap();
+
+    // Hot cached row served from `ram_cache`; cold prefill misses did not pollute `ram_cache`.
+    assert_eq!(&dst[..DSV41_ENGRAM_ROW_BYTES], &hot_row);
+    assert!(ram_cache_mu.lock().unwrap().get(1).is_none());
+    for (i, &rid) in row_ids.iter().enumerate().skip(1) {
+        let got = &dst[i * DSV41_ENGRAM_ROW_BYTES..(i + 1) * DSV41_ENGRAM_ROW_BYTES];
+        assert_eq!(got, &synth_row(rid), "row {i} (rid={rid}) mismatch");
+    }
+}
