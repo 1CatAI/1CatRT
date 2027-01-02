@@ -10,8 +10,29 @@ use super::{
     OnecwTensorSink, Shard2d, emit_2d, emit_fused_gu_2d, emit_rank, emit_rep_raw, join_pfx, opt_u,
     read_json, read_st_fp16, validate_writers,
 };
-use crate::pack_ops::deinterleave_q_and_gate;
+use crate::pack_ops::{deinterleave_q_and_gate, dequant_nvfp4_to_fp16};
 use crate::st_reader::RawSafetensorsStore;
+
+/// NVFP4 U8 head (Qwen3.6 modelopt checkpoint): dequantize the packed codes with
+/// the group-16 E4M3 scale and the global `weight_scale_2` before emitting the
+/// FP16 MTP head; checkpoints with a BF16 head fall through unchanged.
+fn read_st_fp16_u8(store: &RawSafetensorsStore, key: &str) -> Result<(Vec<u8>, Vec<usize>)> {
+    let prefix = key.strip_suffix(".weight").unwrap_or(key);
+    let s2_key = format!("{prefix}.weight_scale_2");
+    if !store.has(&s2_key) {
+        return read_st_fp16(store, key);
+    }
+    let meta = store
+        .meta(key)
+        .ok_or_else(|| anyhow::anyhow!("missing head tensor '{key}'"))?;
+    let codes = store.read_tensor(key)?;
+    let scales = store.read_tensor(&format!("{prefix}.weight_scale"))?;
+    let s2 = store.read_tensor(&s2_key)?;
+    let eff = f32::from_le_bytes(s2[..4].try_into()?);
+    let k_dim = meta.shape[1] * 2;
+    let fp16 = dequant_nvfp4_to_fp16(&codes, &scales, meta.shape[0], k_dim, eff)?;
+    Ok((fp16, vec![meta.shape[0], k_dim]))
+}
 
 /// Parsed specification for a standalone DMTP directory (`Qwen4-35B-A3B-dmtp`, `Flash-Next-MTP`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,7 +304,7 @@ fn emit_dmtp_sharded<W: OnecwTensorSink>(
     for sub in ["lm_head.weight", "shared_head.head.weight"] {
         let sk = join_pfx(p, sub);
         if store.has(&sk) {
-            let (raw, sh) = read_st_fp16(store, &sk)?;
+            let (raw, sh) = read_st_fp16_u8(store, &sk)?;
             emit_2d(ws, &format!("mtp.{sub}"), &raw, &sh, Shard2d::Axis0, tp)?;
         }
     }

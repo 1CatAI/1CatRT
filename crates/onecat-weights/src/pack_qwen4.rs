@@ -21,7 +21,8 @@ use crate::pack_qwen4_aux::{
     parallel_bytes_to_fp16, run_ordered_pipeline,
 };
 use crate::pack_qwen4_layers::emit_sharded_phase;
-use crate::st_reader::RawSafetensorsStore;
+use crate::pack_ops::dequant_nvfp4_to_fp16;
+use crate::st_reader::{RawSafetensorsStore, RawStDtype};
 use crate::stream_writer::{
     StreamingOnecwWriter, bytes_to_fp16_raw, copy_support_files_with_compat,
 };
@@ -484,8 +485,23 @@ pub(crate) fn emit_rep_fp16(
         .meta(src_key)
         .ok_or_else(|| anyhow::anyhow!("missing replicated tensor '{src_key}'"))?;
     let (dtype, raw) = pack_qwen4_linear::read_tensor_fp16_if_fp8(store, src_key)?;
-    let fp16 = parallel_bytes_to_fp16(dtype, &raw)?;
-    let shape: Vec<i64> = meta.shape.iter().map(|&d| d as i64).collect();
+    let (fp16, shape) = if matches!(dtype, RawStDtype::U8) {
+        // NVFP4 lm_head (Qwen3.6 modelopt checkpoint): U8 codes scaled by group-16
+        // E4M3 scales and the global `weight_scale_2` -> dequantize to FP16 here so
+        // the replicated head matches the BF16 heads of older checkpoints.
+        let prefix = src_key.strip_suffix(".weight").unwrap_or(src_key);
+        let scales = store.read_tensor(&format!("{prefix}.weight_scale"))?;
+        let s2 = store.read_tensor(&format!("{prefix}.weight_scale_2"))?;
+        let eff = f32::from_le_bytes(s2[..4].try_into()?);
+        let k_dim = meta.shape[1] * 2;
+        let fp16 = dequant_nvfp4_to_fp16(&raw, &scales, meta.shape[0], k_dim, eff)?;
+        (fp16, vec![meta.shape[0] as i64, k_dim as i64])
+    } else {
+        (
+            parallel_bytes_to_fp16(dtype, &raw)?,
+            meta.shape.iter().map(|&d| d as i64).collect(),
+        )
+    };
     emit_rep_raw(writers, canon, &fp16, "fp16", shape)
 }
 
