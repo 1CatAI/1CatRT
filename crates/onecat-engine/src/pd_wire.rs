@@ -240,6 +240,7 @@ impl PdSamplingWire {
             n: 1,
             session_id: self.session_id,
             turn_start: self.turn_start,
+            priority: 0,
         }
     }
 }

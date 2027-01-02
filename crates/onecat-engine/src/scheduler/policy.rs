@@ -360,6 +360,7 @@ pub(super) struct StepBudgetController {
     budget_cfg: PhaseBudgetConfig,
     seconds_per_token: Option<f64>,
     cost_from_full_step: bool,
+    pub(super) priority_yield: super::priority_yield::PriorityYieldState,
     decode_due: bool,
     ordinary_due: bool,
     pp_stages: usize,
@@ -389,6 +390,7 @@ impl Default for StepBudgetController {
             budget_cfg: PhaseBudgetConfig::for_pp_stages(1),
             seconds_per_token: None,
             cost_from_full_step: false,
+            priority_yield: super::priority_yield::PriorityYieldState::default(),
             decode_due: false,
             ordinary_due: false,
             pp_stages: 0,
@@ -476,8 +478,14 @@ impl StepBudgetController {
     }
 
     fn yield_rounds(&self, active_decoders: usize) -> usize {
-        self.decode_yield_rounds
-            .unwrap_or_else(|| adaptive_decode_yield_rounds(active_decoders))
+        self.decode_yield_rounds.unwrap_or_else(|| {
+            let base = adaptive_decode_yield_rounds(active_decoders);
+            if self.pp_stages > 1 && self.interactive_pp {
+                self.priority_yield.adjust_yield_rounds(base)
+            } else {
+                base
+            }
+        })
     }
 
     #[inline]
@@ -766,28 +774,21 @@ impl StepBudgetController {
         configured.min(tiled)
     }
 
-    /// Context-aware mixed prefill step budget: caps `PP>1` mixed chunks at `2048` once any
-    /// prefilling sequence reaches `>= 128K` KV tokens to prevent multi-second decode freezes.
+    /// Context-aware & priority-aware mixed prefill step budget.
     pub(super) fn prefill_budget_for_running(
         &self,
         configured: usize,
         mixed: bool,
         running: &[ActiveSequence],
     ) -> usize {
-        const PP_MIXED_LONG_CTX_THRESHOLD: usize = 131_072;
-        const PP_MIXED_LONG_CTX_CHUNK_CAP: usize = 2_048;
-        if self.pp_stages > 1 && mixed {
-            let max_prefill_kv = running
-                .iter()
-                .filter(|s| s.is_prefilling())
-                .map(|s| s.kv_len.max(s.prompt_processed))
-                .max()
-                .unwrap_or(0);
-            if max_prefill_kv >= PP_MIXED_LONG_CTX_THRESHOLD {
-                return self.prefill_budget(configured.min(PP_MIXED_LONG_CTX_CHUNK_CAP), mixed);
-            }
-        }
-        self.prefill_budget(configured, mixed)
+        self.priority_yield.resolve_budget(
+            configured,
+            mixed,
+            self.pp_stages,
+            self.interactive_pp,
+            running,
+            |cap| self.prefill_budget(cap, mixed),
+        )
     }
 }
 

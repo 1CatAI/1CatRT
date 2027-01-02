@@ -28,6 +28,7 @@ mod policy;
 mod preempt;
 pub(crate) mod prefix;
 mod prefix_boundaries;
+mod priority_yield;
 mod prompt_keys;
 mod spec_cost;
 mod tail_checkpoint;
@@ -1323,6 +1324,7 @@ impl ContinuousScheduler {
             } else if mixed && !self.decoders_fit() {
                 self.policy.clear_prefill_turn();
             }
+            self.policy.priority_yield.observe_dispatch(&self.running);
             let budget =
                 self.policy
                     .prefill_budget_for_running(self.prefill_chunk, mixed, &self.running);
