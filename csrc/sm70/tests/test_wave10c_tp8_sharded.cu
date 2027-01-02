@@ -183,10 +183,10 @@ bool test_t1_wo_ab_coal32(OnecatSession sess, OnecatStream stream) {
   CHECK_COND(d_w1_raw.alloc(h_w1.size()) && d_w1_qpn.alloc(h_w1.size()) &&
                  d_s1.alloc(h_s1.size() * 4) && d_w2_raw.alloc(h_w2.size()) &&
                  d_w2_qpn.alloc(h_w2.size()) && d_s2.alloc(h_s2.size() * 4) &&
-                 d_x.alloc(8u * K1 * 2) && d_mid_ref.alloc(8u * N1 * 2) &&
-                 d_out_ref.alloc(8u * N2 * 2) &&
-                 d_mid_got.alloc(8u * N1 * 2) &&
-                 d_out_got.alloc(8u * N2 * 2) &&
+                 d_x.alloc(24u * K1 * 2) && d_mid_ref.alloc(24u * N1 * 2) &&
+                 d_out_ref.alloc(24u * N2 * 2) &&
+                 d_mid_got.alloc(24u * N1 * 2) &&
+                 d_out_got.alloc(24u * N2 * 2) &&
                  d_ws.alloc(8u * 1024u * 1024u),
              "T1 alloc");
   CHECK_CU(cudaMemcpy(d_w1_raw.ptr, h_w1.data(), h_w1.size(),
@@ -204,7 +204,7 @@ bool test_t1_wo_ab_coal32(OnecatSession sess, OnecatStream stream) {
                                        stream));
   CHECK_OK(onecat_stream_sync(stream));
 
-  for (int m : {1, 6, 8}) {
+  for (int m : {1, 6, 8, 16, 24}) {
     std::vector<half> h_x(static_cast<size_t>(m) * K1);
     for (auto& v : h_x) v = __float2half_rn(rng.uniform(-0.8f, 0.8f));
     CHECK_CU(cudaMemcpy(d_x.ptr, h_x.data(), h_x.size() * 2,
@@ -578,6 +578,74 @@ bool test_t3_markov_5step(OnecatSession sess, OnecatStream stream) {
   CHECK_OK(onecat_event_elapsed_us(e0, e1, &us));
   std::printf("[T3 Markov 5-step B=1 LV=20480] exact=PASS bench=%.2f us\n",
               us / 100.0f);
+
+  // Dual-tile HMMA path for B=9..16 (verify exact argmax parity + bench at B=12, 16).
+  for (int B : {12, 16}) {
+    std::vector<half> hb_b(static_cast<size_t>(B) * BLK * LV);
+    for (auto& v : hb_b) v = __float2half_rn(rng.uniform(-2.0f, 2.0f));
+    std::vector<int32_t> h_anc(B);
+    for (int r = 0; r < B; ++r) h_anc[r] = (777 + r * 97) % LV;
+    DevBuf db_b, dp_b, do_b, dw_b;
+    CHECK_COND(db_b.alloc(hb_b.size() * 2) && dp_b.alloc(B * 4) &&
+                   do_b.alloc(static_cast<size_t>(B) * BLK * 4) &&
+                   dw_b.alloc(32u * 1024u) && dw_b.zero(),
+               "T3 batch alloc");
+    CHECK_CU(cudaMemcpy(db_b.ptr, hb_b.data(), hb_b.size() * 2,
+                        cudaMemcpyHostToDevice));
+    CHECK_CU(cudaMemcpy(dp_b.ptr, h_anc.data(), B * 4, cudaMemcpyHostToDevice));
+    OnecatSpecMarkovDesc mdb = md;
+    mdb.base_logits_fp16 = db_b.ptr;
+    mdb.prev_or_anchor_tokens = static_cast<const int32_t*>(dp_b.ptr);
+    mdb.prev_tokens_inout = static_cast<int32_t*>(dp_b.ptr);
+    mdb.draft_out = static_cast<int32_t*>(do_b.ptr);
+    mdb.workspace = dw_b.ptr;
+    mdb.workspace_bytes = dw_b.bytes;
+    mdb.num_seqs = B;
+    CHECK_CU(drain_default_stream());
+    CHECK_OK(onecat_spec_markov_multi_step_bf16(&mdb, stream));
+    CHECK_OK(onecat_stream_sync(stream));
+    std::vector<int32_t> got_b(static_cast<size_t>(B) * BLK);
+    CHECK_CU(cudaMemcpy(got_b.data(), do_b.ptr, got_b.size() * 4,
+                        cudaMemcpyDeviceToHost));
+    for (int r = 0; r < B; ++r) {
+      int32_t prev_r = h_anc[r];
+      for (int st = 0; st < BLK; ++st) {
+        float best_v = -INFINITY;
+        int32_t best_id = 0;
+        const half* ep = &h_emb[static_cast<size_t>(prev_r) * RD];
+        const half* lp =
+            &hb_b[(static_cast<size_t>(r) * BLK + st) * LV];
+        for (int v = 0; v < LV; ++v) {
+          float acc = __half2float(lp[v]);
+          const __nv_bfloat16* hp = &h_head[static_cast<size_t>(v) * RD];
+          for (int d = 0; d < RD; ++d) {
+            acc += __half2float(ep[d]) * __bfloat162float(hp[d]);
+          }
+          if (acc > best_v) {
+            best_v = acc;
+            best_id = v;
+          }
+        }
+        CHECK_COND(got_b[static_cast<size_t>(r) * BLK + st] == best_id,
+                   "T3 markov batch HMMA exact argmax");
+        prev_r = best_id;
+      }
+    }
+    for (int i = 0; i < 10; ++i) {
+      CHECK_OK(onecat_spec_markov_multi_step_bf16(&mdb, stream));
+    }
+    CHECK_OK(onecat_stream_sync(stream));
+    CHECK_OK(onecat_event_record(e0, stream));
+    for (int i = 0; i < 50; ++i) {
+      CHECK_OK(onecat_spec_markov_multi_step_bf16(&mdb, stream));
+    }
+    CHECK_OK(onecat_event_record(e1, stream));
+    CHECK_OK(onecat_event_sync(e1));
+    float bus = 0.0f;
+    CHECK_OK(onecat_event_elapsed_us(e0, e1, &bus));
+    std::printf("[T3 Markov 5-step B=%d LV=20480] exact=PASS bench=%.2f us\n",
+                B, bus / 50.0f);
+  }
   onecat_event_destroy(e0);
   onecat_event_destroy(e1);
   return true;
@@ -630,7 +698,7 @@ bool run_8gpu_suite() {
         h_skv((512u / BN) * (5120u / BK)),
         h_sqb((4096u / BN) * (1280u / BK)),
         h_sidx((1024u / BN) * (1280u / BK));
-    std::vector<half> h_qnw(1280), h_x(8u * 5120u), h_x2(8u * 5120u);
+    std::vector<half> h_qnw(1280), h_x(24u * 5120u), h_x2(24u * 5120u);
     for (auto& v : h_wqa) v = rand_fp8_byte(rng);
     for (auto& v : h_wkv) v = rand_fp8_byte(rng);
     for (auto& v : h_wqb) v = rand_fp8_byte(rng);
@@ -659,11 +727,11 @@ bool run_8gpu_suite() {
             dwqb_r.alloc(h_wqb.size()) && dwqb.alloc(h_wqb.size()) &&
             dsqb.alloc(h_sqb.size() * 4) && didx_r.alloc(h_idx.size()) &&
             didx.alloc(h_idx.size()) && dsidx.alloc(h_sidx.size() * 4) &&
-            dqnw.alloc(1280 * 2) && dx.alloc(8u * 5120 * 2) &&
-            dql_ref.alloc(8u * 1280 * 2) && dkvl_ref.alloc(8u * 512 * 2) &&
-            dq_ref.alloc(8u * 4096 * 2) && di_ref.alloc(8u * 1024 * 2) &&
-            dql.alloc(8u * 1280 * 2) && dkvl.alloc(8u * 512 * 2) &&
-            dq.alloc(8u * 4096 * 2) && di.alloc(8u * 1024 * 2) &&
+            dqnw.alloc(1280 * 2) && dx.alloc(24u * 5120 * 2) &&
+            dql_ref.alloc(24u * 1280 * 2) && dkvl_ref.alloc(24u * 512 * 2) &&
+            dq_ref.alloc(24u * 4096 * 2) && di_ref.alloc(24u * 1024 * 2) &&
+            dql.alloc(24u * 1280 * 2) && dkvl.alloc(24u * 512 * 2) &&
+            dq.alloc(24u * 4096 * 2) && di.alloc(24u * 1024 * 2) &&
             dws.alloc(8u * 1024u * 1024u);
         if (!alloc_ok) { ok = false; return; }
         cudaMemcpy(dwqa_r.ptr, h_wqa.data(), h_wqa.size(), cudaMemcpyHostToDevice);
@@ -683,7 +751,7 @@ bool run_8gpu_suite() {
         onecat_stream_sync(stream[r]);
 
         for (int has_idx : {0, 1}) {
-          for (int m : {1, 6, 8}) {
+          for (int m : {1, 6, 8, 16, 24}) {
             cudaMemcpy(dx.ptr, h_x.data(), static_cast<size_t>(m) * 5120 * 2,
                        cudaMemcpyHostToDevice);
             drain_default_stream();
@@ -721,15 +789,32 @@ bool run_8gpu_suite() {
                                     static_cast<size_t>(m) * 5120 * 2,
                                     stream[r]);
             onecat_stream_sync(stream[r]);
-            onecat_dense_fp8_qpn8_qkv_chain_m8(
-                sess[r], dx.ptr, dwqa.ptr, static_cast<const float*>(dsqa.ptr),
-                dwkv.ptr, static_cast<const float*>(dskv.ptr), dqnw.ptr,
-                dwqb.ptr, static_cast<const float*>(dsqb.ptr),
-                has_idx ? didx.ptr : nullptr,
-                has_idx ? static_cast<const float*>(dsidx.ptr) : nullptr,
-                dql_ref.ptr, dkvl_ref.ptr, dq_ref.ptr,
-                has_idx ? di_ref.ptr : nullptr, static_cast<float*>(dws.ptr),
-                dws.bytes, m, BN, BK, 1e-20f, stream[r]);
+            for (int off = 0; off < m; off += 8) {
+              const int cm = std::min(8, m - off);
+              if (onecat_dense_fp8_qpn8_qkv_chain_m8(
+                      sess[r],
+                      static_cast<const half*>(dx.ptr) +
+                          static_cast<size_t>(off) * 5120u,
+                      dwqa.ptr, static_cast<const float*>(dsqa.ptr), dwkv.ptr,
+                      static_cast<const float*>(dskv.ptr), dqnw.ptr, dwqb.ptr,
+                      static_cast<const float*>(dsqb.ptr),
+                      has_idx ? didx.ptr : nullptr,
+                      has_idx ? static_cast<const float*>(dsidx.ptr) : nullptr,
+                      static_cast<half*>(dql_ref.ptr) +
+                          static_cast<size_t>(off) * 1280u,
+                      static_cast<half*>(dkvl_ref.ptr) +
+                          static_cast<size_t>(off) * 512u,
+                      static_cast<half*>(dq_ref.ptr) +
+                          static_cast<size_t>(off) * 4096u,
+                      has_idx ? (static_cast<half*>(di_ref.ptr) +
+                                 static_cast<size_t>(off) * 1024u)
+                              : nullptr,
+                      static_cast<float*>(dws.ptr), dws.bytes, cm, BN, BK,
+                      1e-20f, stream[r]) != ONECAT_OK) {
+                ok = false;
+                return;
+              }
+            }
             onecat_stream_sync(stream[r]);
             bar.wait();
             onecat_graph_launch(gc, 1u, stream[r]);
@@ -842,7 +927,7 @@ bool run_8gpu_suite() {
       std::vector<float> h_sgu(((2 * I_SH + BN - 1) / BN) * (H / BK));
       std::vector<half> h_rw(static_cast<size_t>(E) * H);
       std::vector<float> h_bias(E);
-      std::vector<half> h_x(8u * H), h_x2(8u * H);
+      std::vector<half> h_x(24u * H), h_x2(24u * H);
       for (auto& v : h_gu) v = rand_fp8_byte(rng);
       for (auto& v : h_sgu) v = rng.uniform(0.01f, 0.03f);
       for (auto& v : h_rw) v = __float2half_rn(rng.uniform(-0.3f, 0.3f));
@@ -859,14 +944,14 @@ bool run_8gpu_suite() {
           DevBuf dgu_r, dgu, dsgu, drw, dbias, dx, dws_sc, dws_sh;
           DevBuf dm_ref, dm_got, di_ref, di_got, dw_ref, dw_got;
           DevBuf dp_ref, dp_got, dg_ref, dg_got, do_ref, do_got;
-          const size_t s_cnt = 8u * K;
+          const size_t s_cnt = 24u * K;
           bool alloc_ok =
               dgu_r.alloc(h_gu.size()) && dgu.alloc(h_gu.size()) &&
               dsgu.alloc(h_sgu.size() * 4) && drw.alloc(h_rw.size() * 2) &&
-              dbias.alloc(E * 4) && dx.alloc(8u * H * 2) &&
+              dbias.alloc(E * 4) && dx.alloc(24u * H * 2) &&
               dws_sc.alloc(4u * 1024u * 1024u) &&
               dws_sh.alloc(4u * 1024u * 1024u) &&
-              dm_ref.alloc(8u * I_SH * 2) && dm_got.alloc(8u * I_SH * 2) &&
+              dm_ref.alloc(24u * I_SH * 2) && dm_got.alloc(24u * I_SH * 2) &&
               di_ref.alloc(s_cnt * 4) && di_got.alloc(s_cnt * 4) &&
               dw_ref.alloc(s_cnt * 4) && dw_got.alloc(s_cnt * 4) &&
               dp_ref.alloc(s_cnt * 4) && dp_got.alloc(s_cnt * 4) &&
@@ -881,7 +966,7 @@ bool run_8gpu_suite() {
           onecat_moe_fp8_qpn8_prepack(dgu_r.ptr, dgu.ptr, 1, 2 * I_SH, H, stream[r]);
           onecat_stream_sync(stream[r]);
 
-          for (int m : {1, 5, 6, 8}) {
+          for (int m : {1, 5, 6, 8, 16, 24}) {
             cudaMemcpy(dx.ptr, h_x.data(), static_cast<size_t>(m) * H * 2,
                        cudaMemcpyHostToDevice);
             drain_default_stream();
@@ -930,12 +1015,30 @@ bool run_8gpu_suite() {
             onecat_memcpy_h2d_async(dx.ptr, h_x2.data(),
                                     static_cast<size_t>(m) * H * 2, stream[r]);
             onecat_stream_sync(stream[r]);
-            onecat_moe_shared_gu_router_plan_sqrtsp_m8(
-                sess[r], &rt_ref, dgu.ptr, static_cast<const float*>(dsgu.ptr),
-                dm_ref.ptr, static_cast<float*>(dws_sh.ptr), dws_sh.bytes, I_SH,
-                BN, BK, 10.0f, static_cast<int32_t*>(dp_ref.ptr),
-                static_cast<int32_t*>(dg_ref.ptr),
-                static_cast<int32_t*>(do_ref.ptr), stream[r]);
+            for (int off = 0; off < m; off += 8) {
+              const int cm = std::min(8, m - off);
+              OnecatMoeRouterSqrtSpDesc rt_c = rt_ref;
+              rt_c.x_fp16 = static_cast<const half*>(dx.ptr) +
+                            static_cast<size_t>(off) * H;
+              rt_c.out_ids = static_cast<int32_t*>(di_ref.ptr) +
+                             static_cast<size_t>(off) * K;
+              rt_c.out_weights = static_cast<float*>(dw_ref.ptr) +
+                                 static_cast<size_t>(off) * K;
+              rt_c.num_tokens = cm;
+              if (onecat_moe_shared_gu_router_plan_sqrtsp_m8(
+                      sess[r], &rt_c, dgu.ptr,
+                      static_cast<const float*>(dsgu.ptr),
+                      static_cast<half*>(dm_ref.ptr) +
+                          static_cast<size_t>(off) * I_SH,
+                      static_cast<float*>(dws_sh.ptr), dws_sh.bytes, I_SH, BN,
+                      BK, 10.0f, static_cast<int32_t*>(dp_ref.ptr),
+                      static_cast<int32_t*>(dg_ref.ptr),
+                      static_cast<int32_t*>(do_ref.ptr),
+                      stream[r]) != ONECAT_OK) {
+                ok = false;
+                return;
+              }
+            }
             onecat_stream_sync(stream[r]);
             bar.wait();
             onecat_graph_launch(gc, 1u, stream[r]);
@@ -958,6 +1061,27 @@ bool run_8gpu_suite() {
             cudaMemcpy(gg.data(), dg_got.ptr, sc * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(orv.data(), do_ref.ptr, (sc + 1) * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(ogv.data(), do_got.ptr, (sc + 1) * 4, cudaMemcpyDeviceToHost);
+            if (m > 8) {
+              // Build exact first-occurrence RoutePlan reference across all `sc = m * K` slots.
+              std::vector<int32_t> uniq;
+              for (size_t i = 0; i < sc; ++i) {
+                const int32_t e_id = ir[i];
+                if (std::find(uniq.begin(), uniq.end(), e_id) == uniq.end()) {
+                  uniq.push_back(e_id);
+                }
+              }
+              std::fill(gr.begin(), gr.end(), 0);
+              std::fill(orv.begin(), orv.end(), 0);
+              int32_t pos = 0;
+              for (size_t g = 0; g < uniq.size(); ++g) {
+                gr[g] = uniq[g];
+                orv[g] = pos;
+                for (size_t i = 0; i < sc; ++i) {
+                  if (ir[i] == uniq[g]) pr[pos++] = static_cast<int32_t>(i);
+                }
+              }
+              for (size_t g = uniq.size(); g <= sc; ++g) orv[g] = pos;
+            }
 
             const float em = max_abs_diff_fp16(mr, mg);
             const float ew = max_abs_diff_f32(wr, wg);
@@ -1036,7 +1160,7 @@ bool run_8gpu_suite() {
     constexpr int K = 15360;
     std::vector<uint8_t> h_w(static_cast<size_t>(N) * K);
     std::vector<float> h_s(static_cast<size_t>(N / BN) * (K / BK));
-    std::vector<half> h_a(8u * K), h_a2(8u * K);
+    std::vector<half> h_a(16u * K), h_a2(16u * K);
     for (auto& v : h_w) v = rand_fp8_byte(rng);
     for (auto& v : h_s) v = rng.uniform(0.008f, 0.02f);
     for (auto& v : h_a) v = __float2half_rn(rng.uniform(-0.6f, 0.6f));
@@ -1050,8 +1174,8 @@ bool run_8gpu_suite() {
         if (cudaSetDevice(r) != cudaSuccess) { ok = false; return; }
         DevBuf dw_r, dw, ds, da, do_ref, do_got, dws;
         if (!dw_r.alloc(h_w.size()) || !dw.alloc(h_w.size()) ||
-            !ds.alloc(h_s.size() * 4) || !da.alloc(8u * K * 2) ||
-            !do_ref.alloc(8u * N * 2) || !do_got.alloc(8u * N * 2) ||
+            !ds.alloc(h_s.size() * 4) || !da.alloc(16u * K * 2) ||
+            !do_ref.alloc(16u * N * 2) || !do_got.alloc(16u * N * 2) ||
             !dws.alloc(8u * 1024u * 1024u)) {
           ok = false;
           return;
@@ -1062,7 +1186,7 @@ bool run_8gpu_suite() {
         onecat_moe_fp8_qpn8_prepack(dw_r.ptr, dw.ptr, 1, N, K, stream[r]);
         onecat_stream_sync(stream[r]);
 
-        for (int m : {1, 6, 8}) {
+        for (int m : {1, 6, 8, 12, 16}) {
           cudaMemcpy(da.ptr, h_a.data(), static_cast<size_t>(m) * K * 2,
                      cudaMemcpyHostToDevice);
           drain_default_stream();
@@ -1128,7 +1252,7 @@ bool run_8gpu_suite() {
           if (r == 0) {
             std::printf("[T6 main_proj TP8 M=%d] max_err=%.2e\n", m, err);
           }
-          if (m == 6) {
+          if (m == 6 || m == 16) {
             bar.wait();
             OnecatEvent e0 = nullptr, e1 = nullptr;
             onecat_event_create(sess[r], true, &e0);
@@ -1150,8 +1274,8 @@ bool run_8gpu_suite() {
               onecat_event_sync(e1);
               float us_ref = 0.0f;
               onecat_event_elapsed_us(e0, e1, &us_ref);
-              std::printf("  [BENCH T6 main_proj M=6] ref=%.2f us vs tp8=%.2f us (save=%.2f us)\n",
-                          us_ref / 100.0f, us_tp8 / 100.0f,
+              std::printf("  [BENCH T6 main_proj M=%d] ref=%.2f us vs tp8=%.2f us (save=%.2f us)\n",
+                          m, us_ref / 100.0f, us_tp8 / 100.0f,
                           (us_ref - us_tp8) / 100.0f);
             }
             onecat_event_destroy(e0);
@@ -1169,7 +1293,7 @@ bool run_8gpu_suite() {
   // --- T7: TP8 Fused FP16 Compressor (wkv+wgate 512x5120 -> FP32, M=1,6,8) ---
   {
     std::vector<half> h_wkv(512u * 5120u), h_wg(512u * 5120u),
-        h_x(8u * 5120u), h_x2(8u * 5120u);
+        h_x(16u * 5120u), h_x2(16u * 5120u);
     for (auto& v : h_wkv) v = __float2half_rn(rng.uniform(-0.3f, 0.3f));
     for (auto& v : h_wg) v = __float2half_rn(rng.uniform(-0.3f, 0.3f));
     for (auto& v : h_x) v = __float2half_rn(rng.uniform(-0.6f, 0.6f));
@@ -1183,14 +1307,14 @@ bool run_8gpu_suite() {
         if (cudaSetDevice(r) != cudaSuccess) { ok = false; return; }
         DevBuf dwkv, dwg, dx, dkv_g, dsc_g, dws;
         if (!dwkv.alloc(h_wkv.size() * 2) || !dwg.alloc(h_wg.size() * 2) ||
-            !dx.alloc(8u * 5120 * 2) || !dkv_g.alloc(8u * 512 * 4) ||
-            !dsc_g.alloc(8u * 512 * 4) || !dws.alloc(2u * 1024u * 1024u)) {
+            !dx.alloc(16u * 5120 * 2) || !dkv_g.alloc(16u * 512 * 4) ||
+            !dsc_g.alloc(16u * 512 * 4) || !dws.alloc(2u * 1024u * 1024u)) {
           ok = false;
           return;
         }
         cudaMemcpy(dwkv.ptr, h_wkv.data(), h_wkv.size() * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dwg.ptr, h_wg.data(), h_wg.size() * 2, cudaMemcpyHostToDevice);
-        for (int m : {1, 6, 8}) {
+        for (int m : {1, 6, 8, 12, 16}) {
           cudaMemcpy(dx.ptr, h_x.data(), static_cast<size_t>(m) * 5120 * 2,
                      cudaMemcpyHostToDevice);
           drain_default_stream();

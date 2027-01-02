@@ -299,6 +299,10 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
       int32_t bi_r0 = INT_MAX;
       float bv_r2 = -INFINITY;
       int32_t bi_r2 = INT_MAX;
+      float bv_r0_hi = -INFINITY;
+      int32_t bi_r0_hi = INT_MAX;
+      float bv_r2_hi = -INFINITY;
+      int32_t bi_r2_hi = INT_MAX;
 
       auto upd_pair = [&](int r_seq, int32_t v_base, float c_a, float c_b,
                           int c_off, float& bv, int32_t& bi) {
@@ -346,6 +350,7 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
         const uint16_t* const w_row =
             markov_head_bf16 + static_cast<int64_t>(vr) * 256;
         float c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float c_hi[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         uint4 wraw = __ldcs(reinterpret_cast<const uint4*>(w_row + qp * 8));
 #pragma unroll 1
         for (int ks = 0; ks < 8; ++ks) {
@@ -367,22 +372,34 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
           const half2 bh3 = __floats2half2_rn(
               __uint_as_float((wraw.w & 0xFFFFu) << 16),
               __uint_as_float(wraw.w & 0xFFFF0000u));
+          const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&bh0);
+          const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&bh1);
+          const uint32_t b2 = *reinterpret_cast<const uint32_t*>(&bh2);
+          const uint32_t b3 = *reinterpret_cast<const uint32_t*>(&bh3);
           const uint4 a01 =
               (r_lane < num_seqs)
                   ? *reinterpret_cast<const uint4*>(&s_emb.h[r_lane][k_off])
                   : make_uint4(0u, 0u, 0u, 0u);
-          MK_MMA_8N8K4(c, a01.x, a01.y,
-                       *reinterpret_cast<const uint32_t*>(&bh0),
-                       *reinterpret_cast<const uint32_t*>(&bh1));
-          MK_MMA_8N8K4(c, a01.z, a01.w,
-                       *reinterpret_cast<const uint32_t*>(&bh2),
-                       *reinterpret_cast<const uint32_t*>(&bh3));
+          MK_MMA_8N8K4(c, a01.x, a01.y, b0, b1);
+          MK_MMA_8N8K4(c, a01.z, a01.w, b2, b3);
+          if constexpr (R_FIXED > 8) {
+            const uint4 a01_hi =
+                (8 + r_lane < num_seqs)
+                    ? *reinterpret_cast<const uint4*>(&s_emb.h[8 + r_lane][k_off])
+                    : make_uint4(0u, 0u, 0u, 0u);
+            MK_MMA_8N8K4(c_hi, a01_hi.x, a01_hi.y, b0, b1);
+            MK_MMA_8N8K4(c_hi, a01_hi.z, a01_hi.w, b2, b3);
+          }
           wraw = wraw_n;
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
           c[i] += __shfl_xor_sync(0xFFFFFFFFu, c[i], 4);
           c[i] += __shfl_xor_sync(0xFFFFFFFFu, c[i], 8);
+          if constexpr (R_FIXED > 8) {
+            c_hi[i] += __shfl_xor_sync(0xFFFFFFFFu, c_hi[i], 4);
+            c_hi[i] += __shfl_xor_sync(0xFFFFFFFFu, c_hi[i], 8);
+          }
         }
         if (qp == 0) {
           if (row0 < num_seqs) {
@@ -393,6 +410,16 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
             if (row2 < num_seqs) {
               upd_pair(row2, v_blk, c[2], c[3], col0, bv_r2, bi_r2);
               upd_pair(row2, v_blk, c[6], c[7], col0 + 4, bv_r2, bi_r2);
+            }
+          }
+          if constexpr (R_FIXED > 8) {
+            if (8 + row0 < num_seqs) {
+              upd_pair(8 + row0, v_blk, c_hi[0], c_hi[1], col0, bv_r0_hi, bi_r0_hi);
+              upd_pair(8 + row0, v_blk, c_hi[4], c_hi[5], col0 + 4, bv_r0_hi, bi_r0_hi);
+            }
+            if (8 + row2 < num_seqs) {
+              upd_pair(8 + row2, v_blk, c_hi[2], c_hi[3], col0, bv_r2_hi, bi_r2_hi);
+              upd_pair(8 + row2, v_blk, c_hi[6], c_hi[7], col0 + 4, bv_r2_hi, bi_r2_hi);
             }
           }
         }
@@ -411,6 +438,20 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
         bv_r2 = ov2;
         bi_r2 = oi2;
       }
+      if constexpr (R_FIXED > 8) {
+        const float ov0h = __shfl_xor_sync(0xFFFFFFFFu, bv_r0_hi, 2);
+        const int32_t oi0h = __shfl_xor_sync(0xFFFFFFFFu, bi_r0_hi, 2);
+        if (ov0h > bv_r0_hi || (ov0h == bv_r0_hi && oi0h < bi_r0_hi)) {
+          bv_r0_hi = ov0h;
+          bi_r0_hi = oi0h;
+        }
+        const float ov2h = __shfl_xor_sync(0xFFFFFFFFu, bv_r2_hi, 2);
+        const int32_t oi2h = __shfl_xor_sync(0xFFFFFFFFu, bi_r2_hi, 2);
+        if (ov2h > bv_r2_hi || (ov2h == bv_r2_hi && oi2h < bi_r2_hi)) {
+          bv_r2_hi = ov2h;
+          bi_r2_hi = oi2h;
+        }
+      }
       if (qp == 0 && (lane & 2) == 0) {
         if (row0 < R_FIXED) {
           s_wval[warp][row0] = bv_r0;
@@ -420,6 +461,16 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
           if (row2 < R_FIXED) {
             s_wval[warp][row2] = bv_r2;
             s_wid[warp][row2] = bi_r2;
+          }
+        }
+        if constexpr (R_FIXED > 8) {
+          if (8 + row0 < R_FIXED) {
+            s_wval[warp][8 + row0] = bv_r0_hi;
+            s_wid[warp][8 + row0] = bi_r0_hi;
+          }
+          if (8 + row2 < R_FIXED) {
+            s_wval[warp][8 + row2] = bv_r2_hi;
+            s_wid[warp][8 + row2] = bi_r2_hi;
           }
         }
       }
@@ -671,6 +722,7 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
     (void)cudaFuncGetAttributes(&attr, v41_markov_scan_step_kernel<2>);
     (void)cudaFuncGetAttributes(&attr, v41_markov_scan_step_kernel<4>);
     (void)cudaFuncGetAttributes(&attr, v41_markov_scan_step_kernel<8>);
+    (void)cudaFuncGetAttributes(&attr, v41_markov_scan_step_kernel<16>);
     (void)cudaFuncGetAttributes(&attr, v41_markov_scan_step_kernel<0>);
     (void)cudaFuncGetAttributes(&attr, spec_greedy_pack_draft_meta_kernel);
     (void)cudaGetLastError();
@@ -755,6 +807,12 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
           num_ctas);
     } else if (num_seqs <= 8) {
       v41_markov_scan_step_kernel<8><<<num_ctas, 512, 0, cu_stream>>>(
+          logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens, prev_tok,
+          ws_val, ws_idx, desc->draft_out, peers, num_seqs, desc->block_size,
+          step, desc->local_vocab, desc->full_vocab, desc->vocab_start,
+          num_ctas);
+    } else if (num_seqs <= 16) {
+      v41_markov_scan_step_kernel<16><<<num_ctas, 512, 0, cu_stream>>>(
           logits_h, emb_h, head_bf16, desc->prev_or_anchor_tokens, prev_tok,
           ws_val, ws_idx, desc->draft_out, peers, num_seqs, desc->block_size,
           step, desc->local_vocab, desc->full_vocab, desc->vocab_start,

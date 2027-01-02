@@ -107,10 +107,12 @@ impl DeepseekV41Rank {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
 
-        // Wave-10c/11f TP4/TP8-sharded QKV Chain (`M <= 24` TP4, `M <= 8` TP8):
+        // Wave-10c/11f TP4/TP8-sharded QKV Chain (`M <= 24` on BOTH TP4 and TP8):
         let is_tp4_qkv =
             self.tp_size == 4 && comm.is_some_and(|c| c.world_size() == 4 && c.has_nvlink_p2p());
-        let qkv_max_m = if is_tp4_qkv { 24 } else { 8 };
+        let is_tp8_qkv =
+            self.tp_size == 8 && comm.is_some_and(|c| c.world_size() == 8 && c.has_nvlink_p2p());
+        let qkv_max_m = if is_tp4_qkv || is_tp8_qkv { 24 } else { 8 };
         let wqb_n_exp = if is_tp4_qkv { 8192 } else { 4096 };
         if (1..=qkv_max_m).contains(&num_tokens)
             && self.q_lora_rank == 1280
@@ -256,7 +258,7 @@ impl DeepseekV41Rank {
                 stream,
             )?;
         }
-        let (fused_qnorm_wqb, idx_q_precomputed) = if num_tokens <= 8 && self.q_lora_rank == 1280 {
+        let (fused_qnorm_wqb, idx_q_precomputed) = if num_tokens <= 24 && self.q_lora_rank == 1280 {
             match (qpn8_fp8(wq_b), idx_wq_b.and_then(qpn8_fp8)) {
                 (Some((qbc, qbs, qbn, qbk, qn, 1280)), Some((ic, isc, ibn, ibk, inn, 1280)))
                     if qbn == ibn
@@ -671,7 +673,7 @@ impl DeepseekV41Rank {
             && self.local_q_heads == 16
             && self.o_lora_rank == 1024
             && self.wo_a_in_dim == 4096;
-        let max_m = if is_tp4_2grp { 24 } else { 8 };
+        let max_m = 24;
         if (self.local_o_groups > 1 && !is_tp4_2grp) || num_tokens <= 0 || num_tokens > max_m {
             return Ok(false);
         }
@@ -769,7 +771,7 @@ impl DeepseekV41Rank {
                 _ => return Ok(false),
             }
         }
-        if norm_weight.is_some() && !(count <= 8 && common_k == 5120) {
+        if norm_weight.is_some() && !(count <= 24 && common_k == 5120) {
             return Ok(false);
         }
         run_fp8_qpn8_ex(
