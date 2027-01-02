@@ -605,14 +605,17 @@ fn flags_without_an_effect_are_refused_and_name_no_second_entry() {
         assert!(!out.join("rank0.1cw").exists(), "{flag}");
     }
     let cache = model.dir().join("cache");
-    let entry = |prepack_qpn2| {
+    let entry = |prepack_qpn2, embed_on_host| {
         let options = HfPackOptions {
             prepack_qpn2,
+            embed_on_host,
             ..base()
         };
         resolve_or_prepare_pack_dir_with_options(model.dir(), None, Some(&cache), &options).unwrap()
     };
-    assert_eq!(entry(true), entry(false));
+    let plain = entry(false, false);
+    assert_eq!(entry(true, false), plain);
+    assert_eq!(entry(false, true), plain);
 }
 
 /// Gate and up are stored under one global scale per expert. Where the checkpoint's two differ,

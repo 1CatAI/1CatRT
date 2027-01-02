@@ -20,7 +20,8 @@ use onecat_weights::{
     validate_mmproj_for_model, validate_onecw_pack_for_plan, validate_overlays_for_source,
 };
 
-use crate::cache_cmd::{PackOverlayArgs, bind_layout_to_pack, resolve_mtp_steps};
+use crate::cache_cmd::{bind_layout_to_pack, resolve_mtp_steps};
+use crate::pack_overlays::PackOverlayArgs;
 
 /// Read-only preflight input shared across `plan`, `serve`, and `bench`.
 pub(crate) struct PreflightInput<'a> {

@@ -63,13 +63,14 @@ pub(crate) fn resolve_drafter_presence(
     let has_dspark = match model_cfg.family {
         ModelFamily::DeepseekV41 => {
             if let Some(v) = meta_has_dspark {
-                v || locate_dspark_dir(pack_dir).is_some()
+                v || locate_dspark_dir(pack_dir, config.host_memory.embed_on_host).is_some()
             } else if onecw.is_some()
                 || (!pack_dir.as_os_str().is_empty()
                     && (pack_dir.join("rank0.1cw").is_file()
                         || pack_dir.join("stage_info.json").is_file()))
             {
-                onecw.is_some_and(|p| p.has_dspark) || locate_dspark_dir(pack_dir).is_some()
+                onecw.is_some_and(|p| p.has_dspark)
+                    || locate_dspark_dir(pack_dir, config.host_memory.embed_on_host).is_some()
             } else {
                 true
             }

@@ -282,10 +282,16 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     );
 
     let enable_spec_cfg = config.mtp_steps > 0;
+    let draft_opts = LoadOptions {
+        loader_threads: config.loader_threads,
+        host_resident: plan.draft_host_resident_tensors(),
+        host_shared: Arc::clone(host_shared),
+        ..LoadOptions::default()
+    };
     let draft_loaded = if let Some(draft_dir) = draft_dir
         && let Some(spec) = runner.speculator()
     {
-        match spec.load_draft(sess, tp_comm, draft_dir, config.loader_threads, host_shared) {
+        match spec.load_draft(sess, tp_comm, draft_dir, &draft_opts) {
             Ok(loaded) => Ok(loaded),
             Err(e) => {
                 graph_abort.store(true, Ordering::Release);

@@ -107,8 +107,9 @@ mod vision_workspace_tests;
 mod vram_budget;
 
 pub use accel::{
-    AccelDecision, AccelerationProfile, AccelerationRegistry, CommAccelPolicy, GemmAccelPolicy,
-    LmHeadAccelPolicy, LmHeadTop1Policy, MoeAccelPolicy, SpecAccelPolicy, locate_draft_dir,
+    AccelDecision, AccelerationProfile, AccelerationRegistry, CommAccelPolicy,
+    DSPARK_SHARED_EMBED_SIDECAR_DIR, DSPARK_SIDECAR_DIR, GemmAccelPolicy, LmHeadAccelPolicy,
+    LmHeadTop1Policy, MoeAccelPolicy, SpecAccelPolicy, dspark_sidecar_dir_name, locate_draft_dir,
     locate_dspark_dir, pack_has_dflash2,
 };
 pub use backend::{

@@ -14,6 +14,7 @@ mod engram_args;
 mod engram_cmd;
 mod image;
 mod mixed_load_args;
+mod pack_overlays;
 #[cfg(test)]
 mod pack_split_tests;
 mod preflight;
@@ -36,8 +37,8 @@ use tracing_subscriber::EnvFilter;
 use crate::audit_ptx::{AuditPtxArgs, run_audit_ptx};
 use crate::bench::{BenchOptions, run_bench};
 use crate::cache_cmd::{
-    PackCliArgs, PackOverlayArgs, bind_layout_to_pack, resolve_auto_tp, resolve_model_and_pack,
-    resolve_mtp_steps, run_cache_clear, run_cache_ls, run_pack, run_rebalance_pp,
+    PackCliArgs, bind_layout_to_pack, resolve_auto_tp, resolve_model_and_pack, resolve_mtp_steps,
+    run_cache_clear, run_cache_ls, run_pack, run_rebalance_pp,
 };
 use crate::cli_args::{
     CacheAction, Cli, Commands, parse_lora_spec, resolve_bench_max_concurrency,
@@ -45,6 +46,7 @@ use crate::cli_args::{
 };
 use crate::doctor::run_doctor;
 use crate::engram_cmd::run_engram;
+use crate::pack_overlays::PackOverlayArgs;
 use crate::preflight::{
     PreflightInput, preflight_model_and_overlays, resolve_preflight_plan_with_scheduler,
 };
@@ -241,6 +243,7 @@ async fn main() -> Result<()> {
                 mmproj,
                 prepack_qpn2: true,
                 shard_embed,
+                embed_on_host,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -343,6 +346,7 @@ async fn main() -> Result<()> {
                 mmproj,
                 prepack_qpn2: !no_repack_qpn2,
                 shard_embed,
+                embed_on_host,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -399,7 +403,7 @@ async fn main() -> Result<()> {
                     None,
                     &layout,
                     layer_split,
-                    overlays,
+                    overlays.for_pack(&pre.model_cfg, layout.num_stages())?,
                 )?;
             let layout = bind_layout_to_pack(layout, &resolved_pack, &pre.model_cfg)?;
             let cfg = EngineConfig {
@@ -536,6 +540,7 @@ async fn main() -> Result<()> {
                 mmproj,
                 prepack_qpn2: !no_repack_qpn2,
                 shard_embed,
+                embed_on_host,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -594,7 +599,7 @@ async fn main() -> Result<()> {
                     served_name,
                     &layout,
                     layer_split,
-                    overlays,
+                    overlays.for_pack(&pre.model_cfg, layout.num_stages())?,
                 )?;
             let layout = bind_layout_to_pack(layout, &resolved_pack, &pre.model_cfg)?;
             let cfg = EngineConfig {

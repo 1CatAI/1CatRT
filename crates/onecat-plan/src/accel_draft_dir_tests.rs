@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    draft_pack_in, locate_draft_dir, locate_dspark_dir, locate_dspark_dir_with,
-    locate_glm_draft_dir_with,
+    DSPARK_SHARED_EMBED_SIDECAR_DIR, DSPARK_SIDECAR_DIR, draft_pack_in, dspark_sidecar_dir_name,
+    locate_draft_dir, locate_dspark_dir, locate_dspark_dir_with, locate_glm_draft_dir_with,
 };
 use crate::glm_weights::GLM5_DRAFTER_SIDECAR;
 use crate::model_config::ModelFamily;
@@ -64,10 +64,10 @@ fn the_sidecar_is_looked_up_inside_the_target_pack_before_beside_it() {
     let root = Root::new();
     let pack = root.0.join("pack");
     fs::create_dir_all(&pack).expect("mkdir pack");
-    assert_eq!(locate_dspark_dir_with(&pack, None), None);
+    assert_eq!(locate_dspark_dir_with(&pack, false, None), None);
     // A directory without `rank0.1cw` is no pack.
     fs::create_dir_all(root.0.join("dspark")).expect("mkdir empty sidecar");
-    assert_eq!(locate_dspark_dir_with(&pack, None), None);
+    assert_eq!(locate_dspark_dir_with(&pack, false, None), None);
     for holds in [
         root.0.join("dsv41_dspark"),
         root.0.join("dspark"),
@@ -75,7 +75,7 @@ fn the_sidecar_is_looked_up_inside_the_target_pack_before_beside_it() {
         pack.join("dspark"),
     ] {
         write_rank0(&holds);
-        assert_eq!(locate_dspark_dir_with(&pack, None), Some(holds));
+        assert_eq!(locate_dspark_dir_with(&pack, false, None), Some(holds));
     }
 }
 
@@ -87,14 +87,42 @@ fn an_explicit_directory_wins_only_when_it_holds_a_pack() {
     write_rank0(&pack.join("dspark"));
     fs::create_dir_all(&explicit).expect("mkdir explicit");
     assert_eq!(
-        locate_dspark_dir_with(&pack, Some(explicit.clone())),
+        locate_dspark_dir_with(&pack, false, Some(explicit.clone())),
         Some(pack.join("dspark"))
     );
     write_rank0(&explicit.join("stage0"));
     assert_eq!(
-        locate_dspark_dir_with(&pack, Some(explicit.clone())),
+        locate_dspark_dir_with(&pack, false, Some(explicit.clone())),
         Some(explicit.join("stage0"))
     );
+}
+
+/// The shared sidecar has no embedding of its own, so a run without `--embed-on-host` could not load
+/// it. A run with the flag prefers it, but also loads the plain one.
+#[test]
+fn only_a_run_with_embed_on_host_takes_the_sidecar_packed_for_it() {
+    let root = Root::new();
+    let pack = root.0.join("pack");
+    let shared = root.0.join(DSPARK_SHARED_EMBED_SIDECAR_DIR);
+    let plain = root.0.join(DSPARK_SIDECAR_DIR);
+    fs::create_dir_all(&pack).expect("mkdir pack");
+    write_rank0(&shared);
+    assert_eq!(
+        locate_dspark_dir_with(&pack, true, None),
+        Some(shared.clone())
+    );
+    assert_eq!(locate_dspark_dir_with(&pack, false, None), None);
+    write_rank0(&plain);
+    assert_eq!(
+        locate_dspark_dir_with(&pack, false, None),
+        Some(plain.clone())
+    );
+    assert_eq!(
+        locate_dspark_dir_with(&pack, true, None),
+        Some(shared.clone())
+    );
+    fs::remove_dir_all(&shared).expect("remove the shared sidecar");
+    assert_eq!(locate_dspark_dir_with(&pack, true, None), Some(plain));
 }
 
 /// GLM-5.3 keeps its drafter as a flat pack named `dflash2`; the staged and nested layouts of the
@@ -160,17 +188,15 @@ fn a_pp_stage_loads_the_drafter_pack_of_its_family() {
     let root = Root::new();
     let pack = root.0.join("pack");
     write_rank0(&pack.join(GLM5_DRAFTER_SIDECAR));
-    write_rank0(&pack.join("dsv41_dspark"));
-    assert_eq!(
-        locate_draft_dir(ModelFamily::Glm5Next, &pack),
-        Some(pack.join(GLM5_DRAFTER_SIDECAR))
-    );
-    assert_eq!(
-        locate_draft_dir(ModelFamily::DeepseekV41, &pack),
-        locate_dspark_dir(&pack)
-    );
-    assert_ne!(
-        locate_draft_dir(ModelFamily::DeepseekV41, &pack),
-        Some(pack.join(GLM5_DRAFTER_SIDECAR))
-    );
+    for embed_on_host in [false, true] {
+        write_rank0(&pack.join(dspark_sidecar_dir_name(embed_on_host)));
+    }
+    for embed_on_host in [false, true] {
+        let find = |family| locate_draft_dir(family, &pack, embed_on_host);
+        let glm = Some(pack.join(GLM5_DRAFTER_SIDECAR));
+        assert_eq!(find(ModelFamily::Glm5Next), glm);
+        let dspark = find(ModelFamily::DeepseekV41);
+        assert_eq!(dspark, locate_dspark_dir(&pack, embed_on_host));
+        assert_ne!(dspark, glm);
+    }
 }

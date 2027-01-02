@@ -82,16 +82,19 @@ pub(super) fn config_dir(model_path: &Path) -> &Path {
 }
 
 /// The options an auto-pack entry is named and packed with. `onecat serve` asks for prepacked
-/// QPN2 planes unless told otherwise. The GLM-5.3 packer builds none, so for its entries the wish
-/// is dropped here: it names no second, identical entry and refuses no start.
+/// QPN2 planes unless told otherwise. The GLM-5.3 packer builds none and shares no embedding between
+/// packs, so for its entries both wishes are dropped here: they name no second, identical entry and
+/// refuse no start.
 pub(super) fn entry_options<'a>(
     fmt: SourceFormat,
     cfg_dir: &Path,
     opts: &'a HfPackOptions,
 ) -> Result<Cow<'a, HfPackOptions>> {
-    if fmt == SourceFormat::Safetensors && opts.prepack_qpn2 && is_glm5_checkpoint(cfg_dir)? {
+    let asks_for_more = opts.prepack_qpn2 || opts.embed_on_host;
+    if fmt == SourceFormat::Safetensors && asks_for_more && is_glm5_checkpoint(cfg_dir)? {
         return Ok(Cow::Owned(HfPackOptions {
             prepack_qpn2: false,
+            embed_on_host: false,
             ..opts.clone()
         }));
     }
