@@ -25,11 +25,11 @@ use super::types::{
     is_qpn8_prefill, linear_forward_fast, router_gemm_fp16,
 };
 
-const FUSED_MOE_PERM_OFF: usize = 0;
-const FUSED_MOE_GIDS_OFF: usize = 2048;
-const FUSED_MOE_GOFF_OFF: usize = 4096;
-const FUSED_MOE_ACT_OFF: usize = 6144;
-const FUSED_MOE_W2_PART_OFF: usize = 4_194_304;
+pub(super) const FUSED_MOE_PERM_OFF: usize = 0;
+pub(super) const FUSED_MOE_GIDS_OFF: usize = 2048;
+pub(super) const FUSED_MOE_GOFF_OFF: usize = 4096;
+pub(super) const FUSED_MOE_ACT_OFF: usize = 6144;
+pub(super) const FUSED_MOE_W2_PART_OFF: usize = 4_194_304;
 
 /// Controls whether `run_mhc_transition` / `run_mhc_final_collapse` reduces deferred `w2_part`
 /// and whether `d_shared_out_fp16` still needs to be folded into the reduction.
@@ -581,6 +581,24 @@ impl DeepseekV41Rank {
                 ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
             }
             return Ok(MoeDeferMode::W2Sg4WithShared);
+        }
+        if let Some(m) = self.try_run_planned_moe_m48(super::moe_m48::PlannedMoeM48Args {
+            sess,
+            comm,
+            moe,
+            use_bias_vl,
+            is_fast_v41_router,
+            num_experts,
+            top_k,
+            num_tokens,
+            hidden_elems,
+            router_ws_bytes,
+            ws_bytes,
+            skip_output_ar,
+            overlap_shared,
+            stream,
+        })? {
+            return Ok(m);
         }
         if !use_bias_vl
             && num_tokens <= V41_FUSED_ROUTER_MAX_TOKENS

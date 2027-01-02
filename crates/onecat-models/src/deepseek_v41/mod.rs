@@ -28,6 +28,7 @@ mod mla;
 mod mla_dcp;
 mod mla_proj;
 mod moe;
+mod moe_m48;
 mod pd_kv;
 mod pp_io;
 mod stage_impl;
