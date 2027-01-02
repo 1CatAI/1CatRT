@@ -289,6 +289,14 @@ impl SharedDFlash2Engine {
         self.fill_verify_meta_slab(gdn_pool, round, layout, false);
         ops_mem::stream_wait_event(copy_stream, &self.ver_meta_safe_ev)?;
         self.upload_verify_meta_slab(layout.has_rope_delta, copy_stream)?;
+        // An override is a chain even if the previous graph replay chose a tree.
+        if let Some(tree) = self
+            .tree
+            .as_mut()
+            .filter(|t| t.grows(layout.eff_b, layout.active_k))
+        {
+            tree.choose(false, layout.actual_b, layout.eff_b, copy_stream)?;
+        }
         self.d_draft_out_ids
             .copy_from_host_slice(&self.h_draft_ids[..eff_count], copy_stream)?;
         self.ver_meta_h2d_done_ev.record(copy_stream)?;

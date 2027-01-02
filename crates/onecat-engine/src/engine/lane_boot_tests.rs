@@ -52,6 +52,7 @@ fn dummy_step(num_seqs: i32, is_pure_decode: bool) -> ScheduledWork {
 
 fn dummy_mtp(num_seqs: i32, mtp_steps: i32) -> ScheduledWork {
     ScheduledWork::MtpRound(crate::scheduler::ScheduledMtpRound {
+        used_ngram: false,
         round: MtpRoundInput {
             num_seqs,
             mtp_steps,

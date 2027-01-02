@@ -148,6 +148,7 @@ pub(super) struct ActiveSequence {
     pub(super) mtp_ready: bool,
     pub(super) generated_tokens: Vec<i32>,
     pub(super) all_tokens: Vec<i32>,
+    suffix_index: Option<Box<ngram_lookup::SuffixIndex>>,
     /// Incrementally maintained unique token counts (`0` = prompt-only, `>0` = generated count),
     /// populated ONLY when `req.sampling.has_penalties_or_bias()` is true (O(1) update per token).
     pub(super) penalty_counts: HashMap<i32, i32>,
@@ -239,6 +240,8 @@ impl ScheduledStep {
 }
 
 pub struct ScheduledMtpRound {
+    /// Kept on the coordinator when dispatch moves the packed draft IDs to workers.
+    pub(crate) used_ngram: bool,
     pub round: MtpRoundInput,
     pub seq_ids: Vec<u64>,
     pub old_gdn_slots: Vec<i32>,
@@ -1244,6 +1247,7 @@ impl ContinuousScheduler {
                 needs_gdn_reset: plan.needs_gdn_reset,
                 needs_engram_seed: false,
                 needs_penalty_seed: false,
+                suffix_index: None,
                 needs_ngram_prefix_seed: self.uses_ngram_prefix_seed
                     && mtp_slot >= 0
                     && plan.cached_tokens > 0,
