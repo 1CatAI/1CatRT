@@ -28,6 +28,16 @@ OnecatStatus onecat_local_argmax_fp16(const void* logits, float* out_max_vals,
                                       int32_t vocab_offset,
                                       OnecatStream stream);
 
+// Vocab-parallel TP exact distributed Gumbel-Max over FP16 shard
+// [batch_size, local_vocab_size]: greedy when temperatures[row] <= 0, else
+// logit / T + Gumbel(0, 1) via Philox-4x32-10 keyed by
+// (seeds[row], step_offset, row, global_vocab_id) (TP-size invariant).
+OnecatStatus onecat_local_gumbel_argmax_fp16(
+    const void* logits, const float* temperatures, const uint64_t* seeds,
+    uint64_t step_offset, float* out_max_vals, int32_t* out_max_ids,
+    int32_t batch_size, int32_t local_vocab_size, int32_t vocab_offset,
+    OnecatStream stream);
+
 // Reduces TP-gathered [world_size, batch_size] (max_val, global_id) ->
 // [batch_size] final token IDs.
 OnecatStatus onecat_reduce_local_argmax(const float* gathered_vals,

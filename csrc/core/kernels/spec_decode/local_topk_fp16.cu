@@ -346,4 +346,191 @@ OnecatStatus launch_local_topk_fp16(const OnecatLocalTopkDesc& d, cudaStream_t s
   return onecat::detail::check_cuda(cudaGetLastError(), "onecat_local_topk_fp16");
 }
 
+namespace {
+
+__device__ __forceinline__ uint4 philox4x32_10_u4(uint64_t seed,
+                                                  uint64_t step_offset,
+                                                  uint32_t row,
+                                                  uint32_t vec_idx) {
+  constexpr uint32_t kM0 = 0xD2511F53u;
+  constexpr uint32_t kM1 = 0xCD9E8D57u;
+  constexpr uint32_t kW0 = 0x9E3779B9u;
+  constexpr uint32_t kW1 = 0xBB67AE85u;
+
+  uint32_t c0 = static_cast<uint32_t>(step_offset & 0xFFFFFFFFULL);
+  uint32_t c1 = static_cast<uint32_t>(step_offset >> 32);
+  uint32_t c2 = row;
+  uint32_t c3 = vec_idx;
+  uint32_t k0 = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
+  uint32_t k1 = static_cast<uint32_t>(seed >> 32);
+
+#pragma unroll
+  for (int r = 0; r < 10; ++r) {
+    const uint32_t hi0 = __umulhi(kM0, c0);
+    const uint32_t lo0 = kM0 * c0;
+    const uint32_t hi1 = __umulhi(kM1, c2);
+    const uint32_t lo1 = kM1 * c2;
+    c0 = hi1 ^ c1 ^ k0;
+    c1 = lo1;
+    c2 = hi0 ^ c3 ^ k1;
+    c3 = lo0;
+    k0 += kW0;
+    k1 += kW1;
+  }
+  return make_uint4(c0, c1, c2, c3);
+}
+
+__device__ __forceinline__ float gumbel_noise_from_u32(uint32_t w) {
+  // Full 32-bit resolution in the right tail (G up to +22.87) via -log(-log1p(-v)).
+  const float v = fminf((static_cast<float>(w) + 0.5f) *
+                            (1.0f / 4294967296.0f),
+                        0x1.fffffep-1f);
+  return -logf(-log1pf(-v));
+}
+
+__device__ __forceinline__ void gumbel_update_elem(float val, int32_t global_id,
+                                                   bool greedy, float inv_t,
+                                                   uint32_t rnd, float& best_val,
+                                                   int32_t& best_idx) {
+  if (isnan(val) || (isinf(val) && val < 0.0f)) {
+    return;
+  }
+  float score;
+  if (isinf(val)) {
+    score = INFINITY;
+  } else if (greedy) {
+    score = val;
+  } else {
+    score = val * inv_t + gumbel_noise_from_u32(rnd);
+  }
+  if (onecat::sm70::argmax_is_better(score, global_id, best_val, best_idx)) {
+    best_val = score;
+    best_idx = global_id;
+  }
+}
+
+__device__ __forceinline__ uint32_t select_u4_lane(uint4 v, uint32_t lane) {
+  if (lane == 0u) return v.x;
+  if (lane == 1u) return v.y;
+  if (lane == 2u) return v.z;
+  return v.w;
+}
+
+__global__ __launch_bounds__(kThreads, 1) void local_gumbel_argmax_fp16_kernel(
+    const __half* __restrict__ logits, const float* __restrict__ temperatures,
+    const uint64_t* __restrict__ seeds, uint64_t step_offset,
+    float* __restrict__ out_max_vals, int32_t* __restrict__ out_max_ids,
+    int32_t local_vocab_size, int32_t vocab_offset) {
+  __shared__ float s_val[kWarps];
+  __shared__ int32_t s_idx[kWarps];
+
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  const float raw_temp = (temperatures != nullptr) ? __ldg(temperatures + row) : 0.0f;
+  const bool greedy = !(raw_temp > 0.0f);
+  const float inv_t = greedy ? 1.0f : (1.0f / raw_temp);
+  const uint64_t seed = (seeds != nullptr) ? __ldg(seeds + row) : 0ULL;
+  const __half* row_ptr = logits + static_cast<int64_t>(row) * local_vocab_size;
+
+  float best_val = -INFINITY;
+  int32_t best_idx = -1;
+
+  const bool fast_vec = ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) &&
+                        ((vocab_offset & 3) == 0);
+  int32_t tail_start = 0;
+  if (fast_vec && local_vocab_size >= 8) {
+    const int32_t vec_n = local_vocab_size >> 3;
+    const auto* vptr = reinterpret_cast<const uint4*>(row_ptr);
+    for (int32_t i = tid; i < vec_n; i += kThreads) {
+      const uint4 raw = __ldg(vptr + i);
+      const int32_t gbase = vocab_offset + (i << 3);
+      const uint4 r0 =
+          greedy ? make_uint4(0u, 0u, 0u, 0u)
+                 : philox4x32_10_u4(seed, step_offset, static_cast<uint32_t>(row),
+                                    static_cast<uint32_t>(gbase) >> 2);
+      const uint4 r1 =
+          greedy ? make_uint4(0u, 0u, 0u, 0u)
+                 : philox4x32_10_u4(seed, step_offset, static_cast<uint32_t>(row),
+                                    static_cast<uint32_t>(gbase + 4) >> 2);
+      const half2 h0 = *reinterpret_cast<const half2*>(&raw.x);
+      const half2 h1 = *reinterpret_cast<const half2*>(&raw.y);
+      const half2 h2 = *reinterpret_cast<const half2*>(&raw.z);
+      const half2 h3 = *reinterpret_cast<const half2*>(&raw.w);
+      gumbel_update_elem(__low2float(h0), gbase + 0, greedy, inv_t, r0.x, best_val, best_idx);
+      gumbel_update_elem(__high2float(h0), gbase + 1, greedy, inv_t, r0.y, best_val, best_idx);
+      gumbel_update_elem(__low2float(h1), gbase + 2, greedy, inv_t, r0.z, best_val, best_idx);
+      gumbel_update_elem(__high2float(h1), gbase + 3, greedy, inv_t, r0.w, best_val, best_idx);
+      gumbel_update_elem(__low2float(h2), gbase + 4, greedy, inv_t, r1.x, best_val, best_idx);
+      gumbel_update_elem(__high2float(h2), gbase + 5, greedy, inv_t, r1.y, best_val, best_idx);
+      gumbel_update_elem(__low2float(h3), gbase + 6, greedy, inv_t, r1.z, best_val, best_idx);
+      gumbel_update_elem(__high2float(h3), gbase + 7, greedy, inv_t, r1.w, best_val, best_idx);
+    }
+    tail_start = vec_n << 3;
+  }
+
+  for (int32_t i = tail_start + tid; i < local_vocab_size; i += kThreads) {
+    const int32_t gid = vocab_offset + i;
+    const float v = __half2float(__ldg(row_ptr + i));
+    uint32_t rnd = 0u;
+    if (!greedy) {
+      const uint4 r = philox4x32_10_u4(seed, step_offset, static_cast<uint32_t>(row),
+                                       static_cast<uint32_t>(gid) >> 2);
+      rnd = select_u4_lane(r, static_cast<uint32_t>(gid) & 3u);
+    }
+    gumbel_update_elem(v, gid, greedy, inv_t, rnd, best_val, best_idx);
+  }
+
+  onecat::sm70::warp_reduce_argmax(best_val, best_idx);
+  if (lane == 0) {
+    s_val[warp] = best_val;
+    s_idx[warp] = best_idx;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float w_val = (lane < kWarps) ? s_val[lane] : -INFINITY;
+    int32_t w_idx = (lane < kWarps) ? s_idx[lane] : -1;
+    onecat::sm70::warp_reduce_argmax(w_val, w_idx);
+    if (lane == 0) {
+      out_max_vals[row] = w_val;
+      out_max_ids[row] = (w_idx >= 0) ? w_idx : vocab_offset;
+    }
+  }
+}
+
+}  // namespace
+
 }  // namespace onecat::sm70::topk
+
+extern "C" OnecatStatus onecat_local_gumbel_argmax_fp16(
+    const void* logits, const float* temperatures, const uint64_t* seeds,
+    uint64_t step_offset, float* out_max_vals, int32_t* out_max_ids,
+    int32_t batch_size, int32_t local_vocab_size, int32_t vocab_offset,
+    OnecatStream stream) {
+  if (batch_size < 0 || local_vocab_size <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_local_gumbel_argmax_fp16: invalid dimensions");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (batch_size == 0) return ONECAT_OK;
+  if (logits == nullptr || out_max_vals == nullptr || out_max_ids == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_local_gumbel_argmax_fp16: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err,
+                                      "onecat_local_gumbel_argmax_fp16");
+  }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  onecat::sm70::topk::local_gumbel_argmax_fp16_kernel<<<
+      static_cast<unsigned int>(batch_size), 512, 0, cu_stream>>>(
+      static_cast<const __half*>(logits), temperatures, seeds, step_offset,
+      out_max_vals, out_max_ids, local_vocab_size, vocab_offset);
+  return onecat::detail::check_cuda(cudaGetLastError(),
+                                    "onecat_local_gumbel_argmax_fp16");
+}

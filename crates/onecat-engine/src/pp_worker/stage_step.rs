@@ -2,14 +2,15 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — PP Stage Rank Step Execution (Full-Duplex IB Ring, CUDA Graph & Zero-Sync Last Stage).
 
-use std::ops::Range;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use onecat_models::{PipelineStage, SpecProfile};
-use onecat_ops::{Comm, GraphCache, OnecatStream, Session, stream_sync, stream_wait_event};
+use onecat_models::PipelineStage;
+use onecat_ops::{
+    Comm, DeviceMutPtr, GraphCache, OnecatStream, Session, stream_sync, stream_wait_event,
+};
 
 use crate::engine::host_state_slab::{HostStateSlab, require_state_slab};
 
@@ -23,7 +24,11 @@ use super::stage_spec_access::{
     has_verify_rollback_state, max_round_seqs, max_verify_k, require_speculator, verify_tokens_buf,
 };
 use super::stage_step_io::{log_pp_prof, pp_profile_enabled, read_dev_i32, read_dev_i32_event};
-use super::stage_step_pack::{filter_output_slot_tokens, forward_logit_indices};
+pub(super) use super::stage_step_pack::draft_in_rounds;
+use super::stage_step_pack::{
+    VerifyCtxOverlap, filter_output_slot_tokens, forward_logit_indices,
+    run_verify_gumbel_zero_sync, try_prep_verify_gumbel,
+};
 use super::stage_step_spec::{
     record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
     run_standard_sample, run_verify6_sparse_rejection, seed_penalty_slots_tls,
@@ -223,14 +228,29 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     // Record completion of pinned host->device metadata copies BEFORE forward so the next
     // micro-batch can safely overwrite host pinned buffers while this micro-batch computes.
     let b_seqs = step.input.num_seqs.max(0) as usize;
+    let max_round = max_round_seqs(runner);
     let zero_sync_greedy_last = runner.is_last_stage()
         && is_verify
         && step.is_pure_greedy()
         && has_draft(runner)
         && b_seqs > 0
-        && b_seqs <= max_round_seqs(runner);
+        && b_seqs <= max_round;
+    let gumbel_params = try_prep_verify_gumbel(
+        world_size,
+        sess,
+        tp_barrier,
+        runner,
+        step,
+        is_verify,
+        has_draft(runner),
+        b_seqs,
+        max_round,
+        verify_k,
+        stream,
+    )?;
     if (!runner.is_last_stage() && (use_graph_key.is_some() || is_async_xfer))
         || zero_sync_greedy_last
+        || gumbel_params.is_some()
     {
         async_state.ev_prep_done.record(stream)?;
         async_state.prep_pending = true;
@@ -441,10 +461,23 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     let b = step.input.num_seqs as usize;
     if is_verify {
         let total_verify = b * verify_k;
-        if zero_sync_greedy_last {
+        if zero_sync_greedy_last || gumbel_params.is_some() {
             let has_fused = (xfer_tokens as usize) <= 512
                 && verify_tokens_buf(runner).is_some_and(|buf| buf.len() >= total_verify * 4);
-            if !has_fused {
+            if let Some((d_temps, d_seeds)) = gumbel_params {
+                let out_opt = (!has_fused).then(|| DeviceMutPtr::from_buf(&sb.d_out_tokens));
+                run_verify_gumbel_zero_sync(
+                    sess,
+                    tp_comm,
+                    runner,
+                    step.step_offset,
+                    d_temps,
+                    d_seeds,
+                    total_verify,
+                    out_opt,
+                    stream,
+                )?;
+            } else if !has_fused {
                 runner.greedy_argmax_prepared(
                     tp_comm,
                     total_verify as i32,
@@ -547,11 +580,23 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                 total_verify as i32,
                 stream,
             )?;
-            let (counts, tokens, logprobs) = run_verify6_sparse_rejection(
-                rank, world_size, sess, tp_comm, tp_barrier, runner, step, verify_k, vocab_size,
+            run_verify6_sparse_rejection(
+                rank,
+                world_size,
+                sess,
+                tp_comm,
+                tp_barrier,
+                runner,
+                Some(VerifyCtxOverlap {
+                    spec: runner.speculator_ref(),
+                    async_state,
+                    staged_ctx_count,
+                }),
+                step,
+                verify_k,
+                vocab_size,
                 stream,
-            )?;
-            (counts, tokens, logprobs, false)
+            )?
         };
 
         let (acc_counts, acc_tokens, anc_toks, anc_pos, anc_slots, ctx_slots, ctx_pos) =
@@ -751,22 +796,4 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         async_state.prep_pending = true;
     }
     Ok(StageRankReply::Ready(reply))
-}
-
-/// Drafts the anchors of a prefill step over `num_seqs` sequences in the rounds the speculator
-/// holds: `draft` returns the blocks of one round, `between` runs between two rounds.
-pub(super) fn draft_in_rounds(
-    profile: &SpecProfile,
-    num_seqs: usize,
-    mut draft: impl FnMut(Range<usize>) -> Result<Vec<i32>>,
-    mut between: impl FnMut(),
-) -> Result<Vec<i32>> {
-    let mut drafts = Vec::new();
-    for round in profile.draft_rounds(num_seqs) {
-        if round.start > 0 {
-            between();
-        }
-        drafts.extend(draft(round)?);
-    }
-    Ok(drafts)
 }

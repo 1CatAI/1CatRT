@@ -56,6 +56,39 @@ pub fn local_argmax_fp16(
     Ok(())
 }
 
+/// Typed arguments for vocab-sharded exact distributed Gumbel-Max sampling.
+#[derive(Debug, Copy, Clone)]
+pub struct LocalGumbelArgmaxArgs {
+    pub logits: DevicePtr,
+    pub temperatures: DevicePtr,
+    pub seeds: DevicePtr,
+    pub step_offset: u64,
+    pub out_max_vals: DeviceMutPtr,
+    pub out_max_ids: DeviceMutPtr,
+    pub batch_size: i32,
+    pub local_vocab_size: i32,
+    pub vocab_offset: i32,
+}
+
+#[inline]
+pub fn local_gumbel_argmax_fp16(args: &LocalGumbelArgmaxArgs, stream: OnecatStream) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_local_gumbel_argmax_fp16(
+            args.logits.as_ptr(),
+            args.temperatures.as_typed_ptr::<f32>(),
+            args.seeds.as_typed_ptr::<u64>(),
+            args.step_offset,
+            args.out_max_vals.as_typed_mut_ptr::<f32>(),
+            args.out_max_ids.as_typed_mut_ptr::<i32>(),
+            args.batch_size,
+            args.local_vocab_size,
+            args.vocab_offset,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn reduce_local_argmax(
     gathered_vals: DevicePtr,

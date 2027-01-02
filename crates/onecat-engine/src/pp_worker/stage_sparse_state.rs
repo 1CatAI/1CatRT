@@ -605,6 +605,67 @@ impl StageSparseState {
         )?;
         pinned_h2d(self.d_seeds, &mut self.h_seeds, &row_seeds, stream)
     }
+
+    /// Uploads only per-row `(temperatures, seeds)` for distributed exact Gumbel-Max sampling.
+    pub(super) fn upload_gumbel_params(
+        &mut self,
+        step: &PpStepWire,
+        b: usize,
+        vk: usize,
+        stream: OnecatStream,
+    ) -> Result<(DevicePtr, DevicePtr)> {
+        if step.seeds.len() != b {
+            anyhow::bail!("PP gumbel sequence seed count mismatch");
+        }
+        let total = b * vk;
+        if total <= self.h_row_temps.len() && total <= self.h_seeds.len() {
+            for s in 0..b {
+                let t = step.temperatures.get(s).copied().unwrap_or(0.0);
+                let base_seed = step.seeds[s];
+                for j in 0..vk {
+                    let row = s * vk + j;
+                    self.h_row_temps[row] = t;
+                    self.h_seeds[row] =
+                        base_seed.wrapping_add((j as u64).wrapping_mul(SEED_STEP_MIX));
+                }
+            }
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_raw(self.d_spec_row_temps),
+                &self.h_row_temps[..total],
+                stream,
+            )?;
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_raw(self.d_seeds),
+                &self.h_seeds[..total],
+                stream,
+            )?;
+        } else {
+            let mut row_temps = Vec::with_capacity(total);
+            let mut row_seeds = Vec::with_capacity(total);
+            for s in 0..b {
+                let t = step.temperatures.get(s).copied().unwrap_or(0.0);
+                let base_seed = step.seeds[s];
+                for j in 0..vk {
+                    row_temps.push(t);
+                    row_seeds.push(base_seed.wrapping_add((j as u64).wrapping_mul(SEED_STEP_MIX)));
+                }
+            }
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_raw(self.d_spec_row_temps),
+                &row_temps,
+                stream,
+            )?;
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_raw(self.d_seeds),
+                &row_seeds,
+                stream,
+            )?;
+        }
+        Ok((
+            DevicePtr::from_raw(self.d_spec_row_temps),
+            DevicePtr::from_raw(self.d_seeds),
+        ))
+    }
 }
 
 pub(super) fn build_step_csr(

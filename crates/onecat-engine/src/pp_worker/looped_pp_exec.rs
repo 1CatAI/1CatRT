@@ -486,13 +486,14 @@ fn execute_stage3_full(
             (ac, at, Vec::new(), ready)
         } else {
             runner.materialize_verify_logits(ctx.env(), (b * prep.verify_k) as i32)?;
-            let (ac, at, lp) = run_verify6_sparse_rejection(
+            let (ac, at, lp, _) = run_verify6_sparse_rejection(
                 ctx.rank,
                 ctx.world_size,
                 ctx.sess,
                 ctx.tp_comm,
                 ctx.tp_barrier,
                 runner.as_model_runner(),
+                None,
                 step,
                 prep.verify_k,
                 ctx.vocab_size,

@@ -3,10 +3,293 @@
 // 1Cat-vLLM 2.0.0 — Pure-CPU Packing Helpers for the Last PP Stage's Logit Bias, Bitmasks & Logprobs.
 
 use std::borrow::Cow;
+use std::ops::Range;
+use std::sync::Barrier;
 
+use anyhow::Result;
+use onecat_models::{ModelRunner, PipelineStage, SpecProfile, StageSpeculator};
+use onecat_ops::{
+    Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session, stream_sync, stream_wait_event,
+};
+
+use crate::engine::sampler::{Shortlist, covers_nucleus_for, shortlist_for};
 use crate::request::TokenLogprobInfo;
 
+use super::stage_sparse_state::{SPARSE_K, StageSparseState, with_sparse_state};
+use super::stage_worker::StageAsyncState;
 use super::wire::PpStepWire;
+
+pub(super) fn classify_step_shortlists(
+    step: &PpStepWire,
+    b: usize,
+) -> (Vec<Shortlist>, bool, bool) {
+    let mut sl = Vec::with_capacity(b);
+    let mut any_full = false;
+    let mut any_check = false;
+    for s in 0..b {
+        let t = step.temperatures.get(s).copied().unwrap_or(0.0);
+        let p = step.top_ps.get(s).copied().unwrap_or(1.0);
+        let k = step.top_ks.get(s).copied().unwrap_or(-1);
+        let m = step.min_ps.get(s).copied().unwrap_or(0.0);
+        let mode = shortlist_for(t, p, k, m);
+        any_full |= mode == Shortlist::Full;
+        any_check |= mode == Shortlist::CheckNucleus;
+        sl.push(mode);
+    }
+    (sl, any_full, any_check)
+}
+
+pub(super) fn uncovered_step_rows(
+    packed: &[f32],
+    step: &PpStepWire,
+    shortlists: &[Shortlist],
+    rows_per_seq: usize,
+) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    let rows = shortlists.len() * rows_per_seq;
+    for (s, &mode) in shortlists.iter().enumerate() {
+        if mode != Shortlist::CheckNucleus {
+            continue;
+        }
+        let temp = step.temperatures.get(s).copied().unwrap_or(0.0);
+        let top_p = step.top_ps.get(s).copied().unwrap_or(1.0);
+        let min_p = step.min_ps.get(s).copied().unwrap_or(0.0);
+        let start = s * rows_per_seq;
+        for row in start..start + rows_per_seq {
+            if covers_nucleus_for(packed, rows, row, temp, top_p, min_p, SPARSE_K) {
+                continue;
+            }
+            if let Some(last) = runs.last_mut().filter(|r| r.end == row) {
+                last.end += 1;
+            } else {
+                runs.push(row..row + 1);
+            }
+        }
+    }
+    runs
+}
+
+/// Zero-CPU-sync vocab-sharded exact Gumbel-Max sampling (`temp >= 0`, `top_p >= 1`, `top_k <= 0`),
+/// writing sampled token IDs directly into `out_token_ids` (or `d_verify_tokens` when `None`) via
+/// 1-hop/2-hop NVLink P2P-LL top1x.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_gumbel_sample_to_dev(
+    world_size: usize,
+    sess: &Session,
+    tp_comm: Option<&Comm>,
+    tp_barrier: &Barrier,
+    runner: &dyn ModelRunner,
+    step: &PpStepWire,
+    verify_k: usize,
+    out_token_ids: Option<DeviceMutPtr>,
+    stream: OnecatStream,
+) -> Result<()> {
+    let b = step.input.num_seqs as usize;
+    let vk = verify_k.max(1);
+    let total = b * vk;
+    if total == 0 {
+        return Ok(());
+    }
+    with_sparse_state(|guard| {
+        let st = StageSparseState::ensure(
+            guard,
+            sess,
+            world_size,
+            b,
+            total,
+            0,
+            0,
+            0,
+            0,
+            Some(tp_barrier),
+            Some(stream),
+        )?;
+        let (d_temps, d_seeds) = st.upload_gumbel_params(step, b, vk, stream)?;
+        runner.gumbel_argmax_prepared(
+            tp_comm,
+            d_temps,
+            d_seeds,
+            step.step_offset,
+            total as i32,
+            out_token_ids,
+            stream,
+        )
+    })
+}
+
+/// Optional async staged-context overlap parameters for PP final-stage verify D2H.
+pub(super) struct VerifyCtxOverlap<'a> {
+    pub(super) spec: Option<&'a dyn StageSpeculator>,
+    pub(super) async_state: &'a mut StageAsyncState,
+    pub(super) staged_ctx_count: usize,
+}
+
+/// Records `ev_verify_done` on `stream`, launches pre-staged draft `ctx_commit` asynchronously
+/// on `stream`, and makes `copy_stream` wait on `ev_verify_done` so D2H overlaps `ctx_commit`.
+/// When `overlap` is `None`, returns `(false, stream)` without launching ctx commit.
+pub(super) fn overlap_ctx_commit_for_d2h(
+    sess: &Session,
+    tp_comm: Option<&Comm>,
+    overlap: &mut Option<VerifyCtxOverlap<'_>>,
+    stream: OnecatStream,
+) -> Result<(bool, OnecatStream)> {
+    let Some(ov) = overlap.as_mut() else {
+        return Ok((false, stream));
+    };
+    ov.async_state.ev_verify_done.record(stream)?;
+    let launched_ctx = if ov.staged_ctx_count > 0
+        && let Some(spec) = ov.spec
+        && spec.has_draft()
+    {
+        spec.draft_launch_staged_ctx_commit(sess, tp_comm, ov.staged_ctx_count, stream)?;
+        true
+    } else {
+        false
+    };
+    let copy_stream = sess.copy_stream();
+    stream_wait_event(copy_stream, &ov.async_state.ev_verify_done)?;
+    Ok((launched_ctx, copy_stream))
+}
+
+/// Synchronizes D2H copies scheduled on `copy_stream` via `ev_vtoks_ready` when overlapped,
+/// or falls back to `stream_sync(stream)` when no overlap context is active.
+pub(super) fn sync_verify_d2h(
+    overlap: &mut Option<VerifyCtxOverlap<'_>>,
+    copy_stream: OnecatStream,
+) -> Result<()> {
+    if let Some(ov) = overlap.as_mut() {
+        ov.async_state.ev_vtoks_ready.record(copy_stream)?;
+        ov.async_state.ev_vtoks_ready.sync()?;
+    } else {
+        stream_sync(copy_stream)?;
+    }
+    Ok(())
+}
+
+/// Drafts the anchors of a prefill step over `num_seqs` sequences in the rounds the speculator
+/// holds: `draft` returns the blocks of one round, `between` runs between two rounds.
+pub(super) fn draft_in_rounds(
+    profile: &SpecProfile,
+    num_seqs: usize,
+    mut draft: impl FnMut(Range<usize>) -> Result<Vec<i32>>,
+    mut between: impl FnMut(),
+) -> Result<Vec<i32>> {
+    let mut drafts = Vec::new();
+    for round in profile.draft_rounds(num_seqs) {
+        if round.start > 0 {
+            between();
+        }
+        drafts.extend(draft(round)?);
+    }
+    Ok(drafts)
+}
+
+#[inline]
+pub(super) fn is_pure_gumbel_temp(step: &PpStepWire) -> bool {
+    let b = step.input.num_seqs.max(0) as usize;
+    b > 0
+        && step.seeds.len() == b
+        && !step.has_penalties_bias_or_mask()
+        && !step.requests_logprobs()
+        && step
+            .temperatures
+            .iter()
+            .all(|&t| t <= 0.0 || (t.is_finite() && t.recip().is_finite()))
+        && step
+            .top_ps
+            .iter()
+            .all(|&p| !p.is_nan() && (p <= 0.0 || p >= 1.0))
+        && step.top_ks.iter().all(|&k| k <= 0)
+        && step.min_ps.iter().all(|&m| !m.is_nan() && m <= 0.0)
+}
+
+#[inline]
+pub(super) fn can_zero_sync_gumbel_verify<R: PipelineStage>(
+    runner: &R,
+    step: &PpStepWire,
+    is_verify: bool,
+    has_draft: bool,
+    b_seqs: usize,
+    max_round: usize,
+) -> bool {
+    runner.is_last_stage()
+        && is_verify
+        && !step.is_pure_greedy()
+        && is_pure_gumbel_temp(step)
+        && runner.supports_gumbel_argmax()
+        && has_draft
+        && b_seqs > 0
+        && b_seqs <= max_round
+}
+
+/// Pre-uploads `(temperatures, seeds)` into pinned/device `StageSparseState` buffers BEFORE
+/// forward when the step qualifies for zero-sync GPU Gumbel-Max verify, so `ev_prep_done` can
+/// be recorded pre-forward (zero cross-micro-batch CPU stall, matching `zero_sync_greedy_last`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_prep_verify_gumbel<R: PipelineStage>(
+    world_size: usize,
+    sess: &Session,
+    tp_barrier: &Barrier,
+    runner: &R,
+    step: &PpStepWire,
+    is_verify: bool,
+    has_draft: bool,
+    b_seqs: usize,
+    max_round: usize,
+    verify_k: usize,
+    stream: OnecatStream,
+) -> Result<Option<(DevicePtr, DevicePtr)>> {
+    if !can_zero_sync_gumbel_verify(runner, step, is_verify, has_draft, b_seqs, max_round) {
+        return Ok(None);
+    }
+    let b = step.input.num_seqs as usize;
+    let vk = verify_k.max(1);
+    let total = b * vk;
+    let ptrs = with_sparse_state(|guard| {
+        let st = StageSparseState::ensure(
+            guard,
+            sess,
+            world_size,
+            b,
+            total,
+            0,
+            0,
+            0,
+            0,
+            Some(tp_barrier),
+            Some(stream),
+        )?;
+        st.upload_gumbel_params(step, b, vk, stream)
+    })?;
+    Ok(Some(ptrs))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_verify_gumbel_zero_sync<R: PipelineStage>(
+    sess: &Session,
+    tp_comm: Option<&Comm>,
+    runner: &R,
+    step_offset: u64,
+    d_temps: DevicePtr,
+    d_seeds: DevicePtr,
+    total_verify: usize,
+    out_opt: Option<DeviceMutPtr>,
+    stream: OnecatStream,
+) -> Result<()> {
+    let spec = runner
+        .speculator_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing stage speculator for verify Gumbel"))?;
+    spec.materialize_verify_logits_fp16(sess, total_verify as i32, stream)?;
+    runner.gumbel_argmax_prepared(
+        tp_comm,
+        d_temps,
+        d_seeds,
+        step_offset,
+        total_verify as i32,
+        out_opt,
+        stream,
+    )
+}
 
 /// Returns whether sequence `seq_idx` in `step` actually produces a committed output token.
 /// On pure decode steps every sequence produces output; on prefill steps (`!is_pure_decode`),
