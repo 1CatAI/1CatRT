@@ -488,11 +488,7 @@ impl RankHiCacheHost {
         } else {
             let _numa = NumaInterleaveGuard::enter();
             let gib = kv_slab_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            let slab = if host_backed {
-                PinnedBuf::prefaulted(sess.device_id(), kv_slab_bytes)
-            } else {
-                PinnedBuf::zeroed(kv_slab_bytes)
-            };
+            let slab = PinnedBuf::prefaulted(sess.device_id(), kv_slab_bytes);
             (
                 Some(Arc::new(slab.with_context(|| {
                     format!(
