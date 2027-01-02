@@ -80,7 +80,7 @@ pub(super) fn linear_forward_m8_or_fast(
     stream: OnecatStream,
 ) -> Result<()> {
     if m > 0
-        && m <= 16
+        && m <= 8
         && let Some(pw) = packed
     {
         let outs = [c];

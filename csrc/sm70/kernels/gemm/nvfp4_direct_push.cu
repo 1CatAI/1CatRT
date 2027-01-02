@@ -204,8 +204,12 @@ __global__ __launch_bounds__(512, 2) void nvfp4_qpn2_qkvz_ba_m8_sm70_kernel(
       float sum = 0.0f;
 #pragma unroll
       for (int w = 0; w < kSplitK; ++w) sum += partials[w][tid];
-      out_qkvz[static_cast<size_t>(tid >> 5) * n_qkvz + out_tile * 32 +
-               (tid & 31)] = __float2half_rn(sum * gs_eff);
+      // Tail chunks of the M<=16 loop carry fewer than 8 valid rows: guard the
+      // write so the fixed-8-row tile never lands past the m-row output buffer.
+      if ((tid >> 5) < m) {
+        out_qkvz[static_cast<size_t>(tid >> 5) * n_qkvz + out_tile * 32 +
+                 (tid & 31)] = __float2half_rn(sum * gs_eff);
+      }
     }
     return;
   }
@@ -247,7 +251,9 @@ __global__ __launch_bounds__(512, 2) void nvfp4_qpn2_qkvz_ba_m8_sm70_kernel(
     for (int w = 0; w < kWarpsPerCol; ++w) {
       tot += partials[col_in_cta * kWarpsPerCol + w][lane];
     }
-    out_ba[static_cast<size_t>(lane) * n_ba + ba_col] = __float2half_rn(tot);
+    if (lane < m) {
+      out_ba[static_cast<size_t>(lane) * n_ba + ba_col] = __float2half_rn(tot);
+    }
   }
 }
 
@@ -1079,15 +1085,15 @@ extern "C" OnecatStatus onecat_nvfp4_gemm_qkvz_ba_m8(
               qkvz_global_scale);
     }
   };
-  for (int32_t mo = 0; mo < m; mo += 8) {
-    const int32_t mc = (m - mo) < 8 ? (m - mo) : 8;
-    if (n_ba <= 32 && (n_tiles + n_ba) <= 160) {
-      launch_qkvz_ba.template operator()<1>(mo, mc);
-    } else if ((n_tiles + ((n_ba + 1) >> 1)) <= 160) {
-      launch_qkvz_ba.template operator()<2>(mo, mc);
-    } else {
-      launch_qkvz_ba.template operator()<8>(mo, mc);
-    }
+  // NOTE: M<=16 chunk loop (8-row tiles) regressed quality on .44 (garbage from
+  // step 0 at m=1 too, which the loop cannot touch) — reverted to single launch
+  // m<=8 until the loop is re-proven; guards on the writes stay.
+  if (n_ba <= 32 && (n_tiles + n_ba) <= 160) {
+    launch_qkvz_ba.template operator()<1>(0, m);
+  } else if ((n_tiles + ((n_ba + 1) >> 1)) <= 160) {
+    launch_qkvz_ba.template operator()<2>(0, m);
+  } else {
+    launch_qkvz_ba.template operator()<8>(0, m);
   }
   return check_kernel_launch("nvfp4_qpn2_qkvz_ba_m8_sm70_kernel");
 }

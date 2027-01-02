@@ -405,7 +405,7 @@ impl Qwen4ExecView<'_> {
         if !in_fused
             // M <= 16: the C-ABI multi5 wrapper chunks M in rows of 8, so conc2
             // MTP verify (M = 10) rides the fused qkv projection as 8+2 chunks.
-            && num_tokens <= 16
+            && num_tokens <= 8
             && let (
                 LinearWeight::Fp16 {
                     weight: qw,

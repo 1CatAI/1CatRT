@@ -204,7 +204,7 @@ impl Qwen4MoeRank {
             }
             if !qkv_fused
                 // M <= 16: the multi5 wrapper chunks M in rows of 8 (verify = 8+2).
-                && num_tokens <= 16
+                && num_tokens <= 8
                 && let (
                     LinearWeight::Fp16 {
                         weight: qw,
