@@ -805,6 +805,11 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
           "onecat_moe_nvfp4_grouped_forward")) {
     return ONECAT_ERR_INVALID_ARG;
   }
+  if (desc->activation == ONECAT_MOE_ACT_SOFTCAP_SWIGLU) {
+    onecat::detail::set_last_error(
+        "onecat_moe_nvfp4_grouped_forward: SOFTCAP_SWIGLU not supported on sm75");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   if (desc->num_tokens == 0) return ONECAT_OK;
   const int32_t H = desc->hidden_size;
   const int32_t I = desc->intermediate_size;
