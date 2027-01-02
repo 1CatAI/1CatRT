@@ -25,7 +25,7 @@ use super::cluster_failure::ClusterFailure;
 use super::frame_maintenance::FrameMaintenance;
 use super::ib_gate::{PpGateInit, encode_gate_addr};
 use super::pd_ctrl::PdClusterTransport;
-use super::radix_sync::{DistributedRadixTracker, largest_micro_batch};
+use super::radix_sync::{DistributedRadixTracker, largest_capped_micro_batch};
 use super::stage_worker::LocalPpStagePool;
 use super::suffix_draft::{HybridSuffixDrafter, HybridSuffixStats};
 use super::verify_policy::{SpecRuntime, cluster_spec_profile, spec_mtp_steps};
@@ -455,13 +455,25 @@ impl PpCoordinator {
             .map_or(0, |spec| spec.profile().max_concurrency())
     }
 
+    /// Most sequences one verify graph and one draft round of the speculator hold (0 without
+    /// speculation).
+    pub(super) fn spec_max_round_seqs(&self) -> usize {
+        self.spec
+            .as_ref()
+            .map_or(0, |spec| spec.profile().max_round_seqs())
+    }
+
     /// Whether `verifying` sequences of a decode step can speculate: every micro-batch they are cut
-    /// into has to fit one verify graph and one draft round of the speculator. The looped drafter
-    /// declines a larger round on its own (it returns no drafts), so its steps are left as they are.
+    /// into has to fit one verify graph and one draft round of the speculator within the
+    /// speculator's concurrency limit. The looped drafter declines a larger round on its own (it
+    /// returns no drafts), so its steps are left as they are.
     pub(super) fn rounds_fit(&self, verifying: usize) -> bool {
         self.spec.as_ref().is_some_and(|spec| {
+            let profile = spec.profile();
+            let max_round = profile.max_round_seqs();
             self.uses_looped_pp
-                || largest_micro_batch(verifying, self.pp_size) <= spec.profile().max_round_seqs()
+                || (verifying <= profile.max_concurrency()
+                    && largest_capped_micro_batch(verifying, self.pp_size, max_round) <= max_round)
         })
     }
 

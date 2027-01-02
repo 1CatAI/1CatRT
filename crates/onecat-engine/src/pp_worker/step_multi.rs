@@ -14,7 +14,7 @@ use super::pipeline::{
     VerifySeqSpec, advance_prelaunch_seed, seq_is_masked, seq_requests_logprobs,
 };
 use super::prefill_pipe::prefill_step_conflicts_with_in_flight;
-use super::radix_sync::{MicroBatchSlice, plan_micro_batches};
+use super::radix_sync::{MicroBatchSlice, plan_capped_micro_batches};
 use super::verify_policy::{SpecRuntime, finished_rounds};
 use super::wire::{
     PpStepResult, PpStepWire, STEP_LOOP_OP_INTERLEAVE, STEP_LOOP_OP_PASS_A_ONLY,
@@ -23,14 +23,13 @@ use super::wire::{
 };
 
 /// Plans verify micro-batches for PP decode. For looped PP4 (`uses_looped_pp && pp_size == 4`),
-/// splits `C = 2..=8` into 2 balanced micro-batches (run with `STEP_LOOP_OP_BOTH` so every
-/// micro-batch stays at `vb <= 4, M <= 16` with zero stash bubble), while `C >= 9` uses 4
-/// micro-batches with `STEP_LOOP_OP_INTERLEAVE`. Non-looped models delegate unchanged to
-/// `plan_micro_batches`.
+/// splits `C = 2` into `[1, 1]`. Non-looped models delegate to `plan_capped_micro_batches` so
+/// multi-stage multi-sequence speculators keep every micro-batch within `max_round_seqs`.
 pub(super) fn plan_verify_micro_batches(
     indices: &[usize],
     pp_size: usize,
     uses_looped_pp: bool,
+    max_round_seqs: usize,
 ) -> Vec<MicroBatchSlice> {
     let c = indices.len();
     if uses_looped_pp && pp_size == 4 && c == 2 {
@@ -46,7 +45,7 @@ pub(super) fn plan_verify_micro_batches(
             },
         ];
     }
-    plan_micro_batches(indices, pp_size)
+    plan_capped_micro_batches(indices, pp_size, max_round_seqs)
 }
 
 impl PpCoordinator {
@@ -355,8 +354,12 @@ impl PpCoordinator {
                     .map(|m| m.micro_batch_id + 1)
                     .max()
                     .unwrap_or(0);
-                let planned =
-                    plan_verify_micro_batches(&verify_indices, self.pp_size, self.uses_looped_pp);
+                let planned = plan_verify_micro_batches(
+                    &verify_indices,
+                    self.pp_size,
+                    self.uses_looped_pp,
+                    self.spec_max_round_seqs(),
+                );
                 let total_mbs_planned = running_mbs.len() + planned.len();
                 for (mb_idx, mb_slice) in planned.iter().enumerate() {
                     let slice = &mb_slice.seq_indices;
@@ -457,12 +460,11 @@ impl PpCoordinator {
                 // the other speculative sequences continuously pipelined across rounds.
                 let defer_prelaunch =
                     (!plain_indices.is_empty() && !overlap) || !drafting_indices.is_empty();
-                let prelaunch_limit =
-                    if self.pp_size >= 2 && (1..=self.pp_size).contains(&running_mbs.len()) {
-                        running_mbs.len()
-                    } else {
-                        0
-                    };
+                let prelaunch_limit = if self.pp_size >= 2 {
+                    self.pp_size.min(running_mbs.len())
+                } else {
+                    0
+                };
 
                 let total_running = running_mbs.len();
                 for (mb_idx, mb) in running_mbs.into_iter().enumerate() {
@@ -758,8 +760,8 @@ mod tests {
         ];
         for &(c, exp_looped, exp_std) in cases {
             let idx: Vec<usize> = (0..c).collect();
-            let looped = plan_verify_micro_batches(&idx, 4, true);
-            let std_pp = plan_verify_micro_batches(&idx, 4, false);
+            let looped = plan_verify_micro_batches(&idx, 4, true, 16);
+            let std_pp = plan_verify_micro_batches(&idx, 4, false, 16);
             let looped_lens: Vec<usize> = looped.iter().map(|s| s.seq_indices.len()).collect();
             let std_lens: Vec<usize> = std_pp.iter().map(|s| s.seq_indices.len()).collect();
             assert_eq!(looped_lens.as_slice(), exp_looped, "looped PP4 c={c}");
