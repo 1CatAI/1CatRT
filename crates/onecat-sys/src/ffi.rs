@@ -4170,8 +4170,6 @@ pub struct OnecatMoeSkinnyNvfp4W13Desc {
     pub swiglu_limit: f32,
     pub vec4_interleaved: bool,
     pub scale_format: i32,
-    pub gate_softcap: f32,
-    pub up_softcap: f32,
 }
 
 impl Default for OnecatMoeSkinnyNvfp4W13Desc {
@@ -4194,8 +4192,6 @@ impl Default for OnecatMoeSkinnyNvfp4W13Desc {
             swiglu_limit: 0.0,
             vec4_interleaved: false,
             scale_format: ONECAT_NVFP4_SCALES_FP8,
-            gate_softcap: 0.0,
-            up_softcap: 0.0,
         }
     }
 }

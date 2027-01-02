@@ -1155,9 +1155,8 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
       w13.swiglu_limit = d->swiglu_limit;
       w13.vec4_interleaved = d->vec4_interleaved;
       w13.scale_format = d->scale_format;
-      w13.gate_softcap = d->gate_softcap;
-      w13.up_softcap = d->up_softcap;
-      OnecatStatus half_st = launch_skinny_nvfp4_w13_ex(&w13, act_mode, on);
+      OnecatStatus half_st = launch_skinny_nvfp4_w13_ex(
+          &w13, act_mode, on, d->gate_softcap, d->up_softcap);
       if (half_st != ONECAT_OK) return half_st;
 
       const OnecatMoeSkinnyNvfp4W2Desc w2 = make_w2(first, groups);

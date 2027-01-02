@@ -5093,16 +5093,6 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, scale_format),
     ),
     (
-        "OnecatMoeSkinnyNvfp4W13Desc",
-        Some("gate_softcap"),
-        offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, gate_softcap),
-    ),
-    (
-        "OnecatMoeSkinnyNvfp4W13Desc",
-        Some("up_softcap"),
-        offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, up_softcap),
-    ),
-    (
         "OnecatMoeSkinnyNvfp4W2Desc",
         None,
         size_of::<ffi::OnecatMoeSkinnyNvfp4W2Desc>(),

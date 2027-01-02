@@ -580,7 +580,6 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W13Desc, inter_size), ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W13Desc, top_k),
     ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W13Desc, swiglu_limit), ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W13Desc, vec4_interleaved),
     ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W13Desc, scale_format),
-    ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W13Desc, gate_softcap), ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W13Desc, up_softcap),
     ONECAT_ABI_SIZE(OnecatMoeSkinnyNvfp4W2Desc),
     ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W2Desc, p2p_ll_handle), ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W2Desc, inter_slots),
     ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W2Desc, w2_qcodes), ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W2Desc, w2_qscales),

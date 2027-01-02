@@ -532,7 +532,9 @@ OnecatStatus w13_vec4_resident_blocks(int32_t device, bool one_row_pass,
 
 OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
                                         int32_t activation,
-                                        OnecatStream stream) {
+                                        OnecatStream stream,
+                                        float gate_softcap,
+                                        float up_softcap) {
   if (!d) {
     onecat::detail::set_last_error("nvfp4_w13: null");
     return ONECAT_ERR_INVALID_ARG;
@@ -576,19 +578,19 @@ OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
     return launch_nvfp4_w13_vec4_dispatch(
         w13_vec4_variant_for(H, tk, d->scale_format), grid, d->num_tokens, qc, qs,
         d->w13_gscales, d->w13_global_scale_host, x, inter, d->perm, d->gids,
-        d->goff, H, I, tk, d->swiglu_limit, d->gate_softcap, d->up_softcap,
+        d->goff, H, I, tk, d->swiglu_limit, gate_softcap, up_softcap,
         activation, cs);
   }
   if (d->vec4_interleaved) {
     skinny_moe_nvfp4_w13_generic_kernel<true><<<grid, 256, 0, cs>>>(
         qc, qs, d->w13_gscales, d->w13_global_scale_host, x, inter, d->perm,
-        d->gids, d->goff, H, I, tk, d->swiglu_limit, d->gate_softcap,
-        d->up_softcap, activation);
+        d->gids, d->goff, H, I, tk, d->swiglu_limit, gate_softcap,
+        up_softcap, activation);
   } else {
     skinny_moe_nvfp4_w13_generic_kernel<false><<<grid, 256, 0, cs>>>(
         qc, qs, d->w13_gscales, d->w13_global_scale_host, x, inter, d->perm,
-        d->gids, d->goff, H, I, tk, d->swiglu_limit, d->gate_softcap,
-        d->up_softcap, activation);
+        d->gids, d->goff, H, I, tk, d->swiglu_limit, gate_softcap,
+        up_softcap, activation);
   }
   return check_kernel_launch("skinny_moe_nvfp4_w13_generic_kernel");
 }

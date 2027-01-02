@@ -3,7 +3,6 @@
 // 1Cat-vLLM 2.0.0 — Inkling-2-Mini 384-choose-8 Polymorphic MoE execution (NVFP4 / Dense-MXFP8 / FP8 / WNA16 / GGUF).
 
 use std::collections::HashSet;
-use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
 use onecat_ops::linear as ops_linear;
@@ -28,12 +27,8 @@ use super::types::{
 
 #[inline]
 pub(super) fn inkling2_qpn2_moe_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("ONECAT_INKLING2_QPN2_MOE")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-    })
+    onecat_ops::runtime::query_backend_info()
+        .is_ok_and(|info| info.min_sm <= 70 && info.max_sm >= 70)
 }
 
 pub(super) fn init_qpn2(
@@ -59,9 +54,10 @@ pub(super) fn init_qpn2(
     Ok(())
 }
 
-/// Opt-in (`ONECAT_INKLING2_QPN2_MOE=1`) in-place `QPN2_VEC4` prepack of Inkling-2 NVFP4 MoE
-/// weights. Allocates a one-shot temporary device buffer (~183 MiB for Inkling-2 W13) and drops it
+/// Auto-enabled in-place `QPN2_VEC4` prepack of Inkling-2 NVFP4 softcap MoE weights on SM70.
+/// Allocates a one-shot temporary device buffer (~183 MiB for Inkling-2 W13) and drops it
 /// immediately after syncing — before live KV cache budgeting — so zero permanent VRAM is lost.
+/// Falls back cleanly to RAW NVFP4 if the transient prepack buffer cannot be allocated.
 pub(super) fn prepack_inkling2_moe_nvfp4(
     sess: &Session,
     layers: &mut [Inkling2LayerWeights],
@@ -101,7 +97,17 @@ pub(super) fn prepack_inkling2_moe_nvfp4(
         return Ok(0);
     }
     let tmp_ws = if d_workspace.len() < need_ws {
-        Some(sess.alloc_buffer(need_ws)?)
+        match sess.alloc_buffer(need_ws) {
+            Ok(buf) => Some(buf),
+            Err(e) => {
+                tracing::warn!(
+                    need_ws_mib = need_ws / (1024 * 1024),
+                    error = %e,
+                    "Inkling2 QPN2_VEC4 prepack skipped: transient buffer allocation failed; staying on RAW NVFP4"
+                );
+                return Ok(0);
+            }
+        }
     } else {
         None
     };

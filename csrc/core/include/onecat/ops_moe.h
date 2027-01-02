@@ -410,8 +410,6 @@ typedef struct OnecatMoeSkinnyNvfp4W13Desc {
   float swiglu_limit;          // <= 0 disables clamp
   bool vec4_interleaved;       // true = VEC4 gate+up interleaved layout
   int32_t scale_format;        // ONECAT_NVFP4_SCALES_* of w13_qscales
-  float gate_softcap;          // <= 0 disables gate tanh softcap (SOFTCAP_SWIGLU)
-  float up_softcap;            // <= 0 disables up tanh softcap (SOFTCAP_SWIGLU)
 } OnecatMoeSkinnyNvfp4W13Desc;
 
 OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(

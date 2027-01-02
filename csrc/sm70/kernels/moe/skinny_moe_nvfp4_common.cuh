@@ -425,7 +425,9 @@ inline OnecatStatus nvfp4_check_scale_format(int32_t scale_format,
 
 OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
                                         int32_t activation,
-                                        OnecatStream stream);
+                                        OnecatStream stream,
+                                        float gate_softcap = 0.0f,
+                                        float up_softcap = 0.0f);
 
 OnecatStatus launch_moe_nvfp4_prefill(const OnecatMoeNvfp4GroupedDesc* d,
                                       int dev_id, cudaStream_t cs);
