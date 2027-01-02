@@ -9,6 +9,7 @@ mod dflash2_forward;
 mod dflash2_ring;
 mod dflash2_round;
 mod dflash2_weights;
+mod dump;
 mod embed;
 mod gdn;
 mod hc;

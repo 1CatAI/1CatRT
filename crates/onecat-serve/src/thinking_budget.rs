@@ -366,6 +366,27 @@ impl TokenMaskProvider for ThinkingBudgetMask {
     }
 }
 
+/// Per-model default thinking budget (tokens) applied when the client sends none.
+///
+/// Qwen3.5 thinks without a ceiling on some prompts: A/B 1 ม.ค. 2027 (.44) saw two hardtest
+/// cases loop 23.9k–29.0k reasoning tokens and never reach the answer (`NameError` in code
+/// tests), while every passing case thought ≤12.8k. A 16384 default cuts only the degenerate
+/// loops and keeps all passes; clients may still override via `thinking_token_budget` or the
+/// Anthropic-style `thinking` config.
+pub fn model_default_thinking_budget(model: Option<&str>) -> Option<usize> {
+    let m = model?.to_ascii_lowercase();
+    if m.starts_with("qwen3.5") {
+        Some(16384)
+    } else if m.starts_with("qwen3.6") {
+        // Qwen3.6 meta-check loops ("ตอบเลขสุดท้ายอย่างเดียว → …") exhaust max_tokens
+        // on multi-step arithmetic (cost_5y finish=length @8k/@12k). Measured on .44:
+        // budget 4096 → hardtest 8/8 ×2 (cost_5y passes at 2048/4096/6144; uncapped = length).
+        Some(4096)
+    } else {
+        None
+    }
+}
+
 /// Resolves `(enable_thinking, thinking_budget)` for OpenAI `/v1/chat/completions`, honoring
 /// `enable_thinking`, `thinking_token_budget` (aliases `thinking_budget` / `max_thinking_tokens`),
 /// and optional Anthropic-style `thinking: { type, budget_tokens }` (#1862).
@@ -373,6 +394,7 @@ pub fn resolve_openai_thinking_controls(
     enable_thinking: Option<bool>,
     thinking_token_budget: Option<usize>,
     thinking: Option<&crate::anthropic_types::AnthropicThinkingConfig>,
+    model: Option<&str>,
 ) -> (Option<bool>, Option<usize>) {
     let eff_enable = enable_thinking
         .or_else(|| thinking.map(|th| !th.kind.eq_ignore_ascii_case("disabled")))
@@ -380,12 +402,15 @@ pub fn resolve_openai_thinking_controls(
     if eff_enable == Some(false) {
         return (Some(false), None);
     }
-    let budget = thinking_token_budget.filter(|&b| b > 0).or_else(|| {
-        thinking
-            .filter(|th| !th.kind.eq_ignore_ascii_case("disabled"))
-            .and_then(|th| th.budget_tokens)
-            .filter(|&b| b > 0)
-    });
+    let budget = thinking_token_budget
+        .filter(|&b| b > 0)
+        .or_else(|| {
+            thinking
+                .filter(|th| !th.kind.eq_ignore_ascii_case("disabled"))
+                .and_then(|th| th.budget_tokens)
+                .filter(|&b| b > 0)
+        })
+        .or_else(|| model_default_thinking_budget(model));
     (eff_enable, budget)
 }
 

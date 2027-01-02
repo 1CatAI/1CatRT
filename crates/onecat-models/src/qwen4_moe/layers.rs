@@ -321,6 +321,18 @@ impl Qwen4ExecView<'_> {
                 )?,
                 Qwen4AttnBlock::FullOrQsa(attn) => {
                     ran_qsa = true;
+                    super::dump::maybe_capture(
+                        i,
+                        attn_in_ptr,
+                        num_tokens as usize,
+                        sh.hidden_size as usize,
+                        max_q_len,
+                        sh.layers
+                            .iter()
+                            .rposition(|l| matches!(l.attn, Qwen4AttnBlock::FullOrQsa(_)))
+                            .unwrap_or(i),
+                        stream,
+                    )?;
                     self.run_qsa_or_full_attn_block(
                         sess,
                         comm,

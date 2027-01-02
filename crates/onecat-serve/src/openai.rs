@@ -93,6 +93,7 @@ pub async fn chat_completions_handler(
         req.enable_thinking,
         req.thinking_token_budget,
         req.thinking.as_ref(),
+        Some(model.as_str()),
     );
     let prepared = match prepare_chat_prompt(
         &state.chat_renderer,
