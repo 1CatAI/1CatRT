@@ -557,6 +557,18 @@ impl Part<'_> {
                 )?;
             }
             Qwen4AttnBlock::FullOrQsa(attn) => {
+                super::dump::maybe_capture(
+                    layer,
+                    input,
+                    n as usize,
+                    sh.hidden_size as usize,
+                    max_q_len,
+                    sh.layers
+                        .iter()
+                        .rposition(|l| matches!(l.attn, Qwen4AttnBlock::FullOrQsa(_)))
+                        .unwrap_or(layer),
+                    stream,
+                )?;
                 v.run_qsa_or_full_attn_block(
                     sess,
                     Some(comm),
