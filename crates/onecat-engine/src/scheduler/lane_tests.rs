@@ -611,6 +611,7 @@ fn shared_prefix_split_near_replay_boundary_skips_tiny_tail_lane_chunk() {
     let mut sched = ContinuousScheduler::new(kv, 16, 8, 2048, 8192, true, 0, 0, vec![63])
         .with_hybrid_prefix_cache(17, 8)
         .with_prefill_lane(plan);
+    sched.inflight_prefix_share = false;
 
     // Case 1 (Full tier): Prompt A (len=2064 => target_lane_tokens=2048) shares 2000 tokens with
     // Prompt B (len=2016 < min_prompt_tokens). The split at 2000 leaves a 48-token (< 129) tail
@@ -641,6 +642,7 @@ fn shared_prefix_split_near_replay_boundary_skips_tiny_tail_lane_chunk() {
     let mut sched2 = ContinuousScheduler::new(kv2, 16, 8, 2048, 8192, true, 0, 0, vec![63])
         .with_hybrid_prefix_cache(17, 8)
         .with_prefill_lane(plan2);
+    sched2.inflight_prefix_share = false;
     let prompt_c: Vec<i32> = (0..2064).map(|i| (i + 13) % 50).collect();
     let mut prompt_d = prompt_c[..2000].to_vec();
     prompt_d.extend(std::iter::repeat_n(56i32, 16));

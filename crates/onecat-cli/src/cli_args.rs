@@ -106,8 +106,7 @@ impl SchedulerCliArgs {
         {
             anyhow::bail!("--hicache-gb must be a finite non-negative value, got {v}");
         }
-        // Omitting `--hicache-gb` keeps lazy-pinned State-Only L2 auto-enabled; passing
-        // `--hicache-gb 0` explicitly disables ALL L2 offload (both KV and prefix state).
+        // Omitting `--hicache-gb` keeps lazy-pinned State-Only L2 auto-enabled; `--hicache-gb 0` disables all L2 offload.
         let auto_l2_state_pool = !matches!(hicache_gb, Some(v) if v <= 0.0);
         let cfg = SchedulerPolicyConfig {
             interactive_pp: self.interactive_pp,
@@ -132,6 +131,7 @@ impl SchedulerCliArgs {
             decode_yield_rounds: self.mixed_load.decode_yield_rounds,
             prefill_burst_chunks: self.mixed_load.prefill_burst_chunks,
             gather_prompts: !self.mixed_load.no_gather_prompts,
+            inflight_prefix_share: true,
             topology: TopologyConfig {
                 dp_size: self.dp,
                 ep_size: self.ep,

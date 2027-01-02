@@ -772,8 +772,9 @@ impl ContinuousScheduler {
 
         if self.hybrid_cache.is_some() {
             let bs = self.kv_pool.block_size();
-            let split_boundaries =
+            let mut split_boundaries =
                 self.detect_shared_split_boundaries(prompt_tokens, images, tenant);
+            self.collect_waiting_follower_split_boundaries(seq_id, bs, &mut split_boundaries);
             let l2_peek = if self.kv_pool.has_hicache() {
                 self.peek_resident_with_l2(prompt_tokens, images, tenant)
             } else {
