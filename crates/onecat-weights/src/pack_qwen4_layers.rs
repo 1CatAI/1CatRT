@@ -6,6 +6,7 @@
 use anyhow::{Result, bail};
 use onecat_plan::QWEN4_EXPERT_SCALES;
 use serde_json::Value;
+use tracing::info;
 
 use crate::pack_ops::{concat_rows, deinterleave_q_and_gate};
 use crate::pack_qwen4::pack_qwen4_linear::{
@@ -22,6 +23,7 @@ use crate::pack_qwen4_aux::{
     emit_dflash2_sharded, packer_threads, row_slice_bytes, run_ordered_pipeline,
     write_ranks_parallel,
 };
+use crate::pack_repeated::repeated_layers;
 use crate::st_reader::RawSafetensorsStore;
 use crate::stream_writer::{StreamingOnecwWriter, bytes_to_f32_raw, bytes_to_fp16_raw};
 
@@ -444,12 +446,29 @@ pub(crate) fn emit_sharded_phase(
     let layer_workers = total_threads.min(max_in_flight).clamp(1, 2);
     let expert_threads = (total_threads / layer_workers).max(1);
 
+    let first_of = repeated_layers(store, &spec.prefix, spec.num_layers, |a, b| {
+        spec.layer_types[a] == spec.layer_types[b]
+    })?;
+    let repeated = first_of.iter().flatten().count();
+    if repeated > 0 {
+        info!(
+            repeated,
+            "layers the checkpoint holds more than once are packed once"
+        );
+    }
     run_ordered_pipeline(
         spec.num_layers,
         max_in_flight,
         layer_workers,
-        |i| prepare_qwen4_layer(store, spec, tp, i, expert_threads),
-        |_i, layer| write_qwen4_layer(writers, &layer),
+        |i| match first_of[i] {
+            Some(_) => Ok(None),
+            None => prepare_qwen4_layer(store, spec, tp, i, expert_threads).map(Some),
+        },
+        |i, layer| match (layer, first_of[i]) {
+            (Some(layer), _) => write_qwen4_layer(writers, &layer),
+            (None, Some(of)) => writers.iter_mut().try_for_each(|w| w.repeat_layer(of, i)),
+            (None, None) => bail!("layer {i} was not prepared"),
+        },
     )?;
 
     if let Some((df_store, df_cfg)) = dflash {

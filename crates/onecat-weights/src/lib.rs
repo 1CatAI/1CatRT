@@ -61,6 +61,7 @@ pub mod pack_ops;
 pub mod pack_qwen4;
 mod pack_qwen4_aux;
 mod pack_qwen4_layers;
+mod pack_repeated;
 mod pack_staging;
 pub mod pack_vision;
 pub mod pack_wna16;

@@ -29,6 +29,7 @@ use crate::loader_stream::{
     EvictPolicy, SkippedRuns, host_buffers, payload_checks, stream_payload,
 };
 use crate::onecw_writer::OnecwFile;
+use crate::pack_repeated::{first_and_again, take_over};
 use crate::preflight::detect_ple_file_bytes;
 
 #[path = "loader_options.rs"]
@@ -262,13 +263,10 @@ impl WeightArena {
         let t_repack = Instant::now();
         let mut repacked_tensors = 0usize;
         if opts.repack_qpn2 {
-            repacked_tensors = repack_arena_weights(
-                sess,
-                &arena,
-                &manifest.tensors,
-                &mut tensors,
-                opts.strict_plan,
-            )?;
+            let (first, again) = first_and_again(&manifest.tensors);
+            repacked_tensors =
+                repack_arena_weights(sess, &arena, &first, &mut tensors, opts.strict_plan)?;
+            take_over(&again, &mut tensors);
         }
         let repack_s = t_repack.elapsed().as_secs_f64();
 

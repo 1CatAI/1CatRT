@@ -711,7 +711,7 @@ pub(crate) fn opt_u(v: &Value, key: &str) -> Option<usize> {
 
 #[cfg(test)]
 #[path = "pack_qwen4_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "pack_qwen4_extra_tests.rs"]

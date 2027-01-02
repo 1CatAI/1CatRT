@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use super::*;
 use crate::onecw_writer::OnecwFile;
 
-pub(super) struct TmpGuard(pub(super) PathBuf);
+pub(crate) struct TmpGuard(pub(crate) PathBuf);
 impl TmpGuard {
-    pub(super) fn new(tag: &str) -> Self {
+    pub(crate) fn new(tag: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
             "onecat_q4_{tag}_{}_{}",
@@ -32,7 +32,7 @@ impl Drop for TmpGuard {
     }
 }
 
-pub(super) fn bf16(vals: &[f32]) -> Vec<u8> {
+pub(crate) fn bf16(vals: &[f32]) -> Vec<u8> {
     vals.iter()
         .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
         .collect()
@@ -44,7 +44,7 @@ fn i64b(vals: &[i64]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-pub(super) fn write_st(path: &Path, items: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
+pub(crate) fn write_st(path: &Path, items: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
     let mut hdr = serde_json::Map::new();
     let mut payload = Vec::new();
     for (name, dt, sh, b) in items {
