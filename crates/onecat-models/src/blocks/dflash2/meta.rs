@@ -142,7 +142,7 @@ impl DFlash2Meta {
         block_size: usize,
         kv_codec: KvCodecKind,
     ) -> usize {
-        let eff_codec = onecat_plan::resolve_dflash2_draft_kv_codec(kv_codec, true, false);
+        let eff_codec = onecat_plan::resolve_dflash2_draft_kv_codec(kv_codec, false, false);
         df_kv_bytes_per_block(
             self.num_layers,
             self.num_key_value_heads,
@@ -211,5 +211,60 @@ impl DFlash2Meta {
         max_step_tokens: usize,
     ) -> usize {
         self.estimate_scratch_vram_bytes_ex(tp_size, df_max_batch, max_step_tokens, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_dflash2_meta_preserves_int8_and_fp8_kv_bytes() {
+        let meta = DFlash2Meta {
+            num_layers: 5,
+            hidden_size: 2048,
+            intermediate_size: 6144,
+            num_attention_heads: 16,
+            num_key_value_heads: 4,
+            head_dim: 128,
+            block_size: 8,
+            mask_token_id: 0,
+            conv_taps: 4,
+            conv_group_size: 16,
+            sliding_window: 0,
+            target_layer_ids: vec![0, 1, 2, 3],
+            is_causal: true,
+            rope_theta: None,
+        };
+        let b_fp16 = meta.kv_bytes_per_block(4, 16, KvCodecKind::Fp16);
+        let b_int8 = meta.kv_bytes_per_block(4, 16, KvCodecKind::Int8PerTokenHead);
+        let b_fp8 = meta.kv_bytes_per_block(4, 16, KvCodecKind::Fp8E4m3);
+        let b_tq4 = meta.kv_bytes_per_block(4, 16, KvCodecKind::Tq4Nc);
+        let exp = |c| {
+            df_kv_bytes_per_block(
+                meta.num_layers,
+                meta.num_key_value_heads,
+                meta.head_dim as usize,
+                4,
+                16,
+                onecat_plan::resolve_dflash2_draft_kv_codec(c, false, false),
+            )
+        };
+        assert_eq!(b_fp16, exp(KvCodecKind::Fp16));
+        assert_eq!(b_int8, exp(KvCodecKind::Int8PerTokenHead));
+        assert_eq!(b_fp8, exp(KvCodecKind::Fp8E4m3));
+        assert_eq!(b_tq4, exp(KvCodecKind::Tq4Nc));
+        assert_eq!(
+            b_tq4, b_int8,
+            "Tq4Nc draft KV must resolve to Int8PerTokenHead"
+        );
+        assert!(
+            b_int8 < b_fp16,
+            "INT8 must not silently inflate to FP16 ({b_int8} vs {b_fp16})"
+        );
+        assert!(
+            b_fp8 < b_fp16,
+            "FP8 must not silently inflate to FP16 ({b_fp8} vs {b_fp16})"
+        );
     }
 }

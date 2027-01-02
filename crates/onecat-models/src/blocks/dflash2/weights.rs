@@ -93,7 +93,7 @@ impl SharedDFlash2Engine {
         step: Option<DrafterStepScratch<DeviceView>>,
     ) -> Result<Self> {
         // Apply the canonical architecture-level draft KV codec policy (`Tq4Nc -> Int8PerTokenHead`).
-        host.kv_codec = onecat_plan::resolve_dflash2_draft_kv_codec(host.kv_codec, true, false);
+        host.kv_codec = onecat_plan::resolve_dflash2_draft_kv_codec(host.kv_codec, false, false);
         if !matches!(
             host.kv_codec,
             KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
