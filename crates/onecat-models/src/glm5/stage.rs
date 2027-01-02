@@ -17,6 +17,7 @@ use onecat_plan::{
     DrafterScratch, DrafterScratchBytes, GlmStageLayers, GlmStageScratchLayout, IndexerOwned,
     LayerKind, ModelConfig, glm_indexer_owned,
 };
+use onecat_vision::VisionBufferViews;
 use onecat_weights::WeightArena;
 
 use super::{
@@ -178,13 +179,22 @@ impl Glm5Stage {
         comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.forward_with(sess, scratch, state, batch, token_ids, comm, stream, |_| {
-            Ok(())
-        })
+        self.forward_with(
+            sess,
+            scratch,
+            state,
+            batch,
+            token_ids,
+            comm,
+            stream,
+            |_| Ok(()),
+            |_| Ok(()),
+        )
     }
 
-    /// `forward` that calls `before_layer` with the stage-local index of each layer before it is
-    /// launched, so a test can read the streams between two layers.
+    /// `forward` that calls `on_embedded` with the embeddings of the tokens (the first stage only)
+    /// before the streams start from them, and `before_layer` with the stage-local index of each
+    /// layer before it is launched, so a test can read the streams between two layers.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_with(
         &self,
@@ -195,9 +205,10 @@ impl Glm5Stage {
         token_ids: DevicePtr,
         comm: Option<&Comm>,
         stream: OnecatStream,
+        on_embedded: impl FnOnce(DeviceMutPtr) -> Result<()>,
         mut before_layer: impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
-        let streams = self.begin_step(scratch, token_ids, batch.num_tokens, stream)?;
+        let streams = self.begin_step(scratch, token_ids, batch.num_tokens, stream, on_embedded)?;
         for (index, (layer, state)) in self.layer.iter().zip(&state.layers).enumerate() {
             before_layer(index)?;
             layer.forward(sess, &scratch.layer, state, batch, streams, comm, stream)?;
@@ -207,17 +218,19 @@ impl Glm5Stage {
     }
 
     /// Checks that a step of `num_tokens` rows fits the scratch and starts its streams; returns
-    /// where they are.
+    /// where they are. `on_embedded` runs on the first stage's token embeddings before the streams
+    /// start from them.
     pub(super) fn begin_step(
         &self,
         scratch: &Glm5StageScratch,
         token_ids: DevicePtr,
         num_tokens: i32,
         stream: OnecatStream,
+        on_embedded: impl FnOnce(DeviceMutPtr) -> Result<()>,
     ) -> Result<DeviceMutPtr> {
         // Before the embedding: the first stage writes `num_tokens` rows ahead of its first layer.
         scratch.layer_hc().check_tokens(num_tokens)?;
-        self.start_streams(scratch, token_ids, num_tokens, stream)?;
+        self.start_streams(scratch, token_ids, num_tokens, stream, on_embedded)?;
         Ok(scratch.streams.mut_ptr())
     }
 
@@ -241,6 +254,7 @@ impl Glm5Stage {
         token_ids: DevicePtr,
         num_tokens: i32,
         stream: OnecatStream,
+        on_embedded: impl FnOnce(DeviceMutPtr) -> Result<()>,
     ) -> Result<()> {
         let Some(table) = self.embedding else {
             return Ok(());
@@ -254,6 +268,7 @@ impl Glm5Stage {
             self.vocab_size,
             stream,
         )?;
+        on_embedded(scratch.embedded.mut_ptr())?;
         scratch.layer_hc().init_streams(
             &self.spec.hc,
             scratch.embedded.ptr(),
@@ -294,6 +309,8 @@ pub struct Glm5StageScratch {
     taps: Option<AuxTaps>,
     /// What the drafter works in, on a last stage that reserves it.
     drafter: Option<DrafterScratch<DeviceView>>,
+    /// The vision tower's buffers, on a first stage that reserves them.
+    vision: Option<VisionBufferViews>,
     #[cfg(test)]
     pub(super) arena: ScratchArena,
 }
@@ -381,6 +398,9 @@ impl Glm5StageScratch {
                     })
                 })
                 .transpose()?,
+            vision: (plan.bytes.vision.total() > 0)
+                .then(|| layout.slots.vision.try_map(|slot| arena.view(*slot)))
+                .transpose()?,
             #[cfg(test)]
             arena,
         })
@@ -407,6 +427,12 @@ impl Glm5StageScratch {
     /// The streams the stage reads (non-first stage) and leaves behind: `[T, 4, hidden]` FP32.
     pub fn streams(&self) -> &DeviceView {
         &self.streams
+    }
+
+    /// The vision tower's buffers: views into this scratch, where its intermediates share memory
+    /// with the layers' phases (`GLM_PHASE_VISION`). `None` when the stage reserved none.
+    pub fn vision_views(&self) -> Option<VisionBufferViews> {
+        self.vision.clone()
     }
 
     /// Scratch of the LM head's GEMM: zero-sized on a stage that does not hold the last layer.
