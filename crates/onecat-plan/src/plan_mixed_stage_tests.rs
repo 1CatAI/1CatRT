@@ -332,6 +332,7 @@ fn every_stage_of_a_layout_comes_to_the_values_the_master_compares() {
             master.max_concurrency,
             master.prefill_chunk,
             master.max_context,
+            0, // no drafter with taps
         ];
         assert_eq!(shared.values(), expected.map(|value| value as u64));
         for stage in 1..full.pp_size() {

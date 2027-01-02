@@ -45,11 +45,11 @@ fn layout(widths: &str) -> StageLayout {
 }
 
 /// The master's plan values: block size 16, DCP 1, eight sequences, prefill steps of 2048, a
-/// context of 65536.
-const SHARED: [u64; 5] = [16, 1, 8, 2048, 65536];
+/// context of 65536, six tokens a round from a drafter with taps.
+const SHARED: [u64; 6] = [16, 1, 8, 2048, 65536, 6];
 
 /// The master's values with value `index` replaced by `value`.
-fn shared_with(changes: &[(usize, u64)]) -> [u64; 5] {
+fn shared_with(changes: &[(usize, u64)]) -> [u64; 6] {
     let mut values = SHARED;
     for &(index, value) in changes {
         values[index] = value;
@@ -57,11 +57,11 @@ fn shared_with(changes: &[(usize, u64)]) -> [u64; 5] {
     values
 }
 
-fn values(values: [u64; 5]) -> AgreedPlanValues {
+fn values(values: [u64; 6]) -> AgreedPlanValues {
     AgreedPlanValues::from_wire(values.to_vec()).unwrap()
 }
 
-fn hello(stage: usize, widths: &str, layers: Range<usize>, plan: [u64; 5]) -> StageHello {
+fn hello(stage: usize, widths: &str, layers: Range<usize>, plan: [u64; 6]) -> StageHello {
     StageHello {
         stage,
         layout: layout(widths),
@@ -223,7 +223,7 @@ fn the_master_names_every_difference_of_a_stage() {
         assert!(peer.check_against(&master).is_err(), "stage {outside}");
     }
     // Every fixed value that differs is named, with the stage's number first.
-    let changes = [(0, 32), (1, 4), (2, 4), (3, 1024), (4, 32768)];
+    let changes = [(0, 32), (1, 4), (2, 4), (3, 1024), (4, 32768), (5, 0)];
     let err = hello(1, "1,2,2", 10..20, shared_with(&changes))
         .check_against(&master)
         .unwrap_err()
@@ -231,7 +231,8 @@ fn the_master_names_every_difference_of_a_stage() {
     assert!(
         err.contains(
             "PP stage 1 plans with other values than stage 0: \
-             block_size 32 against 16, dcp_size 4 against 1; give every stage the same flags"
+             block_size 32 against 16, dcp_size 4 against 1, draft tokens of the tapped \
+             drafter 0 against 6; give every stage the same flags"
         ),
         "{err}"
     );
@@ -569,13 +570,13 @@ fn a_stage_with_other_fixed_values_is_refused_by_name_before_any_link_id() {
     let bystander = run_stage(connect(addr), stage(1));
     let offender = run_stage(
         connect(addr),
-        hello(2, "1,2,2", 20..30, shared_with(&[(0, 32), (1, 4)])),
+        hello(2, "1,2,2", 20..30, shared_with(&[(0, 32), (5, 0)])),
     );
     let err = format!(
         "{:#}",
         accept_peers(&listener, &stage(0), None, NUM_LAYERS).unwrap_err()
     );
-    let both = "block_size 32 against 16, dcp_size 4 against 1";
+    let both = "block_size 32 against 16, draft tokens of the tapped drafter 0 against 6";
     assert!(err.contains("PP stage 2") && err.contains(both), "{err}");
     for (name, side) in [("offender", offender), ("bystander", bystander)] {
         let refusal = refusal_of(side);

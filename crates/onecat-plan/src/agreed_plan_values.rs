@@ -20,7 +20,8 @@ use crate::plan::SM70ExecutionPlan;
 /// How the stages come to one value.
 #[derive(Clone, Copy)]
 enum Agreement {
-    /// It follows from the packs and the topology; a stage that differs is refused.
+    /// It follows from the packs, the topology and flags every stage has to share; a stage that
+    /// differs is refused.
     Fixed,
     /// A stage sizes its buffers or numbers its slots by it, and automatic values can differ
     /// between processes; all stages plan again with the smallest, set as `flag`. `given` reads a
@@ -41,7 +42,7 @@ struct SharedValue {
 }
 
 /// One line per shared value, in the order of the wire.
-const SHARED: [SharedValue; 5] = [
+const SHARED: [SharedValue; 6] = [
     // KV blocks are addressed by the block tables the master sends to every stage.
     SharedValue {
         name: "block_size",
@@ -85,6 +86,13 @@ const SHARED: [SharedValue; 5] = [
             given: Some(|config| config.max_context),
         },
         of: |plan| plan.max_context,
+    },
+    // The stages in front of a drafter on the last stage capture the rows it taps and size them for
+    // its rounds. A stage that finds no drafter pack plans none, without an error of its own.
+    SharedValue {
+        name: "draft tokens of the tapped drafter",
+        agreement: Agreement::Fixed,
+        of: |plan| plan.spec_drafter.as_ref().map_or(0, |_| plan.mtp_steps),
     },
 ];
 
@@ -206,8 +214,9 @@ impl AgreedPlanValues {
 mod tests {
     use super::*;
 
-    /// Block size 16, DCP 1, eight sequences, prefill steps of 2048, a context of 65536.
-    const MASTER: [u64; 5] = [16, 1, 8, 2048, 65536];
+    /// Block size 16, DCP 1, eight sequences, prefill steps of 2048, a context of 65536, six tokens
+    /// a round from a drafter with taps.
+    const MASTER: [u64; 6] = [16, 1, 8, 2048, 65536, 6];
 
     /// The master's values with value `index` replaced by `value`.
     fn with(changes: &[(usize, u64)]) -> AgreedPlanValues {
@@ -225,6 +234,16 @@ mod tests {
         assert_eq!(
             with(&[(0, 32), (1, 4)]).fixed_differences(&master),
             ["block_size 32 against 16", "dcp_size 4 against 1"]
+        );
+        // A stage that found no drafter pack.
+        assert_eq!(
+            with(&[(5, 0)]).fixed_differences(&master),
+            ["draft tokens of the tapped drafter 0 against 6"]
+        );
+        // A stage started with another --mtp-steps.
+        assert_eq!(
+            with(&[(5, 5)]).fixed_differences(&master),
+            ["draft tokens of the tapped drafter 5 against 6"]
         );
         let sized = with(&[(2, 4), (3, 4096), (4, 32768)]);
         assert!(sized.fixed_differences(&master).is_empty());
@@ -244,10 +263,10 @@ mod tests {
         let first = with(&[(2, 16), (3, 1024)]);
         let second = with(&[(2, 4), (4, 32768)]);
         let agreed = AgreedPlanValues::agree(&master, &[first.clone(), second.clone()]);
-        assert_eq!(agreed.values(), [16, 1, 4, 1024, 32768]);
+        assert_eq!(agreed.values(), [16, 1, 4, 1024, 32768, 6]);
         // Larger values of a stage never raise the agreement above the master's.
         let alone = AgreedPlanValues::agree(&master, std::slice::from_ref(&first));
-        assert_eq!(alone.values(), [16, 1, 8, 1024, 65536]);
+        assert_eq!(alone.values(), [16, 1, 8, 1024, 65536, 6]);
         assert_eq!(
             agreed.lowered_for(&[(0, &master), (1, &first), (2, &second)]),
             [
@@ -269,7 +288,7 @@ mod tests {
 
     #[test]
     fn the_agreed_values_become_the_flags_of_a_config() {
-        let agreed = AgreedPlanValues::from_wire(vec![64, 4, 3, 1536, 40960]).unwrap();
+        let agreed = AgreedPlanValues::from_wire(vec![64, 4, 3, 1536, 40960, 0]).unwrap();
         let automatic = EngineConfig {
             max_concurrency: 0,
             max_context: 0,
@@ -279,7 +298,7 @@ mod tests {
         };
         let config = agreed.applied_to(&automatic).unwrap();
         assert_eq!(sized(&config), (3, 1536, 40960));
-        // Fixed values are not flags: they come from the packs and the topology.
+        // Fixed values are checked, never set.
         assert_eq!(config.block_size, automatic.block_size);
         // Flags given with the agreed values hold them as they are.
         let given = EngineConfig {
@@ -294,7 +313,7 @@ mod tests {
     /// prefill step is the exception, as the plan halves it on its own to fit.
     #[test]
     fn a_strict_plan_refuses_to_lower_a_value_its_flag_gave() {
-        let agreed = AgreedPlanValues::from_wire(vec![16, 1, 4, 1024, 32768]).unwrap();
+        let agreed = AgreedPlanValues::from_wire(vec![16, 1, 4, 1024, 32768, 0]).unwrap();
         let strict = EngineConfig {
             max_concurrency: 0,
             max_context: 0,

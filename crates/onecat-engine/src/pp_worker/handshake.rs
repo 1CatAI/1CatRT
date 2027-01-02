@@ -130,7 +130,7 @@ impl StageHello {
         if !differences.is_empty() {
             bail!(
                 "PP stage {} plans with other values than stage 0: {}; give every stage the same \
-                 flags",
+                 flags and the same drafter pack",
                 self.stage,
                 differences.join(", ")
             );
