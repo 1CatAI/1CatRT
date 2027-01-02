@@ -197,6 +197,12 @@ docker run --gpus all --ipc=host \
 - **OpenAI 兼容 API**：`POST /v1/chat/completions`、`POST /v1/completions`、`POST /v1/responses`、`POST /v1/embeddings`、`GET /v1/models`、`POST /tokenize`
 - **Anthropic Messages API**：`POST /v1/messages`（流式/非流式、`thinking`、`tool_use`）
 - **运维与 1Cat Studio 遥测**：`GET /health`、`GET /ready`、`GET /metrics`（Prometheus）、`GET /v1/1cat/status`
+- **只读探测** `GET /props` 提供 llama.cpp 风格的模型别名、上下文上限和配置并发数等部分字段。配置并发数不保证每路都能用满上下文。`GET /version` 返回服务版本。
+- **1CatRT 扩展** `GET /v1/telemetry` 返回队列、KV、前缀命中和最近一次吞吐量的 JSON 快照。`prompt_tokens_total` 仅计实际预填充，`decode_tokens_total` 不含预填充发出的首个 token。对应的 HTTP 统计 `http_prompt_tokens_total` 和 `http_completion_tokens_total` 包含缓存命中的输入和首个输出 token。
+
+上述三个探测端点和 `GET /v1/models` 不占用推理槽。配置 API 密钥后，请使用 Bearer 或 `x-api-key`。即使推理队列已满，缺失或错误的密钥仍返回 401，正确鉴权后仍可读取快照。服务排空时，已鉴权的探测返回 503 和 `Retry-After`。浏览器客户端应先检查 HTTP 状态码再解析正文。
+
+`status` 表示引擎是否存活。休眠时可以同时出现 `status="ok"` 和 `sleeping=true`。负载均衡器应根据 `GET /ready` 决定是否发送新请求。
 
 ### 排查流式停顿和投机宽度
 
