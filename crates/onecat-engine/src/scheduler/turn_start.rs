@@ -16,7 +16,7 @@
 
 use std::collections::VecDeque;
 
-use onecat_kv::CheckpointTier;
+use onecat_kv::{CheckpointTier, HybridCheckpointLevel};
 
 use super::ContinuousScheduler;
 use super::prefix::{AdmittedPrefixPlan, picture_boundaries};
@@ -605,6 +605,9 @@ impl ContinuousScheduler {
         let Some(hc) = self.hybrid_cache.as_mut() else {
             return;
         };
+        if hc.checkpoint_level() == HybridCheckpointLevel::Chunked {
+            return;
+        }
         let mut todo: Vec<(u64, bool)> = left.before.into_iter().map(|h| (h, false)).collect();
         // The new checkpoint may have outdated the one it goes on from, which can be the start.
         if let Some(key) = parent
@@ -622,7 +625,11 @@ impl ContinuousScheduler {
                 continue;
             }
             seen.push(key);
+            let on_gpu_present = hc.contains(key);
             let on_gpu = hc.outdate_turn(key, twin);
+            if on_gpu_present && on_gpu.is_none() {
+                continue;
+            }
             let on_host = self
                 .l2_state_cache
                 .as_mut()
