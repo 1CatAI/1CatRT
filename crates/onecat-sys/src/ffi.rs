@@ -9382,6 +9382,9 @@ pub struct OnecatTieredKvLayerDesc {
     pub dcp_rank: i32,
     pub virtual_host_dummy: i32,
     pub phys_hot_dummy: i32,
+    pub loan_index: *mut c_void,
+    pub loan_stride_bytes: i32,
+    pub loan_limit: *const u32,
 }
 
 #[repr(C)]
