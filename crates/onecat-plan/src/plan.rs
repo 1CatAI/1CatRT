@@ -274,6 +274,29 @@ impl SM70ExecutionPlan {
             config.pack_dir.as_path()
         };
         let pack_probe = crate::accel::probe_onecw_pack(pack_dir);
+        if pack_probe.is_some_and(|p| p.has_int8_qpn8) {
+            let own_all_sm70 = selected_hw
+                .iter()
+                .filter(|info| own_cards.contains(&info.device_id))
+                .all(|info| info.sm_major == 7 && info.sm_minor == 0);
+            let backend_is_sm70 = backend.min_sm == 70 && backend.max_sm == 70;
+            if target_arch != Some(crate::backend::ArchBackend::Sm70)
+                || !own_all_sm70
+                || !backend_is_sm70
+            {
+                let got_sm = if is_non_sm {
+                    "non-SM".to_string()
+                } else {
+                    format!("SM{}{}", first.sm_major, first.sm_minor)
+                };
+                bail!(
+                    "INT8-QPN8 .1cw packs use SM70 Volta layout (biased +128, swizzled, 128x \
+                     scales) and require SM70 (V100) GPUs with lib1cat_sm70.so \
+                     (got {got_sm}, backend {})",
+                    backend.backend_lib
+                );
+            }
+        }
 
         // 4. Deterministic capability-family kernel selection
         let gemm_kernel = if pack_probe.is_some_and(|p| p.has_int8_qpn8) {

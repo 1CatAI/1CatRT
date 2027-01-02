@@ -81,9 +81,7 @@ fn a_rebased_weight_moves_every_tensor_it_has() {
         k: 128,
     };
     let LinearWeight::Int8Qpn8 {
-        codes,
-        scales_f16,
-        ..
+        codes, scales_f16, ..
     } = int8.rebased(moved)
     else {
         panic!("another format");

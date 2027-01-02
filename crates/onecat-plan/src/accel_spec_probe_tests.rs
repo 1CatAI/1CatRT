@@ -79,6 +79,24 @@ fn pp_stage_probe_matches_tp_and_avoids_dspark_double_count() {
     assert!(!p.matches_pp_stage(&cfg_pp4));
 }
 
+fn muse_glimmer_test_model() -> ModelConfig {
+    ModelConfig::from_json_value(&serde_json::json!({
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "model_type": "muse_glimmer",
+        "text_config": {
+            "vocab_size": 202048,
+            "hidden_size": 6656,
+            "intermediate_size": 19968,
+            "num_hidden_layers": 52,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "tie_word_embeddings": false
+        }
+    }))
+    .unwrap()
+}
+
 #[test]
 fn int8_qpn8_onecw_pack_selects_int8_qpn8_gemm_plan_and_accel() {
     let dir = std::env::temp_dir().join(format!("onecat_plan_int8_qpn8_{}", std::process::id()));
@@ -95,21 +113,7 @@ fn int8_qpn8_onecw_pack_selects_int8_qpn8_gemm_plan_and_accel() {
     assert!(probe.has_int8_qpn8);
     assert!(probe.has_fp16_lm_head);
 
-    let model = ModelConfig::from_json_value(&serde_json::json!({
-        "architectures": ["MuseGlimmerForConditionalGeneration"],
-        "model_type": "muse_glimmer",
-        "text_config": {
-            "vocab_size": 202048,
-            "hidden_size": 6656,
-            "intermediate_size": 19968,
-            "num_hidden_layers": 52,
-            "num_attention_heads": 32,
-            "num_key_value_heads": 2,
-            "head_dim": 128,
-            "tie_word_embeddings": false
-        }
-    }))
-    .unwrap();
+    let model = muse_glimmer_test_model();
     let cfg = EngineConfig {
         pack_dir: dir.clone(),
         stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
@@ -136,5 +140,61 @@ fn int8_qpn8_onecw_pack_selects_int8_qpn8_gemm_plan_and_accel() {
     assert!(accel.gemm.active);
     let plan = SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, &cfg, &hw, &model).unwrap();
     assert_eq!(plan.kernels.gemm, "sm70_int8_qpn8_hmma");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn int8_qpn8_onecw_pack_is_rejected_on_non_sm70_gpus() {
+    let dir = std::env::temp_dir().join(format!("onecat_plan_int8_sm80_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    write_test_onecw(
+        &dir,
+        serde_json::json!([
+            {"name": "layers.0.self_attn.qkvg_proj.weight", "dtype": "int8", "layout": "int8_qpn8", "offset": 0, "nbytes": 1024, "shape": [4352, 6656]},
+            {"name": "lm_head.weight", "dtype": "fp16", "layout": "row_major", "offset": 1024, "nbytes": 1024, "shape": [101120, 6656]}
+        ]),
+    );
+    let model = muse_glimmer_test_model();
+    let gib = 1024 * 1024 * 1024u64;
+    for (arch, sm_major, sm_minor, name) in [
+        (ArchBackend::Sm75, 7, 5, "Quadro RTX 8000"),
+        (ArchBackend::Sm80, 8, 0, "NVIDIA A100-SXM4-80GB"),
+        (ArchBackend::Sm86, 8, 6, "NVIDIA GeForce RTX 3090"),
+    ] {
+        let hw: Vec<DeviceInfo> = (0..2i32)
+            .map(|id| DeviceInfo {
+                device_id: id,
+                sm_major,
+                sm_minor,
+                sm_count: 80,
+                sm_clock_mhz: 1530,
+                mem_clock_mhz: 1215,
+                total_vram_bytes: 48 * gib,
+                free_vram_bytes: Some(47 * gib),
+                nvlink_peers_mask: 0b11 & !(1u32 << id),
+                ecc_uncorrected: 0,
+                name: name.to_string(),
+            })
+            .collect();
+        for strict_plan in [true, false] {
+            let cfg = EngineConfig {
+                pack_dir: dir.clone(),
+                stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
+                strict_plan,
+                ..EngineConfig::default()
+            };
+            let accel = AccelerationRegistry::resolve(&cfg, &hw, &model);
+            assert_ne!(accel.gemm.policy, GemmAccelPolicy::Int8Qpn8);
+            let reason = &accel.gemm.reason;
+            assert!(!reason.contains("INT8-QPN8"), "{reason}");
+            let err = SM70ExecutionPlan::resolve_for_arch(arch, &cfg, &hw, &model).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("SM70") && msg.contains(&format!("SM{sm_major}{sm_minor}")),
+                "{msg}"
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

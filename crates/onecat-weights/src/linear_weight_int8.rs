@@ -162,4 +162,24 @@ mod tests {
             vec![(0, 512), (512, 512), (1024, 512), (1536, 512)]
         );
     }
+
+    #[test]
+    fn forward_int8_qpn8_multi_rejects_null_output_pointer_before_launch() {
+        let view = Int8Qpn8View {
+            codes: DevicePtr::from_raw(0x1000usize as *const c_void),
+            scales_f16: DevicePtr::from_raw(0x2000usize as *const c_void),
+            n: 32,
+            k: 128,
+        };
+        let input = DevicePtr::from_raw(0x3000usize as *const c_void);
+        let ran = forward_int8_qpn8_multi(
+            view,
+            input,
+            &[(DeviceMutPtr::null(), 32)],
+            1,
+            OnecatStream::null(),
+        )
+        .unwrap();
+        assert!(!ran);
+    }
 }

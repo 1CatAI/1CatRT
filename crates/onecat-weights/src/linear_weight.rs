@@ -86,9 +86,7 @@ impl LinearWeight {
                 (*codes, *scales) = (at(*codes), at(*scales));
             }
             Self::Int8Qpn8 {
-                codes,
-                scales_f16,
-                ..
+                codes, scales_f16, ..
             } => {
                 (*codes, *scales_f16) = (at(*codes), at(*scales_f16));
             }
@@ -744,7 +742,7 @@ impl LinearWeight {
                 if fuse_silu_mul {
                     bail!("INT8-QPN8 linear does not support fused SiLU-mul");
                 }
-                int8::forward_int8_qpn8_multi(
+                if !int8::forward_int8_qpn8_multi(
                     int8::Int8Qpn8View {
                         codes,
                         scales_f16,
@@ -755,7 +753,12 @@ impl LinearWeight {
                     &[(DeviceMutPtr::from_raw(output), n)],
                     m,
                     stream,
-                )?;
+                )? {
+                    bail!(
+                        "INT8-QPN8 linear forward rejected invalid output pointer or dimensions \
+                         (N={n}, K={k})"
+                    );
+                }
             }
         }
         Ok(())

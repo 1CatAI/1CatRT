@@ -385,10 +385,10 @@ fn resolve_gemm(
             "non-SM70 GPU or unprobed hardware; falling back to cuBLASLt FP16",
         );
     }
-    let a = ctx.arch;
-    if let Some(d) = accel_spec::resolve_int8_qpn8_gemm(config, model_cfg, a) {
+    if let Some(d) = accel_spec::resolve_int8_qpn8_gemm(config, model_cfg, ctx.is_sm70_hcx) {
         return d;
     }
+    let a = ctx.arch;
     match model_cfg.quant_scheme {
         QuantScheme::Nvfp4 if config.repack_qpn2_on_load => {
             let tp = config.tp_size();

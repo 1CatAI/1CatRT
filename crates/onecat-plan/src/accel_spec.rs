@@ -133,10 +133,10 @@ pub(super) fn spec_draft_label(spec_policy: SpecAccelPolicy) -> &'static str {
 pub(super) fn resolve_int8_qpn8_gemm(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
-    arch: &str,
+    is_sm70: bool,
 ) -> Option<AccelDecision<GemmAccelPolicy>> {
-    if pack_has_int8_qpn8(config, model_cfg) {
-        let msg = format!("{arch} INT8-QPN8 K=128 HMMA884 decode + <=512-row tiled prefill");
+    if is_sm70 && pack_has_int8_qpn8(config, model_cfg) {
+        let msg = "SM70 INT8-QPN8 K=128 HMMA884 decode + <=512-row tiled prefill";
         return Some(AccelDecision::active(GemmAccelPolicy::Int8Qpn8, msg));
     }
     None
