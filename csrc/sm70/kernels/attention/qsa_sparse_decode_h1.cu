@@ -962,19 +962,26 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_m8_h1_page16_tc_kernel(
 }
 
 
-void preload_qsa_sparse_h1_carveout(int target_dev, cudaStream_t cu_stream) {
+// Configures preferred SMEM carveout once per device outside CUDA graph capture.
+// Returns true iff carveout 66 is confirmed active for FP16/INT8/FP8 on
+// `target_dev`. Fails closed (returns false without calling cudaFuncSetAttribute)
+// if capture status query fails or reports active capture.
+bool preload_qsa_sparse_h1_carveout(int target_dev, cudaStream_t cu_stream) {
   static std::atomic<uint32_t> s_sparse_h1_mask{0u};
   const uint32_t dev_bit =
       (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
-  if (dev_bit == 0u ||
-      (s_sparse_h1_mask.load(std::memory_order_acquire) & dev_bit) != 0u) {
-    return;
+  if (dev_bit == 0u) {
+    return false;
   }
-  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-  if (cu_stream != nullptr &&
-      cudaStreamIsCapturing(cu_stream, &cap_status) == cudaSuccess &&
-      cap_status != cudaStreamCaptureStatusNone) {
-    return;
+  if ((s_sparse_h1_mask.load(std::memory_order_acquire) & dev_bit) != 0u) {
+    return true;
+  }
+  if (cu_stream != nullptr) {
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_err = cudaStreamIsCapturing(cu_stream, &cap_status);
+    if (cap_err != cudaSuccess || cap_status != cudaStreamCaptureStatusNone) {
+      return false;
+    }
   }
   // 64 KiB SMEM + 64 KiB L1 -> guarantees 2 CTAs/SM for CoopMerge while
   // maximizing L1 cache for KV reads!
@@ -989,13 +996,14 @@ void preload_qsa_sparse_h1_carveout(int target_dev, cudaStream_t cu_stream) {
       cudaFuncAttributePreferredSharedMemoryCarveout, 66);
   if (e1 == cudaSuccess && e2 == cudaSuccess && e3 == cudaSuccess) {
     s_sparse_h1_mask.fetch_or(dev_bit, std::memory_order_release);
+    return true;
   }
+  return false;
 }
 
 template <OnecatKvCodec kCodec>
 void launch_qsa_sparse_h1_typed(const QsaSparseH1Args& a, dim3 grid_tc,
-                                int target_dev, cudaStream_t cu_stream) {
-  preload_qsa_sparse_h1_carveout(target_dev, cu_stream);
+                                int /*target_dev*/, cudaStream_t cu_stream) {
   qsa_sparse_m8_h1_page16_tc_kernel<kCodec><<<grid_tc, 256, 0, cu_stream>>>(a);
 }
 
@@ -1087,9 +1095,18 @@ OnecatStatus onecat_qsa_sparse_decode_gated(
       // Explicitly barrier-free (eff_splits = 1 < 7 -> atomic last-arrival-reduces, zero spin).
       eff_splits = 1;
     }
-    // Invariant guard: never enter the CoopMerge spin-barrier (eff_splits >= 7) over CTA budget.
-    if (eff_splits >= 7 && total_groups * eff_splits > max_coop_ctas) {
-      eff_splits = std::max<int32_t>(1, std::min<int32_t>(6, max_coop_ctas / total_groups));
+    // Resolve SMEM carveout before choosing eff_splits; if carveout 66 is not
+    // yet confirmed (e.g. capture-first launch in a fresh process), force the
+    // barrier-free path (eff_splits <= 6) so CoopMerge never spins without its
+    // 2-CTA/SM residency guarantee.
+    const bool carveout_ready =
+        preload_qsa_sparse_h1_carveout(target_dev, cu_stream);
+    // Invariant guard: never enter the CoopMerge spin-barrier (eff_splits >= 7) over CTA budget
+    // or without confirmed carveout 66.
+    if (eff_splits >= 7 &&
+        (!carveout_ready || total_groups * eff_splits > max_coop_ctas)) {
+      eff_splits = std::max<int32_t>(
+          1, std::min<int32_t>(6, max_coop_ctas / total_groups));
     }
     const size_t total_u_elems =
         static_cast<size_t>(desc->num_seqs) * static_cast<size_t>(u_stride);

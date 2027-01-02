@@ -239,6 +239,22 @@ mod tests {
         let b_fp16 = meta.kv_bytes_per_block(4, 16, KvCodecKind::Fp16);
         let b_int8 = meta.kv_bytes_per_block(4, 16, KvCodecKind::Int8PerTokenHead);
         let b_fp8 = meta.kv_bytes_per_block(4, 16, KvCodecKind::Fp8E4m3);
+        let b_tq4 = meta.kv_bytes_per_block(4, 16, KvCodecKind::Tq4Nc);
+        let exp = |c| {
+            df_kv_bytes_per_block(
+                meta.num_layers,
+                meta.num_key_value_heads,
+                meta.head_dim as usize,
+                4,
+                16,
+                onecat_plan::resolve_dflash2_draft_kv_codec(c, false, false),
+            )
+        };
+        assert_eq!(b_fp16, exp(KvCodecKind::Fp16));
+        assert_eq!(b_int8, exp(KvCodecKind::Int8PerTokenHead));
+        assert_eq!(b_fp8, exp(KvCodecKind::Fp8E4m3));
+        assert_eq!(b_tq4, exp(KvCodecKind::Tq4Nc));
+        assert_eq!(b_tq4, b_int8, "Tq4Nc draft KV must resolve to Int8PerTokenHead");
         assert!(b_int8 < b_fp16, "INT8 must not silently inflate to FP16 ({b_int8} vs {b_fp16})");
         assert!(b_fp8 < b_fp16, "FP8 must not silently inflate to FP16 ({b_fp8} vs {b_fp16})");
     }
