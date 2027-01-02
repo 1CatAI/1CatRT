@@ -294,9 +294,11 @@ void test_wave_policy_and_dirty_tail(OnecatSession sess, OnecatStream st) {
   CHECK(onecat::comm::persistent_wave_grid_x(72, 4, 320, 100) == 100,
         "work-tile clamp failed");
 
-  // 2. Dirty-scratch top-2 LM-head test: run wide (72 SMs -> 288 CTAs) with
-  // huge scores to dirty persistent scratch, then cap to 36 SMs (144 CTAs < 288)
-  // with a small negated input and verify exact match with zero stale tail leak.
+  // 2. Dirty-scratch LM-head test (18 SM -> gx=72 after 72 SM -> gx=288).
+  // Under a buggy 1-slot-per-block pad (`if (bid + gx < 320)`), only slots
+  // [72..143] are cleared, leaving [144..287] poisoned with hx_hot's large
+  // scores. Under the loop fix (`for (pad = bid + gx; pad < 320; pad += gx)`),
+  // all inactive slots [72..319] are cleared.
   const int n = 62080, k = 2048, m = 4;
   const cudaStream_t cs = onecat::detail::unwrap_stream(st);
   std::mt19937 rng(20270102);
@@ -311,56 +313,76 @@ void test_wave_policy_and_dirty_tail(OnecatSession sess, OnecatStream st) {
     hx_cold[i] = __float2half_rn(-a * 0.25f);
   }
   half *dw = nullptr, *dx_hot = nullptr, *dx_cold = nullptr;
-  void *codes = nullptr, *scales = nullptr;
+  void *codes4 = nullptr, *scales4 = nullptr, *codes8 = nullptr, *scales8 = nullptr;
   float* ov = nullptr;
   int* oi = nullptr;
   OK(cudaMalloc(&dw, hw.size() * 2));
   OK(cudaMalloc(&dx_hot, hx_hot.size() * 2));
   OK(cudaMalloc(&dx_cold, hx_cold.size() * 2));
-  OK(cudaMalloc(&codes, static_cast<size_t>(n) * k / 2));
-  OK(cudaMalloc(&scales, static_cast<size_t>(k / 64) * n * 2));
+  OK(cudaMalloc(&codes4, static_cast<size_t>(n) * k / 2));
+  OK(cudaMalloc(&scales4, static_cast<size_t>(k / 64) * n * 2));
+  OK(cudaMalloc(&codes8, static_cast<size_t>(n) * k));
+  OK(cudaMalloc(&scales8, static_cast<size_t>(k / 32) * n * 2));
   OK(cudaMalloc(&ov, m * 4));
   OK(cudaMalloc(&oi, m * 4));
   OK(cudaMemcpyAsync(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice, cs));
   OK(cudaMemcpyAsync(dx_hot, hx_hot.data(), hx_hot.size() * 2, cudaMemcpyHostToDevice, cs));
   OK(cudaMemcpyAsync(dx_cold, hx_cold.data(), hx_cold.size() * 2, cudaMemcpyHostToDevice, cs));
-  ST(onecat_int4_qpn4_quant_pack_fp16(dw, codes, scales, n, k, st));
+  ST(onecat_int4_qpn4_quant_pack_fp16(dw, codes4, scales4, n, k, st));
+  const void* srcs8[1] = {dw};
+  const int32_t nlist8[1] = {n};
+  ST(onecat_int8_qpn8_quant_pack_fp16(srcs8, nlist8, 1, codes8, scales8, k, st));
 
-  // Reference at 72 SMs on hx_cold (before dirtying).
-  ST(onecat_session_set_exec_sm_cap(sess, 72));
-  OnecatLmHeadQpnDesc d{};
-  d.input = dx_cold; d.codes = codes; d.scales_f16 = scales; d.fp16_weight = dw;
-  d.out_vals = ov; d.out_ids = oi; d.m = m; d.n = n; d.k = k;
-  d.vocab_offset = 0; d.unpadded_vocab_size = n;
-  ST(onecat_lm_head_int4_qpn4_certify_fp16_sm70(&d, st));
-  ST(onecat_stream_sync(st));
-  const auto ref_id = host_of<int>(oi, m);
-  const auto ref_v = host_of<float>(ov, m);
+  auto check_dirty = [&](const char* label, void* codes, void* scales, bool qpn4, bool top2) {
+    OnecatLmHeadQpnDesc d{};
+    d.input = dx_cold; d.codes = codes; d.scales_f16 = scales; d.fp16_weight = dw;
+    d.out_vals = ov; d.out_ids = oi; d.m = m; d.n = n; d.k = k;
+    d.vocab_offset = 0; d.unpadded_vocab_size = n;
+    auto call = [&]() {
+      if (qpn4) return top2 ? onecat_lm_head_int4_qpn4_certify_fp16_sm70(&d, st)
+                            : onecat_lm_head_int4_qpn4_argmax_sm70(&d, st);
+      return top2 ? onecat_lm_head_int8_qpn8_certify_fp16_sm70(&d, st)
+                  : onecat_lm_head_int8_qpn8_argmax_sm70(&d, st);
+    };
+    ST(onecat_session_set_exec_sm_cap(sess, 72));
+    CHECK(onecat::comm::persistent_wave_grid_x(72, 4, 320, n / 32) == 288, "grid72");
+    ST(call());
+    ST(onecat_stream_sync(st));
+    const auto ref_id = host_of<int>(oi, m);
+    const auto ref_v = host_of<float>(ov, m);
 
-  // Poison persistent scratch with large scores on hx_hot at 72 SMs.
-  d.input = dx_hot;
-  ST(onecat_lm_head_int4_qpn4_certify_fp16_sm70(&d, st));
-  ST(onecat_stream_sync(st));
+    // Poison slots [0..287] with hx_hot's large scores.
+    d.input = dx_hot;
+    ST(call());
+    ST(onecat_stream_sync(st));
 
-  // Re-run hx_cold under narrower 36-SM cap (leaves tail slots [144..320) dirty).
-  ST(onecat_session_set_exec_sm_cap(sess, 36));
-  d.input = dx_cold;
-  ST(onecat_lm_head_int4_qpn4_certify_fp16_sm70(&d, st));
-  ST(onecat_stream_sync(st));
-  const auto got_id = host_of<int>(oi, m);
-  const auto got_v = host_of<float>(ov, m);
-  ST(onecat_session_set_exec_sm_cap(sess, 0));
+    // Narrow to 18 SMs -> gx=72 (slots [144..287] stay poisoned if 1-slot pad!).
+    ST(onecat_session_set_exec_sm_cap(sess, 18));
+    CHECK(onecat::comm::persistent_wave_grid_x(18, 4, 320, n / 32) == 72, "grid18");
+    d.input = dx_cold;
+    ST(call());
+    ST(onecat_stream_sync(st));
+    const auto got_id = host_of<int>(oi, m);
+    const auto got_v = host_of<float>(ov, m);
+    ST(onecat_session_set_exec_sm_cap(sess, 0));
 
-  for (int r = 0; r < m; ++r) {
-    CHECK(got_id[r] == ref_id[r] && std::fabs(got_v[r] - ref_v[r]) <= 1e-4f,
-          "dirty-tail top2 row %d: got (%d, %.6g) vs ref (%d, %.6g)",
-          r, got_id[r], got_v[r], ref_id[r], ref_v[r]);
-  }
+    for (int r = 0; r < m; ++r) {
+      CHECK(got_id[r] == ref_id[r] && std::fabs(got_v[r] - ref_v[r]) <= 1e-4f,
+            "dirty-tail %s row %d: got (%d, %.6g) vs ref (%d, %.6g)",
+            label, r, got_id[r], got_v[r], ref_id[r], ref_v[r]);
+    }
+  };
+
+  check_dirty("qpn4_top1", codes4, scales4, true, false);
+  check_dirty("qpn4_top2", codes4, scales4, true, true);
+  check_dirty("qpn8_top1", codes8, scales8, false, false);
+  check_dirty("qpn8_top2", codes8, scales8, false, true);
+
   for (void* p : {static_cast<void*>(dw), static_cast<void*>(dx_hot),
-                  static_cast<void*>(dx_cold), codes, scales,
+                  static_cast<void*>(dx_cold), codes4, scales4, codes8, scales8,
                   static_cast<void*>(ov), static_cast<void*>(oi)})
     OK(cudaFree(p));
-  std::printf("%s wave_policy (72->288, 80->320) + dirty-tail top2 (36 vs 72 SM)\n",
+  std::printf("%s wave_policy (72->288, 80->320, 18->72) + dirty-tail QPN4/QPN8 top1/top2\n",
               g_failures ? "FAIL" : "ok  ");
 }
 
