@@ -29,17 +29,38 @@ impl Glm5Runner {
     }
 }
 
+impl Glm5Runner {
+    /// Runs the tower over the images of the step, so that `forward_prepared` can scatter their
+    /// rows. A step with an image on a runner without a tower is refused.
+    fn prepare_vision(
+        &mut self,
+        sess: &Session,
+        input: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let Some(vision) = self.vision.as_mut() else {
+            if input.vision_inputs.is_empty() {
+                return Ok(());
+            }
+            bail!(
+                "the step carries images but layers {:?} hold no vision tower",
+                self.layers
+            );
+        };
+        vision.prepare_prefill(sess, input.is_pure_decode, &input.vision_inputs, stream)?;
+        Ok(())
+    }
+}
+
 impl ModelRunner for Glm5Runner {
     fn prepare_step(
         &mut self,
-        _sess: &Session,
+        sess: &Session,
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
-        if !input.vision_inputs.is_empty() {
-            bail!("the step carries images and the GLM runner encodes none yet");
-        }
+        self.prepare_vision(sess, input, stream)?;
         self.kda_pool
             .zero_slots_shared(&input.reset_state_slots, stream)?;
         self.reset_replay(input)?;
@@ -121,6 +142,11 @@ impl ModelRunner for Glm5Runner {
             )?,
             _ => None,
         };
+        let vision = self.vision.as_ref();
+        let scatter = |embedded: DeviceMutPtr| match vision {
+            Some(vision) => vision.scatter_if_pending(embedded, dims.num_tokens, stream),
+            None => Ok(()),
+        };
         match (parts, comm) {
             (Some(parts), Some(comm)) => self.stage.forward_in_two_parts(
                 sess,
@@ -130,8 +156,9 @@ impl ModelRunner for Glm5Runner {
                 token_ids,
                 comm,
                 stream,
+                scatter,
             )?,
-            _ => self.stage.forward(
+            _ => self.stage.forward_with(
                 sess,
                 &self.scratch,
                 &self.state,
@@ -139,6 +166,8 @@ impl ModelRunner for Glm5Runner {
                 token_ids,
                 comm,
                 stream,
+                scatter,
+                |_| Ok(()),
             )?,
         }
         // A verify wants a logit row for every token, a plain step one per sequence.
@@ -165,6 +194,10 @@ impl ModelRunner for Glm5Runner {
         self.head
             .as_ref()
             .is_some_and(|head| head.lm_head.is_sharded())
+    }
+
+    fn has_vision_tower(&self) -> bool {
+        self.vision.is_some()
     }
 
     fn logits_ptr(&self) -> *const c_void {

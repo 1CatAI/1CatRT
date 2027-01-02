@@ -151,7 +151,8 @@ pub(super) fn indexer_shares_beside_exchange(transport: OnecatCommTransport) -> 
 
 impl Glm5Stage {
     /// `forward` over a step cut into `parts`; `token_ids` are those of the whole step, and its
-    /// streams and taps are as `forward` leaves them when this returns. `comm` joins the cards of
+    /// streams and taps are as `forward` leaves them when this returns. `on_embedded` runs on the
+    /// first stage's token embeddings before the streams start from them. `comm` joins the cards of
     /// the stage.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_in_two_parts(
@@ -163,10 +164,11 @@ impl Glm5Stage {
         token_ids: DevicePtr,
         comm: &Comm,
         stream: OnecatStream,
+        on_embedded: impl FnOnce(DeviceMutPtr) -> Result<()>,
     ) -> Result<()> {
         let [a, b] = parts;
         let num_tokens = a.batch.num_tokens + b.batch.num_tokens;
-        let streams = self.begin_step(scratch, token_ids, num_tokens, stream)?;
+        let streams = self.begin_step(scratch, token_ids, num_tokens, stream, on_embedded)?;
         let spec = self.spec();
         let rows = [
             scratch.layers().rows(&spec.hc, streams, a.rows.clone())?,

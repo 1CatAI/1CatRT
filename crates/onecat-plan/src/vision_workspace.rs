@@ -317,7 +317,7 @@ impl VisionWorkspaceCapacity {
             qk_norm: true,
             // The views the planner places are never split among ranks.
             split_slack_rows: 0,
-            // The blocks of the GLM tower are not kept once for the ranks, so none is fetched.
+            // Nor do its ranks fetch blocks from one another.
             fetched_block_bytes: 0,
         };
         // The linears of the tower as `[out, in]`, dequantized one at a time. The planner does not

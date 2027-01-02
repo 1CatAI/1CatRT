@@ -174,14 +174,17 @@ impl Glm5Runner {
         }
     }
 
-    /// The forward that follows is the capture of a plain graph, not the step `prepare_step`
-    /// uploaded: nothing of such a step is staged for it, neither slots nor the chunk count. (A
-    /// verify capture needs no such care for the count: its forward has replay rows, and those keep
-    /// every KDA token on the recurrent kernel.)
+    /// The forward that follows is the capture of a graph, not the step `prepare_step` uploaded:
+    /// nothing of such a step is staged for it — neither slots, chunk count, two-part split nor a
+    /// pending image scatter.
     pub(super) fn clear_staged(&mut self) {
         self.staged_kda_chunks = ops_ssm::KdaChunkCount::default();
         if let Some(two_part) = &mut self.two_part {
             two_part.clear();
+        }
+        // A capture must not record the scatter of the last step with an image.
+        if let Some(vision) = self.vision.as_mut() {
+            vision.clear_pending();
         }
         if let Some(spec) = &mut self.spec {
             spec.staged_slots = None;
@@ -373,9 +376,8 @@ impl StageSpeculator for Glm5Runner {
             self.graph_max_kv_len,
             stream,
         )?;
-        let spec = self.spec_mut()?;
-        spec.staged_slots = None;
-        spec.mode = VerifyMode::Capture(verify_k as i32);
+        self.clear_staged();
+        self.spec_mut()?.mode = VerifyMode::Capture(verify_k as i32);
         Ok(dims)
     }
 
