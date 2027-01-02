@@ -1085,15 +1085,15 @@ extern "C" OnecatStatus onecat_nvfp4_gemm_qkvz_ba_m8(
               qkvz_global_scale);
     }
   };
-  // NOTE: M<=16 chunk loop (8-row tiles) regressed quality on .44 (garbage from
-  // step 0 at m=1 too, which the loop cannot touch) — reverted to single launch
-  // m<=8 until the loop is re-proven; guards on the writes stay.
-  if (n_ba <= 32 && (n_tiles + n_ba) <= 160) {
-    launch_qkvz_ba.template operator()<1>(0, m);
-  } else if ((n_tiles + ((n_ba + 1) >> 1)) <= 160) {
-    launch_qkvz_ba.template operator()<2>(0, m);
-  } else {
-    launch_qkvz_ba.template operator()<8>(0, m);
+  for (int32_t mo = 0; mo < m; mo += 8) {
+    const int32_t mc = (m - mo) < 8 ? (m - mo) : 8;
+    if (n_ba <= 32 && (n_tiles + n_ba) <= 160) {
+      launch_qkvz_ba.template operator()<1>(mo, mc);
+    } else if ((n_tiles + ((n_ba + 1) >> 1)) <= 160) {
+      launch_qkvz_ba.template operator()<2>(mo, mc);
+    } else {
+      launch_qkvz_ba.template operator()<8>(mo, mc);
+    }
   }
   return check_kernel_launch("nvfp4_qpn2_qkvz_ba_m8_sm70_kernel");
 }
