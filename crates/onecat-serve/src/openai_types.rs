@@ -148,6 +148,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub ignore_eos: Option<bool>,
     #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
     pub user: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
@@ -246,6 +248,8 @@ pub struct CompletionRequest {
     pub return_tokens_as_token_ids: Option<bool>,
     #[serde(default)]
     pub ignore_eos: Option<bool>,
+    #[serde(default)]
+    pub priority: Option<i32>,
     #[serde(default)]
     pub user: Option<String>,
     #[serde(default)]

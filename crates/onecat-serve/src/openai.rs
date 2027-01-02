@@ -185,6 +185,7 @@ pub async fn chat_completions_handler(
         },
     );
     sampling.ignore_eos = req.ignore_eos.unwrap_or(false);
+    sampling.priority = req.priority.unwrap_or(0);
     sampling.turn_start = turn_start;
     let seeds = derive_choice_seeds(req.seed, sampling.n);
     let active_mask_constraint =
@@ -594,6 +595,7 @@ pub async fn completions_handler(
         },
     );
     sampling.ignore_eos = req.ignore_eos.unwrap_or(false);
+    sampling.priority = req.priority.unwrap_or(0);
     let n_per_prompt = sampling.n.max(1);
 
     let want_logprobs = sampling.logprobs || sampling.top_logprobs > 0;

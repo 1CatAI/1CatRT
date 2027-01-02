@@ -103,6 +103,8 @@ pub struct SamplingParams {
     pub session_id: Option<u64>,
     /// Only places a prefix checkpoint, never changes the output.
     pub turn_start: Option<TurnStart>,
+    /// Request scheduling priority (lower = higher priority; `0` = interactive default, `> 0` = background).
+    pub priority: i32,
 }
 
 /// Where the open turn of a chat prompt starts.
@@ -137,6 +139,7 @@ impl Default for SamplingParams {
             n: 1,
             session_id: None,
             turn_start: None,
+            priority: 0,
         }
     }
 }
