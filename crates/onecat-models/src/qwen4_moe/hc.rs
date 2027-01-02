@@ -52,7 +52,10 @@ impl Qwen4ExecView<'_> {
     fn hc_m8_packed_eligible(&self, hc: &HcWeights, num_tokens: i32) -> bool {
         let sh = self.shared;
         self.allow_global_bss_decode_kernels()
-            && num_tokens <= 8
+            // M <= 16: the C-ABI host wrappers chunk M in rows of 8, so the fused
+            // packed path covers conc2 MTP verify (M = 10 = 2 seqs x 5 tokens) as
+            // 8+2 chunks instead of dropping to the unfused cuBLAS chain.
+            && num_tokens <= 16
             && sh.hidden_size == 2048
             && sh.hc_count == 4
             && sh.hc_lowrank == 256
@@ -312,9 +315,11 @@ impl Qwen4ExecView<'_> {
                 self.run_hc_norm_step(hc, self.hyper().as_const(), num_tokens, fuse_inj, stream)?;
         }
 
-        // Fast Volta SM70 Packed M8 fused mHC path for 1 <= M <= 8 (~800 GB/s,
-        // ZERO SMEM weight staging, ZERO K-loop syncs, 2 launches total!).
-        // For M >= 9, cuBLAS Volta HMMA884 SASS is 2-3.5x faster.
+        // Fast Volta SM70 Packed M8 fused mHC path (~800 GB/s,
+        // ZERO SMEM weight staging, ZERO K-loop syncs). Host wrappers chunk M in
+        // rows of 8, so M 9..=16 rides the same fused kernels (conc2 verify =
+        // 8+2 chunks) instead of the unfused cuBLAS chain — measured via ITL +
+        // gpu_step_tokens on .44 (findings §12/§13 lab docs).
         if m8_ok && let (Some(down_p), Some(up_p)) = (&hc.m8_down_packed, &hc.m8_up_packed) {
             let do_inj = compute_inject && !inj_done && hc.m8_down_has_inj;
             ops_hc::hc_down_silu_inj_m8_packed(
