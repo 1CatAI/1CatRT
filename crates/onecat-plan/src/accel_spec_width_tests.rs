@@ -11,12 +11,12 @@ use serde_json::json;
 use super::{
     TempDir, dflash2_manifest, probe_onecw_pack, write_minimal_onecw, write_onecw_manifest,
 };
-use crate::PackManifest;
 use crate::accel::resolve_glm_drafter;
 use crate::config::{EngineConfig, HostMemory};
 use crate::fixtures::{glm_config, rtx8000, v100};
 use crate::plan::resolve_on_volta;
 use crate::stage_layout::StageLayout;
+use crate::{AgreedPlanValues, PackManifest};
 
 /// The drafter runs on the last pipeline stage, one rank of its pack per card: a pack cut for
 /// another number of cards is refused with both numbers, whatever the other stages' widths are.
@@ -209,8 +209,14 @@ fn a_drafter_list_plans_every_stage_as_the_sidecar_does() {
                 ..EngineConfig::default()
             };
             let plan = resolve_on_volta(&config, &cards, &glm_config().unwrap()).unwrap();
+            let shared = AgreedPlanValues::of(&plan);
             let staged = serde_json::to_value(plan.pp_stages.expect("staged")).unwrap();
-            (plan.accel.spec_draft_steps, staged, plan.spec_drafter)
+            (
+                plan.accel.spec_draft_steps,
+                staged,
+                plan.spec_drafter,
+                shared,
+            )
         };
         let beside = plan(&stage, None);
         assert_eq!(beside.0, 6, "stage {own}");
@@ -218,6 +224,14 @@ fn a_drafter_list_plans_every_stage_as_the_sidecar_does() {
         let drafter = beside.2.as_ref().expect("the run's drafter");
         assert_eq!(drafter.tap_layers, [5, 14, 24, 33, 42], "stage {own}");
         assert_eq!(plan(&lone, Some(list.clone())), beside, "stage {own}");
-        assert_ne!(plan(&lone, None), beside, "stage {own}");
+        // Without the list the stage plans no drafter, and the handshake refuses it beside one that
+        // does.
+        let without = plan(&lone, None);
+        assert_eq!(without.2, None, "stage {own}");
+        assert_eq!(
+            without.3.fixed_differences(&beside.3),
+            ["draft tokens of the tapped drafter 0 against 6"],
+            "stage {own}"
+        );
     }
 }

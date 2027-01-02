@@ -12,6 +12,9 @@ use crate::fixtures::{deepseek_config, glm54_config};
 use crate::plan::SM70ExecutionPlan;
 use crate::test_pack::{PackDir, write_fake_onecw};
 
+#[path = "pp_stages_drafter_tests.rs"]
+mod drafter_tests;
+
 const GIB: u64 = 1024 * 1024 * 1024;
 
 fn v100(id: i32, total_gib: u64, free_gib: u64) -> DeviceInfo {
@@ -730,27 +733,6 @@ fn without_a_pack_of_its_own_a_stage_plans_every_stage_from_estimates() {
         );
         assert_eq!(plan.vram.num_kv_blocks, estimated.vram.num_kv_blocks);
     }
-}
-
-#[test]
-fn a_pack_leaves_the_external_drafter_to_the_last_stage() {
-    let arena = 20 * GIB;
-    let weights = |stage: usize, tensors: &[(&str, &str, &str)]| {
-        let pack = PackDir::new((4, 3, stage), arena, tensors);
-        // The drafter sits beside the pack, as `has_dspark_sidecar` finds it.
-        write_fake_onecw(&pack.0.join("dspark"), (4, 1, 0), GIB, &[]);
-        flash_stage_plan(stage, 5, Some(&pack))
-            .vram
-            .estimated_weights_bytes
-    };
-    assert_eq!(weights(0, &[]), arena);
-    assert_eq!(weights(1, &[]), arena);
-    assert_eq!(weights(2, &[]), arena + 2 * GIB);
-    // A drafter packed into the stage's own arena is not charged twice.
-    assert_eq!(
-        weights(2, &[("dspark.config_meta", "int32", "row_major")]),
-        arena
-    );
 }
 
 /// A looped family keeps the budget of its own config, from the memory that is free on its cards,
