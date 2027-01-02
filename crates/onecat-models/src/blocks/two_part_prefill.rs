@@ -26,6 +26,10 @@ pub const TWO_PART_MIN_ELEMS_PER_PART: usize = 131_073;
 /// Passes of <= 1,024 tokens already fill whole Volta 128x128 cuBLASLt waves with minimal NVLink
 /// latency, whereas > 1,024 tokens gain +6-13% by hiding peer-DMA behind Part B compute.
 pub const TWO_PART_MIN_TOKENS_NVLINK: i32 = 1025;
+/// And the shorter passes that gain on full-mesh NVLink where parts of up to 512 rows multiply with
+/// the packed 4-bit weights: 3% at 400 tokens, 10% at 540, 3% at 690. The vendor's library, which a
+/// whole pass takes from 513 rows on, needs as long for 513 rows as for 768 and has caught up there.
+const TWO_PART_TOKENS_NVLINK_PACKED: std::ops::RangeInclusive<i32> = 320..=704;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TwoPartPolicy {
@@ -34,6 +38,8 @@ pub enum TwoPartPolicy {
     PcieOnly,
     /// Activate on both PCIe transports (`M >= 256`) and full-mesh NVLink (`M >= 1025`).
     PcieAndNvlink,
+    /// The same, and NVLink passes of 320 to 704 tokens: short parts multiply with packed weights.
+    PcieAndNvlinkPacked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,9 +92,11 @@ impl TwoPartPlan {
                 num_tokens >= TWO_PART_MIN_TOKENS_PCIE
             }
             OnecatCommTransport::ONECAT_COMM_TRANSPORT_NVLINK_MESH => {
-                policy == TwoPartPolicy::PcieAndNvlink
+                let short = policy == TwoPartPolicy::PcieAndNvlinkPacked
+                    && TWO_PART_TOKENS_NVLINK_PACKED.contains(&num_tokens);
+                policy != TwoPartPolicy::PcieOnly
                     && (tp_size == 2 || tp_size == 4)
-                    && num_tokens >= TWO_PART_MIN_TOKENS_NVLINK
+                    && (short || num_tokens >= TWO_PART_MIN_TOKENS_NVLINK)
             }
             _ => false,
         }
@@ -121,8 +129,11 @@ impl TwoPartPlan {
             return None;
         }
 
-        // Align split to 128-row cuBLASLt tiles for large chunks (>= 512) or 64 rows for 256..511.
-        let split_tok = if num_tokens >= 512 {
+        // Align split to 128-row cuBLASLt tiles for large chunks (>= 512) or 64 rows for 256..511 and
+        // where the kernels for packed weights serve both parts, whose blocks take 64 rows.
+        let packed = policy == TwoPartPolicy::PcieAndNvlinkPacked
+            && TWO_PART_TOKENS_NVLINK_PACKED.contains(&num_tokens);
+        let split_tok = if num_tokens >= 512 && !packed {
             let middle = ((num_tokens / 2 + 63) & !127).clamp(128, num_tokens - 128);
             cut_by_waves(num_tokens, middle, matrices)
         } else {
@@ -604,193 +615,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn single_seq_and_prefix_cached_split_is_causally_exact() {
-        // 1 sequence of 4096 new tokens on top of 8192 cached prefix tokens (total seq_len = 12288).
-        let plan = TwoPartPlan::build(
-            OnecatCommTransport::ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED,
-            TwoPartPolicy::PcieOnly,
-            4,
-            &[0, 4096],
-            &[12288],
-            4096,
-            5120,
-            &[],
-        )
-        .expect("plan should build");
-        assert_eq!(plan.part_a.tok_offset, 0);
-        assert_eq!(plan.part_a.num_tokens, 2048);
-        assert_eq!(plan.part_a.seq_offset, 0);
-        assert_eq!(plan.part_a.num_seqs, 1);
-        assert_eq!(plan.part_a.query_start_loc, vec![0, 2048]);
-        assert_eq!(plan.part_a.seq_lens, vec![10240]);
-        assert_eq!(plan.part_a.max_kv_len, 10240);
-
-        assert_eq!(plan.part_b.tok_offset, 2048);
-        assert_eq!(plan.part_b.num_tokens, 2048);
-        assert_eq!(plan.part_b.seq_offset, 0);
-        assert_eq!(plan.part_b.num_seqs, 1);
-        assert_eq!(plan.part_b.query_start_loc, vec![0, 2048]);
-        assert_eq!(plan.part_b.seq_lens, vec![12288]);
-        assert_eq!(plan.part_b.max_kv_len, 12288);
-    }
-
-    #[test]
-    fn ragged_multi_seq_with_straddling_sequence_splits_cleanly() {
-        // 3 sequences: lengths [700, 1500, 800] (total = 3000), seq 1 straddles split = 1536.
-        let plan = TwoPartPlan::build(
-            OnecatCommTransport::ONECAT_COMM_TRANSPORT_NVLINK_MESH,
-            TwoPartPolicy::PcieAndNvlink,
-            4,
-            &[0, 700, 2200, 3000],
-            &[700, 2500, 1000],
-            3000,
-            5120,
-            &[],
-        )
-        .expect("plan should build");
-        assert_eq!(plan.part_a.num_tokens, 1536);
-        assert_eq!(plan.part_a.seq_offset, 0);
-        assert_eq!(plan.part_a.query_start_loc, vec![0, 700, 1536]);
-        // seq 1 has 836 toks in A and 664 toks in B -> seq_len_a = 2500 - 664 = 1836
-        assert_eq!(plan.part_a.seq_lens, vec![700, 1836]);
-
-        assert_eq!(plan.part_b.tok_offset, 1536);
-        assert_eq!(plan.part_b.num_tokens, 1464);
-        assert_eq!(plan.part_b.seq_offset, 1);
-        assert_eq!(plan.part_b.query_start_loc, vec![0, 664, 1464]);
-        assert_eq!(plan.part_b.seq_lens, vec![2500, 1000]);
-    }
-
-    #[test]
-    fn small_hidden_size_respects_async_rs_ag_element_floor() {
-        // 128 * 1024 == 131_072 <= kOneShotMaxElems: must decline two-part to avoid UNSUPPORTED.
-        assert!(
-            TwoPartPlan::build(
-                OnecatCommTransport::ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED,
-                TwoPartPolicy::PcieOnly,
-                4,
-                &[0, 256],
-                &[256],
-                256,
-                1024,
-                &[],
-            )
-            .is_none()
-        );
-        // 192 * 1024 == 196_608 > 131_072: safely accepted.
-        assert!(
-            TwoPartPlan::build(
-                OnecatCommTransport::ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED,
-                TwoPartPolicy::PcieOnly,
-                4,
-                &[0, 384],
-                &[384],
-                384,
-                1024,
-                &[],
-            )
-            .is_some()
-        );
-    }
-
-    #[test]
-    fn transport_thresholds_gate_nvlink_pcie_and_single_gpu() {
-        assert!(!TwoPartPlan::should_enable(
-            OnecatCommTransport::ONECAT_COMM_TRANSPORT_SINGLE_GPU,
-            TwoPartPolicy::PcieAndNvlink,
-            1,
-            4096,
-            5120,
-        ));
-        assert!(!TwoPartPlan::should_enable(
-            OnecatCommTransport::ONECAT_COMM_TRANSPORT_NCCL,
-            TwoPartPolicy::PcieAndNvlink,
-            4,
-            4096,
-            5120,
-        ));
-        assert!(TwoPartPlan::should_enable(
-            OnecatCommTransport::ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED,
-            TwoPartPolicy::PcieOnly,
-            4,
-            256,
-            5120,
-        ));
-        assert!(TwoPartPlan::should_enable(
-            OnecatCommTransport::ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P,
-            TwoPartPolicy::PcieOnly,
-            2,
-            512,
-            5120,
-        ));
-        assert!(!TwoPartPlan::should_enable(
-            OnecatCommTransport::ONECAT_COMM_TRANSPORT_NVLINK_MESH,
-            TwoPartPolicy::PcieOnly,
-            4,
-            4096,
-            5120,
-        ));
-        assert!(!TwoPartPlan::should_enable(
-            OnecatCommTransport::ONECAT_COMM_TRANSPORT_NVLINK_MESH,
-            TwoPartPolicy::PcieAndNvlink,
-            4,
-            1024,
-            5120,
-        ));
-        assert!(TwoPartPlan::should_enable(
-            OnecatCommTransport::ONECAT_COMM_TRANSPORT_NVLINK_MESH,
-            TwoPartPolicy::PcieAndNvlink,
-            4,
-            1025,
-            5120,
-        ));
-    }
-
-    #[test]
-    fn ws_partition_invalidates_kept_weights_before_full_fallback() {
-        let base = DeviceMutPtr::from_raw(0x1000_0000usize as *mut std::ffi::c_void);
-        let ws_bytes = 100 << 20;
-        // Only head (80 MiB) + mid (16 MiB) fit; tail (40 MiB) cannot be kept.
-        let wp = TwoPartWsPartition::plan(base, ws_bytes, Some(80 << 20), Some(40 << 20), 16 << 20);
-        assert!(wp.can_keep_head && !wp.can_keep_tail);
-        let (mut hb, mut tb) = (80 << 20, 0usize);
-        // Proj2 needing 40 MiB cannot fit in 20 MiB remainder -> falls back to full ws and clears head_bytes!
-        let (p2, b2, m2) = wp.select_proj2_ws(
-            TwoPartId::A,
-            &mut hb,
-            &mut tb,
-            40 << 20,
-            true,
-            base,
-            ws_bytes,
-        );
-        assert_eq!(
-            (p2.as_mut_ptr(), b2, m2, hb),
-            (base.as_mut_ptr(), ws_bytes, Nvfp4CacheMode::Normal, 0)
-        );
-
-        // When both head (40 MiB) and tail (40 MiB) fit with 20 MiB mid, Part B needing 50 MiB mid
-        // reuses [0..head_bytes) (60 MiB) without clobbering tail_bytes!
-        let wp2 =
-            TwoPartWsPartition::plan(base, ws_bytes, Some(40 << 20), Some(40 << 20), 20 << 20);
-        assert!(wp2.can_keep_head && wp2.can_keep_tail);
-        let (mut hb2, mut tb2) = (40 << 20, 40 << 20);
-        let (pm, bm) =
-            wp2.select_mid_ws(TwoPartId::B, &mut hb2, &mut tb2, 50 << 20, base, ws_bytes);
-        assert_eq!(
-            (pm.as_mut_ptr(), bm, hb2, tb2),
-            (base.as_mut_ptr(), 60 << 20, 0, 40 << 20)
-        );
-        // Part B needing 70 MiB mid must fall back to full ws and clear tail_bytes!
-        let (pm2, bm2) =
-            wp2.select_mid_ws(TwoPartId::B, &mut hb2, &mut tb2, 70 << 20, base, ws_bytes);
-        assert_eq!(
-            (pm2.as_mut_ptr(), bm2, tb2),
-            (base.as_mut_ptr(), ws_bytes, 0)
-        );
-    }
-}
+#[path = "two_part_prefill_tests.rs"]
+mod tests;
