@@ -87,7 +87,7 @@ pub(super) async fn handle_vision_locate(
     };
 
     let sampling = build_sampling_params_with_defaults(
-        &state.default_sampling,
+        &state.sampling_defaults_snapshot(),
         SamplingInput {
             temperature: Some(0.0),
             top_p: None,

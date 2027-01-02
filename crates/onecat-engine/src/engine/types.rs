@@ -420,6 +420,7 @@ pub(crate) enum ControlCmd {
     Adapter(super::lora::ControlAdapterReq),
     Pd(Box<crate::pd_wire::PdControlCmd>),
     WarmVisionCache(Vec<onecat_models::VisionStepInput>),
+    SetSpecMode(super::runtime_spec::SpecModeRequest),
 }
 
 pub(super) struct RankInitReport {
@@ -473,6 +474,7 @@ pub(crate) struct SharedState {
     pub(crate) pd_held_prefills: AtomicUsize,
     pub(crate) pd_reserved_decodes: AtomicUsize,
     pub(super) stats: RwLock<EngineStats>,
+    pub(super) spec_mode_override: AtomicUsize,
     pub(super) spec_gpu_timing_enabled: AtomicBool,
     pub(super) spec_gpu_samples: Mutex<Vec<SpecGpuTimingSample>>,
     pub(super) spec_round_samples: Mutex<Vec<SpecRoundSample>>,
@@ -511,6 +513,7 @@ impl SharedState {
             pd_held_prefills: AtomicUsize::new(0),
             pd_reserved_decodes: AtomicUsize::new(0),
             stats: RwLock::new(stats),
+            spec_mode_override: AtomicUsize::new(0),
             spec_gpu_timing_enabled: AtomicBool::new(false),
             spec_gpu_samples: Mutex::new(Vec::new()),
             spec_round_samples: Mutex::new(Vec::new()),

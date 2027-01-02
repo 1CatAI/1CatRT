@@ -285,7 +285,8 @@ pub type AppliedSamplingDefaults = (
 
 /// Model-provided default sampling parameters loaded once from `generation_config.json`
 /// (with official model-family fallbacks when a checkpoint omits `generation_config.json`).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DefaultSamplingConfig {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,

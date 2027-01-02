@@ -165,7 +165,7 @@ pub async fn chat_completions_handler(
     }
     let return_token_ids = req.return_token_ids.unwrap_or(false);
     let mut sampling = build_sampling_params_with_defaults(
-        &state.default_sampling,
+        &state.sampling_defaults_snapshot(),
         SamplingInput {
             temperature: req.temperature,
             top_p: req.top_p,
@@ -574,7 +574,7 @@ pub async fn completions_handler(
         None => (None, req.top_logprobs),
     };
     let mut sampling = build_sampling_params_with_defaults(
-        &state.default_sampling,
+        &state.sampling_defaults_snapshot(),
         SamplingInput {
             temperature: req.temperature,
             top_p: req.top_p,

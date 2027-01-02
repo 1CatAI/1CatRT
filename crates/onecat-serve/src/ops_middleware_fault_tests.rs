@@ -195,7 +195,7 @@ async fn rsi_0011_engine_fault_fails_ready_and_rejects_all_inference_routes_fast
 }
 
 #[tokio::test]
-async fn sleep_and_wake_require_configured_api_key() {
+async fn runtime_controls_require_configured_api_key() {
     let ops = Arc::new(OpsState::new(
         ServeOpsConfig::default(),
         Arc::new(ServeMetrics::new()),
@@ -203,10 +203,20 @@ async fn sleep_and_wake_require_configured_api_key() {
     let router = Router::new()
         .route("/v1/sleep", post(|| async { StatusCode::OK }))
         .route("/v1/wake", post(|| async { StatusCode::OK }))
+        .route("/v1/1cat/speculation", post(|| async { StatusCode::OK }))
+        .route(
+            "/v1/1cat/sampling_defaults",
+            post(|| async { StatusCode::OK }),
+        )
         .route("/v1/sleep_status", get(|| async { StatusCode::OK }));
     let app = apply_ops_layers(router, Arc::clone(&ops));
 
-    for path in ["/v1/sleep", "/v1/wake"] {
+    for path in [
+        "/v1/sleep",
+        "/v1/wake",
+        "/v1/1cat/speculation",
+        "/v1/1cat/sampling_defaults",
+    ] {
         let resp = app
             .clone()
             .oneshot(

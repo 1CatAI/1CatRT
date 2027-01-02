@@ -18,6 +18,7 @@ mod pp_loop;
 mod prefix_state_reuse_tests;
 mod rank_worker;
 mod rank_worker_init;
+mod runtime_spec;
 pub(crate) mod sampler;
 mod submit;
 mod text_codec;
@@ -77,7 +78,6 @@ pub(crate) use self::submit::build_ngram_seed_step;
 
 const DEFAULT_SLEEP_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
-
 pub struct OnecatEngine {
     loras: lora::Registry,
     config: EngineConfig,

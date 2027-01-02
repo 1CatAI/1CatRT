@@ -96,6 +96,24 @@ impl AdaptiveSpecController {
         self.enabled
     }
 
+    pub(super) fn change_live_mode(&mut self, enabled: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.max_k > 1
+                && !self.captured_spec_ks.is_empty()
+                && self
+                    .captured_spec_ks
+                    .values()
+                    .all(|ks| ks.contains(&self.max_k))
+                && self.captured_spec_ks.values().any(|ks| ks.len() > 1),
+            "live speculation requires dynamic graph coverage including max K in every bucket"
+        );
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            self.seq_states.clear(); // Same resident weights: retain calibrated round costs.
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn max_k(&self) -> usize {
         self.max_k

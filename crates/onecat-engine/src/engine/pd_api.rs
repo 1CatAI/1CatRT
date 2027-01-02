@@ -235,6 +235,7 @@ pub(super) fn handle_pp_control_cmd(
 ) {
     match cmd {
         ControlCmd::WarmVisionCache(_) => {}
+        ControlCmd::SetSpecMode(req) => req.fail("live speculation is unsupported in PP mode"),
         ControlCmd::Pd(pd) => match *pd {
             PdControlCmd::PeekPrefix {
                 prompt_tokens,

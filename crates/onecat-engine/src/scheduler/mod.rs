@@ -29,6 +29,7 @@ pub(crate) mod prefix;
 mod prefix_boundaries;
 mod prompt_keys;
 mod spec_cost;
+pub(crate) mod spec_runtime;
 mod tail_checkpoint;
 mod tail_snapshot;
 mod turn_start;

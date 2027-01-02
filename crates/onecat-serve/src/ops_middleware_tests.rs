@@ -26,6 +26,8 @@ fn test_app(cfg: ServeOpsConfig) -> (Router, Arc<OpsState>) {
         )
         .route("/metrics", get(|| async { (StatusCode::OK, "metrics") }))
         .route("/v1/1cat/status", get(|| async { StatusCode::OK }))
+        .route("/v1/1cat/speculation", post(|| async { StatusCode::OK }))
+        .route("/v1/1cat/sampling_defaults", post(|| async { StatusCode::OK }))
         .route("/v1/sm70/acceleration", get(|| async { StatusCode::OK }))
         .route(
             "/v1/chat/completions",
@@ -339,6 +341,8 @@ async fn test_sleep_wake_lifecycle_auth_and_503_gating() {
         ("POST", "/v1/sleep"),
         ("POST", "/v1/wake"),
         ("GET", "/v1/sleep_status"),
+        ("POST", "/v1/1cat/speculation"),
+        ("POST", "/v1/1cat/sampling_defaults"),
     ] {
         let unauth = app
             .clone()

@@ -253,7 +253,8 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
     } else {
         None
     };
-    let speculative = build_speculative_status(spec_method, plan.spec_dynamic, &st);
+    let speculative =
+        build_speculative_status(spec_method, state.engine.runtime_spec_dynamic(), &st);
     let kv_status = build_kv_status(
         &st,
         startup,
@@ -415,7 +416,7 @@ fn acceleration_paths(state: &ServeState, steps: usize) -> (Vec<&'static str>, V
         plan.accel.spec.policy.method(),
         plan.accel.spec.policy.as_str(),
         &plan.accel.spec.reason,
-        plan.spec_dynamic,
+        state.engine.runtime_spec_dynamic(),
         steps,
     );
 
