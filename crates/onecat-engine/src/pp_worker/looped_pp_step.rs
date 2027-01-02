@@ -3,7 +3,6 @@
 // 1Cat-vLLM 2.3.1 — Looped PP4 Stage Init, CUDA Graph Capture & Step Execution.
 
 use std::collections::HashMap;
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
@@ -259,14 +258,6 @@ fn capture_looped_passes(
     Ok(())
 }
 
-/// A looped stage as one rank has loaded it, before the barrier of its ranks.
-type PreparedStage = (
-    Box<dyn LoopedPpStage>,
-    LoadTimings,
-    Range<usize>,
-    OnecatStream,
-);
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn looped_stage_rank_init(
     rank: usize,
@@ -287,7 +278,7 @@ pub(super) fn looped_stage_rank_init(
     StageSamplerBufs,
     StageRankInit,
 )> {
-    let prep_res = (|| -> Result<PreparedStage> {
+    let prep_res = (|| -> Result<(Box<dyn LoopedPpStage>, LoadTimings, OnecatStream)> {
         sess.bind_thread()?;
         onecat_ops::linear::load_gemm_code(sess, sess.compute_stream())?;
         let load_opts = LoadOptions {
@@ -309,7 +300,6 @@ pub(super) fn looped_stage_rank_init(
         )?;
         drop(_evictor);
         let timings = arena.timings.clone();
-        let layers = arena.layer_range()?;
 
         let pp_loop_peer = if config.pp_stage() == 2 { 1 } else { 0 };
         let pp_cfg = LoopedPpConfig {
@@ -330,7 +320,7 @@ pub(super) fn looped_stage_rank_init(
         if runner.stage_info().is_last_stage {
             preinit_sparse_state_tls(sess, world_size, model_cfg.vocab_size)?;
         }
-        Ok((runner, timings, layers, stream))
+        Ok((runner, timings, stream))
     })();
     if prep_res.is_err() {
         graph_abort.store(true, Ordering::Release);
@@ -344,7 +334,7 @@ pub(super) fn looped_stage_rank_init(
             anyhow::anyhow!("peer TP rank failed during looped PP stage init")
         }));
     }
-    let (mut runner, timings, layers, stream) = prep_res?;
+    let (mut runner, timings, stream) = prep_res?;
 
     let graph_cache = GraphCache::new(sess)?;
     let max_batch = plan
@@ -584,7 +574,6 @@ pub(super) fn looped_stage_rank_init(
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_prefix_slots: runner.num_gdn_prefix_slots(),
         l2_state_slots: 0,
-        layers,
         graph_max_kv_len: runner.graph_max_kv_len(),
         recv_ring_info,
         pd_kv_view: None,

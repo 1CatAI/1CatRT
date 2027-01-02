@@ -5,10 +5,12 @@
 use serde_json::json;
 
 use super::*;
+use crate::AgreedPlanValues;
 use crate::model_config::ModelConfig;
 use crate::plan::{resolve_on_volta, resolve_on_volta_with};
 use crate::pp_stages::stage_cards;
-use crate::scheduler_config::PdRole;
+use crate::scheduler_config::{PdRole, SchedulerPolicyConfig};
+use crate::short_prompt_chunking::ShortPromptChunking;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -304,6 +306,169 @@ fn disaggregated_prefill_decode_needs_equal_stage_widths() {
     );
 }
 
+/// Every stage process plans on its own and the master compares the shared values of its plan with
+/// each stage's at the hello. Started with the same `--max-concurrency` and `--max-context`, every
+/// stage of a layout comes to the master's values, whether it lists the cards of all stages or only
+/// its own, and whatever memory share it runs with: no stage has to plan again.
+#[test]
+fn every_stage_of_a_layout_comes_to_the_values_the_master_compares() {
+    let model = small_deepseek(64);
+    let hw = cards(12);
+    // Without DCP (its size follows the width, so 1,2,2 cannot use it) and with DCP 4 (4,8).
+    let cases = [
+        ("1,2,2", false),
+        ("2,2", false),
+        ("1,1,1,1,1", false),
+        ("4,8", true),
+    ];
+    for (widths, dcp) in cases {
+        let all: Vec<i32> = (0..StageLayout::parse(widths).unwrap().world_size() as i32).collect();
+        let full = mixed_config(widths, all.clone());
+        let master = SM70ExecutionPlan::resolve_with_dcp(&full, &hw, &model, dcp).unwrap();
+        let shared = AgreedPlanValues::of(&master);
+        let expected = [
+            master.block_size,
+            master.dcp_size,
+            master.max_concurrency,
+            master.prefill_chunk,
+            master.max_context,
+        ];
+        assert_eq!(shared.values(), expected.map(|value| value as u64));
+        for stage in 1..full.pp_size() {
+            let all_cards = full.for_stage(stage).unwrap();
+            let own_cards = EngineConfig {
+                devices: all[full.stage_layout.stage_range(stage).unwrap()].to_vec(),
+                gpu_memory_util: 0.8,
+                ..all_cards.clone()
+            };
+            for config in [all_cards, own_cards] {
+                let plan = SM70ExecutionPlan::resolve_with_dcp(&config, &hw, &model, dcp).unwrap();
+                assert_eq!(
+                    AgreedPlanValues::of(&plan),
+                    shared,
+                    "{widths} stage {stage} cards {:?}",
+                    config.devices
+                );
+            }
+        }
+    }
+}
+
+/// One stage per node, each process seeing only its own card, all with the same flags and the
+/// context and batch left automatic: the process on a 7.5 GiB card plans a smaller batch and context
+/// than those on 32 GiB cards. Planned again with the values all stages agree on, every stage comes
+/// to exactly those, so all of them size their step buffers, block tables and slots alike.
+#[test]
+fn stages_that_plan_apart_come_to_the_agreed_values_when_they_plan_again() {
+    let model = small_deepseek(64);
+    let mut hw = cards(5);
+    hw[3].total_vram_bytes = 75 * GIB / 10;
+    hw[3].free_vram_bytes = Some(7 * GIB);
+    let plan = |config: &EngineConfig| {
+        AgreedPlanValues::of(
+            &SM70ExecutionPlan::resolve_with_dcp(config, &hw, &model, false).unwrap(),
+        )
+    };
+    let full = EngineConfig {
+        max_concurrency: 0,
+        max_context: 0,
+        strict_plan: true,
+        ..mixed_config("1,1,1,1,1", (0..5).collect())
+    };
+    let configs: Vec<EngineConfig> = (0..5)
+        .map(|stage| EngineConfig {
+            devices: vec![stage as i32],
+            ..full.for_stage(stage).unwrap()
+        })
+        .collect();
+    let planned: Vec<AgreedPlanValues> = configs.iter().map(&plan).collect();
+    let (large, small) = (planned[0].values(), planned[3].values());
+    // max_concurrency and max_context
+    for index in [2, 4] {
+        assert!(small[index] < large[index], "{planned:?}");
+    }
+    let agreed = AgreedPlanValues::agree(&planned[0], &planned[1..]);
+    assert_eq!(
+        agreed, planned[3],
+        "the smallest card sets every sized value"
+    );
+    for (stage, config) in configs.iter().enumerate() {
+        assert_eq!(
+            plan(&agreed.applied_to(config).unwrap()),
+            agreed,
+            "stage {stage}"
+        );
+    }
+}
+
+/// Flags given to some stages only: the agreement takes each value from the stage that planned
+/// the smallest, a strict plan keeps a given flag or stops before any link, and without it the
+/// flag is lowered like an automatic value. After loading, the master checks the agreed context
+/// against the usable KV blocks with the user's flags, and only clamps it to them.
+#[test]
+fn flags_given_to_some_stages_mix_into_the_agreement_and_hold_under_a_strict_plan() {
+    let model = small_deepseek(64);
+    let mut hw = cards(5);
+    hw[3].total_vram_bytes = 75 * GIB / 10;
+    hw[3].free_vram_bytes = Some(7 * GIB);
+    let resolve = |config: &EngineConfig| {
+        SM70ExecutionPlan::resolve_with_dcp(config, &hw, &model, false).unwrap()
+    };
+    let full = EngineConfig {
+        max_concurrency: 0,
+        max_context: 0,
+        strict_plan: true,
+        ..mixed_config("1,1,1,1,1", (0..5).collect())
+    };
+    let mut configs: Vec<EngineConfig> = (0..5)
+        .map(|stage| EngineConfig {
+            devices: vec![stage as i32],
+            ..full.for_stage(stage).unwrap()
+        })
+        .collect();
+    configs[0].max_context = 196608;
+    configs[1].max_concurrency = 2;
+    let planned: Vec<AgreedPlanValues> = configs
+        .iter()
+        .map(|config| AgreedPlanValues::of(&resolve(config)))
+        .collect();
+    let agreed = AgreedPlanValues::agree(&planned[0], &planned[1..]);
+    // The batch comes from stage 1's flag, the context from the 7.5 GiB card of stage 3.
+    let (batch, context) = (agreed.values()[2], agreed.values()[4]);
+    assert_eq!(batch, 2);
+    assert_eq!(context, planned[3].values()[4]);
+    assert!(
+        planned[3].values()[2] > batch && planned[1].values()[4] > context,
+        "{planned:?}"
+    );
+    for (stage, config) in configs.iter().enumerate().skip(1) {
+        let replanned = resolve(&agreed.applied_to(config).unwrap());
+        assert_eq!(AgreedPlanValues::of(&replanned), agreed, "stage {stage}");
+    }
+    let err = agreed.applied_to(&configs[0]).unwrap_err().to_string();
+    assert!(
+        err.contains(&format!(
+            "--max-context 196608 was given, the PP stages agreed on {context}"
+        )),
+        "{err}"
+    );
+    let lowered = EngineConfig {
+        strict_plan: false,
+        ..configs[0].clone()
+    };
+    let mut master = resolve(&agreed.applied_to(&lowered).unwrap());
+    assert_eq!(AgreedPlanValues::of(&master), agreed);
+    // A capacity between the agreed context and the flag keeps the agreed context; a smaller one
+    // clamps it, as on a single node.
+    let block_size = master.block_size;
+    let between = (context as usize).div_ceil(block_size) + 1;
+    assert!(between * block_size < 196608);
+    master.reconcile_context(&lowered, between).unwrap();
+    assert_eq!(master.max_context, context as usize);
+    master.reconcile_context(&lowered, between / 2).unwrap();
+    assert_eq!(master.max_context, between / 2 * block_size);
+}
+
 #[test]
 fn a_stage_outside_the_layout_cannot_become_a_config() {
     let config = mixed_config("1,2,2", DEVICE_ORDER.to_vec());
@@ -344,4 +509,55 @@ fn a_looped_pipeline_counts_the_own_cards_out_of_all_listed_ones() {
     own[1].free_vram_bytes = None;
     let err = blocks(&own).unwrap_err().to_string();
     assert!(err.contains("free VRAM of GPU 1 was not measured"), "{err}");
+}
+
+/// Every process whose plan came to more than the agreed chunk plans again with it, and that plan
+/// holds the short-prompt chunk against the chunk it really gets.
+#[test]
+fn planning_again_with_the_agreed_chunk_checks_the_short_prompt_chunk() {
+    let model = small_deepseek(64);
+    let config = mixed_config("1,2,2", DEVICE_ORDER.to_vec());
+    let scheduler = SchedulerPolicyConfig {
+        short_prompt_chunking: ShortPromptChunking::from_flags(Some(2048), Some(4096)).unwrap(),
+        ..SchedulerPolicyConfig::default()
+    };
+    let resolve = |config: &EngineConfig| {
+        resolve_on_volta_with(config, &cards(5), &model, false, scheduler.clone())
+    };
+    let planned = AgreedPlanValues::of(&resolve(&config).unwrap());
+    let mut agreed = planned.values().to_vec();
+    agreed[3] = 1024;
+    let agreed = AgreedPlanValues::from_wire(agreed).unwrap();
+    let error = resolve(&agreed.applied_to(&config).unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("--short-prompt-chunk 2048"), "{error}");
+}
+
+/// The layers each stage's pack holds bind the split. Planning again with the agreed values must not
+/// fall back to the split of the plan, whose layers the packs do not hold.
+#[test]
+fn planning_again_with_the_agreed_values_keeps_the_split_of_the_packs() {
+    let model = small_deepseek(64);
+    let mut config = mixed_config("1,2,2", DEVICE_ORDER.to_vec());
+    let split = |config: &EngineConfig| {
+        let plan = plan_without_dcp(config, &model).unwrap();
+        (
+            plan.pp_stages.as_ref().unwrap().layer_split(),
+            AgreedPlanValues::of(&plan),
+        )
+    };
+    assert_ne!(split(&config).0, "10,15,15");
+    config.stage_layout = config
+        .stage_layout
+        .with_layer_split(vec![10, 15, 15])
+        .unwrap();
+    let (bound, planned) = split(&config);
+    assert_eq!(bound, "10,15,15");
+    let mut agreed = planned.values().to_vec();
+    agreed[3] /= 2;
+    let agreed = AgreedPlanValues::from_wire(agreed).unwrap();
+    let (again, replanned) = split(&agreed.applied_to(&config).unwrap());
+    assert_eq!(again, "10,15,15");
+    assert!(replanned.differences_from_agreed(&agreed).is_empty());
 }

@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Local PP Stage Worker Pool, Dedicated IB Streams & Async Recv Queue.
 
-use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
@@ -15,8 +15,8 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
 };
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, locate_draft_dir};
-use onecat_weights::{LoadTimings, SharedHostTensors, WeightArena};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_weights::{LoadTimings, SharedHostTensors};
 use tracing::{error, info};
 
 use super::adaptive_verify::resolve_step_graph_and_xfer;
@@ -58,8 +58,6 @@ pub(super) struct StageRankInit {
     pub(super) usable_gdn_slots: usize,
     pub(super) num_prefix_slots: usize,
     pub(super) l2_state_slots: usize,
-    /// The decoder layers of the rank's weight arena.
-    pub(super) layers: Range<usize>,
     pub(super) graph_max_kv_len: i32,
     pub(super) recv_ring_info: Option<RecvRingInfo>,
     pub(super) pd_kv_view: Option<PdStageKvView>,
@@ -192,10 +190,13 @@ pub(super) struct LocalPpStagePool {
 }
 
 impl LocalPpStagePool {
+    /// Starts the ranks of this stage on the packs `validate_stage_packs` checked before the
+    /// handshake (`draft_dir` is its answer), and builds the links to the neighbour stages.
     pub(super) fn start(
         config: &EngineConfig,
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
+        draft_dir: Option<PathBuf>,
         link_uids: &[[u8; ONECAT_NCCL_ID_BYTES]],
         gate_init: PpGateInit,
         t_boot: Instant,
@@ -210,20 +211,6 @@ impl LocalPpStagePool {
         // The plan may list the cards of all stages; this process runs on those of its own.
         let devices = config.stage_devices();
         let world_size = devices.len();
-        WeightArena::validate_pack(
-            &config.pack_dir,
-            world_size,
-            config.pp_size(),
-            config.pp_stage(),
-        )?;
-        let draft_dir = if config.mtp_steps > 0 && config.pp_stage() + 1 == config.pp_size() {
-            locate_draft_dir(model_cfg.family, &config.pack_dir, plan.embed_on_host)
-        } else {
-            None
-        };
-        if let Some(dir) = &draft_dir {
-            WeightArena::validate_pack(dir, world_size, 1, 0)?;
-        }
         let mut sessions = Vec::with_capacity(world_size);
         for &dev_id in &devices {
             sessions.push(Session::new(dev_id)?);
@@ -466,7 +453,7 @@ impl LocalPpStagePool {
             None
         };
 
-        let report = build_stage_ready_report(&reports, plan, boot_s);
+        let report = build_stage_ready_report(&reports, plan.max_concurrency, boot_s);
 
         Ok(Self {
             cmd_bus,

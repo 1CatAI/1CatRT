@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Stage 0 Pipeline-Parallel Coordinator Client & Cluster Handshake.
 
 use std::collections::VecDeque;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,8 @@ use onecat_ops::ONECAT_NCCL_ID_BYTES;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
 use onecat_plan::{
-    EngineConfig, ModelConfig, SM70ExecutionPlan, STAGING_BLOCKS_PER_SLOT, draft_staging_slots,
+    AgreedPlanValues, EngineConfig, ModelConfig, SM70ExecutionPlan, STAGING_BLOCKS_PER_SLOT,
+    draft_staging_slots,
 };
 use tracing::info;
 
@@ -20,20 +21,20 @@ use crate::engine::StartupBreakdown;
 
 use super::adaptive_verify::SpecSlotState;
 use super::block_table_sync::SlotBlockTableSync;
-use super::cluster_boot::{
-    SchedulerLimits, check_peer_hello, collect_cluster_reports, scheduler_limits,
-};
+use super::cluster_boot::collect_ready_reports;
 use super::cluster_failure::ClusterFailure;
 use super::frame_maintenance::FrameMaintenance;
+use super::handshake::{StageHello, accept_peers, agree_on_plan};
 use super::ib_gate::{PpGateInit, encode_gate_addr};
 use super::pd_ctrl::PdClusterTransport;
 use super::radix_sync::{DistributedRadixTracker, largest_micro_batch};
 use super::stage_worker::LocalPpStagePool;
+use super::stage_worker_init::validate_stage_packs;
 use super::suffix_draft::{HybridSuffixDrafter, HybridSuffixStats};
 use super::verify_policy::{SpecRuntime, cluster_spec_profile, spec_mtp_steps};
 use super::wire::{
-    PpStepWire, PpWireFrame, StageStepReply, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT,
-    TAG_SHUTDOWN, TAG_STEP, WireReader, WireWriter, parse_master_port, read_frame, write_frame,
+    PpStepWire, PpWireFrame, StageStepReply, TAG_CLUSTER_READY, TAG_NCCL_INIT, TAG_SHUTDOWN,
+    TAG_STEP, WireWriter, parse_master_port, write_frame,
 };
 
 #[derive(Debug, Clone)]
@@ -52,7 +53,6 @@ pub(super) struct InFlightMb {
 }
 
 pub(crate) struct PpClusterGeometry {
-    pub(crate) limits: SchedulerLimits,
     pub(crate) usable_kv_blocks: usize,
     pub(crate) usable_gdn_slots: usize,
     pub(crate) num_prefix_slots: usize,
@@ -99,10 +99,13 @@ pub(crate) struct PpCoordinator {
 }
 
 impl PpCoordinator {
+    /// Admits the downstream stages and starts stage 0. When the stages agree on smaller plan
+    /// values than stage 0's, `plan` becomes the one `replan` resolves from `config` with them.
     pub(crate) fn start(
         config: &EngineConfig,
         model_cfg: &ModelConfig,
-        plan: &SM70ExecutionPlan,
+        plan: &mut SM70ExecutionPlan,
+        replan: impl FnOnce(&EngineConfig) -> Result<SM70ExecutionPlan>,
     ) -> Result<(Self, StartupBreakdown, PpClusterGeometry)> {
         let t_total = Instant::now();
         let t_boot = Instant::now();
@@ -130,7 +133,7 @@ impl PpCoordinator {
         info!(
             bind_addr = %bind_addr,
             pp_size,
-            tp_size = config.tp_size(),
+            stage_widths = %config.stage_layout,
             pm_qos_c0 = dma_latency_guard.is_active(),
             "PP Stage 0 listening for downstream stages 1..{}",
             pp_size - 1
@@ -145,50 +148,28 @@ impl PpCoordinator {
             link_uids.push(uid);
         }
 
+        // Stage 0 checks its own packs before it admits a stage: after the ids go out, every
+        // stage builds its links and waits for its neighbours.
+        let draft_dir = validate_stage_packs(
+            config,
+            model_cfg.family,
+            config.stage_devices().len(),
+            plan.embed_on_host,
+        )?;
+        let master_hello = StageHello::of(config, plan, 0)?;
+        let admitted = accept_peers(
+            &listener,
+            &master_hello,
+            plan.pp_stages.as_ref(),
+            model_cfg.num_hidden_layers,
+        )?;
+        let peer_gate_addrs = admitted.gate_addrs;
+        let mut peer_streams = agree_on_plan(admitted.peers, &master_hello.values, |agreed| {
+            *plan = replan(&agreed.applied_to(config)?)?;
+            Ok(AgreedPlanValues::of(plan))
+        })?;
+        let plan = &*plan;
         let uses_looped_pp = model_cfg.family.uses_looped_pp();
-        let mut peers: Vec<Option<TcpStream>> = (0..pp_size).map(|_| None).collect();
-        let mut peer_gate_addrs: Vec<Option<SocketAddr>> = vec![None; pp_size];
-        let mut connected = 0usize;
-        while connected < pp_size - 1 {
-            let (mut sock, addr) = listener.accept()?;
-            let _ = sock.set_nodelay(true);
-            let _ = sock.set_read_timeout(Some(Duration::from_secs(600)));
-            let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
-            let (tag, payload) = read_frame(&mut sock)?;
-            if tag != TAG_HELLO {
-                bail!("unexpected handshake tag {tag} from {addr}");
-            }
-            let mut r = WireReader::new(&payload);
-            let peer_stage = r.u32()? as usize;
-            let peer_tp = r.u32()? as usize;
-            let peer_pp = r.u32()? as usize;
-            let peer_gate_port = if r.remaining() >= 4 {
-                u16::try_from(r.u32()?).with_context(|| {
-                    format!("invalid PP IB gate port from stage {peer_stage} ({addr})")
-                })?
-            } else {
-                0
-            };
-            check_peer_hello(&config.stage_layout, peer_stage, peer_tp, peer_pp)
-                .with_context(|| format!("invalid PP peer hello from {addr}"))?;
-            if peers[peer_stage].is_some() {
-                bail!("duplicate connection for PP stage {peer_stage} from {addr}");
-            }
-            if !uses_looped_pp && peer_gate_port != 0 {
-                peer_gate_addrs[peer_stage] = Some(SocketAddr::new(addr.ip(), peer_gate_port));
-            }
-            info!(peer_stage, %addr, peer_gate_port, "PP stage connected");
-            peers[peer_stage] = Some(sock);
-            connected += 1;
-        }
-
-        let mut peer_streams = Vec::with_capacity(pp_size.saturating_sub(1));
-        for (s, peer) in peers.iter_mut().enumerate().take(pp_size).skip(1) {
-            let sock = peer
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("missing TCP connection for PP stage {s}"))?;
-            peer_streams.push(sock);
-        }
 
         // Broadcast per-link IB NCCL unique IDs + optional downstream send-gate address.
         for (idx, sock) in peer_streams.iter_mut().enumerate() {
@@ -209,19 +190,20 @@ impl PpCoordinator {
             recv_listener: None,
             next_stage_addr: peer_gate_addrs.get(1).copied().flatten(),
         };
-        let mut stage0_pool =
-            LocalPpStagePool::start(config, model_cfg, plan, &link_uids, stage0_gate, t_boot)?;
-
-        // Collect StageReadyReport from Stages 1..PP-1.
-        let all_reports = collect_cluster_reports(
-            stage0_pool.report.clone(),
-            &mut peer_streams,
-            plan.pp_stages.as_ref(),
-            model_cfg.num_hidden_layers,
+        let mut stage0_pool = LocalPpStagePool::start(
+            config,
+            model_cfg,
+            plan,
+            draft_dir,
+            &link_uids,
+            stage0_gate,
+            t_boot,
         )?;
 
-        let limits = scheduler_limits(&all_reports).context("no stage reported ready")?;
-        let max_concurrency = limits.max_concurrency;
+        // Collect StageReadyReport from Stages 1..PP-1.
+        let mut all_reports = vec![stage0_pool.report.clone()];
+        all_reports.extend(collect_ready_reports(&mut peer_streams)?);
+
         let raw_usable_kv_blocks = all_reports
             .iter()
             .map(|r| r.usable_kv_blocks)
@@ -231,7 +213,7 @@ impl PpCoordinator {
             .iter()
             .map(|r| r.usable_gdn_slots)
             .min()
-            .unwrap_or(max_concurrency);
+            .unwrap_or(plan.max_concurrency);
         let num_prefix_slots = all_reports
             .iter()
             .map(|r| r.num_prefix_slots)
@@ -264,7 +246,7 @@ impl PpCoordinator {
             all_reports.last().is_some_and(|r| r.has_draft),
             stage0_pool.spec_profile.as_ref(),
         )?;
-        let num_spec_slots = draft_staging_slots(usable_gdn_slots.max(max_concurrency));
+        let num_spec_slots = draft_staging_slots(usable_gdn_slots.max(plan.max_concurrency));
         let (staging_per_slot, staging_reserve) = if spec_profile.is_some() {
             let ideal = num_spec_slots * STAGING_BLOCKS_PER_SLOT;
             let fallback = num_spec_slots * dcp_size.max(2);
@@ -430,7 +412,6 @@ impl PpCoordinator {
             },
             startup,
             PpClusterGeometry {
-                limits,
                 usable_kv_blocks,
                 usable_gdn_slots,
                 num_prefix_slots,

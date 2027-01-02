@@ -4,16 +4,18 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
 use onecat_ops::linear::load_gemm_code;
 use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
 use onecat_plan::{
     EngineConfig, ModelConfig, ModelFamily, PpStagePlan, SM70ExecutionPlan, StageLayers,
+    locate_draft_dir,
 };
 use onecat_weights::{LoadOptions, LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{info, warn};
@@ -22,10 +24,35 @@ use crate::engine::host_state_slab::HostStateSlab;
 
 use super::RankCacheEvictor;
 use super::adaptive_verify::{engram_pre_graph_key, verify_graph_key};
+use super::rank_graphs::RankGraphs;
 use super::stage_spec_access::{has_draft, max_verify_k, require_speculator};
 use super::stage_transport::StageTransport;
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
 use super::wire::StageReadyReport;
+
+/// Checks the headers of the packs a stage loads before any card is touched: the stage's own pack
+/// holds one file per rank of the stage (`width` ranks) for this stage of this pipeline, and so does
+/// the drafter pack of the last stage, where a model of `family` keeps it (`embed_on_host` picks
+/// the shared-embedding DSpark sidecar when enabled). Returns the drafter's directory, which all
+/// ranks of the stage must agree on before they enter collectives.
+pub(super) fn validate_stage_packs(
+    config: &EngineConfig,
+    family: ModelFamily,
+    width: usize,
+    embed_on_host: bool,
+) -> Result<Option<PathBuf>> {
+    let stage = config.pp_stage();
+    WeightArena::validate_pack(&config.pack_dir, width, config.pp_size(), stage)
+        .with_context(|| format!("pipeline stage {stage} (TP{width})"))?;
+    let draft_dir = (config.mtp_steps > 0 && stage + 1 == config.pp_size())
+        .then(|| locate_draft_dir(family, &config.pack_dir, embed_on_host))
+        .flatten();
+    if let Some(dir) = &draft_dir {
+        WeightArena::validate_pack(dir, width, 1, 0)
+            .with_context(|| format!("drafter pack of pipeline stage {stage}"))?;
+    }
+    Ok(draft_dir)
+}
 
 /// The plan with the KV blocks this stage can carry on its own card after loading. The plan's
 /// `vram` is the budget of the sizing stage, and the plan knows neither what the card holds
@@ -122,8 +149,7 @@ pub(super) fn reset_graph_abort(graph_abort: &AtomicBool, ranks: &Barrier) {
     ranks.wait();
 }
 
-/// Loads one rank's weights and builds its stage runner with `build`; returns the runner, the load
-/// timings and the decoder layers the weights hold.
+/// Loads one rank's weights and builds its stage runner with `build`.
 #[allow(clippy::too_many_arguments)]
 fn load_stage_runner<R: PipelineStage>(
     sess: &Session,
@@ -136,7 +162,7 @@ fn load_stage_runner<R: PipelineStage>(
     world_size: usize,
     host_shared: &Arc<SharedHostTensors>,
     build: StageBuilder<R>,
-) -> Result<(R, LoadTimings, Range<usize>)> {
+) -> Result<(R, LoadTimings)> {
     let load_opts = LoadOptions {
         loader_threads: config.loader_threads,
         repack_qpn2: config.repack_qpn2_on_load,
@@ -163,10 +189,10 @@ fn load_stage_runner<R: PipelineStage>(
         &load_opts,
     )?;
     drop(_evictor);
-    // The stage runs the layers its pack holds; stage 0 checks that those of all stages make up
-    // the model.
-    let held = arena.layer_range()?;
+    // The stage runs the layers its pack holds; the handshake has checked that those of all stages
+    // make up the model.
     if let Some(stages) = &plan.pp_stages {
+        let held = arena.layer_range()?;
         check_held_layers(stages, model_cfg.family, config.pp_stage(), &held)?;
     }
     let timings = arena.timings.clone();
@@ -185,7 +211,7 @@ fn load_stage_runner<R: PipelineStage>(
         pp_size: config.pp_size(),
     };
     let runner = build(sess, arena, model_cfg, &stage_plan, rank, stage)?;
-    Ok((runner, timings, held))
+    Ok((runner, timings))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -211,16 +237,10 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     StageTransport,
     StageRankInit,
 )> {
-    let prep_res = (|| -> Result<(
-        R,
-        LoadTimings,
-        Range<usize>,
-        StageTransport,
-        onecat_ops::OnecatStream,
-    )> {
+    let prep_res = (|| -> Result<(R, LoadTimings, StageTransport, onecat_ops::OnecatStream)> {
         sess.bind_thread()?;
         load_gemm_code(sess, sess.compute_stream())?;
-        let (mut runner, timings, layers) = load_stage_runner(
+        let (mut runner, timings) = load_stage_runner(
             sess,
             tp_comm,
             dcp_comm,
@@ -261,7 +281,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
                 model_cfg.vocab_size,
             )?;
         }
-        Ok((runner, timings, layers, transport, stream))
+        Ok((runner, timings, transport, stream))
     })();
     if prep_res.is_err() {
         graph_abort.store(true, Ordering::Release);
@@ -275,7 +295,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
             .err()
             .unwrap_or_else(|| anyhow::anyhow!("peer TP rank failed during PP stage init")));
     }
-    let (mut runner, timings, layers, transport, stream) = prep_res?;
+    let (mut runner, timings, transport, stream) = prep_res?;
     info!(
         pp_stage = config.pp_stage(),
         rank, "stage transport and comm warmup ready"
@@ -582,7 +602,6 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_prefix_slots: runner.num_gdn_prefix_slots(),
         l2_state_slots,
-        layers,
         graph_max_kv_len: runner.graph_max_kv_len(),
         recv_ring_info,
         pd_kv_view,
@@ -600,10 +619,14 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
 /// Aggregates per-rank [`StageRankInit`] reports into a single stage-level [`StageReadyReport`].
 pub(super) fn build_stage_ready_report(
     reports: &[StageRankInit],
-    plan: &SM70ExecutionPlan,
+    max_concurrency: usize,
     boot_s: f64,
 ) -> StageReadyReport {
-    let max_concurrency = plan.max_concurrency;
+    let RankGraphs {
+        captured_buckets,
+        captured_verify_buckets,
+        captured_verify_shapes,
+    } = RankGraphs::common(reports);
     StageReadyReport {
         usable_kv_blocks: reports
             .iter()
@@ -621,22 +644,15 @@ pub(super) fn build_stage_ready_report(
             .min()
             .unwrap_or(0),
         l2_state_slots: reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0),
-        layers: reports
-            .first()
-            .map(|r| r.layers.clone())
-            .unwrap_or_default(),
         graph_max_kv_len: reports
             .iter()
             .map(|r| r.graph_max_kv_len)
             .min()
             .unwrap_or(16384),
-        captured_buckets: reports[0].captured_buckets.clone(),
-        captured_verify_buckets: reports[0].captured_verify_buckets.clone(),
-        captured_verify_shapes: reports[0].captured_verify_shapes.clone(),
+        captured_buckets,
+        captured_verify_buckets,
+        captured_verify_shapes,
         has_draft: reports.iter().all(|r| r.has_draft),
-        prefill_chunk: plan.prefill_chunk,
-        max_concurrency,
-        max_context: plan.max_context,
         boot_s,
         pread_h2d_s: reports
             .iter()
