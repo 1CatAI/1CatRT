@@ -13,6 +13,7 @@ mod device_probe;
 mod draft_ring;
 #[cfg(test)]
 mod draft_row_fp16_tests;
+mod draft_staging;
 mod drafter_scratch;
 pub mod engram_graft;
 #[cfg(any(test, feature = "test-support"))]
@@ -78,6 +79,7 @@ mod quantized_layers;
 mod qwen4_budget;
 mod qwen4_rope;
 pub mod recipe;
+mod requested_state_tier;
 pub mod scheduler_config;
 mod scratch_layout;
 #[cfg(test)]
@@ -122,8 +124,10 @@ pub use deepseek_layout::{
     dsv41_pp_layout_problem, dsv41_stage_comp_cache_ratios,
 };
 pub use draft_ring::DraftRingLayout;
+pub use draft_staging::{STAGING_BLOCKS_PER_SLOT, draft_staging_slots};
 pub use drafter_scratch::{DrafterScratch, DrafterScratchBytes, DrafterStepScratch};
 pub use engram_graft::EngramGraftConfig;
+pub use generic_budget::MAX_PREFIX_POOL_SLOTS;
 pub use glm_budget::{
     GLM_KV_SCALE_GROUP, INDEXER_SCORES_BUDGET_BYTES, INDEXER_SPLIT_MIN_CONTEXT_TOKENS,
     INDEXER_SPLIT_MIN_ROWS, check_kv_scale_width, glm_indexer_owned, glm_kv_page_bytes,
@@ -182,8 +186,8 @@ pub use scratch_layout::{
 };
 pub use short_prompt_chunking::ShortPromptChunking;
 pub use spec_drafter::{
-    ALL_LAYER_CTX_KV_HEAD_DIMS, DRAFT_RING_PAGE, DraftRowProjection, DrafterEngineBytes,
-    DrafterPlan, DrafterRankDims, qpn8_copy_bytes, qpn8_serves,
+    ALL_LAYER_CTX_KV_HEAD_DIMS, DRAFT_RING_PAGE, DRAFT_WINDOW_HEADER_BYTES, DraftRowProjection,
+    DrafterEngineBytes, DrafterPlan, DrafterRankDims, qpn8_copy_bytes, qpn8_serves,
 };
 pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams};
 pub use stage_layout::{DEFAULT_TP_WIDTH, StageLayout, VALID_TP_WIDTHS};

@@ -31,6 +31,7 @@ use onecat_plan::{
 use onecat_weights::{LoadOptions, SharedHostTensors, WeightArena};
 
 use super::Glm5Runner;
+use crate::blocks::dflash2::prefix_window::{PrefixWindows, RowSpan};
 use crate::blocks::{
     DFlash2DraftHeadMode, DFlash2HostConfig, DraftD2hRing, SharedDFlash2Engine, detect_dflash2_meta,
 };
@@ -49,6 +50,8 @@ pub(super) struct DraftSetup {
     pub(super) rms_eps: f32,
     /// Sequence slots of the ring: the state slots plus the dummy slot.
     pub(super) ring_slots: usize,
+    /// Prefix snapshots on the card; each keeps the drafter's window of its sequence in host RAM.
+    pub(super) prefix_slots: usize,
     /// Drafts per round (the plan's `mtp_steps`); a verify step has one token more.
     pub(super) draft_steps: usize,
     /// The tensors of the pack the loader keeps in mapped host RAM
@@ -68,6 +71,34 @@ struct Anchor {
     pos: i32,
 }
 
+/// The inputs of the draft round of `anchor` over `blocks`, the KV blocks of its sequence up to the
+/// last row the round writes, one block table entry per ring page. The first `hidden` pages are not
+/// the sequence's: the table, the lengths and the keys the attention may see count from behind
+/// them, the RoPE positions do not.
+fn round_input(anchor: Anchor, slots: Vec<i32>, blocks: &[i32], hidden: usize) -> MtpRoundInput {
+    let drafts = slots.len() - 1;
+    let hidden_rows = (hidden * DRAFT_RING_PAGE) as i32;
+    MtpRoundInput {
+        num_seqs: 1,
+        mtp_steps: drafts as i32,
+        last_accepted_tokens: vec![anchor.token],
+        base_kv_lens: vec![anchor.pos - hidden_rows],
+        verify_slot_mapping: slots,
+        block_table: blocks[hidden..].to_vec(),
+        max_blocks_per_seq: (blocks.len() - hidden) as i32,
+        max_kv_len: anchor.pos - hidden_rows + drafts as i32 + 1,
+        state_slots: vec![anchor.ring_slot as i32],
+        out_state_slots: vec![0; drafts + 1],
+        mtp_seq_slots: vec![0],
+        materialize_logits: false,
+        rope_pos_deltas: vec![hidden_rows],
+        draft_sampling: Vec::new(),
+        plain: false,
+        lora_adapter_ids: Vec::new(),
+        override_draft_tokens: Vec::new(),
+    }
+}
+
 /// A verify step whose context the drafter commits after its forward.
 struct StagedVerify {
     /// The input tokens of the step's rows (anchor and drafts).
@@ -83,6 +114,9 @@ pub(super) struct Glm5Draft {
     _arena: WeightArena,
     setup: DraftSetup,
     layout: DraftRingLayout,
+    /// Per ring slot the rows of the sequence that runs in it.
+    pub(super) rows: Vec<RowSpan>,
+    pub(super) windows: PrefixWindows,
     max_blocks: usize,
     /// The target's embedding table inside the drafter pack.
     embed: DevicePtr,
@@ -224,6 +258,8 @@ impl Glm5Draft {
             ev_prev_draft_d2h: Event::new(sess, false)?,
             staged: None,
             embed: DevicePtr::from_raw(embed),
+            rows: vec![RowSpan::default(); setup.ring_slots],
+            windows: PrefixWindows::new(sess, &engine.shared(), layout, setup.prefix_slots)?,
             engine,
             _arena: arena,
             setup,
@@ -237,6 +273,18 @@ impl Glm5Draft {
         let pos = usize::try_from(pos)
             .with_context(|| format!("position {pos} of ring slot {slot} is negative"))?;
         Ok(self.layout.token(slot, pos))
+    }
+
+    /// New sequences start in the ring slots `slots`: they own none of the rows there.
+    pub(super) fn forget_rows(&mut self, slots: &[i32]) -> Result<()> {
+        for &slot in slots {
+            let rows = usize::try_from(slot)
+                .ok()
+                .and_then(|slot| self.rows.get_mut(slot))
+                .with_context(|| format!("the drafter has no ring slot {slot}"))?;
+            *rows = RowSpan::default();
+        }
+        Ok(())
     }
 
     /// Uploads `positions` and the ring rows (`SKIP_ROW` for rows the kernel leaves out) of the
@@ -273,8 +321,8 @@ impl Glm5Draft {
     ) -> Result<()> {
         let Anchor {
             ring_slot,
-            token: anchor_token,
             pos: anchor_pos,
+            ..
         } = anchor;
         let k = self.setup.draft_steps;
         let k1 = k + 1;
@@ -296,25 +344,10 @@ impl Glm5Draft {
         for (b, entry) in table.iter_mut().enumerate().take(end).skip(first) {
             *entry = layout.block(ring_slot, b);
         }
-        let round = MtpRoundInput {
-            num_seqs: 1,
-            mtp_steps: k as i32,
-            last_accepted_tokens: vec![anchor_token],
-            base_kv_lens: vec![anchor_pos],
-            verify_slot_mapping: slots,
-            block_table: table[..end].to_vec(),
-            max_blocks_per_seq: end as i32,
-            max_kv_len: anchor_pos + k1 as i32,
-            state_slots: vec![ring_slot as i32],
-            out_state_slots: vec![0; k1],
-            mtp_seq_slots: vec![0],
-            materialize_logits: false,
-            rope_pos_deltas: vec![0],
-            draft_sampling: Vec::new(),
-            plain: false,
-            lora_adapter_ids: Vec::new(),
-            override_draft_tokens: Vec::new(),
-        };
+        // The attention starts at the first page the sequence owns.
+        self.rows[ring_slot].settle(base);
+        let hidden = self.rows[ring_slot].hidden_pages(layout, base);
+        let round = round_input(anchor, slots, &table[..end], hidden);
         let layout = self.engine.prepare_draft_round(
             sess,
             &self.graphs,
@@ -371,6 +404,16 @@ impl Glm5Draft {
             block_size: k,
             vtoks_len: verify_tokens.len(),
         })
+    }
+}
+
+/// Notes the rows a prefill chunk writes in the spans of its ring slots.
+fn note_chunk(rows: &mut [RowSpan], ring_slots: &[usize], positions: &[i32]) {
+    let mut start = 0;
+    for run in ring_slots.chunk_by(|a, b| a == b) {
+        let end = start + run.len();
+        rows[run[0]].commit(positions[start] as usize, positions[end - 1] as usize + 1);
+        start = end;
     }
 }
 
@@ -536,6 +579,8 @@ impl Glm5Runner {
             .map(|&pos| draft.row(ring_slot, pos))
             .collect::<Result<_>>()?;
         draft.upload_ctx(&input.positions, &rows, stream)?;
+        let first = input.positions[0] as usize;
+        draft.rows[ring_slot].commit(first, first + verify_k);
         draft.staged = Some(StagedVerify {
             tokens: input.token_ids.clone(),
             first_position: input.positions[0],
@@ -602,6 +647,7 @@ impl Glm5Runner {
         let draft = self.draft_mut()?;
         let rows = window_rows(draft, &ring_slots, state_slots, positions)?;
         draft.upload_ctx(positions, &rows, stream)?;
+        note_chunk(&mut draft.rows, &ring_slots, positions);
         self.commit_staged_context(sess, positions.len(), stream)
     }
 
@@ -747,3 +793,7 @@ pub(super) fn accepted_count(input_tokens: &[i32], output_tokens: &[i32]) -> usi
     }
     accepted
 }
+
+#[cfg(test)]
+#[path = "runner_draft_round_tests.rs"]
+mod round_tests;

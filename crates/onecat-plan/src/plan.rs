@@ -19,12 +19,13 @@ use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::plan_widths::{check_stage_widths, stage_dcp_size};
 use crate::pp_stages::{PpStagePlan, stage_cards};
 use crate::qwen4_rope::Qwen4Rope;
+use crate::requested_state_tier::{log_snapshot_slots, plan_requested_state_tier};
 use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::spec_drafter::DrafterPlan;
 use crate::stage_layout::StageLayout;
 use crate::state_pool_budget::{
-    PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
-    resolve_l2_state_pool_budget,
+    PrefixStateBudget, estimate_prefix_state_slot_bytes, explicit_state_host_bytes,
+    probe_safe_host_ram_bytes, resolve_l2_state_pool_budget,
 };
 use crate::vram_budget::{
     MIN_PLANNED_KV_BLOCKS, format_tight_capacity_warning, resolve_budget_and_concurrency,
@@ -636,32 +637,39 @@ impl SM70ExecutionPlan {
         // pool must not budget the same RAM.
         let safe_host_ram = probe_safe_host_ram_bytes(vram.estimated_weights_bytes, has_ple_mmap)
             .saturating_sub(embed_host_bytes);
-        let explicit_state_host_bytes = if host_kv.prefix_hicache_bytes_per_rank > 0 {
-            host_kv.private_state_bytes_per_rank()
-        } else if config.host_memory.hicache_cpu_gb > 0.0
-            && model_cfg.family.supports_l2_state_offload()
-            && !model_cfg.family.supports_l2_hicache()
-        {
-            ((f64::from(config.host_memory.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
-                / (config.tp_size().max(1) as f64)) as u64
+        let state_on_request = model_cfg.family.capabilities().l2_state_on_request;
+        let (l2_host_slots, l2_host_bytes_per_rank, l2_auto_enabled) = if state_on_request {
+            let (slots, bytes) = plan_requested_state_tier(
+                config,
+                model_cfg,
+                pp_stages.as_ref(),
+                spec_drafter.as_ref().map(|d| (d, mtp_steps)),
+                budget.prefix_gdn_slots_est,
+                has_ple_mmap,
+                embed_host_bytes,
+            )?;
+            (slots, bytes, false)
         } else {
-            0
+            resolve_l2_state_pool_budget(
+                state_kind,
+                model_cfg.family.supports_l2_state_offload(),
+                model_cfg.family.supports_l2_hicache() && !host_kv.active_sparse_enabled(),
+                config.enable_prefix_cache,
+                host_slot_bytes,
+                config.tp_size(),
+                explicit_state_host_bytes(config, model_cfg, &host_kv),
+                scheduler.auto_l2_state_pool,
+                safe_host_ram,
+            )
         };
-        let (l2_host_slots, l2_host_bytes_per_rank, l2_auto_enabled) = resolve_l2_state_pool_budget(
-            state_kind,
-            model_cfg.family.supports_l2_state_offload(),
-            model_cfg.family.supports_l2_hicache() && !host_kv.active_sparse_enabled(),
-            config.enable_prefix_cache,
-            host_slot_bytes,
-            config.tp_size(),
-            explicit_state_host_bytes,
-            scheduler.auto_l2_state_pool,
-            safe_host_ram,
-        );
         let prefix_state = PrefixStateBudget {
             kind: state_kind,
             gpu_bytes_per_slot: gpu_slot_bytes,
-            host_bytes_per_slot: host_slot_bytes,
+            host_bytes_per_slot: if state_on_request && l2_host_slots > 0 {
+                l2_host_bytes_per_rank / l2_host_slots as u64
+            } else {
+                host_slot_bytes
+            },
             l1_gpu_slots: if state_kind.has_prefix_state() && config.enable_prefix_cache {
                 budget.prefix_gdn_slots_est
             } else {
@@ -712,6 +720,9 @@ impl SM70ExecutionPlan {
             effective.kv_codec,
         ) {
             warn!("{msg}");
+        }
+        if state_on_request {
+            log_snapshot_slots(config, resolved_max_context, &prefix_state, &vram);
         }
         Ok(Self {
             model_family: model_cfg.family,
