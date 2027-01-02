@@ -22,6 +22,7 @@ mod hc;
 mod hc_exchange;
 mod hicache;
 mod kv_budget;
+mod kv_pool;
 mod layers;
 mod linear;
 mod moe;
@@ -502,7 +503,7 @@ impl Qwen4MoeRank {
             hc_lowrank,
             stream,
         )?;
-        let vision = VisionBridge::from_arena(sess, &arena, hidden_size, stream)?;
+        let mut vision = VisionBridge::from_arena(sess, &arena, hidden_size, stream)?;
         let mut dflash2 = df_meta_early
             .as_ref()
             .map(|meta| {
@@ -570,14 +571,11 @@ impl Qwen4MoeRank {
                 qsa_topk_num_pages as usize,
             ),
             min_prepack_workspace_bytes,
+            &mut vision,
             stream,
         )?;
-        let (kv_arena, tiered_kv, total_virtual_blocks, gdn_pool) = (
-            caches.kv_arena,
-            caches.tiered_kv,
-            caches.total_virtual_blocks,
-            caches.gdn_pool,
-        );
+        let (kv_arena, tiered_kv) = (caches.kv_arena, caches.tiered_kv);
+        let (total_virtual_blocks, gdn_pool) = (caches.total_virtual_blocks, caches.gdn_pool);
         let tiered_scratch = tiered_kv
             .is_some()
             .then(|| {
@@ -641,7 +639,7 @@ impl Qwen4MoeRank {
                 local_kv_heads,
                 head_dim,
                 block_size,
-                tiered_kv::mtp_kv_codec(plan.kv_codec, plan.dcp_size, tiered_kv.is_some()),
+                kv_pool::mtp_kv_codec(plan.kv_codec, plan.dcp_size, tiered_kv.is_some()),
                 total_virtual_blocks + 1,
                 caches.mtp_tier_config.zip(tiered_kv.as_ref()),
                 &qsa_index,

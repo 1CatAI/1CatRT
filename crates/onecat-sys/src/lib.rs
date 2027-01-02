@@ -351,6 +351,40 @@ impl Session {
             Err(e) => Err(e),
         }
     }
+
+    /// A second address range over whole pieces of paged buffers on this GPU, `(buffer, offset, len)`
+    /// one behind the other; `None` when one of them is not paged. The memory lives as long as either
+    /// range. The caller must keep what it writes through one apart from what kernels still read
+    /// through the other.
+    pub fn alias_pages(
+        &self,
+        parts: &[(&DeviceBuffer, usize, usize)],
+    ) -> Result<Option<DeviceBuffer>> {
+        for &(b, offset, len) in parts {
+            assert!(offset + len <= b.nbytes.next_multiple_of(2 << 20));
+        }
+        let ptrs: Vec<*mut c_void> = parts
+            .iter()
+            .map(|&(b, offset, _)| b.ptr.wrapping_byte_add(offset))
+            .collect();
+        let lens: Vec<usize> = parts.iter().map(|p| p.2).collect();
+        let mut ptr: *mut c_void = ptr::null_mut();
+        let count = parts.len() as i32;
+        match check(unsafe {
+            ffi::onecat_vram_alias_pages(self.raw(), ptrs.as_ptr(), lens.as_ptr(), count, &mut ptr)
+        }) {
+            Ok(()) => Ok(Some(DeviceBuffer {
+                sess_raw: self.raw(),
+                ptr,
+                nbytes: lens.iter().sum(),
+            })),
+            Err(OnecatError::Abi {
+                status: OnecatStatus::ONECAT_ERR_UNSUPPORTED,
+                ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 impl Drop for Session {

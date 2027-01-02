@@ -31,6 +31,10 @@ impl ModelRunner for Qwen4MoeRank {
         self.shared.gdn_pool.reclaim_abandoned_verify_round_shared();
         self.zero_recurrent_slots(&input.reset_state_slots, stream)?;
         self.flush_pending_gdn_replays(sess, &input.state_slots, stream)?;
+        let lends = self
+            .vision
+            .takes_lent(input.is_pure_decode, &input.vision_inputs);
+        self.lend_scratch(lends, stream)?;
         self.vision
             .stage_prefill(sess, input.is_pure_decode, &input.vision_inputs, stream)?;
 
@@ -161,6 +165,7 @@ impl ModelRunner for Qwen4MoeRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.lend_scratch(false, stream)?;
         self.vision.clear_pending();
         self.two_part.clear();
         self.step_io.has_active_mrope = false;
@@ -545,6 +550,7 @@ impl ModelRunner for Qwen4MoeRank {
         bucket_size: Option<usize>,
         stream: OnecatStream,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
+        self.lend_scratch(false, stream)?;
         self.execute_mtp_round_impl(sess, comm, graph_cache, round, bucket_size, stream)
     }
 
@@ -720,7 +726,10 @@ impl ModelRunner for Qwen4MoeRank {
         vision_inputs: &[crate::VisionStepInput],
         stream: OnecatStream,
     ) -> Result<usize> {
-        self.vision.warm_cache(sess, vision_inputs, stream)
+        self.lend_scratch(self.vision.takes_lent(false, vision_inputs), stream)?;
+        let warmed = self.vision.warm_cache(sess, vision_inputs, stream);
+        self.lend_scratch(false, stream)?;
+        warmed
     }
 
     fn warmup_comm(

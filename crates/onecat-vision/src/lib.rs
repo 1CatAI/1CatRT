@@ -32,6 +32,7 @@ mod tower_types;
 mod whisper_decoder;
 mod whisper_decoder_load;
 mod workspace;
+mod workspace_region;
 
 #[cfg(test)]
 mod sdpa_select_tests;
@@ -83,6 +84,7 @@ pub use tower::{
 };
 pub use tower_fetch::is_tower_block_tensor;
 pub use workspace::{EncodeTarget, VisionBufferViews, VisionWorkspace};
+pub use workspace_region::region_len;
 pub mod h3_image;
 pub mod h3_video;
 

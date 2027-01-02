@@ -259,6 +259,21 @@ impl TieredKvLaneScratch {
         Ok(())
     }
 
+    /// Lets `stream` wait for the copies to host memory launched so far, outside of a recording.
+    /// Not `join_write_behind`: when the last flush went into a graph, `ev_flush_done` belongs to
+    /// that graph, and CUDA refuses to wait for it anywhere else. A fresh record takes it back.
+    pub fn wait_for_write_behind(
+        &self,
+        shared: &TieredKvShared,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if shared.supports_async_write_behind() {
+            ops_mem::event_record(&self.ev_flush_done, self.write_behind_stream.raw())?;
+            ops_mem::stream_wait_event(stream, &self.ev_flush_done)?;
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn sync_write_behind(&self) -> Result<()> {
         self.write_behind_stream.sync()?;
@@ -322,5 +337,55 @@ impl TieredKvLaneScratch {
 impl Drop for TieredKvLaneScratch {
     fn drop(&mut self) {
         let _ = self.write_behind_stream.sync();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use onecat_ops::{GraphCache, stream_sync};
+    use onecat_plan::KvCodecKind;
+
+    use super::*;
+    use crate::blocks::TieredKvConfig;
+
+    /// The first graph after the pool spilled leaves `ev_flush_done` in that graph, and the next step
+    /// may bring a picture.
+    #[test]
+    #[ignore = "needs a card"]
+    fn a_step_can_wait_for_the_copies_after_a_flush_went_into_a_graph() -> Result<()> {
+        const SLOTS: usize = 600;
+        let sess = Session::new(0)?;
+        let stream = sess.compute_stream();
+        let codec = KvCodecKind::Fp16;
+        let arena =
+            PagedKvArena::alloc_dcp(&sess, 1, SLOTS + 1, 16, 1, 64, codec, 1, 0, None, stream)?;
+        let config = TieredKvConfig {
+            total_virtual_blocks: 2 * SLOTS,
+            l1_hot_virtual_blocks: SLOTS,
+            max_step_tokens: 16,
+            max_miss_capacity: 256,
+            lent: None,
+        };
+        let shared = TieredKvShared::alloc(&sess, &arena, config, 0, stream)?;
+        assert!(shared.supports_async_write_behind());
+        let lane = TieredKvLaneScratch::alloc(&sess, 0, 1, 16, 1, SLOTS, stream)?;
+        stream_sync(stream)?;
+
+        let graphs = GraphCache::new(&sess)?;
+        graphs.begin_capture(stream)?;
+        let wb = lane.write_behind_stream.raw();
+        ops_mem::event_record(&lane.ev_kv_written[0], stream)?;
+        ops_mem::stream_wait_event(wb, &lane.ev_kv_written[0])?;
+        ops_mem::event_record(&lane.ev_flush_done, wb)?;
+        lane.join_write_behind(&shared, stream)?;
+        graphs.end_capture(1, stream)?;
+        graphs.launch(1, stream)?;
+
+        assert!(lane.join_write_behind(&shared, stream).is_err());
+        lane.wait_for_write_behind(&shared, stream)?;
+        // From now on both work, until the next recording.
+        lane.join_write_behind(&shared, stream)?;
+        stream_sync(stream)?;
+        Ok(())
     }
 }

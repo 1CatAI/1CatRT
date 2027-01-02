@@ -13,8 +13,12 @@ use onecat_ops::{
 };
 use onecat_plan::KvCodecKind;
 
+use super::lent_slots::LentSlots;
+
 #[path = "kv_arena_pack.rs"]
 mod pack;
+#[path = "kv_arena_planes.rs"]
+mod planes;
 pub use pack::KvPageFirstPacker;
 
 /// Delegates the 6 `ModelRunner` L2 HiCache KV methods (including batched `page_first` DMA)
@@ -179,28 +183,6 @@ pub struct KvLayerStorage {
 }
 
 impl KvLayerStorage {
-    /// Allocates zero-initialized asymmetric K/V planes (e.g. `K8V4`) for one layer.
-    pub fn alloc_planes(
-        sess: &Session,
-        [k_data, v_data, k_scale, v_scale]: [usize; 4],
-        stream: OnecatStream,
-    ) -> Result<Self> {
-        let k_cache = sess.alloc_zeroed(k_data, stream)?;
-        let v_cache = sess.alloc_zeroed(v_data, stream)?;
-        let k_scales = (k_scale > 0)
-            .then(|| sess.alloc_zeroed(k_scale, stream))
-            .transpose()?;
-        let v_scales = (v_scale > 0)
-            .then(|| sess.alloc_zeroed(v_scale, stream))
-            .transpose()?;
-        Ok(Self {
-            k_cache,
-            v_cache,
-            k_scales,
-            v_scales,
-        })
-    }
-
     /// Allocates zero-initialized symmetric K/V data and optional scale buffers for one layer.
     pub fn alloc(
         sess: &Session,
@@ -435,13 +417,15 @@ impl PagedKvArena {
             kv_codec_kind,
             1,
             0,
+            None,
             stream,
         )
     }
 
     /// Allocates `num_layers` zeroed paged KV caches representing `total_blocks` virtual blocks,
     /// physically storing only the `1/dcp_size` subset owned by `dcp_rank` (`vb % dcp_size == dcp_rank`)
-    /// plus one dedicated physical dummy block for CUDA-Graph padding.
+    /// plus one dedicated physical dummy block for CUDA-Graph padding. The memory of `lent` slots lies
+    /// in pieces of its own.
     #[allow(clippy::too_many_arguments)]
     pub fn alloc_dcp(
         sess: &Session,
@@ -453,6 +437,7 @@ impl PagedKvArena {
         kv_codec_kind: KvCodecKind,
         dcp_size: usize,
         dcp_rank: usize,
+        lent: Option<LentSlots>,
         stream: OnecatStream,
     ) -> Result<Self> {
         if dcp_size == 0 || !dcp_size.is_power_of_two() || dcp_rank >= dcp_size {
@@ -493,9 +478,18 @@ impl PagedKvArena {
             phys_total_blocks * scale_bytes_per_block,
             phys_total_blocks * v_scale_bytes_per_block,
         ];
+        // Slots are lent as pieces of one size: not where K and V take different room.
+        let cuts = lent
+            .filter(|_| data_bytes_per_block == v_data_bytes_per_block)
+            .map_or(Vec::new(), |l| l.cuts(data_bytes_per_block).to_vec());
         let mut layers = Vec::with_capacity(num_layers);
         for _ in 0..num_layers {
-            layers.push(KvLayerStorage::alloc_planes(sess, layer_planes, stream)?);
+            layers.push(KvLayerStorage::alloc_planes_cut(
+                sess,
+                layer_planes,
+                &cuts,
+                stream,
+            )?);
         }
 
         Ok(Self {
