@@ -9031,6 +9031,22 @@ crate::onecat_ffi_dispatch! {
         noise_token_id: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_tree8_greedy_pack_meta(
+        verify_tokens: *const i32,
+        input_tokens: *const i32,
+        positions: *const i32,
+        state_slots: *const i32,
+        out_ctx_slots: *mut i32,
+        out_ctx_positions: *mut i32,
+        out_draft_meta: *mut i32,
+        actual_b: i32,
+        run_b: i32,
+        draft_block_size: i32,
+        max_draft_batch: i32,
+        dummy_state_slot: i32,
+        noise_token_id: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_apply_penalties_and_mask_fp16(
         desc: *const OnecatPenaltyMaskDesc,
         stream: OnecatStream,

@@ -228,7 +228,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     let b_seqs = step.input.num_seqs.max(0) as usize;
     let zero_sync_greedy_last = runner.is_last_stage()
         && is_verify
-        && verify_k != DSPARK_TREE8_K
+        && (verify_k != DSPARK_TREE8_K || b_seqs <= DSPARK_TREE8_MAX_BATCH)
         && step.is_pure_greedy()
         && has_draft(runner)
         && b_seqs > 0

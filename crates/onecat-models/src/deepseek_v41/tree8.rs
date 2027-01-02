@@ -364,6 +364,82 @@ impl DeepseekV41Rank {
         }
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn capture_tree8_greedy_tail_graphs(
+        &mut self,
+        sess: &Session,
+        tp_comm: Option<&onecat_ops::Comm>,
+        tp_barrier: Option<&std::sync::Barrier>,
+        captured: &[usize],
+        max_slots: usize,
+        max_tokens: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        use super::dspark_ctx::dspark_greedy_tail_graph_key;
+        use super::types::{DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_NOISE_TOKEN_ID};
+        use onecat_ops::mem as ops_mem;
+        use onecat_ops::spec as ops_spec;
+
+        let vk = DSPARK_TREE8_K;
+        for b in 1..=DSPARK_TREE8_MAX_BATCH {
+            let count = b * vk;
+            if !captured.contains(&b) || b > max_slots || count > max_tokens {
+                continue;
+            }
+            let tail_key = dspark_greedy_tail_graph_key(b, vk);
+            let run_tail = |rank_self: &Self| -> Result<()> {
+                let dspark = rank_self.dspark_ref()?;
+                ops_spec::spec_tree8_greedy_pack_meta(
+                    &ops_spec::SpecTree8GreedyPackMetaArgs {
+                        verify_tokens: DevicePtr::from_buf(&rank_self.lm_head.d_verify_tokens),
+                        input_tokens: DevicePtr::from_buf(&rank_self.step_io.d_token_ids),
+                        positions: DevicePtr::from_buf(&rank_self.step_io.d_positions),
+                        state_slots: DevicePtr::from_buf(&rank_self.step_io.d_state_slots),
+                        out_ctx_slots: DeviceMutPtr::from_buf(&dspark.d_ctx_slots),
+                        out_ctx_positions: DeviceMutPtr::from_buf(&dspark.d_ctx_positions),
+                        out_draft_meta: DeviceMutPtr::from_buf(&dspark.d_draft_meta),
+                        actual_b: b as i32,
+                        run_b: b as i32,
+                        draft_block_size: DSPARK_BLOCK_SIZE as i32,
+                        max_draft_batch: DSPARK_MAX_DRAFT_BATCH as i32,
+                        dummy_state_slot: rank_self.dummy_state_slot,
+                        noise_token_id: DSPARK_NOISE_TOKEN_ID,
+                    },
+                    stream,
+                )?;
+                rank_self.run_dspark_ctx_commit_raw(sess, tp_comm, count as i32, stream)?;
+                rank_self.run_dspark_draft_forward_raw(sess, tp_comm, b, DSPARK_BLOCK_SIZE, stream)
+            };
+            run_tail(self)?;
+            ops_mem::stream_sync(stream)?;
+            if let Some(bar) = tp_barrier {
+                bar.wait();
+            }
+            let cap_res = (|| -> Result<()> {
+                self.dspark_ref()?.draft_runner.begin_capture(stream)?;
+                run_tail(self)?;
+                self.dspark_ref()?
+                    .draft_runner
+                    .end_capture_bucket(tail_key, stream)?;
+                Ok(())
+            })();
+            if let Some(bar) = tp_barrier {
+                bar.wait();
+            }
+            if let Err(e) = cap_res {
+                tracing::warn!(
+                    rank = self.rank,
+                    bucket = b,
+                    verify_k = vk,
+                    error = %e,
+                    "DSpark5 Tree-8 fused greedy tail CUDA Graph capture failed; using split graphs"
+                );
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

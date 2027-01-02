@@ -525,6 +525,61 @@ impl DeepseekV41Rank {
         if actual_b == 0 || self.dspark.is_none() {
             return Ok(None);
         }
+        if verify_k == super::DSPARK_TREE8_K && actual_b <= super::DSPARK_TREE8_MAX_BATCH {
+            let vk = super::DSPARK_TREE8_K;
+            if vtoks_external.is_none() {
+                let tail_key = dspark_greedy_tail_graph_key(actual_b, vk);
+                if self.dspark_ref()?.draft_runner.has_bucket(tail_key) {
+                    return self.launch_draft_and_enqueue_d2h(
+                        sess,
+                        tp_comm,
+                        actual_b,
+                        actual_b,
+                        Some(tail_key),
+                        DSPARK_BLOCK_SIZE,
+                        None,
+                        actual_b * vk,
+                        stream,
+                    );
+                }
+            }
+            let (run_b, launch_key, eff_steps) =
+                self.resolve_draft_launch(actual_b, DSPARK_BLOCK_SIZE)?;
+            {
+                let vtok_buf = vtoks_external.unwrap_or(&self.lm_head.d_verify_tokens);
+                let dspark = self.dspark_ref()?;
+                ops_spec::spec_tree8_greedy_pack_meta(
+                    &ops_spec::SpecTree8GreedyPackMetaArgs {
+                        verify_tokens: DevicePtr::from_buf(vtok_buf),
+                        input_tokens: DevicePtr::from_buf(&self.step_io.d_token_ids),
+                        positions: DevicePtr::from_buf(&self.step_io.d_positions),
+                        state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots),
+                        out_ctx_slots: DeviceMutPtr::from_buf(&dspark.d_ctx_slots),
+                        out_ctx_positions: DeviceMutPtr::from_buf(&dspark.d_ctx_positions),
+                        out_draft_meta: DeviceMutPtr::from_buf(&dspark.d_draft_meta),
+                        actual_b: actual_b as i32,
+                        run_b: run_b as i32,
+                        draft_block_size: DSPARK_BLOCK_SIZE as i32,
+                        max_draft_batch: DSPARK_MAX_DRAFT_BATCH as i32,
+                        dummy_state_slot: self.dummy_state_slot,
+                        noise_token_id: DSPARK_NOISE_TOKEN_ID,
+                    },
+                    stream,
+                )?;
+            }
+            self.run_dspark_ctx_commit_raw(sess, tp_comm, (actual_b * vk) as i32, stream)?;
+            return self.launch_draft_and_enqueue_d2h(
+                sess,
+                tp_comm,
+                actual_b,
+                run_b,
+                launch_key,
+                eff_steps,
+                vtoks_external,
+                actual_b * vk,
+                stream,
+            );
+        }
         let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
         let req_steps = draft_steps.clamp(1, DSPARK_BLOCK_SIZE);
         if vtoks_external.is_none()

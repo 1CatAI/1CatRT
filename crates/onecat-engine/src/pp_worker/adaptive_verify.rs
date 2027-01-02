@@ -430,3 +430,81 @@ impl SpecSlotState {
         self.free_staging_blocks(cap) >= needed
     }
 }
+
+pub(super) struct VerifySeqSpec<'a> {
+    pub(super) orig_i: usize,
+    pub(super) slot: i32,
+    pub(super) pos: i32,
+    pub(super) tok: i32,
+    pub(super) seed: u64,
+    pub(super) known_blocks: &'a [i32],
+}
+
+/// Resolves `(use_tree8, vk, draft_k)` for a PP verify micro-batch.
+pub(super) fn resolve_verify_tree8_shape(
+    spec: Option<&super::verify_policy::SpecRuntime>,
+    spec_slots: &[SpecSlotState],
+    spec_verify_k: usize,
+    verify_k: usize,
+    base: &super::wire::PpStepWire,
+    specs: &[VerifySeqSpec<'_>],
+) -> (bool, usize, usize) {
+    let vb = specs.len();
+    let (tree_k, tree_max_batch) = spec.map_or((None, 0), |s| {
+        (
+            s.profile().tree_verify_k(),
+            s.profile().tree_verify_max_batch(),
+        )
+    });
+    let allow_tree8 = !base.has_token_masks() && !base.requests_logprobs();
+    let all_have_branch_b = specs.iter().all(|sp| {
+        spec_slots[sp.slot as usize]
+            .pending_tree8_branch_b
+            .is_some()
+    });
+    let use_tree8 = allow_tree8
+        && all_have_branch_b
+        && tree_k == Some(verify_k)
+        && vb >= 1
+        && vb <= tree_max_batch;
+    if use_tree8 {
+        (true, verify_k, spec_verify_k.saturating_sub(1))
+    } else {
+        let vk = verify_k.clamp(1, spec_verify_k);
+        (false, vk, vk - 1)
+    }
+}
+
+/// Packs one sequence's verify tokens/positions (including Tree-8 Branch B) and returns seq_len.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pack_verify_seq_tokens(
+    use_tree8: bool,
+    st: &mut SpecSlotState,
+    tok: i32,
+    drafts: &[i32],
+    draft_k: usize,
+    pos: i32,
+    vk: usize,
+    spec_verify_k: usize,
+    token_ids: &mut Vec<i32>,
+    positions: &mut Vec<i32>,
+) -> i32 {
+    token_ids.push(tok);
+    positions.push(pos);
+    for (j, &draft) in drafts.iter().enumerate().take(draft_k) {
+        token_ids.push(draft);
+        positions.push(pos + (j as i32) + 1);
+    }
+    let branch_b = st.pending_tree8_branch_b.take();
+    if use_tree8 && let Some([d0_b, d1_b]) = branch_b {
+        token_ids.push(d0_b);
+        positions.push(pos + 1);
+        token_ids.push(d1_b);
+        positions.push(pos + 2);
+        st.in_flight_tree8_d0 = Some((drafts[0], d0_b));
+        pos + (spec_verify_k as i32)
+    } else {
+        st.in_flight_tree8_d0 = None;
+        pos + (vk as i32)
+    }
+}

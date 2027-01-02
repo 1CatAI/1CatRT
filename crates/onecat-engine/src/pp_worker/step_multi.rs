@@ -490,7 +490,8 @@ impl PpCoordinator {
                         .iter()
                         .map(|&(orig_i, _, _, _)| slot_ids[orig_i])
                         .collect();
-                    let finished = finished_rounds(&mb_ids, &accepted_counts, mb_vk.min(verify_k_cap));
+                    let finished =
+                        finished_rounds(&mb_ids, &accepted_counts, mb_vk.min(verify_k_cap));
                     self.observe_verify_micro_batch(b, mb_vk.min(verify_k_cap), &finished);
                     let next_verify_k = self.select_verify_k(b, &slot_ids);
                     let mut tok_off = 0usize;
