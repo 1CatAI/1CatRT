@@ -537,7 +537,7 @@ impl ChatTemplateRenderer {
                 map.insert(k.clone(), v.clone());
             }
             // Keep the rendered prefix stable when clients rebuild tool schemas from unordered maps.
-            if extra.get("sort_tool_schema_keys") == Some(&Value::Bool(true))
+            if map.remove("sort_tool_schema_keys") == Some(Value::Bool(true))
                 && let Some(tools) = map.get_mut("tools")
             {
                 tools.sort_all_objects();
