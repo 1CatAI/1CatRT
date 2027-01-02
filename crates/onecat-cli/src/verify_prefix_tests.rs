@@ -140,6 +140,24 @@ fn status_drain_catches_in_flight_or_kv_leak() {
 }
 
 #[test]
+fn status_drain_rejects_unverifiable_kv_capacity() {
+    for kv in [
+        json!({"blocks_total":100}),
+        json!({"blocks_free":100}),
+        json!({"blocks_free":null,"blocks_total":100}),
+        json!({"blocks_free":0,"blocks_total":"0"}),
+        json!({"blocks_free":0,"blocks_total":0}),
+        json!({"blocks_free":101,"blocks_total":100}),
+    ] {
+        let mut fails = Vec::new();
+        let status = json!({"requests":{"running":0,"waiting":0},"kv":kv});
+        check_status_drain("idle", &status, &mut fails);
+        assert_eq!(fails.len(), 1, "{status}");
+        assert!(fails[0].contains("idle: "), "{fails:?}");
+    }
+}
+
+#[test]
 fn unpaired_real_lp_deltas_summarize_to_null_instead_of_zero() {
     assert_eq!(summarize_real_lp_deltas(&[]), None);
     assert_eq!(summarize_real_lp_deltas(&[None; 6]), None);
