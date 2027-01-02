@@ -14,7 +14,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::tokenizer_parts::{
-    cuts_out_no_blank, is_identity_normalizer, line_breaks_end_matches, normalizes_parts_alike,
+    blanks_start_matches, cuts_out_no_blank, is_identity_normalizer, line_breaks_end_matches,
+    normalizes_parts_alike,
 };
 
 const DEFAULT_TEKKEN_SPECIAL_TOKENS: usize = 1000;
@@ -555,8 +556,17 @@ impl OnecatTokenizer {
     /// Whether a text gives the same ids when it is cut between a line break and the next line that
     /// has something on it, and the parts are encoded one by one.
     pub fn splits_at_lines(&self) -> bool {
+        self.splits_by(line_breaks_end_matches)
+    }
+
+    /// The same for a cut before a single blank between a letter or digit and a letter.
+    pub fn splits_at_words(&self) -> bool {
+        self.splits_by(blanks_start_matches)
+    }
+
+    fn splits_by(&self, ends_matches: fn(&str) -> bool) -> bool {
         let pattern = match self {
-            Self::Tekken(t) => return line_breaks_end_matches(t.pattern.as_str()),
+            Self::Tekken(t) => return ends_matches(t.pattern.as_str()),
             Self::HuggingFace(t) => serde_json::to_value(t.get_pre_tokenizer()).ok(),
         };
         // `[Split by pattern, ByteLevel]`, as the chat models have it, or with more splits in front, which cut
@@ -577,7 +587,7 @@ impl OnecatTokenizer {
                 && split["pattern"]["Regex"].as_str().is_some_and(fits)
         };
         first.iter().all(|s| by(s, cuts_out_no_blank))
-            && by(last, line_breaks_end_matches)
+            && by(last, ends_matches)
             && bytes["type"] == "ByteLevel"
             && bytes["use_regex"] == false
             && bytes["add_prefix_space"] == false

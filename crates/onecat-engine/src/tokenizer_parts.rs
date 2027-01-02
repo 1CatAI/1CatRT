@@ -27,6 +27,16 @@ pub(crate) fn line_breaks_end_matches(pattern: &str) -> bool {
     takes_no_blank(&rest)
 }
 
+/// Whether a single blank between a letter or digit and a letter starts a match in `pattern`, one that
+/// [`line_breaks_end_matches`] knows: no match goes on from a word or a number into a blank, for the
+/// only blanks in it stand at the start of an alternative.
+pub(crate) fn blanks_start_matches(pattern: &str) -> bool {
+    line_breaks_end_matches(pattern)
+        && blanks_as_escapes(pattern)
+            .split('|')
+            .all(|one| !one.trim_start_matches(' ').contains(' '))
+}
+
 /// Some files have a line break itself in a pattern, others the escape for it.
 fn blanks_as_escapes(pattern: &str) -> String {
     pattern
