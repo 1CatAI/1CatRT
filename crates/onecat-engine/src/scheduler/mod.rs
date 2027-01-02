@@ -26,6 +26,7 @@ mod ngram_lookup;
 mod pd_handoff;
 mod policy;
 mod preempt;
+mod prefill_slo;
 pub(crate) mod prefix;
 mod prefix_boundaries;
 mod prompt_keys;
@@ -1323,6 +1324,14 @@ impl ContinuousScheduler {
             } else if mixed && !self.decoders_fit() {
                 self.policy.clear_prefill_turn();
             }
+            let prefill_max_kv = self
+                .running
+                .iter()
+                .filter(|s| s.is_prefilling())
+                .map(|s| s.kv_len.max(s.prompt_processed))
+                .max()
+                .unwrap_or(0);
+            self.policy.prefill_slo.note_dispatch_kv(prefill_max_kv);
             let budget =
                 self.policy
                     .prefill_budget_for_running(self.prefill_chunk, mixed, &self.running);
