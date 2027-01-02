@@ -9,7 +9,7 @@
 // The coordinator reads replies of the last stage only. A stage in the middle that ends leaves the
 // stages around it waiting for each other, so a thread per middle stage waits for its end.
 
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -18,6 +18,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use parking_lot::Mutex;
 
 use super::coordinator::PpCoordinator;
+use super::peer_stream::PeerStream;
 use super::wire::{StageStepReply, TAG_TOKENS, read_frame};
 
 #[derive(Clone, Default)]
@@ -52,7 +53,7 @@ impl ClusterFailure {
     /// Waits on a thread per stage between the first and the last one for its end or its error.
     /// `peers` are the connections to the stages from 1 on. Whoever waits for a reply of the last
     /// stage then wakes up with a closed connection. The threads end with the connections.
-    pub(super) fn watch_middle_stages(&self, peers: &[TcpStream]) -> Result<()> {
+    pub(super) fn watch_middle_stages(&self, peers: &[PeerStream]) -> Result<()> {
         let Some((last, middle)) = peers.split_last() else {
             return Ok(());
         };
@@ -83,7 +84,7 @@ impl ClusterFailure {
 }
 
 /// Blocks until a stage without replies reports an error or closes its connection.
-fn end_of_stage(peer: &mut TcpStream) -> anyhow::Error {
+fn end_of_stage(peer: &mut PeerStream) -> anyhow::Error {
     match read_frame(peer).and_then(|(_, payload)| StageStepReply::decode_tagged(&payload)) {
         Ok(_) => anyhow!("a reply from a stage that has none to give"),
         Err(error) => error,

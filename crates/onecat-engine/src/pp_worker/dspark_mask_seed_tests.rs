@@ -155,7 +155,7 @@ impl TestCluster {
         });
         let coord = PpCoordinator {
             stage0_pool: LocalPpStagePool::simulated(),
-            peer_streams: vec![sock],
+            peer_streams: vec![crate::pp_worker::peer_stream::PeerStream::from(sock)],
             pp_size: 4,
             dcp_size: 1,
             vocab_size: 1 << 16,

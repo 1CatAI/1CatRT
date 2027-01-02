@@ -2,8 +2,10 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — How the coordinator waits for the other stages of a PP cluster to load.
 
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::ops::Range;
+
+use super::peer_stream::PeerStream;
 use std::sync::mpsc;
 use std::thread;
 
@@ -18,7 +20,7 @@ use super::wire::{StageReadyReport, TAG_STAGE_READY, read_frame};
 /// (`check_layer_cover`).
 pub(super) fn collect_cluster_reports(
     own: StageReadyReport,
-    peers: &mut [TcpStream],
+    peers: &mut [PeerStream],
     planned: Option<&PpStagePlan>,
     num_layers: usize,
 ) -> Result<Vec<StageReadyReport>> {
@@ -34,7 +36,7 @@ pub(super) fn collect_cluster_reports(
     Ok(reports)
 }
 
-fn close_connections(connections: &[TcpStream]) {
+fn close_connections(connections: &[PeerStream]) {
     for connection in connections {
         // A connection its stage has already closed is as closed as one closed here.
         let _ = connection.shutdown(Shutdown::Both);
@@ -115,7 +117,7 @@ pub(super) fn check_peer_hello(
 /// The ready reports of the stages from 1 on, in stage order. Loading takes as long as the disk of
 /// a stage needs, so there is no time limit; a stage that ends closes its connection. The first
 /// stage that does ends the wait for all others.
-fn collect_ready_reports(peers: &mut [TcpStream]) -> Result<Vec<StageReadyReport>> {
+pub(super) fn collect_ready_reports(peers: &mut [PeerStream]) -> Result<Vec<StageReadyReport>> {
     let mut connections = Vec::with_capacity(peers.len());
     for peer in peers.iter() {
         peer.set_read_timeout(None)?;
@@ -156,7 +158,7 @@ fn collect_ready_reports(peers: &mut [TcpStream]) -> Result<Vec<StageReadyReport
         .context("a PP stage gave no ready report")
 }
 
-fn read_ready_report(peer: &mut TcpStream, stage: usize) -> Result<StageReadyReport> {
+fn read_ready_report(peer: &mut PeerStream, stage: usize) -> Result<StageReadyReport> {
     let (tag, payload) = read_frame(peer)
         .with_context(|| format!("failed reading TAG_STAGE_READY from PP stage {stage}"))?;
     if tag != TAG_STAGE_READY {
@@ -215,7 +217,7 @@ pub(super) fn scheduler_limits(reports: &[StageReadyReport]) -> Option<Scheduler
 #[cfg(test)]
 mod tests {
     use std::io::Read;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::time::Duration;
 
     use onecat_plan::{PdRole, PpStage};
@@ -227,10 +229,10 @@ mod tests {
     use super::super::wire::write_frame;
     use super::*;
 
-    fn socket_pair() -> (TcpStream, TcpStream) {
+    fn socket_pair() -> (PeerStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let coordinator = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        (coordinator, listener.accept().unwrap().0)
+        (PeerStream::from(coordinator), listener.accept().unwrap().0)
     }
 
     fn report(usable_kv_blocks: usize) -> Vec<u8> {

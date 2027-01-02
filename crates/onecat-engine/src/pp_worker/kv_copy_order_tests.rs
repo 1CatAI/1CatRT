@@ -187,7 +187,7 @@ impl Cluster {
         });
         let coord = PpCoordinator {
             stage0_pool: LocalPpStagePool::simulated(),
-            peer_streams: vec![sock],
+            peer_streams: vec![crate::pp_worker::peer_stream::PeerStream::from(sock)],
             pp_size: 3,
             interactive_pp: true,
             prices: Default::default(),

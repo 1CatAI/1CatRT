@@ -115,7 +115,7 @@ impl Cluster {
         let (sock, stage) = sim_stage::start(profile.clone()).unwrap();
         let coord = PpCoordinator {
             stage0_pool: LocalPpStagePool::simulated(),
-            peer_streams: vec![sock],
+            peer_streams: vec![crate::pp_worker::peer_stream::PeerStream::from(sock)],
             pp_size,
             dcp_size: 1,
             vocab_size: VOCAB as usize,

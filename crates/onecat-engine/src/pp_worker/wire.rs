@@ -49,7 +49,7 @@ pub(super) const MAX_PP_FRAME_BYTES: usize = 256 * 1024 * 1024;
 // Compact Binary TCP Framing Helpers (Zero Serde Overhead, TCP_NODELAY)
 // ============================================================================
 
-pub(super) fn write_frame(stream: &mut TcpStream, tag: u8, payload: &[u8]) -> Result<()> {
+pub(super) fn write_frame(stream: &mut impl Write, tag: u8, payload: &[u8]) -> Result<()> {
     let total = 5 + payload.len();
     if total <= 4096 {
         let mut stack_buf = [0u8; 4096];
@@ -69,7 +69,7 @@ pub(super) fn write_frame(stream: &mut TcpStream, tag: u8, payload: &[u8]) -> Re
     Ok(())
 }
 
-pub(super) fn read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
+pub(super) fn read_frame(stream: &mut impl Read) -> Result<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 5];
     stream.read_exact(&mut hdr)?;
     let tag = hdr[0];
