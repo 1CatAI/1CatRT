@@ -360,6 +360,7 @@ pub(super) struct StepBudgetController {
     budget_cfg: PhaseBudgetConfig,
     seconds_per_token: Option<f64>,
     cost_from_full_step: bool,
+    pub(super) prefill_slo: super::prefill_slo::PrefillSloEstimator,
     decode_due: bool,
     ordinary_due: bool,
     pp_stages: usize,
@@ -389,6 +390,7 @@ impl Default for StepBudgetController {
             budget_cfg: PhaseBudgetConfig::for_pp_stages(1),
             seconds_per_token: None,
             cost_from_full_step: false,
+            prefill_slo: super::prefill_slo::PrefillSloEstimator::default(),
             decode_due: false,
             ordinary_due: false,
             pp_stages: 0,
@@ -476,8 +478,11 @@ impl StepBudgetController {
     }
 
     fn yield_rounds(&self, active_decoders: usize) -> usize {
-        self.decode_yield_rounds
-            .unwrap_or_else(|| adaptive_decode_yield_rounds(active_decoders))
+        self.decode_yield_rounds.unwrap_or_else(|| {
+            let extra = usize::from(self.pp_stages > 1 && self.interactive_pp)
+                * self.prefill_slo.extra_yield_rounds();
+            adaptive_decode_yield_rounds(active_decoders).saturating_add(extra)
+        })
     }
 
     #[inline]
@@ -766,28 +771,23 @@ impl StepBudgetController {
         configured.min(tiled)
     }
 
-    /// Context-aware mixed prefill step budget: caps `PP>1` mixed chunks at `2048` once any
-    /// prefilling sequence reaches `>= 128K` KV tokens to prevent multi-second decode freezes.
+    /// Context-aware mixed prefill step budget (implemented in `prefill_slo.rs`).
     pub(super) fn prefill_budget_for_running(
         &self,
         configured: usize,
         mixed: bool,
         running: &[ActiveSequence],
     ) -> usize {
-        const PP_MIXED_LONG_CTX_THRESHOLD: usize = 131_072;
-        const PP_MIXED_LONG_CTX_CHUNK_CAP: usize = 2_048;
-        if self.pp_stages > 1 && mixed {
-            let max_prefill_kv = running
-                .iter()
-                .filter(|s| s.is_prefilling())
-                .map(|s| s.kv_len.max(s.prompt_processed))
-                .max()
-                .unwrap_or(0);
-            if max_prefill_kv >= PP_MIXED_LONG_CTX_THRESHOLD {
-                return self.prefill_budget(configured.min(PP_MIXED_LONG_CTX_CHUNK_CAP), mixed);
-            }
-        }
-        self.prefill_budget(configured, mixed)
+        self.prefill_slo.resolve_running_budget(
+            configured,
+            mixed,
+            self.pp_stages,
+            self.interactive_pp && self.budget_cfg.immediate_tokens != 0,
+            self.budget_cfg.max_burst_time.as_secs_f64(),
+            self.seconds_per_token,
+            running,
+            |cap| self.prefill_budget(cap, mixed),
+        )
     }
 }
 
@@ -924,6 +924,12 @@ impl ContinuousScheduler {
                 self.policy.seconds_per_token = Some(previous * 0.75 + cost * 0.25);
             }
         }
+        self.policy.prefill_slo.observe(
+            cost,
+            self.policy.itl_window.percentiles().1,
+            self.policy.budget_cfg.max_burst_time.as_secs_f64() * 1000.0,
+            self.policy.pp_stages > 1 && self.policy.interactive_pp,
+        );
     }
 
     pub(super) fn supports_spec_request(&self, req: &GenerateRequest) -> bool {
