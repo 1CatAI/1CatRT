@@ -1,0 +1,31 @@
+services:
+  onecat:
+    image: "${ONECAT_IMAGE:-ghcr.io/1catai/1catrt:latest}"
+    command:
+      - serve
+      - --model
+      - "/models/${MODEL_PATH:?Set MODEL_PATH relative to MODEL_DIR}"
+      - --port
+      - "18000"
+      - --tp
+      - "1"
+    ports:
+      - "127.0.0.1:${ONECAT_PORT:-18000}:18000"
+    volumes:
+      - type: bind
+        source: "${MODEL_DIR:?Set MODEL_DIR to your local weights directory}"
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+      - packs:/var/cache/onecat
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU_ID:-0}"]
+              capabilities: [gpu]
+
+volumes:
+  packs:
