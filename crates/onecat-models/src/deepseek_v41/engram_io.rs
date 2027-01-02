@@ -264,7 +264,7 @@ pub(super) fn fill_engram_rows_cached(
     }
 
     // Fast path (steady-state 100% RAM + IB peer): overlap parallel 16-thread local RAM gather
-    // directly into `dst` with 4-stripe parallel IB peer fetch for `rid >= split_row`!
+    // directly into `dst` with parallel IB peer fetch for `rid >= split_row`!
     // Keep decode/verify batches (`active_rows < 4096`, incl. C=32 M=48 = 1152 rows) on the
     // 264 MB `ram_cache` path so hot peer rows avoid repeated IB RTT stalls.
     if active_rows >= 4096
@@ -375,6 +375,47 @@ pub(super) fn fill_engram_rows_cached(
     }
 
     if unique_ids.is_empty() {
+        return Ok(());
+    }
+
+    // Bulk remote prefill fast path (`split_row == 0`, >= 4096 unique misses after Tier-1 probe):
+    // preserves hot Zipfian hits in `ram_cache` above while avoiding decode-cache write thrashing,
+    // second mutex acquisition, and double-copying through `miss_raw` on cold prefill waves.
+    if unique_ids.len() >= 4096
+        && let Some(peer) = ram_pool.peer.as_deref()
+        && peer.split_row == 0
+    {
+        let mut peer_raw = vec![0u8; unique_ids.len() * DSV41_ENGRAM_ROW_BYTES];
+        let peer_misses = peer.fetch_rows(&unique_ids, &mut peer_raw);
+        if !peer_misses.is_empty() {
+            let local_file = file.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Engram peer missed {} rows with no local .rows backing file",
+                    peer_misses.len()
+                )
+            })?;
+            let mut disk_pos: Vec<(usize, u64)> = peer_misses
+                .into_iter()
+                .map(|p_idx| (p_idx, unique_ids[p_idx]))
+                .collect();
+            disk_pos.sort_unstable_by_key(|&(_, rid)| rid);
+            let sorted_ids: Vec<u64> = disk_pos.iter().map(|&(_, rid)| rid).collect();
+            let mut disk_raw = vec![0u8; sorted_ids.len() * DSV41_ENGRAM_ROW_BYTES];
+            pread_pool.read_rows(local_file, &sorted_ids, &mut disk_raw)?;
+            for (d_idx, &(p_idx, _)) in disk_pos.iter().enumerate() {
+                let src_off = d_idx * DSV41_ENGRAM_ROW_BYTES;
+                let dst_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
+                peer_raw[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES]
+                    .copy_from_slice(&disk_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
+            }
+        }
+        for &(dst_idx, rid) in &miss_positions {
+            let u_idx = unique_map[&rid];
+            let src_off = u_idx * DSV41_ENGRAM_ROW_BYTES;
+            let dst_off = dst_idx * DSV41_ENGRAM_ROW_BYTES;
+            dst[dst_off..dst_off + DSV41_ENGRAM_ROW_BYTES]
+                .copy_from_slice(&peer_raw[src_off..src_off + DSV41_ENGRAM_ROW_BYTES]);
+        }
         return Ok(());
     }
 

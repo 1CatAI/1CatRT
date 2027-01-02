@@ -226,7 +226,7 @@ impl EngramPeerClient {
         if count < 4096 {
             return self.fetch_rows_single(row_ids, dst);
         }
-        let stripes = 4usize.min(ENGRAM_PEER_MAX_CONNS);
+        let stripes = if count >= 32_768 { 8usize } else { 4usize }.min(ENGRAM_PEER_MAX_CONNS);
         let chunk = count.div_ceil(stripes);
         let mut stripe_misses: Vec<(usize, Vec<usize>)> = Vec::with_capacity(stripes);
         thread::scope(|s| {
