@@ -7946,6 +7946,34 @@ bool test_qsa_sparse_decode_h1_int8_fp8(OnecatSession sess, OnecatStream st) {
   ok &= run_case("qsa_dec_b4m8_fp8_nogate", 4, ONECAT_KV_FP8_E4M3,
                  h_k_fp8.data(), h_v_fp8.data(), h_k_f16_from_fp8, h_v_f16_from_fp8, false);
 
+  // CUDA Graph capture safety check for INT8 sparse decode (exercises
+  // preload_qsa_sparse_h1_carveout's cudaStreamIsCapturing guard).
+  {
+    OnecatQsaSparseAttnDesc g_d{};
+    g_d.q = d_q; g_d.k_cache = d_kc_q; g_d.v_cache = d_vc_q;
+    g_d.k_scales = d_ks; g_d.v_scales = d_vs;
+    g_d.block_table = static_cast<const int32_t*>(d_bt);
+    g_d.topk_pages = static_cast<const int32_t*>(d_topk);
+    g_d.token_to_seq = static_cast<const int32_t*>(d_t2s);
+    g_d.seq_lens = static_cast<const int32_t*>(d_seq);
+    g_d.query_positions = static_cast<const int32_t*>(d_qpos);
+    g_d.output = d_out_q; g_d.workspace = d_ws; g_d.workspace_bytes = 32 * 1024 * 1024;
+    g_d.num_tokens = 8; g_d.num_seqs = 1; g_d.topk_num_pages = kTopk;
+    g_d.max_blocks_per_seq = kPagesPerSeq;
+    g_d.num_q_heads = kHq; g_d.num_kv_heads = kHkv; g_d.head_dim = kD;
+    g_d.block_size = kBlk; g_d.kv_codec = ONECAT_KV_INT8_PER_TOKEN_HEAD;
+    g_d.softmax_scale = scale;
+    OnecatGraphCache gcache = nullptr;
+    CHECK_OK(onecat_graph_cache_create(sess, &gcache));
+    CHECK_OK(onecat_graph_begin_capture(gcache, st));
+    CHECK_OK(onecat_qsa_sparse_decode_gated(sess, &g_d, d_gate, 0, st));
+    CHECK_OK(onecat_graph_end_capture(gcache, 1ULL, st));
+    CHECK_OK(onecat_graph_launch(gcache, 1ULL, st));
+    CHECK_OK(onecat_stream_sync(st));
+    onecat_graph_cache_destroy(gcache);
+    std::printf("       [qsa_dec_b1m8_int8_graph_capture_replay] PASS\n");
+  }
+
   // Fail-closed negative check: quantized decode without scales must return ONECAT_ERR_INVALID_ARG.
   OnecatQsaSparseAttnDesc bad_d{};
   bad_d.q = d_q; bad_d.k_cache = d_kc_q; bad_d.v_cache = d_vc_q;

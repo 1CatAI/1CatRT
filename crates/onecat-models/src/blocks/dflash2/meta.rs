@@ -213,3 +213,33 @@ impl DFlash2Meta {
         self.estimate_scratch_vram_bytes_ex(tp_size, df_max_batch, max_step_tokens, true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_dflash2_meta_preserves_int8_and_fp8_kv_bytes() {
+        let meta = DFlash2Meta {
+            num_layers: 5,
+            hidden_size: 2048,
+            intermediate_size: 6144,
+            num_attention_heads: 16,
+            num_key_value_heads: 4,
+            head_dim: 128,
+            block_size: 8,
+            mask_token_id: 0,
+            conv_taps: 4,
+            conv_group_size: 16,
+            sliding_window: 0,
+            target_layer_ids: vec![0, 1, 2, 3],
+            is_causal: true,
+            rope_theta: None,
+        };
+        let b_fp16 = meta.kv_bytes_per_block(4, 16, KvCodecKind::Fp16);
+        let b_int8 = meta.kv_bytes_per_block(4, 16, KvCodecKind::Int8PerTokenHead);
+        let b_fp8 = meta.kv_bytes_per_block(4, 16, KvCodecKind::Fp8E4m3);
+        assert!(b_int8 < b_fp16, "INT8 must not silently inflate to FP16 ({b_int8} vs {b_fp16})");
+        assert!(b_fp8 < b_fp16, "FP8 must not silently inflate to FP16 ({b_fp8} vs {b_fp16})");
+    }
+}
