@@ -9,11 +9,10 @@ use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatError, OnecatGemmFp16Desc,
-    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc,
-    OnecatMoeGgufDesc, OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc,
-    OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc, OnecatMoeWna16Desc, OnecatQuantLayout,
-    OnecatStatus, OnecatStream, Session,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatMoeActivation,
+    OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc, OnecatMoeGgufDesc,
+    OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc,
+    OnecatMoeRouterDesc, OnecatMoeWna16Desc, OnecatQuantLayout, OnecatStream, Session,
 };
 use onecat_plan::INKLING2_EXPERT_SCALES;
 use onecat_weights::WeightArena;
@@ -55,36 +54,9 @@ pub(super) fn init_qpn2(
     Ok(())
 }
 
-#[inline]
-fn is_oom_error(err: &anyhow::Error) -> bool {
-    matches!(
-        err.downcast_ref::<OnecatError>(),
-        Some(OnecatError::Abi {
-            status: OnecatStatus::ONECAT_ERR_OOM,
-            ..
-        })
-    )
-}
-
-/// Allocates transient prepack workspace before any weight is modified.
-/// Returns `Ok(None)` only on `ONECAT_ERR_OOM` (clean RAW fallback); propagates all other errors.
-fn alloc_prepack_workspace_with<T>(
-    need_ws: usize,
-    alloc: impl FnOnce(usize) -> Result<T>,
-) -> Result<Option<T>> {
-    match alloc(need_ws) {
-        Ok(buf) => Ok(Some(buf)),
-        Err(e) if is_oom_error(&e) => {
-            tracing::warn!(
-                need_ws_mib = need_ws / (1024 * 1024),
-                error = %e,
-                "Inkling2 QPN2_VEC4 prepack skipped: transient buffer OOM; staying on RAW NVFP4"
-            );
-            Ok(None)
-        }
-        Err(e) => Err(e),
-    }
-}
+#[path = "moe_prepack_ws.rs"]
+mod moe_prepack_ws;
+use moe_prepack_ws::alloc_prepack_workspace_with;
 
 /// Auto-enabled in-place `QPN2_VEC4` prepack of Inkling-2 NVFP4 softcap MoE weights on SM70.
 /// Allocates a one-shot temporary device buffer (~183 MiB for Inkling-2 W13) and drops it
@@ -814,33 +786,5 @@ impl Inkling2Rank {
             bytes,
             stream,
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn abi_err(status: OnecatStatus) -> anyhow::Error {
-        anyhow::Error::new(OnecatError::Abi {
-            status,
-            detail: format!("mock {status:?}"),
-        })
-    }
-
-    #[test]
-    fn prepack_workspace_falls_back_only_on_oom() {
-        let ok = alloc_prepack_workspace_with(128, |_| Ok(42usize)).unwrap();
-        assert_eq!(ok, Some(42));
-
-        let oom: Result<Option<usize>> =
-            alloc_prepack_workspace_with(128, |_| Err(abi_err(OnecatStatus::ONECAT_ERR_OOM)));
-        assert_eq!(oom.unwrap(), None);
-
-        for fatal in [OnecatStatus::ONECAT_ERR_CUDA, OnecatStatus::ONECAT_ERR_INVALID_ARG] {
-            let res: Result<Option<usize>> =
-                alloc_prepack_workspace_with(128, |_| Err(abi_err(fatal)));
-            assert!(res.is_err(), "non-OOM {fatal:?} must propagate");
-        }
     }
 }
