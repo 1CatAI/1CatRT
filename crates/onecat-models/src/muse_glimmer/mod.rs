@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.3.1 — Production Muse-Glimmer 1.5 Rank Model Runner (NVFP4 & BF16->FP16 + DFlash-2).
 //
 // Zero unsafe. Zero production `.unwrap()/.expect()`.
+
 mod attention;
 mod budget;
 mod dflash2;
@@ -15,6 +16,7 @@ mod trees;
 mod two_part;
 mod types;
 mod vision;
+
 use std::fs;
 use std::sync::Arc;
 
@@ -30,10 +32,6 @@ use onecat_weights::{
 use serde_json::Value;
 use tracing::info;
 
-use self::layers::forward_backbone;
-use self::two_part::StagedParts;
-pub use self::types::muse_glimmer_spec_widths_for_bucket;
-use self::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
 use crate::blocks::dflash2::{
     DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, DFlash2Rope,
     SharedDFlash2Engine, detect_dflash2_meta, spec_batch_cap,
@@ -44,6 +42,11 @@ use crate::blocks::{
     StepStagingConfig, TwoPartMetaBuf, UnifiedLmHead, resolve_max_batch,
 };
 use crate::inkling2::swa_ring::SwaRingManager;
+
+use self::layers::forward_backbone;
+use self::two_part::StagedParts;
+pub use self::types::muse_glimmer_spec_widths_for_bucket;
+use self::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
 
 const FP16_ONE_BITS: u16 = 0x3C00;
 const DFLASH2_MAX_STEPS_CAP: usize = 7;

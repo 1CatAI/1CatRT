@@ -80,7 +80,9 @@ pub(super) struct SharedEngramGraftHost {
     tokenizer: Tokenizer,
     file: File,
     w_off: u64,
+    w_end: u64,
     s_off: u64,
+    s_end: u64,
     fp8_lut: [f32; 256],
     ue8m0_lut: [f32; 256],
     row_cache: RwLock<HashMap<i64, [u16; ENGRAM_L1_ROW_DIM]>>,
@@ -185,23 +187,31 @@ pub(super) fn load_shared_engram_graft_host(
     let data_base = 8u64
         .checked_add(header_len)
         .ok_or_else(|| anyhow!("header overflow"))?;
-    let entry_off = |name: &str| -> Result<u64> {
-        let e = header.get(name).ok_or_else(|| anyhow!("missing {name}"))?;
-        let offs = e
-            .get("data_offsets")
+    let entry_span = |name: &str| -> Result<(u64, u64)> {
+        let offs = header
+            .get(name)
+            .and_then(|e| e.get("data_offsets"))
             .and_then(Value::as_array)
-            .ok_or_else(|| anyhow!("{name}: no data_offsets"))?;
+            .ok_or_else(|| anyhow!("{name}: missing data_offsets"))?;
         let start = offs
             .first()
             .and_then(Value::as_u64)
-            .ok_or_else(|| anyhow!("{name}: no data_offsets[0]"))?;
-        data_base
-            .checked_add(start)
-            .ok_or_else(|| anyhow!("{name} offset overflow"))
+            .ok_or_else(|| anyhow!("{name}: missing data_offsets[0]"))?;
+        let end = offs
+            .get(1)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("{name}: missing data_offsets[1]"))?;
+        ensure!(end >= start, "{name}: inverted data_offsets");
+        let add = |o| {
+            data_base
+                .checked_add(o)
+                .ok_or_else(|| anyhow!("{name} offset overflow"))
+        };
+        Ok((add(start)?, add(end)?))
     };
-    let (w_off, s_off) = (
-        entry_off("layers.1.engram.embed.weight")?,
-        entry_off("layers.1.engram.embed.scale")?,
+    let ((w_off, w_end), (s_off, s_end)) = (
+        entry_span("layers.1.engram.embed.weight")?,
+        entry_span("layers.1.engram.embed.scale")?,
     );
     let tokenizer = Tokenizer::from_file(tables_dir.join("tokenizer.json"))
         .map_err(|e| anyhow!("loading tokenizer.json: {e}"))?;
@@ -219,7 +229,9 @@ pub(super) fn load_shared_engram_graft_host(
         tokenizer,
         file,
         w_off,
+        w_end,
         s_off,
+        s_end,
         fp8_lut: build_fp8_e4m3_lut(),
         ue8m0_lut: build_ue8m0_lut(),
         row_cache: RwLock::new(HashMap::new()),
@@ -331,20 +343,13 @@ impl SharedEngramGraftHost {
         resolved
     }
     fn read_row_uncached(&self, row_id: i64) -> Result<[u16; ENGRAM_L1_ROW_DIM]> {
-        ensure!(row_id >= 0, "negative Engram L1 row {row_id}");
         let mut weight = [0u8; ENGRAM_L1_ROW_DIM];
-        let wpos = self
-            .w_off
-            .checked_add((row_id as u64) * ENGRAM_L1_ROW_DIM as u64)
-            .ok_or_else(|| anyhow!("weight offset overflow"))?;
+        let wpos = checked_row_offset(self.w_off, self.w_end, row_id, ENGRAM_L1_ROW_DIM as u64)?;
         self.file
             .read_exact_at(&mut weight, wpos)
             .context("reading weight row")?;
         let mut scale = [0u8; 8];
-        let spos = self
-            .s_off
-            .checked_add((row_id as u64) * 8)
-            .ok_or_else(|| anyhow!("scale offset overflow"))?;
+        let spos = checked_row_offset(self.s_off, self.s_end, row_id, 8)?;
         self.file
             .read_exact_at(&mut scale, spos)
             .context("reading scale row")?;
@@ -461,6 +466,21 @@ impl SharedEngramGraftHost {
         Ok(())
     }
 }
+fn checked_row_offset(base: u64, end: u64, row_id: i64, row_bytes: u64) -> Result<u64> {
+    ensure!(row_id >= 0, "negative Engram L1 row {row_id}");
+    let rel = (row_id as u64)
+        .checked_mul(row_bytes)
+        .ok_or_else(|| anyhow!("row {row_id} offset overflow"))?;
+    let pos = base
+        .checked_add(rel)
+        .ok_or_else(|| anyhow!("row {row_id} offset overflow"))?;
+    let row_end = pos
+        .checked_add(row_bytes)
+        .ok_or_else(|| anyhow!("row {row_id} end overflow"))?;
+    ensure!(row_end <= end, "Engram L1 row {row_id} out of bounds");
+    Ok(pos)
+}
+
 fn committed_len(acc: i32, available: usize) -> usize {
     (acc.max(0) as usize + 1).min(available)
 }
@@ -716,6 +736,18 @@ mod tests {
         assert_eq!(committed_len(3, 8), 4);
         assert_eq!(committed_len(i32::MAX, 8), 8);
         assert_eq!(committed_len(-1, 0), 0);
+    }
+
+    #[test]
+    fn row_offset_rejects_out_of_bounds_and_overflow() -> Result<()> {
+        let n = ENGRAM_L1_ROW_DIM as u64;
+        let (base, end) = (1024u64, 1024 + 2 * n);
+        assert_eq!(checked_row_offset(base, end, 0, n)?, base);
+        assert_eq!(checked_row_offset(base, end, 1, n)?, base + n);
+        assert!(checked_row_offset(base, end, 2, n).is_err());
+        assert!(checked_row_offset(base, end, -1, n).is_err());
+        assert!(checked_row_offset(base, u64::MAX, i64::MAX, n).is_err());
+        Ok(())
     }
 
     #[test]
