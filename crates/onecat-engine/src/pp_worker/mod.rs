@@ -11,6 +11,7 @@ mod cluster_boot;
 mod cluster_failure;
 mod coordinator;
 mod frame_maintenance;
+mod grammar_verify;
 mod ib_gate;
 mod ib_ring;
 mod looped_pp_async;
