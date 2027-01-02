@@ -608,7 +608,6 @@ fn stage_ready_report_and_variable_verify_k_accept_packing_roundtrip() {
         usable_gdn_slots: 64,
         num_prefix_slots: 64,
         l2_state_slots: 32,
-        layers: 24..45,
         graph_max_kv_len: 16384,
         captured_buckets: vec![1, 2, 4, 8, 16],
         captured_verify_buckets: vec![1, 2, 4, 8],
@@ -620,9 +619,6 @@ fn stage_ready_report_and_variable_verify_k_accept_packing_roundtrip() {
         repack_s: 0.4,
         graph_s: 3.2,
         total_file_bytes: 12_345_678,
-        prefill_chunk: 4096,
-        max_concurrency: 8,
-        max_context: 1_048_576,
     };
     let dec = StageReadyReport::decode(&rep.encode()).unwrap();
     assert_eq!(dec.captured_verify_shapes, rep.captured_verify_shapes);
@@ -630,12 +626,6 @@ fn stage_ready_report_and_variable_verify_k_accept_packing_roundtrip() {
     assert_eq!(dec.usable_kv_blocks, rep.usable_kv_blocks);
     assert_eq!(dec.num_prefix_slots, 64);
     assert_eq!(dec.l2_state_slots, 32);
-    assert_eq!((dec.prefill_chunk, dec.max_concurrency), (4096, 8));
-    assert_eq!(dec.max_context, 1_048_576);
-    assert_eq!(dec.layers, 24..45);
-    // A report without the layers of the stage, as another build sends it, is refused.
-    let short = &rep.encode()[..rep.encode().len() - 8];
-    assert!(StageReadyReport::decode(short).is_err());
 
     // Variable verify_k=3 (C=16 Track B) accept packing with b=2 sequences.
     let mut step = make_test_step(

@@ -17,7 +17,8 @@ use onecat_plan::STAGING_BLOCKS_PER_SLOT;
 
 use super::*;
 use crate::pp_worker::wire::{
-    PrefixControlDelta, REPLY_STATUS_ERR, STEP_MODE_PREFILL_SPEC, STEP_MODE_VERIFY_SPEC, TAG_TOKENS,
+    PrefixControlDelta, REPLY_STATUS_ERR, STEP_MODE_PREFILL_SPEC, STEP_MODE_VERIFY_SPEC,
+    TAG_TOKENS, read_frame,
 };
 
 pub(super) const BLOCK_SIZE: usize = 16;

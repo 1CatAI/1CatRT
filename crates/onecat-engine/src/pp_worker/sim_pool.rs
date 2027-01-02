@@ -49,7 +49,6 @@ impl LocalPpStagePool {
                 usable_gdn_slots: 0,
                 num_prefix_slots: 0,
                 l2_state_slots: 0,
-                layers: 0..0,
                 graph_max_kv_len: 0,
                 captured_buckets: Vec::new(),
                 captured_verify_buckets: Vec::new(),
@@ -61,9 +60,6 @@ impl LocalPpStagePool {
                 repack_s: 0.0,
                 graph_s: 0.0,
                 total_file_bytes: 0,
-                prefill_chunk: 0,
-                max_concurrency: 0,
-                max_context: 0,
             },
         }
     }
