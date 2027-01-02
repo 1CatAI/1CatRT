@@ -3,11 +3,13 @@
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 6-token speculative verify capture/replay, C2 rollback, & KV block copy.
 
 use anyhow::{Result, bail};
+use onecat_ops::lm_head as ops_lm_head;
 use onecat_ops::mem as ops_mem;
+use onecat_ops::mhc as ops_mhc;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatMlaDcpInt8AttnDesc,
-    OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatHcTransitionDesc,
+    OnecatMlaDcpInt8AttnDesc, OnecatStream, Session,
 };
 
 use crate::blocks::{DcpBlockPool, DcpBlockRegion, DcpCopyStaging, copy_dcp_blocks};
@@ -539,5 +541,78 @@ impl DeepseekV41Rank {
     /// Sets `verify_save_c2` flag (used for eager verify steps outside CUDA Graphs).
     pub fn set_verify_save_c2(&mut self, enabled: bool) {
         self.verify_save_c2 = enabled;
+    }
+
+    /// Exact vocab-sharded Gumbel-Max sampling over materialized `lm_head.d_logits`,
+    /// reducing directly into `out_token_ids` (or `lm_head.d_verify_tokens` when `None`)
+    /// via 1-hop/2-hop NVLink P2P-LL top1x.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gumbel_argmax_prepared_impl(
+        &self,
+        comm: Option<&Comm>,
+        temperatures: DevicePtr,
+        seeds: DevicePtr,
+        step_offset: u64,
+        num_rows: i32,
+        out_token_ids: Option<DeviceMutPtr>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if !self.lm_head.is_active() || num_rows <= 0 {
+            return Ok(());
+        }
+        if !self.lm_head.is_sharded() {
+            bail!("gumbel_argmax_prepared requires sharded lm_head");
+        }
+        let dst =
+            out_token_ids.unwrap_or_else(|| DeviceMutPtr::from_buf(&self.lm_head.d_verify_tokens));
+        ops_lm_head::local_gumbel_argmax_fp16(
+            &ops_lm_head::LocalGumbelArgmaxArgs {
+                logits: DevicePtr::from_buf(&self.lm_head.d_logits),
+                temperatures,
+                seeds,
+                step_offset,
+                out_max_vals: DeviceMutPtr::from_buf(&self.lm_head.d_local_max_vals),
+                out_max_ids: DeviceMutPtr::from_buf(&self.lm_head.d_local_max_ids),
+                batch_size: num_rows,
+                local_vocab_size: self.lm_head.vocab_local,
+                vocab_offset: self.lm_head.vocab_offset,
+            },
+            stream,
+        )?;
+        self.lm_head
+            .finish_greedy_argmax(comm, num_rows, dst, false, true, false, stream)
+    }
+
+    pub(super) fn warmup_comm_impl(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.lm_head
+            .reconcile_optional_packs_lockstep(sess, comm, stream)?;
+        let _ = self.ensure_lm_head_p2p_ll_ready(comm)?;
+        if let Some(tp_comm) = comm
+            && tp_comm.has_nvlink_p2p()
+        {
+            ops_mhc::comm_ll_ar_mhc_transition_fp32(
+                tp_comm,
+                &OnecatHcTransitionDesc {
+                    num_tokens: 0,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            if matches!(tp_comm.world_size(), 4 | 8) {
+                self.preload_tp8_sharded_modules(sess, tp_comm, stream)?;
+            }
+        }
+        if self.dcp_size == 4
+            && let Some(dcp_comm) = self.dcp_comm.as_ref().or(comm)
+            && dcp_comm.has_nvlink_p2p()
+        {
+            self.warmup_dcp_p2p(sess, dcp_comm, stream)?;
+        }
+        Ok(())
     }
 }

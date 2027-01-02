@@ -13,9 +13,7 @@ use onecat_ops::comm as ops_comm;
 use onecat_ops::spec::{self as ops_spec, OnecatSpecRejectionTopkDesc, OnecatTpMergeSampleDesc};
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatSampleDesc, Session, stream_sync};
 
-use crate::engine::sampler::{
-    Shortlist, covers_nucleus_for, full_vocab_chunks, match_spec_samples, shortlist_for,
-};
+use crate::engine::sampler::{full_vocab_chunks, match_spec_samples};
 use crate::request::TokenLogprobInfo;
 
 use super::stage_sparse_state::{
@@ -27,60 +25,15 @@ pub(super) use super::stage_sparse_state::{
     reset_sparse_slots_tls, seed_penalty_slots_tls, settle_penalty_rounds_tls,
 };
 use super::stage_step_pack::{
-    build_standard_logprobs, build_verify_accepted_logprobs, clamp_masked_verify_counts,
-    expand_row_temperatures, pack_pp_bias_csr, pack_pp_bitmask_batch,
+    VerifyCtxOverlap, build_standard_logprobs, build_verify_accepted_logprobs,
+    clamp_masked_verify_counts, classify_step_shortlists, expand_row_temperatures,
+    is_pure_gumbel_temp, overlap_ctx_commit_for_d2h, pack_pp_bias_csr, pack_pp_bitmask_batch,
+    run_gumbel_sample_to_dev, sync_verify_d2h, uncovered_step_rows,
 };
 use super::stage_worker::StageSamplerBufs;
 use super::wire::{PpStepWire, pad_slice};
 
-pub(super) type VerifySampleOut = (Vec<i32>, Vec<i32>, Vec<Option<TokenLogprobInfo>>);
-
-fn classify_step_shortlists(step: &PpStepWire, b: usize) -> (Vec<Shortlist>, bool, bool) {
-    let mut sl = Vec::with_capacity(b);
-    let mut any_full = false;
-    let mut any_check = false;
-    for s in 0..b {
-        let t = step.temperatures.get(s).copied().unwrap_or(0.0);
-        let p = step.top_ps.get(s).copied().unwrap_or(1.0);
-        let k = step.top_ks.get(s).copied().unwrap_or(-1);
-        let m = step.min_ps.get(s).copied().unwrap_or(0.0);
-        let mode = shortlist_for(t, p, k, m);
-        any_full |= mode == Shortlist::Full;
-        any_check |= mode == Shortlist::CheckNucleus;
-        sl.push(mode);
-    }
-    (sl, any_full, any_check)
-}
-
-fn uncovered_step_rows(
-    packed: &[f32],
-    step: &PpStepWire,
-    shortlists: &[Shortlist],
-    rows_per_seq: usize,
-) -> Vec<Range<usize>> {
-    let mut runs: Vec<Range<usize>> = Vec::new();
-    let rows = shortlists.len() * rows_per_seq;
-    for (s, &mode) in shortlists.iter().enumerate() {
-        if mode != Shortlist::CheckNucleus {
-            continue;
-        }
-        let temp = step.temperatures.get(s).copied().unwrap_or(0.0);
-        let top_p = step.top_ps.get(s).copied().unwrap_or(1.0);
-        let min_p = step.min_ps.get(s).copied().unwrap_or(0.0);
-        let start = s * rows_per_seq;
-        for row in start..start + rows_per_seq {
-            if covers_nucleus_for(packed, rows, row, temp, top_p, min_p, SPARSE_K) {
-                continue;
-            }
-            if let Some(last) = runs.last_mut().filter(|r| r.end == row) {
-                last.end += 1;
-            } else {
-                runs.push(row..row + 1);
-            }
-        }
-    }
-    runs
-}
+pub(super) type VerifySampleOut = (Vec<i32>, Vec<i32>, Vec<Option<TokenLogprobInfo>>, bool);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_verify6_sparse_rejection(
@@ -90,6 +43,7 @@ pub(super) fn run_verify6_sparse_rejection(
     tp_comm: Option<&Comm>,
     tp_barrier: &Barrier,
     runner: &dyn ModelRunner,
+    mut ctx_overlap: Option<VerifyCtxOverlap<'_>>,
     step: &PpStepWire,
     verify_k: usize,
     vocab_size: i32,
@@ -104,7 +58,7 @@ pub(super) fn run_verify6_sparse_rejection(
     let max_top_lp = step.max_top_logprobs();
     let total_verify = b * vk;
     if total_verify == 0 {
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new(), false));
     }
     let temps = pad_slice(&step.temperatures, b, 0.0);
     let (shortlists, any_full, any_check) = classify_step_shortlists(step, b);
@@ -229,40 +183,44 @@ pub(super) fn run_verify6_sparse_rejection(
                     },
                     stream,
                 )?;
+            }
+            let (launched_ctx, copy_stream) =
+                overlap_ctx_commit_for_d2h(sess, tp_comm, &mut ctx_overlap, stream)?;
+            if emit_lp && max_top_lp > 0 {
                 pinned_d2h(
                     &mut st.h_top_vals,
                     st.d_out_top_lp_vals as *const c_void,
                     top_n,
-                    stream,
+                    copy_stream,
                 )?;
                 pinned_d2h(
                     &mut st.h_top_ids,
                     st.d_out_top_lp_ids as *const c_void,
                     top_n,
-                    stream,
+                    copy_stream,
                 )?;
             }
             pinned_d2h(
                 &mut st.h_counts,
                 st.d_seq[B_ACNT] as *const c_void,
                 b,
-                stream,
+                copy_stream,
             )?;
             pinned_d2h(
                 &mut st.h_tokens,
                 st.d_acc_tokens as *const c_void,
                 total_verify,
-                stream,
+                copy_stream,
             )?;
             if emit_lp {
                 pinned_d2h(
                     &mut st.h_lp_vals,
                     st.d_out_logprobs as *const c_void,
                     total_verify,
-                    stream,
+                    copy_stream,
                 )?;
             }
-            stream_sync(stream)?;
+            sync_verify_d2h(&mut ctx_overlap, copy_stream)?;
             let mut counts = st.h_counts[..b].to_vec();
             let tokens = st.h_tokens[..total_verify].to_vec();
             if packed_masks.num_masked_rows > 0 {
@@ -296,7 +254,7 @@ pub(super) fn run_verify6_sparse_rejection(
             } else {
                 Vec::new()
             };
-            return Ok((counts, tokens, logprobs));
+            return Ok((counts, tokens, logprobs, launched_ctx));
         }
 
         // Exact full-vocabulary (and certified nucleus-shortlist) speculative verification:
@@ -358,111 +316,128 @@ pub(super) fn run_verify6_sparse_rejection(
             }
         }
 
-        let chunk_cap = runner
-            .lm_head_max_full_logit_rows()
-            .max(1)
-            .min(total_verify.max(1));
-        for (row_start, chunk_rows) in full_vocab_chunks(&full_rows, chunk_cap) {
-            let chunk_logits =
-                runner.gather_full_logits_range(tp_comm, row_start, chunk_rows, stream)?;
-            if rank == 0 {
-                let off4 = row_start * 4;
-                let off8 = row_start * 8;
-                let off_tlp = row_start * max_top_lp * 4;
-                ops_spec::sample_tokens(
-                    &OnecatSampleDesc {
-                        logits: chunk_logits,
-                        temperatures: DevicePtr::from_raw(st.d_spec_row_temps)
-                            .byte_add(off4)
-                            .as_typed_ptr::<f32>(),
-                        top_ps: DevicePtr::from_raw(st.d_spec_row_top_ps)
-                            .byte_add(off4)
-                            .as_typed_ptr::<f32>(),
-                        top_ks: DevicePtr::from_raw(st.d_spec_row_top_ks)
-                            .byte_add(off4)
-                            .as_typed_ptr::<i32>(),
-                        min_ps: DevicePtr::from_raw(st.d_spec_row_min_ps)
-                            .byte_add(off4)
-                            .as_typed_ptr::<f32>(),
-                        seeds: DevicePtr::from_raw(st.d_seeds)
-                            .byte_add(off8)
-                            .as_typed_ptr::<u64>(),
-                        step_offset: step.step_offset,
-                        out_token_ids: DeviceMutPtr::from_raw(st.d_spec_scratch_tokens)
-                            .byte_add(off4)
-                            .as_typed_mut_ptr::<i32>(),
-                        out_token_logprobs: if emit_lp {
-                            DeviceMutPtr::from_raw(st.d_out_logprobs)
+        let use_dist_gumbel =
+            any_full && runner.supports_gumbel_argmax() && is_pure_gumbel_temp(step);
+        if use_dist_gumbel {
+            let (d_temps, d_seeds) = st.upload_gumbel_params(step, b, vk, stream)?;
+            runner.gumbel_argmax_prepared(
+                tp_comm,
+                d_temps,
+                d_seeds,
+                step.step_offset,
+                total_verify as i32,
+                Some(DeviceMutPtr::from_raw(st.d_spec_scratch_tokens)),
+                stream,
+            )?;
+        } else {
+            let chunk_cap = runner
+                .lm_head_max_full_logit_rows()
+                .max(1)
+                .min(total_verify.max(1));
+            for (row_start, chunk_rows) in full_vocab_chunks(&full_rows, chunk_cap) {
+                let chunk_logits =
+                    runner.gather_full_logits_range(tp_comm, row_start, chunk_rows, stream)?;
+                if rank == 0 {
+                    let off4 = row_start * 4;
+                    let off8 = row_start * 8;
+                    let off_tlp = row_start * max_top_lp * 4;
+                    ops_spec::sample_tokens(
+                        &OnecatSampleDesc {
+                            logits: chunk_logits,
+                            temperatures: DevicePtr::from_raw(st.d_spec_row_temps)
                                 .byte_add(off4)
-                                .as_typed_mut_ptr::<f32>()
-                        } else {
-                            ptr::null_mut()
+                                .as_typed_ptr::<f32>(),
+                            top_ps: DevicePtr::from_raw(st.d_spec_row_top_ps)
+                                .byte_add(off4)
+                                .as_typed_ptr::<f32>(),
+                            top_ks: DevicePtr::from_raw(st.d_spec_row_top_ks)
+                                .byte_add(off4)
+                                .as_typed_ptr::<i32>(),
+                            min_ps: DevicePtr::from_raw(st.d_spec_row_min_ps)
+                                .byte_add(off4)
+                                .as_typed_ptr::<f32>(),
+                            seeds: DevicePtr::from_raw(st.d_seeds)
+                                .byte_add(off8)
+                                .as_typed_ptr::<u64>(),
+                            step_offset: step.step_offset,
+                            out_token_ids: DeviceMutPtr::from_raw(st.d_spec_scratch_tokens)
+                                .byte_add(off4)
+                                .as_typed_mut_ptr::<i32>(),
+                            out_token_logprobs: if emit_lp {
+                                DeviceMutPtr::from_raw(st.d_out_logprobs)
+                                    .byte_add(off4)
+                                    .as_typed_mut_ptr::<f32>()
+                            } else {
+                                ptr::null_mut()
+                            },
+                            out_top_logprob_vals: if emit_lp && max_top_lp > 0 {
+                                DeviceMutPtr::from_raw(st.d_out_top_lp_vals)
+                                    .byte_add(off_tlp)
+                                    .as_typed_mut_ptr::<f32>()
+                            } else {
+                                ptr::null_mut()
+                            },
+                            out_top_logprob_ids: if emit_lp && max_top_lp > 0 {
+                                DeviceMutPtr::from_raw(st.d_out_top_lp_ids)
+                                    .byte_add(off_tlp)
+                                    .as_typed_mut_ptr::<i32>()
+                            } else {
+                                ptr::null_mut()
+                            },
+                            batch_size: chunk_rows as i32,
+                            vocab_size,
+                            top_logprobs_n: if emit_lp { max_top_lp as i32 } else { 0 },
+                            ..Default::default()
                         },
-                        out_top_logprob_vals: if emit_lp && max_top_lp > 0 {
-                            DeviceMutPtr::from_raw(st.d_out_top_lp_vals)
-                                .byte_add(off_tlp)
-                                .as_typed_mut_ptr::<f32>()
-                        } else {
-                            ptr::null_mut()
-                        },
-                        out_top_logprob_ids: if emit_lp && max_top_lp > 0 {
-                            DeviceMutPtr::from_raw(st.d_out_top_lp_ids)
-                                .byte_add(off_tlp)
-                                .as_typed_mut_ptr::<i32>()
-                        } else {
-                            ptr::null_mut()
-                        },
-                        batch_size: chunk_rows as i32,
-                        vocab_size,
-                        top_logprobs_n: if emit_lp { max_top_lp as i32 } else { 0 },
-                        ..Default::default()
-                    },
+                        stream,
+                    )?;
+                }
+            }
+
+            if world_size > 1 {
+                let c = tp_comm.ok_or_else(|| {
+                    anyhow::anyhow!("TP > 1 requires Comm for full-vocab verify sample broadcast")
+                })?;
+                ops_comm::broadcast(
+                    c,
+                    DeviceMutPtr::from_raw(st.d_spec_scratch_tokens),
+                    total_verify * 4,
+                    0,
                     stream,
                 )?;
             }
         }
-
-        if world_size > 1 {
-            let c = tp_comm.ok_or_else(|| {
-                anyhow::anyhow!("TP > 1 requires Comm for full-vocab verify sample broadcast")
-            })?;
-            ops_comm::broadcast(
-                c,
-                DeviceMutPtr::from_raw(st.d_spec_scratch_tokens),
-                total_verify * 4,
-                0,
-                stream,
-            )?;
-        }
+        let (launched_ctx, copy_stream) =
+            overlap_ctx_commit_for_d2h(sess, tp_comm, &mut ctx_overlap, stream)?;
         pinned_d2h(
             &mut st.h_tokens,
             st.d_spec_scratch_tokens as *const c_void,
             total_verify,
-            stream,
+            copy_stream,
         )?;
         if emit_lp {
             pinned_d2h(
                 &mut st.h_lp_vals,
                 st.d_out_logprobs as *const c_void,
                 total_verify,
-                stream,
+                copy_stream,
             )?;
             if max_top_lp > 0 {
                 pinned_d2h(
                     &mut st.h_top_vals,
                     st.d_out_top_lp_vals as *const c_void,
                     top_n,
-                    stream,
+                    copy_stream,
                 )?;
                 pinned_d2h(
                     &mut st.h_top_ids,
                     st.d_out_top_lp_ids as *const c_void,
                     top_n,
-                    stream,
+                    copy_stream,
                 )?;
             }
         }
-        stream_sync(stream)?;
+        sync_verify_d2h(&mut ctx_overlap, copy_stream)?;
 
         let draft_k = vk.saturating_sub(1);
         let mut compact_drafts = Vec::with_capacity(b * draft_k);
@@ -502,7 +477,7 @@ pub(super) fn run_verify6_sparse_rejection(
         } else {
             Vec::new()
         };
-        Ok((counts, tokens, logprobs))
+        Ok((counts, tokens, logprobs, launched_ctx))
     })
 }
 
@@ -523,6 +498,20 @@ pub(super) fn run_standard_sample(
     let b = step.input.num_seqs as usize;
     let b_i32 = step.input.num_seqs;
     let sharded = runner.lm_head_is_sharded();
+    if runner.supports_gumbel_argmax() && is_pure_gumbel_temp(step) && b > 0 {
+        run_gumbel_sample_to_dev(
+            world_size,
+            sess,
+            tp_comm,
+            tp_barrier,
+            runner,
+            step,
+            1,
+            Some(DeviceMutPtr::from_buf(&sb.d_out_tokens)),
+            stream,
+        )?;
+        return Ok(Vec::new());
+    }
 
     let want_lp = step.requests_logprobs();
     let max_top_lp = step.max_top_logprobs();

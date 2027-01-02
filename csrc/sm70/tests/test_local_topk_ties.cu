@@ -167,6 +167,93 @@ void run_case(OnecatSession sess, OnecatStream stream, const std::string& dist, 
   }
 }
 
+void check_gumbel_tp_invariance(OnecatSession sess, OnecatStream stream) {
+  constexpr int kRows = 24;
+  constexpr int kVocab = 154880;
+  std::vector<uint16_t> full_logits = make_logits("gauss", kRows, kVocab, 64);
+  std::vector<float> temps(kRows);
+  std::vector<uint64_t> seeds(kRows);
+  for (int r = 0; r < kRows; ++r) {
+    temps[r] = (r % 4 == 0) ? 0.0f : (0.5f * static_cast<float>(r % 4));
+    seeds[r] = 0x123456789ABCDEF0ull ^ (static_cast<uint64_t>(r) * 0x9E3779B97F4A7C15ull);
+  }
+  DevVec<uint16_t> d_full(sess, full_logits.size());
+  DevVec<float> d_temps(sess, kRows), d_vals(sess, kRows);
+  DevVec<uint64_t> d_seeds(sess, kRows);
+  DevVec<int32_t> d_ids(sess, kRows);
+  d_full.upload(full_logits);
+  d_temps.upload(temps);
+  d_seeds.upload(seeds);
+
+  // TP1 baseline
+  MUST(onecat_local_gumbel_argmax_fp16(d_full.get(), d_temps.get(), d_seeds.get(), 17ull,
+                                       d_vals.get(), d_ids.get(), kRows, kVocab, 0, stream) ==
+           ONECAT_OK,
+       "gumbel tp1");
+  MUST(onecat_stream_sync(stream) == ONECAT_OK, "gumbel tp1 sync");
+  std::vector<float> tp1_vals = d_vals.download();
+  std::vector<int32_t> tp1_ids = d_ids.download();
+
+  // Verify temp==0 rows match exact greedy argmax (smallest id on tie).
+  for (int r = 0; r < kRows; ++r) {
+    if (temps[r] > 0.0f) continue;
+    float best = -INFINITY;
+    int32_t best_id = 0;
+    for (int v = 0; v < kVocab; ++v) {
+      __half h;
+      const uint16_t bits = full_logits[static_cast<size_t>(r) * kVocab + v];
+      std::memcpy(&h, &bits, sizeof(h));
+      const float x = __half2float(h);
+      if (x > best) {
+        best = x;
+        best_id = v;
+      }
+    }
+    if (tp1_ids[r] != best_id) {
+      std::fprintf(stderr, "[FAIL] gumbel greedy row %d: got %d want %d\n", r, tp1_ids[r], best_id);
+      ++g_failures;
+    }
+  }
+
+  // Verify exact TP1 == TP4 == TP8 winner invariance across vocab shards.
+  for (int tp : {4, 8}) {
+    const int shard_v = kVocab / tp;
+    std::vector<float> best_v(kRows, -INFINITY);
+    std::vector<int32_t> best_id(kRows, INT32_MAX);
+    std::vector<uint16_t> shard_host(static_cast<size_t>(kRows) * shard_v);
+    DevVec<uint16_t> d_shard(sess, shard_host.size());
+    for (int rk = 0; rk < tp; ++rk) {
+      const int voff = rk * shard_v;
+      for (int r = 0; r < kRows; ++r) {
+        const auto* src = &full_logits[static_cast<size_t>(r) * kVocab + voff];
+        auto* dst = &shard_host[static_cast<size_t>(r) * shard_v];
+        std::copy(src, src + shard_v, dst);
+      }
+      d_shard.upload(shard_host);
+      MUST(onecat_local_gumbel_argmax_fp16(d_shard.get(), d_temps.get(), d_seeds.get(), 17ull,
+                                           d_vals.get(), d_ids.get(), kRows, shard_v, voff,
+                                           stream) == ONECAT_OK,
+           "gumbel shard");
+      MUST(onecat_stream_sync(stream) == ONECAT_OK, "gumbel shard sync");
+      std::vector<float> sv = d_vals.download();
+      std::vector<int32_t> si = d_ids.download();
+      for (int r = 0; r < kRows; ++r) {
+        if (sv[r] > best_v[r] || (sv[r] == best_v[r] && si[r] < best_id[r])) {
+          best_v[r] = sv[r];
+          best_id[r] = si[r];
+        }
+      }
+    }
+    for (int r = 0; r < kRows; ++r) {
+      if (best_id[r] != tp1_ids[r] || best_v[r] != tp1_vals[r]) {
+        std::fprintf(stderr, "[FAIL] gumbel TP%d row %d: got (%d, %.6f) want (%d, %.6f)\n", tp, r,
+                     best_id[r], best_v[r], tp1_ids[r], tp1_vals[r]);
+        ++g_failures;
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -174,6 +261,7 @@ int main() {
   OnecatStream stream = nullptr;
   MUST(onecat_session_create(0, &sess) == ONECAT_OK, "session");
   MUST(onecat_stream_create(sess, 0, &stream) == ONECAT_OK, "stream");
+  check_gumbel_tp_invariance(sess, stream);
   int cases = 0;
   for (const char* dist : {"gauss", "coarse", "equal", "special", "few"}) {
     for (int vocab : {154880, 154883, 1000, 33}) {

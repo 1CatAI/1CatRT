@@ -9061,6 +9061,18 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatLocalTopkDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_local_gumbel_argmax_fp16(
+        logits: *const c_void,
+        temperatures: *const f32,
+        seeds: *const u64,
+        step_offset: u64,
+        out_max_vals: *mut f32,
+        out_max_ids: *mut i32,
+        batch_size: i32,
+        local_vocab_size: i32,
+        vocab_offset: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_tp_merge_topk_and_sample(
         desc: *const OnecatTpMergeSampleDesc,
         stream: OnecatStream,

@@ -12,7 +12,7 @@ use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatAuxCaptureDesc,
-    OnecatHcCollapseExpandDesc, OnecatHcTransitionDesc, OnecatStream, Session,
+    OnecatHcCollapseExpandDesc, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 use onecat_vision::deepseek_vit::{DeepseekV41VisionTower, DeepseekV41VisionWork};
@@ -672,6 +672,23 @@ impl ModelRunner for DeepseekV41Rank {
         )
     }
 
+    fn supports_gumbel_argmax(&self) -> bool {
+        self.lm_head.is_sharded()
+    }
+
+    fn gumbel_argmax_prepared(
+        &self,
+        comm: Option<&Comm>,
+        temps: DevicePtr,
+        seeds: DevicePtr,
+        step_offset: u64,
+        num_rows: i32,
+        out: Option<DeviceMutPtr>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.gumbel_argmax_prepared_impl(comm, temps, seeds, step_offset, num_rows, out, stream)
+    }
+
     fn gather_full_logits(
         &mut self,
         comm: Option<&Comm>,
@@ -771,30 +788,6 @@ impl ModelRunner for DeepseekV41Rank {
         comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.lm_head
-            .reconcile_optional_packs_lockstep(sess, comm, stream)?;
-        let _ = self.ensure_lm_head_p2p_ll_ready(comm)?;
-        if let Some(tp_comm) = comm
-            && tp_comm.has_nvlink_p2p()
-        {
-            ops_mhc::comm_ll_ar_mhc_transition_fp32(
-                tp_comm,
-                &OnecatHcTransitionDesc {
-                    num_tokens: 0,
-                    ..Default::default()
-                },
-                stream,
-            )?;
-            if matches!(tp_comm.world_size(), 4 | 8) {
-                self.preload_tp8_sharded_modules(sess, tp_comm, stream)?;
-            }
-        }
-        if self.dcp_size == 4
-            && let Some(dcp_comm) = self.dcp_comm.as_ref().or(comm)
-            && dcp_comm.has_nvlink_p2p()
-        {
-            self.warmup_dcp_p2p(sess, dcp_comm, stream)?;
-        }
-        Ok(())
+        self.warmup_comm_impl(sess, comm, stream)
     }
 }

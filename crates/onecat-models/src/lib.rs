@@ -167,6 +167,28 @@ pub trait ModelRunner: Send {
         stream: OnecatStream,
     ) -> Result<()>;
 
+    /// Whether this runner supports vocab-sharded TP-invariant GPU Gumbel-Max sampling via
+    /// [`Self::gumbel_argmax_prepared`].
+    fn supports_gumbel_argmax(&self) -> bool {
+        false
+    }
+
+    /// Exact vocab-sharded Gumbel-Max sampling over materialized FP16 logits on `stream`,
+    /// writing `[num_rows]` global token IDs into `out_token_ids` (or the verify token buffer when `None`).
+    #[allow(clippy::too_many_arguments)]
+    fn gumbel_argmax_prepared(
+        &self,
+        _comm: Option<&Comm>,
+        _temperatures: onecat_ops::DevicePtr,
+        _seeds: onecat_ops::DevicePtr,
+        _step_offset: u64,
+        _num_rows: i32,
+        _out_token_ids: Option<onecat_ops::DeviceMutPtr>,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        anyhow::bail!("gumbel_argmax_prepared is not implemented for this model runner")
+    }
+
     /// Gathers full `[num_rows, vocab_size]` FP16 logits for non-greedy sampling.
     fn gather_full_logits(
         &mut self,
