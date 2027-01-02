@@ -23,7 +23,7 @@ use crate::blocks::{
 use super::Qwen4MoeRank;
 pub(super) use super::kv_budget::{
     Qwen4KvBudgetArgs, Qwen4KvBudgetResult, compute_qwen4_gdn_slots, compute_qwen4_kv_budget,
-    df_kv_buffer_layout, effective_df_kv_codec,
+    df_kv_buffer_layout, effective_df_kv_codec, min_kv_floor_bytes, tier_covers_ctx,
 };
 use super::tiered_kv::alloc_qwen4_kv_arena_and_tiered;
 
@@ -213,6 +213,11 @@ pub(super) fn alloc_kv_and_gdn_caches(
             .saturating_add(fallback_budget.prefix_gdn_budget_bytes),
     );
     let mut budget = if live.used_live_query {
+        // live.avail_bytes governs unconditionally so gpu_memory_util is honored
+        // on shared GPUs. On a dedicated box that wants 96-97% VRAM, pass
+        // --gpu-memory-util 0.96/0.97 explicitly; the floor is already
+        // total * (1 - gmu), so there is no double-counting.
+        let tier_covers = tier_covers_ctx(&plan.host_kv, plan.max_context);
         let gdn_qkv_local = 2 * (gdn_k_heads_local as usize) * (gdn_k_head_dim as usize)
             + (gdn_v_heads_local as usize) * (gdn_v_head_dim as usize);
         let gdn_conv_slot = gdn_qkv_local * (gdn_conv_kernel as usize).saturating_sub(1) * 2;
@@ -220,14 +225,12 @@ pub(super) fn alloc_kv_and_gdn_caches(
             * (gdn_k_head_dim as usize)
             * (gdn_v_head_dim as usize)
             * 4;
-        let min_kv_bytes = if plan.max_context > 0 && block_size > 0 {
-            plan.max_context
-                .div_ceil(block_size as usize)
-                .saturating_add(1)
-                .saturating_mul(fallback_budget.total_per_block)
-        } else {
-            0
-        };
+        let min_kv_bytes = min_kv_floor_bytes(
+            tier_covers,
+            plan.max_context,
+            block_size as usize,
+            fallback_budget.total_per_block,
+        );
         let (prefix_gdn_slots, prefix_gdn_budget_bytes) = prefix_slots_with_ratio(
             plan.enable_prefix_cache,
             num_gdn_layers,

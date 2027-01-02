@@ -2,10 +2,10 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unit tests for Qwen4-MoE KV/GDN budgeting and Mini-PD VRAM reservation.
 
-use onecat_plan::KvCodecKind;
+use onecat_plan::{HostKvPlan, HostKvTierMode, KvCodecKind};
 
 use super::super::moe_prepack::required_moe_prepack_workspace_bytes;
-use super::{Qwen4KvBudgetArgs, compute_qwen4_kv_budget};
+use super::{Qwen4KvBudgetArgs, compute_qwen4_kv_budget, min_kv_floor_bytes, tier_covers_ctx};
 
 #[test]
 fn exact_qwen4_budget_credits_dcp_and_decoupled_gdn_directly_into_kv_blocks() {
@@ -644,4 +644,25 @@ fn a_tiered_draft_gets_its_own_number_of_hot_pages() {
     let (_, target_hot, draft_hot) = tiered(100).unwrap();
     assert!(target_hot >= hot);
     assert_eq!(target_hot, draft_hot);
+}
+
+#[test]
+fn active_sparse_capacity_covers_full_context_for_kv_floor() {
+    let covered = HostKvPlan {
+        mode: HostKvTierMode::UnifiedActiveSparse,
+        total_virtual_blocks: 100,
+        l1_hot_virtual_blocks: 64,
+        total_capacity_tokens: 1_600,
+        ..HostKvPlan::default()
+    };
+    let uncovered = HostKvPlan {
+        total_capacity_tokens: 1_500,
+        ..covered.clone()
+    };
+
+    assert!(tier_covers_ctx(&covered, 1_600));
+    assert!(!tier_covers_ctx(&uncovered, 1_600));
+    assert_eq!(min_kv_floor_bytes(true, 1_600, 16, 1024), 64 * 1024);
+    assert_eq!(min_kv_floor_bytes(false, 1_600, 16, 1024), 101 * 1024);
+    assert_eq!(min_kv_floor_bytes(false, 0, 16, 1024), 0);
 }
