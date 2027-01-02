@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::norm_hc as ops_hc;
+use onecat_ops::rowcache::maybe_open_shared_rowcache;
 use onecat_ops::{
     DeviceMutPtr, DevicePtr, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc, OnecatHcNormDesc,
     OnecatNgramGateDesc, OnecatStream, PinnedRing, Session,
@@ -54,6 +55,7 @@ pub(super) fn init_ple_state(
     hyper_dim: i32,
     max_step_tokens: usize,
     total_gdn_slots: usize,
+    ple_rowcache_mb: usize,
     stream: OnecatStream,
 ) -> Result<Option<(Arc<PleShared>, PleScratch)>> {
     let mut found_meta = None;
@@ -150,7 +152,7 @@ pub(super) fn init_ple_state(
         ple_num_rows,
         ple_row_dim
     );
-    let rowcache = onecat_ops::rowcache::maybe_open_shared_rowcache(&table_path, row_bytes)?;
+    let rowcache = maybe_open_shared_rowcache(&table_path, row_bytes, ple_rowcache_mb)?;
     if rank == 0 && rowcache.is_none() {
         start_ple_prefetch_if_cold(&table_path, &mmap);
         lock_table_when_warm(&table_path, &mmap);

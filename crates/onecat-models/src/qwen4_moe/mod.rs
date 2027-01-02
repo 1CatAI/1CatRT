@@ -595,6 +595,7 @@ impl Qwen4MoeRank {
             hyper_dim,
             max_step_tokens,
             gdn_pool.total_slots,
+            plan.ple_rowcache_mb,
             stream,
         )?
         .map_or((None, None), |(sh, sc)| (Some(sh), Some(sc)));

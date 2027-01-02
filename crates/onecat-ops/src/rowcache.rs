@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! Optional user-space row-level LRU cache + native Linux `io_uring` (`O_DIRECT`)
-//! backend for memory-constrained host table offload (`ONECAT_PLE_ROWCACHE_MB`).
+//! backend for memory-constrained host table offload (`--ple-rowcache-mb`).
 //!
 //! When enabled, rows are served from a process-shared 8-way set-associative
 //! LRU row cache backed by batched `O_DIRECT` `io_uring` reads
@@ -229,6 +229,14 @@ mod imp {
             stat_pages: &AtomicU64,
         ) -> Result<()> {
             let row_bytes = self.row_bytes;
+            let file_len = self.file_len;
+            for &byte_off in row_offs {
+                let end = byte_off.checked_add(row_bytes);
+                ensure!(
+                    byte_off.is_multiple_of(row_bytes) && end.is_some_and(|e| e <= file_len),
+                    "HostRowCache byte_off {byte_off} invalid (row={row_bytes}, len={file_len})"
+                );
+            }
             let rows_per_page = PAGE_SIZE / row_bytes;
             self.miss_pos.clear();
             self.miss_rows.clear();
@@ -334,8 +342,9 @@ mod imp {
             row_bytes: usize,
             out: &mut [u8],
         ) -> Result<()> {
+            let need = row_offs.len().checked_mul(row_bytes);
             ensure!(
-                out.len() >= row_offs.len() * row_bytes,
+                need.is_some_and(|n| out.len() >= n),
                 "HostRowCache output buffer too small"
             );
             let mut off_i = 0;
@@ -373,39 +382,44 @@ mod imp {
         }
     }
 
-    type SharedRowCacheSlot = Mutex<Option<(PathBuf, Arc<HostRowCache>)>>;
+    type SharedRowCacheKey = (PathBuf, usize, usize);
+    type SharedRowCacheSlot = Mutex<Option<(SharedRowCacheKey, Arc<HostRowCache>)>>;
     static SHARED_ROWCACHE: OnceLock<SharedRowCacheSlot> = OnceLock::new();
 
     pub fn maybe_open_shared_rowcache(
         table_path: &Path,
         row_bytes: usize,
+        budget_mb: usize,
     ) -> Result<Option<Arc<HostRowCache>>> {
-        let budget_mb: usize = match std::env::var("ONECAT_PLE_ROWCACHE_MB") {
-            Ok(v) => v.trim().parse().unwrap_or(0),
-            Err(_) => 0,
-        };
         if budget_mb == 0 {
             return Ok(None);
         }
+        let Some(budget_bytes) = budget_mb.max(16).checked_mul(1024 * 1024) else {
+            eprintln!(
+                "[onecat-ops] --ple-rowcache-mb={budget_mb} overflows byte budget; falling back to mmap"
+            );
+            return Ok(None);
+        };
         let canonical =
             std::fs::canonicalize(table_path).unwrap_or_else(|_| table_path.to_path_buf());
         let cell = SHARED_ROWCACHE.get_or_init(|| Mutex::new(None));
         let mut guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((ref p, ref rc)) = *guard
+        if let Some(((p, rb, mb), rc)) = guard.as_ref()
             && *p == canonical
+            && *rb == row_bytes
+            && *mb == budget_mb
         {
             return Ok(Some(Arc::clone(rc)));
         }
-        match HostRowCache::open_with_bytes(&canonical, row_bytes, budget_mb.max(16) * 1024 * 1024)
-        {
+        match HostRowCache::open_with_bytes(&canonical, row_bytes, budget_bytes) {
             Ok(rc) => {
                 let rc = Arc::new(rc);
-                *guard = Some((canonical, Arc::clone(&rc)));
+                *guard = Some(((canonical, row_bytes, budget_mb), Arc::clone(&rc)));
                 Ok(Some(rc))
             }
             Err(err) => {
                 eprintln!(
-                    "[onecat-ops] ONECAT_PLE_ROWCACHE_MB={budget_mb} init failed for {} ({err}); falling back to mmap",
+                    "[onecat-ops] --ple-rowcache-mb={budget_mb} init failed for {} ({err}); falling back to mmap",
                     canonical.display()
                 );
                 Ok(None)
@@ -445,14 +459,11 @@ mod imp {
     pub fn maybe_open_shared_rowcache(
         _table_path: &Path,
         _row_bytes: usize,
+        budget_mb: usize,
     ) -> Result<Option<Arc<HostRowCache>>> {
-        let budget_mb: usize = std::env::var("ONECAT_PLE_ROWCACHE_MB")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0);
         if budget_mb > 0 {
             eprintln!(
-                "[onecat-ops] ONECAT_PLE_ROWCACHE_MB={budget_mb} is only supported on Linux x86_64; falling back to mmap"
+                "[onecat-ops] --ple-rowcache-mb={budget_mb} is only supported on Linux x86_64; falling back to mmap"
             );
         }
         Ok(None)

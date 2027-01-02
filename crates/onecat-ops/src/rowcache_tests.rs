@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 
-use super::HostRowCache;
+use super::{HostRowCache, maybe_open_shared_rowcache};
 use anyhow::Result;
 use std::io::Write;
 
@@ -115,6 +115,16 @@ fn rowcache_handles_non_4k_tail_and_validates_row_bytes() -> Result<()> {
     // Mismatched row_bytes must fail cleanly
     let mut bad = vec![0u8; 64];
     assert!(rc.fetch_rows_into(&[0], 64, &mut bad).is_err());
+
+    // Out-of-bounds, overflowing, or unaligned byte offsets must fail closed
+    let oob = num_rows * row_bytes;
+    let mut one = vec![0u8; row_bytes];
+    for bad_off in [oob, oob + 100 * row_bytes, 1, usize::MAX] {
+        let res = rc.fetch_rows_into(&[bad_off], row_bytes, &mut one);
+        assert!(res.is_err(), "expected Err for bad_off={bad_off}");
+    }
+    let disabled = maybe_open_shared_rowcache(&path, row_bytes, 0)?;
+    assert!(disabled.is_none());
 
     let _ = std::fs::remove_file(&path);
     Ok(())
